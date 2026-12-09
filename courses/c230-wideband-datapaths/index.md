@@ -1,6 +1,5 @@
 ---
 title: "230 · Wideband datapaths"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Super sample rate processing, channelizers and full-band 100GbE streaming."
 ---

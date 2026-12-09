@@ -1,6 +1,5 @@
 ---
 title: "210 · Multichannel coherence and calibration"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Phase, gain and delay alignment across 8 or 16 channels, held over temperature."
 ---

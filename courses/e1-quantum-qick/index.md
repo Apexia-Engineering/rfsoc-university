@@ -1,6 +1,5 @@
 ---
 title: "E1 · Quantum control with QICK"
-sidebar_label: Overview
 sidebar_position: 0
 description: "QICK's firmware and Python API, with pulse sequences on a loopback."
 ---

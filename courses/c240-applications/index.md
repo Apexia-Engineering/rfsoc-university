@@ -1,6 +1,5 @@
 ---
 title: "240 · Applications"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Radar, communications and spectrum monitoring, from published fundamentals."
 ---

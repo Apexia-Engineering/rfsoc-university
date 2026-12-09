@@ -1,6 +1,5 @@
 ---
 title: "F1 · Verilog and SystemVerilog"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Digital design from zero in Verilog and SystemVerilog, fully simulated."
 ---

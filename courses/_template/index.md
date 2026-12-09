@@ -1,6 +1,5 @@
 ---
 title: "CODE · Course title"
-sidebar_label: Overview
 sidebar_position: 0
 description: "One sentence: what a learner can build after this course."
 ---

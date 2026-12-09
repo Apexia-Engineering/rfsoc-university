@@ -1,6 +1,5 @@
 ---
 title: "E2 · Radio astronomy instruments"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Spectrometers, correlators, beamformers and RFI, on CASPER."
 ---

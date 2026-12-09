@@ -1,6 +1,5 @@
 ---
 title: "F3 · Verification"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Self-checking tests, cocotb, coverage and CI for hardware."
 ---

@@ -1,6 +1,5 @@
 ---
 title: "S6 · MATLAB, Simulink and Vitis Model Composer setup"
-sidebar_label: Overview
 sidebar_position: 0
 description: "The MathWorks and AMD model-based tools, in versions that work together."
 ---

@@ -1,6 +1,5 @@
 ---
 title: "220 · Multi-board synchronization"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Several boards sampling coherently as one array."
 ---

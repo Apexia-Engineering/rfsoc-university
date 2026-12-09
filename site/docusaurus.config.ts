@@ -52,6 +52,12 @@ const config: Config = {
           path: '../courses',
           routeBasePath: 'courses',
           sidebarPath: './sidebars.ts',
+          // Each course's overview is already its sidebar category's link. Listing it
+          // again among the lessons made Next on the overview point back to itself.
+          async sidebarItemsGenerator({defaultSidebarItemsGenerator, ...args}) {
+            const items = await defaultSidebarItemsGenerator(args);
+            return items.filter((item) => !(item.type === 'doc' && item.id.endsWith('/index')));
+          },
           exclude: ['**/labs/**', '_template/**', '**/README.md'],
           editUrl: `${REPO_URL}/edit/main/courses/`,
           showLastUpdateTime: false,

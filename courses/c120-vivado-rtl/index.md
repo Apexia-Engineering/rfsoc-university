@@ -1,6 +1,5 @@
 ---
 title: "120 · Vivado and RTL"
-sidebar_label: Overview
 sidebar_position: 0
 description: "A blank Vivado project to a working RF data path in VHDL or Verilog."
 ---

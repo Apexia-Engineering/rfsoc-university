@@ -1,6 +1,5 @@
 ---
 title: "160 · Model-based design"
-sidebar_label: Overview
 sidebar_position: 0
 description: "HDL Coder, SoC Blockset, Vitis Model Composer and Apexia Fabric."
 ---

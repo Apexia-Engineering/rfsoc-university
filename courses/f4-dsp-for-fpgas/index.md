@@ -1,6 +1,5 @@
 ---
 title: "F4 · DSP for FPGAs"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Fixed point, filters, multirate, FFTs and super sample rate, bit-true."
 ---

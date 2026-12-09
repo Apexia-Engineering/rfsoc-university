@@ -1,6 +1,5 @@
 ---
 title: "F6 · FPGA engineering: flow, clocks, timing, CDC and I/O"
-sidebar_label: Overview
 sidebar_position: 0
 description: "The engineering between HDL and a working bitstream, on Vivado and Zynq UltraScale+."
 ---

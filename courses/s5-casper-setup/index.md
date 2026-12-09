@@ -1,6 +1,5 @@
 ---
 title: "S5 · CASPER toolflow setup"
-sidebar_label: Overview
 sidebar_position: 0
 description: "The tested CASPER stack for the RFSoC 4x2, in a VM or container."
 ---

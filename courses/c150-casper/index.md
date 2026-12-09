@@ -1,6 +1,5 @@
 ---
 title: "150 · CASPER"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Simulink yellow blocks and casperfpga, from first compile to 100GbE."
 ---

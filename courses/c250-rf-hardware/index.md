@@ -1,6 +1,5 @@
 ---
 title: "250 · RF hardware around the RFSoC"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Front ends, baluns, clock hardware, carriers, thermal and enclosures."
 ---

@@ -1,6 +1,5 @@
 ---
 title: "S2 · Vivado and Vitis: install, licensing, board files"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Install the AMD tools, license them under the 2026.1 tiers, and add RFSoC board files."
 ---

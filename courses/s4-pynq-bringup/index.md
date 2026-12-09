@@ -1,6 +1,5 @@
 ---
 title: "S4 · PYNQ board bring-up"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Flash, network and run the RFSoC 4x2 with PYNQ, safely."
 ---

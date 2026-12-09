@@ -1,6 +1,5 @@
 ---
 title: "F2 · VHDL"
-sidebar_label: Overview
 sidebar_position: 0
 description: "VHDL built on Free Range VHDL, with First Steps as the companion on flow and practice."
 ---

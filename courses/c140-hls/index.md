@@ -1,6 +1,5 @@
 ---
 title: "140 · HLS"
-sidebar_label: Overview
 sidebar_position: 0
 description: "DSP kernels in C++ with Vitis HLS, dropped between RFDC streams."
 ---

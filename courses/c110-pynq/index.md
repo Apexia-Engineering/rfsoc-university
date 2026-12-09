@@ -1,6 +1,5 @@
 ---
 title: "110 · PYNQ"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Overlays, DMA and the RF data converters from Python, through to your own overlay."
 ---

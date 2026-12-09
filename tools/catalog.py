@@ -32,7 +32,6 @@ IGNORED_DIRS = {"_template"}
 
 STUB = """---
 title: "{code} · {title_q}"
-sidebar_label: Overview
 sidebar_position: 0
 description: "{summary_q}"
 ---

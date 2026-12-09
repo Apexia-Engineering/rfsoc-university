@@ -1,6 +1,5 @@
 ---
 title: "101 · First light"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Board tour, RF safety, Gen 3 converters and a first capture and transmit."
 ---

@@ -1,6 +1,5 @@
 ---
 title: "201 · Multi-tile sync and deterministic latency"
-sidebar_label: Overview
 sidebar_position: 0
 description: "SYSREF, MTS and repeatable latency across tiles and power cycles."
 ---

@@ -1,6 +1,5 @@
 ---
 title: "130 · Vitis and embedded Linux"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Bare metal and Linux on the RFSoC, from the RFdc driver to a networked app."
 ---

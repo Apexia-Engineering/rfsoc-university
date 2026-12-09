@@ -1,6 +1,5 @@
 ---
 title: "F5 · RF sampling for RFSoC"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Nyquist zones, converter specs, jitter, spurs and frequency planning."
 ---

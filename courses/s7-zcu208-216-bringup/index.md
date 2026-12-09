@@ -1,6 +1,5 @@
 ---
 title: "S7 · ZCU208 and ZCU216 bring-up"
-sidebar_label: Overview
 sidebar_position: 0
 description: "Kit contents, CLK104, XM655 and the RF Data Converter Evaluation Tool."
 ---

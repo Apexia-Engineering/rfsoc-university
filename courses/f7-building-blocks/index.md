@@ -1,6 +1,5 @@
 ---
 title: "F7 · FPGA and Zynq UltraScale+ building blocks"
-sidebar_label: Overview
 sidebar_position: 0
 description: "What AXI, BRAM, DDR, DMA, DSP48, clocking and the PS-PL interfaces are, and how to use them."
 ---

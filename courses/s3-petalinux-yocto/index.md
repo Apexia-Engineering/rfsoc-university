@@ -1,6 +1,5 @@
 ---
 title: "S3 · PetaLinux and Yocto host setup"
-sidebar_label: Overview
 sidebar_position: 0
 description: "A build host for embedded Linux on the RFSoC, from XSA to booting board."
 ---
