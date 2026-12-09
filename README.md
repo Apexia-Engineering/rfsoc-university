@@ -20,7 +20,7 @@ Every Tier 1 flow ends in the same capstone, a wideband receiver and spectrum an
 - **Run a lab with nothing installed:** open this repo in GitHub Codespaces, then
   `cd courses/s1-free-sim-tools/labs/smoke-test && make test`.
 - **Run a lab on your machine:** follow S1, or use the course container:
-  `docker build -t rfsocu-sim toolchains/containers/sim`.
+  `docker build -t rfsocu-sim -f toolchains/containers/sim/Dockerfile .` (from the repository root).
 
 ## How this repository is laid out
 

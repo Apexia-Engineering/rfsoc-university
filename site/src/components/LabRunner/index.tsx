@@ -20,7 +20,7 @@ const OUTPUT: Line[] = [
   {text: 'ghdl -a --std=08 rtl/counter.vhd tb/tb_counter.vhd', kind: 'dim', delay: 500},
   {text: 'ghdl -e --std=08 tb_counter', kind: 'dim', delay: 350},
   {text: 'ghdl -r --std=08 tb_counter --assert-level=error', kind: 'dim', delay: 350},
-  {text: 'tb/tb_counter.vhd:63:5:@226ns:(report note): tb_counter PASS', kind: 'pass', delay: 600},
+  {text: 'tb/tb_counter.vhd:78:5:@226ns:(report note): tb_counter PASS', kind: 'pass', delay: 600},
 ];
 
 export default function LabRunner(): React.ReactElement {

@@ -1,0 +1,224 @@
+---
+title: "Python, a virtual environment, and cocotb"
+sidebar_label: "4. Python and cocotb"
+sidebar_position: 4
+description: Set up a virtual environment with the course's pinned Python packages, check your whole toolchain, and run your first cocotb test.
+tools: [python, cocotb, pytest]
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import reqs from '!!raw-loader!../../requirements.txt';
+import adderVhd from '!!raw-loader!./labs/first-cocotb/rtl/adder.vhd';
+import adderV from '!!raw-loader!./labs/first-cocotb/rtl/adder.v';
+import testPy from '!!raw-loader!./labs/first-cocotb/tests/test_adder.py';
+
+cocotb lets you write testbenches in Python instead of VHDL or Verilog. The same Python test drives a design in GHDL or Icarus, so you write each check once. At the end of this page you will have the course's Python packages in a virtual environment, a toolchain report that says OK, and a cocotb test you have seen pass and fail.
+
+**You need:** the simulators from [module 2](./02-install-simulators.mdx) and the repository you cloned in [module 3](./03-waveform-viewers.mdx).
+
+## Why a virtual environment
+
+A virtual environment is a private folder of Python packages for one project. It does two jobs here:
+
+- **It pins the versions.** Every learner, and CI, runs the exact cocotb and pytest versions in the repository's `requirements.txt`. A new release elsewhere cannot break a lab.
+- **It keeps your system Python clean.** Ubuntu 24.04 refuses `pip install` outside a virtual environment, because pip could overwrite packages the operating system depends on. Try it and you get:
+
+  ```text
+  error: externally-managed-environment
+  ```
+
+  That is not a fault. It is Ubuntu telling you to do what this page does.
+
+<CodeBlock language="text" title="requirements.txt">{reqs}</CodeBlock>
+
+## Make the environment
+
+The commands are the same on every path. Run them from the top of the repository:
+
+```bash
+cd ~/rfsoc-university
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+`python3 -m venv .venv` creates the environment in a folder called `.venv`. `source .venv/bin/activate` switches this terminal to it, and your prompt now starts with `(.venv)`. While it is active, `python3` and `pip` mean the environment's copies, and anything you install stays inside `.venv`.
+
+**Activation lasts for one terminal.** Every new terminal starts outside the environment, so run `source ~/rfsoc-university/.venv/bin/activate` again before you work on a lab. `deactivate` switches back.
+
+<Tabs groupId="os">
+<TabItem value="ubuntu" label="Ubuntu 24.04 or WSL2" default>
+
+`python3-venv` came with the install line in module 2. If `python3 -m venv` complains that `ensurepip is not available`, run `sudo apt install -y python3-venv` and try again.
+
+</TabItem>
+<TabItem value="macos" label="macOS (Apple Silicon)">
+
+Before you make the environment, check which Python you have:
+
+```bash
+which python3
+```
+
+It should be `/usr/bin/python3` (Apple's) or a Homebrew path under `/opt/homebrew`. If it points into `oss-cad-suite`, you loaded the suite's `environment` script; switch to the `PATH` line from module 2 and open a new terminal.
+
+</TabItem>
+<TabItem value="container" label="Container or Codespaces">
+
+The container already has these packages in its own environment at `/opt/venv`, active in every shell. Skip to the next section.
+
+</TabItem>
+</Tabs>
+
+<Quiz
+  id="s1-venv"
+  title="Where did the package go?"
+  questions={[
+    {
+      prompt: "Yesterday the labs worked. Today, in a new terminal, `make test` prints `No module named pytest`. What is wrong?",
+      choices: [
+        {text: "pytest was uninstalled overnight", why: "Nothing removes packages from `.venv`. They are still there; this terminal just is not using them."},
+        "This terminal has not activated the virtual environment",
+        {text: "You need `sudo pip install pytest`", why: "Ubuntu refuses that, and it would put a second, unpinned pytest in your system Python."},
+      ],
+      answer: 1,
+      explain: "Activation lasts for one terminal. Run `source ~/rfsoc-university/.venv/bin/activate` and the labs find their packages again.",
+    },
+    {
+      prompt: "Should `.venv/` go into Git?",
+      choices: [
+        {text: "Yes, so others get the same packages", why: "Others get the same packages from `requirements.txt`. A `.venv` folder is hundreds of megabytes and only works on the machine that made it."},
+        "No. Commit `requirements.txt` and let each machine build its own `.venv`",
+      ],
+      answer: 1,
+      explain: "The repository's `.gitignore` already leaves `.venv/` out. The pins in `requirements.txt` are what make every environment match.",
+    },
+  ]}
+/>
+
+## Check the whole toolchain
+
+The repository has a checker that runs every tool, reads its version, and compares it with the pins:
+
+```bash
+cd ~/rfsoc-university
+make doctor
+```
+
+It prints one row per tool with four columns: the tool, the version it found, the version the course needs, and a status. The last line is the verdict:
+
+```text
+doctor: OK, every required tool is present.
+```
+
+| Status | Meaning |
+| --- | --- |
+| `OK` | Present and new enough |
+| `Too old` | Present, but older than the course needs. The labs may fail in confusing ways |
+| `Missing` | A required tool is not on your `PATH`. The last lines name the lesson that installs it |
+| `Not found (recommended)` | Useful, but the labs run without it. You need one waveform viewer, not both |
+| `Not found (optional)` | Only one module uses it. You will meet VSG in module 5 and Docker in module 6 |
+
+Run `make doctor` whenever something odd happens. It is the fastest way to tell a broken install from a broken design. If it notes that no virtual environment is active, cocotb and pytest show as missing even when they are installed in `.venv`: activate it and run the doctor again.
+
+## Your first cocotb test
+
+The design is a 4-bit adder with a 5-bit sum, so `15 + 15 = 30` fits without overflow. It exists in both languages:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL" default>
+<CodeBlock language="vhdl" title="rtl/adder.vhd">{adderVhd}</CodeBlock>
+</TabItem>
+<TabItem value="verilog" label="Verilog">
+<CodeBlock language="verilog" title="rtl/adder.v">{adderV}</CodeBlock>
+</TabItem>
+</Tabs>
+
+The test tries all 256 pairs of inputs:
+
+<CodeBlock language="python" title="tests/test_adder.py">{testPy}</CodeBlock>
+
+Read the top half first. That is the test, and it is all you will write in most labs:
+
+- `@cocotb.test()` marks the function as a test. cocotb runs it inside the simulator, and `dut` (device under test) is your design's top level.
+- `dut.a.value = a` drives an input. The new value takes effect when the test hands control back to the simulator.
+- `await Timer(1, unit="ns")` hands control back for 1 ns of simulated time. The simulator applies the inputs and the adder's output settles. Without an `await`, simulated time never moves and you would read the old sum.
+- `int(dut.sum.value)` reads the output as a number, and `assert` fails the test with the message after the comma.
+
+The bottom half is the same in every lab: a pytest function that builds the design with each simulator and runs the test on it. pytest runs it twice, once per entry in `CASES`.
+
+Run it:
+
+```bash
+cd ~/rfsoc-university/courses/s1-free-sim-tools/labs/first-cocotb
+make test
+```
+
+```text
+2 passed in 0.61s
+```
+
+Two passes: one test, on two simulators.
+
+<Parsons
+  id="s1-cocotb-order"
+  prompt="Rebuild the test: put the lines in order. Each line shows its indentation once you place it. Two lines do not belong."
+  lines={[
+    "@cocotb.test()",
+    "async def adds_every_pair(dut):",
+    "    for a in range(16):",
+    "        for b in range(16):",
+    "            dut.a.value = a",
+    "            dut.b.value = b",
+    "            await Timer(1, unit=\"ns\")",
+    "            assert int(dut.sum.value) == a + b",
+  ]}
+  distractors={[
+    {text: "            Timer(1, unit=\"ns\")", why: "Without `await`, the test never gives the simulator a turn, so time does not move and the inputs never reach the adder."},
+    {text: "            assert dut.sum == a + b", why: "`dut.sum` is a handle to the signal, not its value. Read `dut.sum.value`."},
+  ]}
+  swappable={[[4, 5]]}
+/>
+
+## Make it fail on purpose
+
+A test you have never seen fail proves nothing. Open `rtl/adder.v` and change `a + b` to `a | b`, a bitwise OR, then run `make test` again:
+
+```text
+AssertionError: 1 + 1 gave 1
+1 failed, 1 passed in 0.59s
+```
+
+The Verilog case fails and the VHDL case still passes, because you only broke one source. The failure message names the exact pair, and the log line above it gives the simulated time: `18.00ns`.
+
+<Quiz
+  id="s1-cocotb-first-fail"
+  title="Why that pair?"
+  questions={[
+    {
+      prompt: "The test tries `0 + 0`, `0 + 1`, ... `0 + 15`, then `1 + 0`, `1 + 1`. Why is `1 + 1` the first pair where OR gives the wrong answer?",
+      choices: [
+        "OR equals the sum until both inputs have a 1 in the same bit position",
+        {text: "OR is wrong for every odd number", why: "`0 | 1 = 1 = 0 + 1`, and `1 | 0` is right too. Odd numbers are not the issue; overlapping bits are."},
+        {text: "Icarus evaluates OR one bit at a time", why: "Icarus gets the OR exactly right. It is your design that asks for OR instead of a sum."},
+      ],
+      answer: 0,
+      explain: "Addition is OR plus carries, and a carry only appears where both inputs have a 1. With `a = 0` nothing ever overlaps. `1 + 1` is the first pair with a shared bit, at the 18th step: 18 ns.",
+    },
+  ]}
+/>
+
+Put `a + b` back before you move on, and run `make test` once more to see two passes.
+
+## If it does not work
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `error: externally-managed-environment` | `pip` ran outside the virtual environment | `source .venv/bin/activate`, then repeat the `pip install` |
+| `No module named pytest` or `No module named cocotb` | This terminal has not activated the environment | `source ~/rfsoc-university/.venv/bin/activate` |
+| `The virtual environment was not created successfully because ensurepip is not available.` | Ubuntu's `python3-venv` package is missing | `sudo apt install -y python3-venv`, then `rm -rf .venv` and start the section again |
+| The doctor shows cocotb `Too old` | An older cocotb is installed where the doctor looked | Activate `.venv` and run `pip install -r requirements.txt` |
+
+Next: [Editor setup: VS Code, TerosHDL, Verible and VSG](./05-editor-setup.mdx).

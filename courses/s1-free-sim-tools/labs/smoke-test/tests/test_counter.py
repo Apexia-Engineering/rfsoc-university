@@ -100,3 +100,5 @@ def test_counter(sim: str, source: Path) -> None:
         parameters={"WIDTH": WIDTH},
         results_xml=str(build_dir / "results.xml"),
     )
+    # cocotb reads WAVES=1 from the environment itself: Icarus then writes
+    # build/icarus/counter.fst and GHDL writes tests/counter.ghw.

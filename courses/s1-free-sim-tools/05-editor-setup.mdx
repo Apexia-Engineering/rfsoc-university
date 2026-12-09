@@ -1,0 +1,180 @@
+---
+title: "Editor setup: VS Code, TerosHDL, Verible and VSG"
+sidebar_label: "5. Editor setup"
+sidebar_position: 5
+description: Set up VS Code for HDL work, check VHDL style with VSG, and let Verilator find a bug that simulators miss.
+tools: [vsg, verilator]
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import vsgYaml from '!!raw-loader!../../vsg.yaml';
+import messyVhd from '!!raw-loader!./labs/lint-and-style/rtl/messy.vhd';
+import lintV from '!!raw-loader!./labs/lint-and-style/rtl/lint_me.v';
+
+Any text editor can write HDL. A set-up editor also catches mistakes while you type, and two command-line checkers catch the rest before a simulator ever runs: **VSG** for VHDL style and **Verilator** for suspicious Verilog. At the end of this page your editor highlights and checks HDL, VSG has rewritten a messy file into course style, and Verilator has found a bug that two simulators run without a word.
+
+**You need:** the virtual environment from [module 4](./04-python-and-cocotb.mdx), which installed VSG.
+
+## VS Code and its extensions
+
+The course uses [VS Code](https://code.visualstudio.com) because it is free, runs on every path, and is what Codespaces opens. Any editor works; the command-line checks below do not depend on it.
+
+<Tabs groupId="os">
+<TabItem value="ubuntu" label="Ubuntu 24.04 or WSL2" default>
+
+**On Ubuntu**, install the `.deb` from the VS Code download page.
+
+**On WSL2**, install VS Code on *Windows*, not inside Ubuntu, then add the **WSL** extension (`ms-vscode-remote.remote-wsl`). From the Ubuntu terminal:
+
+```bash
+cd ~/rfsoc-university
+code .
+```
+
+VS Code opens on Windows, but its terminal, extensions and file access all run inside Ubuntu, next to your tools. The bottom-left corner reads **WSL: Ubuntu-24.04**.
+
+</TabItem>
+<TabItem value="macos" label="macOS (Apple Silicon)">
+
+Download VS Code and drag it into **Applications**. To get the `code` command, open VS Code, press Cmd-Shift-P, and run **Shell Command: Install 'code' command in PATH**. Then:
+
+```bash
+cd ~/rfsoc-university
+code .
+```
+
+</TabItem>
+<TabItem value="container" label="Container or Codespaces">
+
+Codespaces opens VS Code in the browser with the extensions below already installed. With the local container, use VS Code's **Dev Containers** extension and **Reopen in Container**; module 6 has the details.
+
+</TabItem>
+</Tabs>
+
+Install these extensions from the Extensions view, or from a terminal:
+
+```bash
+code --install-extension teros-technology.teros-hdl
+code --install-extension ms-python.python
+code --install-extension editorconfig.editorconfig
+```
+
+- **TerosHDL** adds VHDL and Verilog highlighting, go-to-definition, a linter that runs as you type, and generated documentation and diagrams. In its settings, pick GHDL as the VHDL linter and Verilator as the Verilog linter, so the editor checks with the same tools as the labs.
+- **Python** runs and debugs cocotb tests. Run **Python: Select Interpreter** and choose the one in `.venv`, so the editor sees the course's cocotb.
+- **EditorConfig** applies the repository's `.editorconfig`: two-space indents for HDL, four for Python, tabs in Makefiles, and Unix line endings everywhere.
+
+## VHDL style with VSG
+
+Style is not about taste. Consistent layout makes code reviews faster, makes diffs show only real changes, and makes a misplaced `end if` stand out. VSG (VHDL Style Guide) checks VHDL files against a set of rules and can rewrite most of them for you.
+
+The course's rules are VSG's defaults with a few changes, each one explained:
+
+<CodeBlock language="yaml" title="vsg.yaml">{vsgYaml}</CodeBlock>
+
+This file works. It compiles and counts correctly. It is also hard to read:
+
+<CodeBlock language="vhdl" title="labs/lint-and-style/rtl/messy.vhd">{messyVhd}</CodeBlock>
+
+Ask VSG what it thinks:
+
+```bash
+cd ~/rfsoc-university/courses/s1-free-sim-tools/labs/lint-and-style
+make vsg
+```
+
+```text
+Phase 1 of 7... Reporting
+Total Rules Checked: 169
+Total Violations:    12
+```
+
+Then a table of rules, line numbers and fixes. VSG checks in seven phases (structure, spaces, blank lines, indentation, alignment, capitalization, then naming and line length), and it stops reporting at the first phase that has errors. So twelve is not the whole story: fixing phase 1 would reveal phase 2. Let VSG do all of it:
+
+```bash
+make fix
+make vsg
+git diff rtl/messy.vhd
+```
+
+The second `make vsg` reports no violations, and `git diff` shows every change: lower-case keywords, one port per line with the colons aligned, `WIDTH` in capitals because it is a generic, spaces around every operator, one statement per line, and `end entity messy` and `end architecture rtl` spelled out in full. Read the diff; it is a compact lesson in the course's style. When you are done, `git restore rtl/messy.vhd` makes it messy again for the next person.
+
+Every VHDL file in the course passes these rules, and CI checks it on every change. To run the same check on your own work: `vsg -c ~/rfsoc-university/vsg.yaml -f yourfile.vhd`.
+
+## Verilog lint with Verilator
+
+Some bugs are legal code. This module is meant to add two 4-bit numbers:
+
+<CodeBlock language="verilog" title="labs/lint-and-style/rtl/lint_me.v">{lintV}</CodeBlock>
+
+Icarus Verilog compiles it with every warning turned on and says nothing:
+
+```bash
+iverilog -Wall -o /dev/null rtl/lint_me.v
+```
+
+Verilator, run as a linter, does not let it pass:
+
+```bash
+make lint
+```
+
+```text
+%Warning-WIDTHTRUNC: rtl/lint_me.v:16:14: Operator ASSIGNW expects 4 bits on the Assign RHS, but Assign RHS's VARREF 'total' generates 5 bits.
+```
+
+`--lint-only` checks the code without building anything, and `-Wall` turns on every warning. Verilator treats any warning as an error unless you pass `-Wno-fatal`, which is why the command ends with `Exiting due to 2 warning(s)`. In a lint step, that is what you want. The second warning, `UNUSEDSIGNAL`, is the same bug seen from the other side: bit 4 of `total`, the carry, is computed and then never used.
+
+<NumericAnswer
+  id="s1-lint-trunc"
+  prompt="With `a = 15` and `b = 1`, what value does `sum` show in simulation?"
+  answer={0}
+  tolerance={0}
+  traps={[
+    {value: 16, why: "16 is `total`, the 5-bit result. `sum` has only 4 bits, so it keeps the low four bits of 16."},
+    {value: 15, why: "Verilog does not saturate. The carry is simply dropped."},
+  ]}
+  hint="Write 16 in binary with five bits, then keep the low four."
+  explain="16 is 1_0000 in binary. Keeping the low four bits gives 0000. That is the comment in the source: 15 + 1 gives 0."
+/>
+
+<Quiz
+  id="s1-lint-who"
+  title="Who is right?"
+  questions={[
+    {
+      prompt: "Icarus builds `lint_me.v` silently. Verilator warns. Which statement is true?",
+      choices: [
+        {text: "Icarus is wrong: the code is illegal", why: "The code is legal Verilog. Assigning a wider value to a narrower net truncates it, exactly as the standard says."},
+        "Both are right: the code is legal, and Verilator warns because legal code that drops bits is usually a bug",
+        {text: "Verilator is wrong: the warning is a false alarm", why: "Here it found a real bug: 15 + 1 gives 0."},
+      ],
+      answer: 1,
+      explain: "A simulator's job is to run legal code. A linter's job is to question it. Run both: Verilator's lint on every Verilog file, a simulator for behavior. The fix here is a 5-bit `sum`, as in the adder from module 4.",
+    },
+  ]}
+/>
+
+## Verible, for SystemVerilog (optional)
+
+[Verible](https://github.com/chipsalliance/verible) is a formatter and linter for Verilog and SystemVerilog from the CHIPS Alliance. Download the release for your system from its releases page and put its `bin` folder on your `PATH`. Then:
+
+```bash
+verible-verilog-lint rtl/lint_me.v
+verible-verilog-format --inplace yourfile.sv
+```
+
+It checks style (naming, layout, forbidden constructs) where Verilator checks meaning (widths, unused signals, races). TerosHDL can use it as its Verilog formatter. Nothing in S1 or Tier 0 requires it.
+
+## If it does not work
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `vsg: command not found` | VSG lives in the virtual environment, and this terminal has not activated it | `source ~/rfsoc-university/.venv/bin/activate` |
+| `code: command not found` (macOS) | The `code` command was never installed | In VS Code, Cmd-Shift-P, **Shell Command: Install 'code' command in PATH** |
+| `code: command not found` (WSL2) | VS Code is not installed on Windows, or this terminal predates it | Install VS Code on Windows, then open a new Ubuntu terminal |
+| `%Error: Exiting due to 2 warning(s)` | Nothing is wrong with Verilator: it stops on any warning | Fix the code the warnings point at |
+| TerosHDL underlines every line | Its linter is set to a tool that is not on the editor's `PATH` | Pick GHDL and Verilator in its settings. On WSL2, check that the bottom-left corner reads **WSL** |
+
+Next: [The course container and GitHub Codespaces](./06-container-and-codespaces.mdx).

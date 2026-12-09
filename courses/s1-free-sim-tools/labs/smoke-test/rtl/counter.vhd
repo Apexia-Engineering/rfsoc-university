@@ -13,19 +13,22 @@ entity counter is
     WIDTH : positive := 8
   );
   port (
-    clk   : in  std_logic;
-    rst   : in  std_logic;  -- synchronous, active high
-    en    : in  std_logic;  -- count when high
-    count : out std_logic_vector(WIDTH - 1 downto 0)
+    clk   : in    std_logic;
+    rst   : in    std_logic; -- synchronous, active high
+    en    : in    std_logic; -- count when high
+    count : out   std_logic_vector(WIDTH - 1 downto 0)
   );
 end entity counter;
 
 architecture rtl of counter is
+
   signal q : unsigned(WIDTH - 1 downto 0) := (others => '0');
+
 begin
 
   process (clk)
   begin
+
     if rising_edge(clk) then
       if rst = '1' then
         q <= (others => '0');
@@ -33,6 +36,7 @@ begin
         q <= q + 1;  -- wraps from all ones to zero
       end if;
     end if;
+
   end process;
 
   count <= std_logic_vector(q);

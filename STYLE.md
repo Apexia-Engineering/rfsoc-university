@@ -137,7 +137,7 @@ import dffPuzzle from './exercises/dff-enable.wave.json';
 />
 ```
 
-Keep indentation in `lines`; the page shows it once a line is placed. Lines with identical text, such as two `end if;`, are interchangeable automatically.
+Keep indentation in `lines`; the page shows it once a line is placed. Lines with identical text, such as two `end if;`, are interchangeable automatically. When any line is longer than 36 characters, the two lists stack vertically so code never wraps.
 
 ## Labs
 

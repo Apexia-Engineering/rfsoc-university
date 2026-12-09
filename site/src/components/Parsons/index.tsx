@@ -110,6 +110,8 @@ export default function Parsons({
   const inPlace = seq.filter((it, p) => fits(p, it)).length;
   const locked = status === 'shown' || status === 'right';
 
+  const wide = [...lines, ...distractors.map((d) => (typeof d === 'string' ? d : d.text))].some((t) => t.replace(/\t/g, '    ').length > 36);
+
   return (
     <ExerciseFrame id={id} kind="arrange" title={title} solved={solved}>
       {prompt && (
@@ -117,7 +119,8 @@ export default function Parsons({
           <Rich>{prompt}</Rich>
         </div>
       )}
-      <div className={styles.board}>
+      {/* Long code reads better full width: stack the two lists when any line is long. */}
+      <div className={`${styles.board} ${wide ? styles.boardStacked : ''}`}>
         <div className={styles.col}>
           <p className={styles.colHead}>
             Your code <span>{seq.length} lines</span>

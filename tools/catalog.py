@@ -112,6 +112,19 @@ def check(cat: dict, ver: dict) -> list[str]:
         if not c.get("modules"):
             errs.append(f"{cid}: list at least one module")
 
+    # requirements.txt pins agree with toolchains/versions.yaml
+    req = ROOT / "requirements.txt"
+    if req.exists():
+        pins = dict(
+            line.split("==", 1)
+            for line in (l.split("#", 1)[0].strip() for l in req.read_text(encoding="utf-8").splitlines())
+            if "==" in line
+        )
+        for name, ver_value in pins.items():
+            entry = (ver.get("tools") or {}).get(name)
+            if entry and str(entry.get("version")) != ver_value:
+                errs.append(f"requirements.txt pins {name}=={ver_value}, versions.yaml says {entry.get('version')}")
+
     # prerequisites form no loop (the site's path finder relies on this)
     needs = {c["id"]: [n for n in c.get("needs") or [] if n in ids] for c in cat["courses"] if "id" in c}
     state: dict[str, int] = {}
