@@ -1,0 +1,149 @@
+// SPDX-FileCopyrightText: 2026 Apexia LLC
+// SPDX-License-Identifier: MIT
+import {themes as prismThemes} from 'prism-react-renderer';
+import type {Config} from '@docusaurus/types';
+import type * as Preset from '@docusaurus/preset-classic';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
+
+// Placeholders until the repository and domain are decided. Override in CI with
+// SITE_URL, BASE_URL and REPO_URL rather than editing this file.
+const SITE_URL = process.env.SITE_URL ?? 'https://university.apexia-us.com';
+const BASE_URL = process.env.BASE_URL ?? '/';
+const REPO_URL = process.env.REPO_URL ?? 'https://github.com/Apexia-Engineering/rfsoc-university';
+
+const config: Config = {
+  title: 'RFSoC University',
+  tagline: 'From your first line of HDL to multi-board, phase-coherent RFSoC systems.',
+  favicon: 'img/favicon.svg',
+
+  future: {
+    v4: true,
+  },
+
+  url: SITE_URL,
+  baseUrl: BASE_URL,
+  trailingSlash: false,
+
+  customFields: {
+    repoUrl: REPO_URL,
+    repoSlug: REPO_URL.replace(/^https:\/\/github\.com\//, ''),
+  },
+
+  onBrokenLinks: 'throw',
+  markdown: {
+    mermaid: true,
+    hooks: {
+      onBrokenMarkdownLinks: 'throw',
+    },
+  },
+
+  i18n: {
+    defaultLocale: 'en',
+    locales: ['en'],
+  },
+
+  presets: [
+    [
+      'classic',
+      {
+        docs: {
+          // Lessons live next to their labs in the repository root, not in site/.
+          path: '../courses',
+          routeBasePath: 'courses',
+          sidebarPath: './sidebars.ts',
+          exclude: ['**/labs/**', '_template/**', '**/README.md'],
+          editUrl: `${REPO_URL}/edit/main/courses/`,
+          showLastUpdateTime: false,
+          remarkPlugins: [remarkMath],
+          rehypePlugins: [rehypeKatex],
+        },
+        blog: false,
+        theme: {
+          customCss: './src/css/custom.css',
+        },
+      } satisfies Preset.Options,
+    ],
+  ],
+
+  themes: [
+    '@docusaurus/theme-mermaid',
+    [
+      '@easyops-cn/docusaurus-search-local',
+      {
+        hashed: true,
+        docsRouteBasePath: 'courses',
+        docsDir: '../courses',
+        indexBlog: false,
+        highlightSearchTermsOnTargetPage: true,
+      },
+    ],
+  ],
+
+  stylesheets: [
+    {
+      href: 'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css',
+      type: 'text/css',
+      crossorigin: 'anonymous',
+    },
+  ],
+
+  themeConfig: {
+    image: 'img/apexia-lockup-black.svg',
+    colorMode: {
+      respectPrefersColorScheme: true,
+    },
+    navbar: {
+      title: 'RFSoC University',
+      logo: {
+        alt: 'Apexia',
+        src: 'img/apexia-mark-black.svg',
+        srcDark: 'img/favicon.svg',
+        width: 22,
+        height: 22,
+      },
+      items: [
+        {type: 'docSidebar', sidebarId: 'courses', position: 'left', label: 'Courses'},
+        {to: '/courses/s1-free-sim-tools/smoke-test', label: 'First lab', position: 'left'},
+        {href: REPO_URL, label: 'GitHub', position: 'right'},
+      ],
+    },
+    footer: {
+      style: 'dark',
+      links: [
+        {
+          title: 'Start',
+          items: [
+            {label: 'S1 Free simulation toolchain', to: '/courses/s1-free-sim-tools'},
+            {label: '101 First light', to: '/courses/c101-first-light'},
+            {label: 'F2 VHDL', to: '/courses/f2-vhdl'},
+          ],
+        },
+        {
+          title: 'Project',
+          items: [
+            {label: 'Contribute', href: `${REPO_URL}/blob/main/CONTRIBUTING.md`},
+            {label: 'Style guide', href: `${REPO_URL}/blob/main/STYLE.md`},
+            {label: 'Report a problem', href: `${REPO_URL}/issues/new/choose`},
+          ],
+        },
+        {
+          title: 'Apexia',
+          items: [{label: 'apexia-us.com', href: 'https://apexia-us.com'}],
+        },
+      ],
+      copyright:
+        'CLARITY BEYOND THE NOISE · Lessons CC BY-SA 4.0 · Code MIT · Published by Apexia LLC, Palm Bay, Florida · Not affiliated with AMD',
+    },
+    prism: {
+      theme: prismThemes.github,
+      darkTheme: prismThemes.dracula,
+      additionalLanguages: ['vhdl', 'verilog', 'tcl', 'bash', 'python', 'yaml', 'makefile'],
+    },
+    mermaid: {
+      theme: {light: 'neutral', dark: 'dark'},
+    },
+  } satisfies Preset.ThemeConfig,
+};
+
+export default config;

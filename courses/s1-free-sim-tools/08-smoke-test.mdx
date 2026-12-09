@@ -1,0 +1,135 @@
+---
+title: "Smoke test: a counter in VHDL and Verilog"
+sidebar_label: "8. Smoke test"
+sidebar_position: 8
+description: Prove your free simulation toolchain works by testing one counter in two languages.
+tools: [ghdl, iverilog, cocotb]
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import counterVhd from '!!raw-loader!./labs/smoke-test/rtl/counter.vhd';
+import counterV from '!!raw-loader!./labs/smoke-test/rtl/counter.v';
+import testPy from '!!raw-loader!./labs/smoke-test/tests/test_counter.py';
+import countPuzzle from './exercises/counter-count.wave.json';
+
+This lab proves that GHDL, Icarus Verilog and cocotb all work on your machine. One small counter, written once in VHDL and once in Verilog, runs through the same Python tests on both simulators. If every check passes, your toolchain is ready for F1, F2 and the rest of Tier 0.
+
+**You need:** the tools from modules 2 and 4, or the course container. No board, no license.
+
+## Run it
+
+<Tabs groupId="host">
+<TabItem value="native" label="Your machine" default>
+
+```bash
+git clone https://github.com/Apexia-Engineering/rfsoc-university.git
+cd rfsoc-university/courses/s1-free-sim-tools/labs/smoke-test
+make test
+```
+
+</TabItem>
+<TabItem value="container" label="Course container">
+
+```bash
+git clone https://github.com/Apexia-Engineering/rfsoc-university.git
+cd rfsoc-university
+docker build -t rfsocu-sim toolchains/containers/sim
+docker run --rm -v "$PWD":/work -w /work/courses/s1-free-sim-tools/labs/smoke-test rfsocu-sim make test
+```
+
+</TabItem>
+<TabItem value="codespaces" label="GitHub Codespaces">
+
+Open the repository on GitHub, choose **Code, Codespaces, Create codespace**. The dev container has every tool installed. In its terminal:
+
+```bash
+cd courses/s1-free-sim-tools/labs/smoke-test
+make test
+```
+
+</TabItem>
+</Tabs>
+
+A passing run ends like this:
+
+```text
+2 passed in 0.62s
+tb/tb_counter.vhd:63:5:@226ns:(report note): tb_counter PASS
+```
+
+The first line is cocotb: two test functions, each run on GHDL and on Icarus. The second is a plain VHDL testbench run by GHDL alone, so you can see both styles of verification.
+
+## The design
+
+A counter adds one on every clock edge while `en` is high, and goes back to zero on `rst`. When it reaches all ones it wraps to zero. The two sources describe exactly the same hardware.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL" default>
+<CodeBlock language="vhdl" title="rtl/counter.vhd">{counterVhd}</CodeBlock>
+</TabItem>
+<TabItem value="verilog" label="Verilog">
+<CodeBlock language="verilog" title="rtl/counter.v">{counterV}</CodeBlock>
+</TabItem>
+</Tabs>
+
+### Drive it by hand
+
+Before you run the real simulators, clock this model of the same 4-bit counter yourself. Toggle `en` and `rst`, then press **Break it** to add the bug from the exercise further down and see which cycles stop matching.
+
+<CounterPlayground />
+
+### Predict it
+
+Now the other way round: here are the inputs, you draw the output. GHDL and Icarus both produce exactly this answer, because CI simulates this puzzle on the real `counter.vhd` and `counter.v`.
+
+<WaveDraw puzzle={countPuzzle} />
+
+## The tests
+
+cocotb drives the design from Python. `counts_and_wraps` checks every value through one full wrap. `holds_when_disabled` checks that the count freezes when `en` is low and clears on reset. The `test_counter` function at the bottom is the pytest entry point: it builds the design with each simulator and runs both tests.
+
+<CodeBlock language="python" title="tests/test_counter.py">{testPy}</CodeBlock>
+
+## Make it fail on purpose
+
+A test you have never seen fail proves nothing. In `rtl/counter.vhd`, change `q <= q + 1;` to `q <= q + 2;` and run `make test` again. The VHDL case fails at 40 ns with `counts_and_wraps failed`, while the Verilog case still passes, because you only broke one of the two sources. Put the line back before you move on.
+
+<Quiz
+  id="s1-smoke-fail"
+  title="Read the failure"
+  questions={[
+    {
+      prompt: "With `q <= q + 2;` in `counter.vhd` only, why does the Verilog case still pass?",
+      choices: [
+        {text: "Icarus ignores arithmetic overflow", why: "Overflow has nothing to do with it. Icarus never sees the line you changed."},
+        "The Verilog case builds `counter.v`, which you did not change",
+        {text: "cocotb only reports the first failure", why: "pytest runs every case and reports each one. The Verilog case genuinely passes."},
+      ],
+      answer: 1,
+      explain: "The two cases build two different source files. Breaking one is a quick way to prove that each case really tests its own file.",
+    },
+    {
+      prompt: "In `counts_and_wraps`, step 1 expects a count of 1. What does the broken counter show there?",
+      choices: [{text: "0", why: "The counter did count; it just counted by the wrong step."}, "2", {text: "1", why: "That is what the test expects, and the test fails, so the counter must show something else."}],
+      answer: 1,
+      explain: "After reset the count is 0, and one enabled edge adds 2 instead of 1. The assert message `step 1` points straight at it.",
+    },
+  ]}
+/>
+
+## Look at the waveform
+
+`make vhdl-tb` writes `build/tb_counter.ghw`. Open it with GTKWave (`gtkwave build/tb_counter.ghw`) or drag it into Surfer, add `clk`, `rst`, `en` and `count`, and watch the count wrap from 15 to 0.
+
+## If it does not pass
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `ghdl: command not found` | GHDL is not on your PATH | Repeat module 2, or use the course container |
+| `Unable to accurately represent 10(ns) with the simulator precision of 1e0` | Icarus is running without a timescale | Keep the `` `timescale 1ns / 1ps `` line at the top of `counter.v` |
+| `cannot find entity or configuration counter` | GHDL is looking for its work library in the wrong folder | Run from the lab folder; the test passes `--workdir` for you |
+| `No module named cocotb` | cocotb is installed in a different Python | Activate the virtual environment from module 4 |
+
+Next: [F1 Verilog and SystemVerilog](../f1-verilog) or [F2 VHDL](../f2-vhdl).

@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Apexia LLC
+# SPDX-License-Identifier: MIT
+"""Find labs by their lab.yaml and run `make test` in each.
+
+    python tools/run_labs.py --ci sim            run every sim lab, stop on nothing, report all
+    python tools/run_labs.py --ci vivado --list  print the matching lab folders as JSON (CI matrix)
+    python tools/run_labs.py path/to/lab         run one lab
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def find_labs(ci: str | None) -> list[Path]:
+    labs = []
+    for meta in sorted((ROOT / "courses").glob("*/labs/*/lab.yaml")):
+        if "_template" in meta.parts:
+            continue
+        info = yaml.safe_load(meta.read_text(encoding="utf-8")) or {}
+        if ci is None or info.get("ci") == ci:
+            labs.append(meta.parent)
+    return labs
+
+
+def run(lab: Path) -> tuple[bool, float]:
+    start = time.monotonic()
+    print(f"\n=== {lab.relative_to(ROOT)} ===", flush=True)
+    result = subprocess.run(["make", "-C", str(lab), "test", f"PYTHON={sys.executable}"])
+    subprocess.run(["make", "-C", str(lab), "clean"], stdout=subprocess.DEVNULL)
+    return result.returncode == 0, time.monotonic() - start
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("labs", nargs="*", type=Path, help="lab folders (default: discover by --ci)")
+    ap.add_argument("--ci", choices=["sim", "vivado", "board"], help="only labs with this ci value")
+    ap.add_argument("--list", action="store_true", help="print matching lab folders as JSON and exit")
+    args = ap.parse_args()
+
+    labs = [p.resolve() for p in args.labs] or find_labs(args.ci)
+    if args.list:
+        print(json.dumps([str(p.relative_to(ROOT)) for p in labs]))
+        return 0
+    if not labs:
+        print("no labs matched")
+        return 0
+
+    results = [(lab, *run(lab)) for lab in labs]
+    print("\n--- summary ---")
+    for lab, ok, secs in results:
+        print(f"{'PASS' if ok else 'FAIL'}  {secs:6.1f} s  {lab.relative_to(ROOT)}")
+    failed = sum(1 for _, ok, _ in results if not ok)
+    print(f"{len(results) - failed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

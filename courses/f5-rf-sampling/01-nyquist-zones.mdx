@@ -1,0 +1,121 @@
+---
+title: "Nyquist zones and undersampling"
+sidebar_label: "1. Nyquist zones"
+sidebar_position: 1
+description: Where a tone lands after sampling, why some zones arrive mirrored, and how the RFSoC uses that on purpose.
+---
+
+The RF-ADCs in an RFSoC sample the antenna signal directly, gigahertz and all. That only works if you can predict where every input frequency lands after sampling. This module gives you the one rule behind it, then puts numbers on it for the RFSoC 4x2.
+
+**You need:** nothing but a browser. No board, no tools.
+
+## One window, many zones
+
+A converter sampling at rate `fs` can only represent frequencies from 0 to `fs/2`, the **Nyquist frequency**. That band is the **first Nyquist zone**. Above it, the frequency axis folds back on itself every `fs/2`, like a strip of paper folded into a fan:
+
+- **Zone 1**, 0 to `fs/2`: a tone appears where it is.
+- **Zone 2**, `fs/2` to `fs`: a tone at `f` appears at `fs - f`, and the band arrives **mirrored**. A tone sweeping up appears to sweep down.
+- **Zone 3**, `fs` to `3fs/2`: a tone at `f` appears at `f - fs`, the right way round again.
+
+In general a tone lands at its distance from the nearest whole multiple of `fs`, and every even zone is mirrored. Nothing in the samples tells you which zone a tone came from. Only your filters and your frequency plan do.
+
+## The RFSoC 4x2 numbers
+
+Tier 1 labs run the RFSoC 4x2's RF-ADCs at **4.9152 GSPS**, so the Nyquist frequency is 2.4576 GHz. The Gen 3 RF-ADC inputs accept signals up to 6 GHz, which spans the first three zones. Drag the tone below through all three and watch where the ADC sees it. The two small peaks are the converter's second and third harmonics, and they fold by the same rule.
+
+<RfInstrument explain={false} />
+
+<NumericAnswer
+  id="f5-nyquist"
+  title="The edge of the first zone"
+  prompt="What is the Nyquist frequency of an RF-ADC sampling at 4.9152 GSPS?"
+  answer={2.4576}
+  tolerance={0.0005}
+  unit="GHz"
+  traps={[{value: 4.9152, why: "That is the sample rate itself. The first zone ends at half of it."}]}
+  explain="`fs/2` = 4.9152 / 2 = 2.4576 GHz. Everything the ADC reports lies between 0 and this frequency."
+/>
+
+<NumericAnswer
+  id="f5-alias-zone2"
+  title="A tone in zone 2"
+  prompt="A 3.5 GHz tone reaches the same ADC. At what frequency does it appear?"
+  answer={1.4152}
+  tolerance={0.0005}
+  unit="GHz"
+  traps={[
+    {value: 1.0424, why: "That is how far 3.5 GHz sits above the Nyquist frequency. Fold around `fs` instead: the tone lands at `fs - f`."},
+    {value: 3.5, why: "3.5 GHz is above the Nyquist frequency, so the ADC cannot show it where it is."},
+  ]}
+  hint="3.5 GHz is between `fs/2` and `fs`, so it is in zone 2."
+  explain="Zone 2 folds around `fs`: 4.9152 - 3.5 = 1.4152 GHz. Because zone 2 is mirrored, a signal just above 3.5 GHz shows up just below 1.4152 GHz."
+/>
+
+<NumericAnswer
+  id="f5-alias-zone3"
+  title="A tone in zone 3"
+  prompt="Now a 5.6 GHz tone. Where does it appear?"
+  answer={0.6848}
+  tolerance={0.0005}
+  unit="GHz"
+  traps={[
+    {value: 3.1424, why: "That is how far 5.6 GHz is above the Nyquist frequency. In zone 3 the tone lands at `f - fs`."},
+  ]}
+  hint="5.6 GHz is above `fs`, so subtract the nearest whole multiple of `fs`."
+  explain="5.6 - 4.9152 = 0.6848 GHz, and zone 3 is not mirrored. Try it on the instrument with the Zone 3 preset."
+/>
+
+<NumericAnswer
+  id="f5-harmonic"
+  title="Where a harmonic hides"
+  prompt="The ADC is digitizing a clean 1.2 GHz tone. Its third harmonic is generated inside the converter at 3.6 GHz. Where does that spur appear in the 0 to 2.4576 GHz output?"
+  answer={1.3152}
+  tolerance={0.0005}
+  unit="GHz"
+  traps={[
+    {value: 3.6, why: "3.6 GHz is where the harmonic is created. It still has to fold into the first zone like any other frequency."},
+    {value: 2.4, why: "2.4 GHz is the second harmonic, which happens to stay in zone 1. The question asks about the third."},
+  ]}
+  explain="3.6 GHz is in zone 2, so it folds to 4.9152 - 3.6 = 1.3152 GHz, close to your 1.2 GHz signal. Spurs that fold near the band you care about are why frequency planning is its own module."
+/>
+
+<Quiz
+  id="f5-zones-quiz"
+  title="Zones and images"
+  questions={[
+    {
+      prompt: "At 4.9152 GSPS, which input frequencies appear at exactly 1.0 GHz?",
+      choices: [
+        "1.0 GHz",
+        "3.9152 GHz",
+        "5.9152 GHz",
+        {text: "2.4576 GHz", why: "2.4576 GHz is the Nyquist frequency itself; it sits at the fold and appears at 2.4576 GHz."},
+      ],
+      answer: [0, 1, 2],
+      explain: "One from each zone: 1.0 GHz directly, 4.9152 - 1.0 from zone 2, and 4.9152 + 1.0 from zone 3. Without a filter in front of the ADC, all three would land on top of each other.",
+    },
+    {
+      prompt: "A chirp sweeps upward from 3.4 GHz to 3.6 GHz. What does the ADC output show?",
+      choices: [
+        {text: "A chirp sweeping up from 1.3152 to 1.5152 GHz", why: "The frequencies are right but the direction is not. Zone 2 is mirrored."},
+        "A chirp sweeping down from 1.5152 to 1.3152 GHz",
+        {text: "Nothing, the chirp is out of band", why: "Without a filter the converter sees it fine. It just reports it at a folded frequency."},
+      ],
+      answer: 1,
+      explain: "In zone 2 the output frequency is `fs - f`, so as `f` rises the output falls. The fine mixer in the RF data converter can undo the mirror, which frequency planning later in this course puts to use.",
+    },
+  ]}
+/>
+
+## Undersampling on purpose
+
+Folding sounds like a problem, but it is also a tool. Put a band-pass filter in front of the ADC that only passes, say, 3.3 to 3.8 GHz, and the whole band lands cleanly in the first zone with nothing else on top of it. That is **undersampling**, and it is how the RFSoC receives signals above its Nyquist frequency without a mixer. The price is that the filter has to do all the work of keeping the other zones out, and that converter performance, especially jitter-limited SNR, gets worse at higher input frequencies. Modules 2 and 4 take those costs apart.
+
+## What to remember
+
+- The ADC only reports 0 to `fs/2`. Every other frequency folds into that window.
+- A tone lands at its distance from the nearest whole multiple of `fs`. Even zones are mirrored.
+- Harmonics and spurs fold by the same rule, so they can land right next to your signal.
+- Filters decide which zone you are listening to. The samples cannot tell you.
+
+Next: direct RF sampling versus heterodyne receivers.

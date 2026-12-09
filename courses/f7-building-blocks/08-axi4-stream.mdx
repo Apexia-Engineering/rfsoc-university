@@ -1,0 +1,99 @@
+---
+title: "AXI4-Stream: the handshake"
+sidebar_label: "8. AXI4-Stream handshake"
+sidebar_position: 8
+description: The two-wire handshake behind every streaming interface on the RFSoC, its three rules, and how to read and draw it.
+tools: [ghdl]
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import beatVhd from '!!raw-loader!./exercises/rtl/beat_counter.vhd';
+import beatsPuzzle from './exercises/axis-beats.wave.json';
+import sendPuzzle from './exercises/axis-send.wave.json';
+
+Almost every block that moves samples on an RFSoC speaks AXI4-Stream: the RF data converter's ADC and DAC ports, FIFOs, DMA engines, FFTs and your own DSP. Learn one handshake and you can connect all of them. This lesson covers the handshake alone. AXI4 and AXI4-Lite, the memory-mapped protocols, come next in this module.
+
+**You need:** nothing but a browser. The beat counter below is a real file that CI simulates on GHDL.
+
+## Two wires decide everything
+
+An AXI4-Stream channel has a **source** that sends and a **sink** that receives. Data travels on `TDATA`. Two single-bit signals decide when it moves:
+
+| Signal | Driven by | Means |
+| --- | --- | --- |
+| `TVALID` | source | "The data on `TDATA` is real." |
+| `TREADY` | sink | "I can take data on this edge." |
+
+A **transfer**, also called a beat, happens on a rising clock edge where `TVALID` and `TREADY` are both high. At no other time does anything move. Optional signals ride along with each beat: `TLAST` marks the end of a packet, `TKEEP` marks which bytes are valid, and `TUSER` carries sideband data. They follow the same timing as `TDATA`.
+
+<WaveDraw puzzle={beatsPuzzle} />
+
+<CodeBlock language="vhdl" title="exercises/rtl/beat_counter.vhd">{beatVhd}</CodeBlock>
+
+## The three rules for a source
+
+The AMBA AXI4-Stream specification puts all of the burden of correctness on a few rules. For the source:
+
+1. **Do not wait for `TREADY` before raising `TVALID`.** A sink is allowed to wait for `TVALID` before it raises `TREADY`. If the source waited too, both would wait forever.
+2. **Once `TVALID` is high, keep it high until the transfer.** A source cannot change its mind about offering a beat.
+3. **Hold `TDATA` and the other payload signals steady while `TVALID` is high and `TREADY` is low.** The beat the sink eventually takes must be the one that was offered.
+
+The sink, on the other hand, may raise and lower `TREADY` whenever it likes, with or without `TVALID`. That freedom is called **backpressure**: it is how a slow block tells a fast one to wait.
+
+Now play the source. The sink's `TREADY` is fixed; you draw the rest. The transfer row underneath shows every beat as it happens, so you can watch the rules play out while you draw.
+
+<WaveDraw puzzle={sendPuzzle} />
+
+<Quiz
+  id="f7-axis-rules"
+  title="Who may wait for whom"
+  questions={[
+    {
+      prompt: "A FIFO's output (the source) only raises `TVALID` after it sees the downstream block raise `TREADY`. The downstream block only raises `TREADY` after it sees `TVALID`. What happens?",
+      choices: [
+        {text: "It works, just one cycle slower", why: "Neither side ever goes first, so there is no slower version that works. This is exactly the case rule 1 exists to prevent."},
+        {text: "The channel deadlocks: no beat ever moves"},
+        {text: "The beats arrive out of order", why: "AXI4-Stream never reorders beats on one channel. The problem here is that none arrive at all."},
+      ],
+      answer: 1,
+      explain: "The sink is allowed to wait for `TVALID`. The source is not allowed to wait for `TREADY`. Here the source broke rule 1, and the result is a channel that never moves.",
+    },
+    {
+      prompt: "Which of these is the sink allowed to do?",
+      choices: [
+        "Hold `TREADY` low until it sees `TVALID`",
+        "Raise `TREADY` before any data is offered",
+        "Drop `TREADY` again before a beat is taken",
+        {text: "Change `TDATA` while it waits", why: "`TDATA` belongs to the source. A sink never drives it."},
+      ],
+      answer: [0, 1, 2],
+      explain: "The rules constrain the source. The sink can drive `TREADY` any way it likes, which is what lets backpressure ripple safely through a chain of blocks.",
+    },
+    {
+      prompt: "`TVALID` and `TREADY` are both high for four consecutive cycles. How many beats move?",
+      choices: [
+        {text: "One, because the handshake only happens once", why: "There is no separate handshake phase. Every edge with both signals high moves a beat."},
+        "Four",
+        {text: "Two, because each beat needs a cycle to recover", why: "AXI4-Stream has no recovery cycle. Full throughput is one beat per clock."},
+      ],
+      answer: 1,
+      explain: "One beat per clock edge while both are high. That is how an RF-ADC stream at full rate keeps up: its `TVALID` and the sink's `TREADY` simply stay high.",
+    },
+  ]}
+/>
+
+## Where you will meet it on the RFSoC
+
+- The RF data converter IP delivers each ADC's samples on an AXI4-Stream manager port (`m00_axis` and so on) and takes each DAC's samples on a subordinate port (`s00_axis` and so on).
+- AXI DMA moves streams between the PL and DDR memory; module 10 builds one.
+- FIFOs, width converters and clock converters in Vivado's IP catalog all speak AXI4-Stream, so you can drop one between any two blocks.
+
+An RF-ADC cannot be paused: it keeps sampling whether the logic behind it is ready or not. Everything downstream has to accept a beat on every clock, or samples are lost. That is one of the first design constraints in Tier 1.
+
+## What to remember
+
+- A beat moves on each rising edge where `TVALID` and `TREADY` are both high, and only then.
+- Sources raise `TVALID` without waiting, hold it until the beat is taken, and keep the payload steady meanwhile.
+- Sinks drive `TREADY` freely. That is backpressure.
+
+Next: AXI4 and AXI4-Lite, the memory-mapped half of AXI.

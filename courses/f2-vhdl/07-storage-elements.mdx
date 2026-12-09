@@ -1,0 +1,150 @@
+---
+title: "Storage elements: flip-flops, enables and resets"
+sidebar_label: "7. Storage elements"
+sidebar_position: 7
+description: Describe flip-flops in VHDL, add a clock enable and a reset, avoid accidental latches, and read timing diagrams cycle by cycle.
+tools: [ghdl]
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import dffVhd from '!!raw-loader!./exercises/rtl/dff_en.vhd';
+import edgeVhd from '!!raw-loader!./exercises/rtl/edge_detect.vhd';
+import dffPuzzle from './exercises/dff-enable.wave.json';
+import edgePuzzle from './exercises/edge-detect.wave.json';
+
+Everything so far has been combinational: outputs follow inputs, and nothing is remembered. Real designs need memory, and in VHDL you never instantiate a flip-flop by hand. You describe a value that only changes on a clock edge, and synthesis builds the flip-flop for you. This module is about writing that description so you get exactly the storage you meant, and none you did not.
+
+**You need:** GHDL from S1. Every circuit on this page is a real file that CI simulates on GHDL, so the answers to the puzzles are what the simulator does, not what we think it does.
+
+## The D flip-flop
+
+A flip-flop copies its input `d` to its output `q` at one instant: the rising edge of the clock. Between edges, `q` holds. In VHDL that is a process sensitive only to the clock, with the assignment inside a `rising_edge` test:
+
+```vhdl
+process (clk)
+begin
+  if rising_edge(clk) then
+    q <= d;
+  end if;
+end process;
+```
+
+`rising_edge(clk)` is true only during the simulation cycle where `clk` goes from `'0'` to `'1'` (or `'L'` to `'H'`). You will see older code write `clk'event and clk = '1'` instead. It means nearly the same thing, but it also fires on a change from `'X'` or `'U'` to `'1'`, so prefer `rising_edge`.
+
+## Enable and synchronous reset
+
+Two additions turn this into the flip-flop you will write a thousand times. A **clock enable** lets the register load only when told to. A **synchronous reset** forces a known value, but only at a clock edge:
+
+<CodeBlock language="vhdl" title="exercises/rtl/dff_en.vhd">{dffVhd}</CodeBlock>
+
+Both live inside the `rising_edge` branch, so neither does anything between edges. On Zynq UltraScale+ devices every slice flip-flop has a dedicated clock enable and a set/reset pin, so this code maps to one flip-flop with no extra logic. AMD's design guidance favors synchronous, active-high resets like this one.
+
+### Reading a timing diagram
+
+Every puzzle in this course uses the same convention. A **cycle** runs from one rising edge to the next. Inputs change just after the edge that starts their cycle. A flip-flop samples its inputs at the edge that ends the cycle, so its output shows the new value **one cycle later**. Cycle 0 has no edge before it, which is why registered outputs there are hatched: unknown, and not graded.
+
+<WaveDraw puzzle={dffPuzzle} />
+
+## Asynchronous reset
+
+Some resets must act without a clock, for example when the clock itself is not running yet. Put `rst` in the sensitivity list and test it before the edge:
+
+```vhdl
+process (clk, rst)
+begin
+  if rst = '1' then
+    q <= '0';
+  elsif rising_edge(clk) then
+    q <= d;
+  end if;
+end process;
+```
+
+Now `q` clears the instant `rst` rises. The cost is that the reset's release is no longer tied to the clock, so it has to be synchronized before it reaches logic in that clock domain. F6 covers reset synchronizers. Until then, use synchronous resets.
+
+## Memory you did not ask for
+
+A combinational process must assign every output on every path through it. Leave one path out and the signal has to remember its old value, so synthesis builds a **latch**: storage that is transparent while its enable is high. Latches make timing analysis unreliable and are almost always a bug in FPGA code.
+
+<Quiz
+  id="f2-latch"
+  title="Spot the latch"
+  questions={[
+    {
+      prompt: "Which of these processes infers a latch?",
+      choices: [
+        {
+          text: "process (all)\nbegin\n  if sel = '1' then\n    y <= a;\n  else\n    y <= b;\n  end if;\nend process;",
+          why: "Every path assigns `y`, so this is a plain 2-to-1 multiplexer.",
+        },
+        {
+          text: "process (all)\nbegin\n  if sel = '1' then\n    y <= a;\n  end if;\nend process;",
+        },
+        {
+          text: "process (clk)\nbegin\n  if rising_edge(clk) then\n    if sel = '1' then\n      y <= a;\n    end if;\n  end if;\nend process;",
+          why: "Holding a value inside `rising_edge` is fine: that is a flip-flop with an enable, which is exactly what you want.",
+        },
+        {
+          text: "process (all)\nbegin\n  y <= b;\n  if sel = '1' then\n    y <= a;\n  end if;\nend process;",
+          why: "The default assignment at the top covers the path where `sel` is low, so every path assigns `y`.",
+        },
+      ],
+      answer: 1,
+      explain: "When `sel` is low nothing assigns `y`, so it must keep its last value without a clock edge: a latch. Fix it with an `else` branch or a default assignment at the top of the process.",
+    },
+    {
+      prompt: "A combinational process has a `case` on `state` that ends with `when others => null;`. The `others` branch assigns nothing, while every other branch assigns `y`. What happens?",
+      choices: [
+        {text: "GHDL refuses to compile it", why: "`when others` makes the case complete, which is all VHDL asks for, so it compiles. The trouble is the output it leaves unassigned."},
+        {text: "`y` infers a latch"},
+        {text: "Synthesis fills in zeros for `y` in the `others` branch", why: "Synthesis never invents a value for you. A path that does not assign `y` means `y` must hold its old value."},
+      ],
+      answer: 1,
+      explain: "VHDL insists that a `case` covers every value of its selector, which is why `when others` is there. A complete case is not the same as assigning every output: anything a branch leaves out keeps its old value, so it needs a latch.",
+    },
+  ]}
+/>
+
+## A register and a gate: the edge detector
+
+Combining a flip-flop with a little logic is where timing diagrams start to earn their keep. This circuit remembers last cycle's `btn` and compares it with this cycle's:
+
+<CodeBlock language="vhdl" title="exercises/rtl/edge_detect.vhd">{edgeVhd}</CodeBlock>
+
+`btn_q` is a register, so it changes at edges. `rise` is a gate, so it changes whenever its inputs do, within the same cycle. Draw both.
+
+<WaveDraw puzzle={edgePuzzle} />
+
+## Build it yourself
+
+<Parsons
+  id="f2-dff-order"
+  title="Write dff_en from memory"
+  prompt="Put the lines of the `dff_en` process in order. Two lines do not belong."
+  lines={[
+    "process (clk)",
+    "begin",
+    "  if rising_edge(clk) then",
+    "    if rst = '1' then",
+    "      q <= '0';",
+    "    elsif en = '1' then",
+    "      q <= d;",
+    "    end if;",
+    "  end if;",
+    "end process;",
+  ]}
+  distractors={[
+    {text: "  if clk = '1' then", why: "This tests the clock's level, not its edge, so `q` would follow `d` for the whole high half of the cycle: a latch."},
+    {text: "process (clk, d)", why: "Adding `d` to the sensitivity list does no harm in simulation but says the wrong thing: a flip-flop only responds to its clock (and an asynchronous reset)."},
+  ]}
+  explain="Reset first, then enable, both inside the edge test. Reading it top to bottom gives the priority: reset wins over enable."
+/>
+
+## What to remember
+
+- Storage is inferred, never instantiated: a value assigned only inside `rising_edge(clk)` becomes a flip-flop.
+- Put synchronous resets and enables inside the `rising_edge` branch, reset first.
+- A registered output shows its new value one cycle after the inputs that caused it.
+- In a combinational process, assign every output on every path, or you get a latch.
+
+Next: data objects and types.

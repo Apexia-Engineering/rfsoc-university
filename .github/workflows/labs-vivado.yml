@@ -1,0 +1,75 @@
+# Build every `ci: vivado` lab on the licensed self-hosted runner and keep the
+# bitstreams. On a release tag the bitstreams are attached to the release, so
+# learners without a license can load them with Vivado Lab Edition or PYNQ.
+#
+# The runner needs: the rfsocu-vivado image built locally
+# (toolchains/containers/vivado), and a repository secret XILINXD_LICENSE_FILE
+# pointing at a floating license server.
+name: labs-vivado
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  schedule:
+    - cron: "41 6 * * 0"   # weekly
+
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    outputs:
+      labs: ${{ steps.list.outputs.labs }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml==6.0.4
+      - id: list
+        run: echo "labs=$(python tools/run_labs.py --ci vivado --list)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.labs != '[]'
+    runs-on: [self-hosted, vivado]
+    strategy:
+      fail-fast: false
+      matrix:
+        lab: ${{ fromJSON(needs.discover.outputs.labs) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        env:
+          XILINXD_LICENSE_FILE: ${{ secrets.XILINXD_LICENSE_FILE }}
+        run: >
+          docker run --rm -e XILINXD_LICENSE_FILE -v "$PWD":/work -w /work
+          rfsocu-vivado:2026.1 bash -lc "make -C '${{ matrix.lab }}' test"
+      - name: Name the artifact
+        id: name
+        run: echo "name=$(echo '${{ matrix.lab }}' | tr '/' '-')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: |
+            ${{ matrix.lab }}/build/*.bit
+            ${{ matrix.lab }}/build/*.hwh
+            ${{ matrix.lab }}/build/*.xsa
+          if-no-files-found: warn
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: bitstreams
+      - name: Attach bitstreams to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd bitstreams
+          for d in */; do (cd "$d" && zip -qr "../${d%/}.zip" .); done
+          gh release upload "${GITHUB_REF_NAME}" ./*.zip --clobber --repo "${GITHUB_REPOSITORY}"
