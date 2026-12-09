@@ -47,13 +47,21 @@ CHECKS: list[tuple[str, list[str], str, str, str]] = [
         "python-and-cocotb",
     ),
     ("pytest", [sys.executable, "-m", "pytest", "--version"], r"pytest (\d+\.\d+\.\d+)", "required", "python-and-cocotb"),
+    # cocotb loads Python's shared library into the simulator (Ubuntu: libpython3-dev)
+    (
+        "libpython",
+        [sys.executable, "-c", "import find_libpython, sys; p = find_libpython.find_libpython(); print(p) if p else sys.exit(1)"],
+        r"(\d+\.\d+)",
+        "required",
+        "install-simulators",
+    ),
     ("gtkwave", ["gtkwave", "--version"], r"v(\d+\.\d+\.\d+)", "recommended", "waveform-viewers"),
     ("surfer", ["surfer", "--version"], r"(\d+\.\d+\.\d+)", "recommended", "waveform-viewers"),
     ("vsg", ["vsg", "--version"], r"(\d+\.\d+\.\d+)", "optional", "editor-setup"),
     ("docker", ["docker", "--version"], r"(\d+\.\d+\.\d+)", "optional", "container-and-codespaces"),
 ]
 
-LABELS = {"cxx": "C++ compiler", "surfer": "Surfer", "docker": "Docker"}
+LABELS = {"cxx": "C++ compiler", "libpython": "libpython", "surfer": "Surfer", "docker": "Docker"}
 
 
 def load_pins() -> dict[str, dict[str, str]]:
