@@ -5,12 +5,14 @@ import React, {useEffect, useState} from 'react';
 import Link from '@docusaurus/Link';
 import {useAllDocsData} from '@docusaurus/plugin-content-docs/client';
 import {setDone, useProgress} from '@site/src/lib/progress';
+import {useAccount} from '@site/src/lib/account';
 import styles from './styles.module.css';
 
 type Props = {docId: string; next?: {permalink: string; title: string}};
 
 export default function DoneButton({docId, next}: Props): React.ReactElement {
   const progress = useProgress();
+  const account = useAccount();
   const done = Boolean(progress.done[docId]);
   const course = docId.split('/')[0];
   const docs = useAllDocsData().default?.versions[0]?.docs ?? [];
@@ -49,7 +51,17 @@ export default function DoneButton({docId, next}: Props): React.ReactElement {
           Next: {next.title}
         </Link>
       )}
-      <span className={styles.privacy}>Progress is saved in this browser only.</span>
+      <span className={styles.privacy}>
+        {account.status === 'signed-in' ? (
+          <>Progress is saved to your <Link to="/account">profile</Link>.</>
+        ) : account.status === 'off' ? (
+          'Progress is saved in this browser only.'
+        ) : (
+          <>
+            Progress is saved in this browser. <Link to="/account">Sign in</Link> to keep it on every device.
+          </>
+        )}
+      </span>
     </div>
   );
 }
