@@ -13,8 +13,9 @@ const BASE_URL = process.env.BASE_URL ?? '/';
 const REPO_URL = process.env.REPO_URL ?? 'https://github.com/Apexia-Engineering/rfsoc-university';
 // Learner profiles (supabase/README.md). Both values are public by design: the publishable key
 // only reaches what Row Level Security allows. Leave either empty to switch profiles off.
-const SUPABASE_URL = process.env.SUPABASE_URL ?? '';
-const SUPABASE_PUBLISHABLE_KEY = process.env.SUPABASE_PUBLISHABLE_KEY ?? '';
+// Project rfsoc-university, organization Apexia, East US.
+const SUPABASE_URL = process.env.SUPABASE_URL ?? 'https://sswkuamjuifalywjngmu.supabase.co';
+const SUPABASE_PUBLISHABLE_KEY = process.env.SUPABASE_PUBLISHABLE_KEY ?? 'sb_publishable_t7imvH-IuXmdskXIKexH1w_KZf6iXkN';
 
 const config: Config = {
   title: 'RFSoC University',

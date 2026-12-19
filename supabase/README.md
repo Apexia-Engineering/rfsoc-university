@@ -19,6 +19,10 @@ Without a Supabase URL and key, the site builds and works exactly as before: pro
 
 Deleting an account (the button on `/account`) removes all three.
 
+## The live project
+
+`rfsoc-university` in the Supabase organization **Apexia** (Free plan), East US (North Virginia), ref `sswkuamjuifalywjngmu`. Migrations applied by hand in the SQL editor on 19 Dec 2026. Only GitHub sign-in is on; the email provider is off.
+
 ## Set up a project
 
 1. Create a Supabase project. Region: East US.
