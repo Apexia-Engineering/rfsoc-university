@@ -59,10 +59,14 @@ create policy "progress: change own" on public.progress
 create policy "progress: remove own" on public.progress
   for delete to authenticated using (user_id = (select auth.uid()));
 
--- Learners may change only these profile columns; the rest are set here or by triggers.
-revoke update on public.profiles from authenticated;
+-- Table access for the API roles, spelled out: new Supabase projects no longer grant
+-- new tables to them automatically, and older ones grant everything. Either way the
+-- result is the same: signed-out visitors get nothing, signed-in learners get exactly
+-- what the policies above need, and only four profile columns are writable.
+revoke all on public.profiles, public.progress from anon, authenticated;
+grant select on public.profiles to authenticated;
 grant update (display_name, board, updates_opt_in, last_lesson) on public.profiles to authenticated;
-revoke all on public.profiles, public.progress from anon;
+grant select, insert, update, delete on public.progress to authenticated;
 
 -- Keep updated_at and the opt-in timestamp honest, whatever the client sends.
 create function public.profiles_touch()

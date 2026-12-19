@@ -14,6 +14,9 @@ create function auth.uid() returns uuid language sql stable
   as $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
 grant usage on schema public, auth to anon, authenticated;
 grant execute on function auth.uid() to anon, authenticated;
--- Supabase grants every new public table to both API roles; policies do the real work.
+-- Older Supabase projects grant every new public table and function to both API roles;
+-- new ones grant nothing. RFSOCU_AUTO_GRANT=1 (see run.sh) tests the older behavior.
+\if :{?auto_grant}
 alter default privileges in schema public grant all on tables to anon, authenticated;
 alter default privileges in schema public grant execute on functions to anon, authenticated;
+\endif
