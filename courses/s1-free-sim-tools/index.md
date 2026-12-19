@@ -2,6 +2,7 @@
 title: "S1 · Free simulation toolchain"
 sidebar_position: 0
 description: "GHDL, Icarus Verilog, Verilator and cocotb on any laptop, with no license and no board."
+image: /img/social/s1.png
 ---
 
 GHDL, Icarus Verilog, Verilator and cocotb on any laptop, with no license and no board.

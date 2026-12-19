@@ -102,7 +102,15 @@ const config: Config = {
   ],
 
   themeConfig: {
-    image: 'img/apexia-lockup-black.svg',
+    // Link preview for every page (Open Graph and X). Course pages override it with
+    // their own card in front matter. Regenerate with site/social/render.py.
+    image: 'img/social/default.png',
+    metadata: [
+      // Every card is 1200 x 630, so link previews can lay them out before loading.
+      {property: 'og:image:width', content: '1200'},
+      {property: 'og:image:height', content: '630'},
+      {property: 'og:site_name', content: 'RFSoC University by Apexia'},
+    ],
     colorMode: {
       respectPrefersColorScheme: true,
     },

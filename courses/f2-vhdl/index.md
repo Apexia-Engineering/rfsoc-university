@@ -2,6 +2,7 @@
 title: "F2 · VHDL"
 sidebar_position: 0
 description: "VHDL built on Free Range VHDL, with First Steps as the companion on flow and practice."
+image: /img/social/f2.png
 ---
 
 VHDL from the first line to a working serial port, built on two free books: *Free Range VHDL* for the language and *FPGAs with VHDL: First Steps* for the way FPGA engineers actually work.
