@@ -1,0 +1,133 @@
+---
+title: "Concurrency and signal assignment"
+sidebar_label: "4. Concurrency"
+sidebar_position: 4
+description: Concurrent signal assignment, conditional assignment with when and else, selected assignment with with and select, and why the order of statements does not matter.
+tools: [ghdl]
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import selectVhd from '!!raw-loader!./labs/mux4/rtl/mux4_select.vhd';
+
+Module 1 promised that the statements in an architecture all run at once. This module makes that concrete. You will write the same multiplexer three ways, and see why VHDL needs three kinds of assignment to describe what a schematic shows with wires.
+
+**You need:** module 3, and the virtual environment active.
+
+## Concurrent statements
+
+Inside an architecture, between `begin` and `end`, every statement is **concurrent**: it describes a piece of hardware that is always working. Change an input and every statement that reads it responds, at once, as gates do.
+
+```vhdl
+carry <= a and b;
+sum   <= a xor b;
+```
+
+These two lines are a half adder: an AND gate and an XOR gate side by side. Swap them and nothing changes, because there is no "first". The simulator gets the same effect by a trick: whenever a signal changes, it re-evaluates every statement that reads that signal, and repeats until nothing changes any more.
+
+## The signal assignment operator
+
+`<=` reads as "is driven by". `sum <= a xor b;` connects the output of an XOR gate to the wire `sum`. Three consequences:
+
+- **A signal has one driver.** Two concurrent statements that both assign `sum` describe two gate outputs shorted together. Where they disagree, the simulator shows `'X'`, and Vivado reports a multi-driven net, which stops implementation.
+- **Assignments do not happen in order.** `x <= y; y <= x;` is not a swap. It is two wires crossing.
+- **There is no `=` for assignment.** `=` compares; `<=` assigns, and also means "less than or equal" inside an expression. The context decides which.
+
+## Conditional assignment: when and else
+
+```vhdl
+y <= d(0) when sel = "00" else
+     d(1) when sel = "01" else
+     d(2) when sel = "10" else
+     d(3);
+```
+
+Conditions are tested top to bottom and the first true one wins. That ordering is real hardware: a chain of 2-to-1 multiplexers, the first condition nearest the output. Use `when ... else` when you want priority, for example an interrupt that beats a normal request. The final `else` covers everything left, so the output is always driven.
+
+## Selected assignment: with and select
+
+```vhdl
+with sel select y <=
+  d(0) when "00",
+  d(1) when "01",
+  d(2) when "10",
+  d(3) when "11",
+  'X'  when others;
+```
+
+Here every choice is tested in parallel, with no priority: this is a plain multiplexer. The choices must cover **every possible value** of `sel`, and that is where `when others` comes in. `sel` is a 2-bit `std_logic_vector`, and each bit has nine possible values, not two (module 8), so `"00"` to `"11"` covers four of eighty-one. Leave `others` out and GHDL stops with `missing choice(s)`.
+
+What should the `others` branch drive? In synthesis the other 77 values cannot occur, so it does not matter. In simulation, `'X'` makes an undriven `sel` show up as an obviously wrong output instead of quietly picking an input.
+
+<NumericAnswer
+  id="f2-select-choices"
+  title="How many choices?"
+  prompt="`sel` is a `std_logic_vector(2 downto 0)`. How many different values can it hold in simulation, all of which a selected assignment on `sel` must cover?"
+  answer={729}
+  tolerance={0.5}
+  traps={[
+    {value: 8, why: "That counts only '0' and '1'. Each `std_logic` bit has nine values: U, X, 0, 1, Z, W, L, H and -."},
+    {value: 27, why: "That is 3 cubed. It is nine values per bit, three bits: 9 cubed."},
+  ]}
+  hint="Each bit of a `std_logic_vector` is one of nine values."
+  explain="9 × 9 × 9 = 729. Only 8 of them can happen in hardware, which is why `when others` exists: it covers the 721 that cannot."
+/>
+
+<Quiz
+  id="f2-concurrent"
+  title="Concurrent thinking"
+  questions={[
+    {
+      prompt: "An architecture contains `x <= y;` and, further down, `y <= x;`. What does it describe?",
+      choices: [
+        {text: "A swap of x and y", why: "A swap needs time and a temporary. These are two wires: x driven from y and y driven from x, at the same time."},
+        "Two wires driving each other in a loop, with nothing else driving either",
+        {text: "An error: a signal cannot appear on both sides", why: "It is legal VHDL. It just describes a loop with no source, so both stay at their initial value."},
+      ],
+      answer: 1,
+      explain: "Concurrent assignments are connections, not steps. This one connects two wires to each other and to nothing else.",
+    },
+    {
+      prompt: "`grant <= req_a when pri_a = '1' else req_b when pri_b = '1' else '0';` Both `pri_a` and `pri_b` are high. What is `grant`?",
+      choices: [
+        "req_a, because the first true condition wins",
+        {text: "req_b, because it is assigned last", why: "Conditional assignment has no 'last': conditions are tested top to bottom and the first true one wins."},
+        {text: "'X', because two conditions are true at once", why: "That would be two drivers. A conditional assignment is one driver with a priority chain in front of it."},
+      ],
+      answer: 0,
+      explain: "`when ... else` builds a priority chain. Use it when priority is what you mean, and `with ... select` when it is not.",
+    },
+  ]}
+/>
+
+## Concurrency as a design habit
+
+First Steps makes a point worth keeping in mind from the start. An FPGA can do thousands of things at once, but people think one step at a time, so most designs end up as a set of independent blocks that mostly wait. One block is told to start, does its job, raises a done flag, and goes back to waiting; something else watches the flags. The author's example is breakfast: one person makes coffee and another makes toast, each following their own steps, and breakfast is served when both beep. Each block's steps run in order, but the blocks run side by side.
+
+You do not have to manage every bit of parallelism by hand. Keep blocks small and independent, connect them with clear start and done signals, and the concurrency mostly takes care of itself. Module 9 shows how to write the step-by-step part of a block, the state machine.
+
+## Lab: one multiplexer, three ways
+
+`mux4_select` is done:
+
+<CodeBlock language="vhdl" title="labs/mux4/rtl/mux4_select.vhd">{selectVhd}</CodeBlock>
+
+Write the same 4-to-1 multiplexer twice more, with the same ports:
+
+1. **`mux4_when`**, with one conditional assignment (`when ... else`).
+2. **`mux4_gates`**, with one assignment that uses only `and`, `or` and `not` on the bits of `d` and `sel`. Write one product term per input: `d(0)` passes when `sel(1)` and `sel(0)` are both `'0'`, and so on. Module 6 explains why every term needs its own parentheses.
+
+```bash
+cd ~/rfsoc-university/courses/f2-vhdl/labs/mux4
+make test
+```
+
+One test runs on all three designs: 16 data words times 4 selects. When all three pass, you have proved three different descriptions build the same function. Synthesis would likely turn all three into the same lookup table.
+
+## What to remember
+
+- Statements in an architecture are concurrent: order in the file means nothing.
+- `<=` connects a wire to a driver. Each signal gets exactly one driver.
+- `when ... else` is a priority chain; `with ... select` is a plain multiplexer and must cover every value, so end it with `when others`.
+- Build designs from small, independent blocks connected by start and done signals.
+
+<Sources from={{'free-range-vhdl': 'chapter 4', 'fpgas-vhdl-first-steps': 'sections 4.5 and 5.1'}} />

@@ -11,6 +11,7 @@ import Quiz from '@site/src/components/Quiz';
 import NumericAnswer from '@site/src/components/NumericAnswer';
 import Parsons from '@site/src/components/Parsons';
 import WaveDraw from '@site/src/components/WaveDraw';
+import Sources from '@site/src/components/Sources';
 
 export default {
   ...MDXComponents,
@@ -23,4 +24,5 @@ export default {
   NumericAnswer,
   Parsons,
   WaveDraw,
+  Sources,
 };

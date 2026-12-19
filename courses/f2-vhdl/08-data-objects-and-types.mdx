@@ -1,0 +1,197 @@
+---
+title: "Data objects and types"
+sidebar_label: "8. Data objects and types"
+sidebar_position: 8
+description: Signals, variables and constants, and when each takes its new value; std_logic and its nine values; numbers with numeric_std; your own types; and the conversions between them.
+tools: [ghdl]
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import sigVarVhd from '!!raw-loader!./exercises/rtl/sig_var.vhd';
+import sigVarPuzzle from './exercises/sig-var.wave.json';
+
+VHDL is strongly typed: a value of one type never quietly becomes another. That is annoying for a week and a relief for ever after, because the bugs it stops are the ones that are hardest to find on a board. This module covers the objects that hold values, the types those values have, and how to convert between them on purpose.
+
+**You need:** module 7, and the virtual environment active.
+
+## Signals, variables and constants
+
+| Object | Declared in | Assigned with | Takes its new value |
+| --- | --- | --- | --- |
+| `signal` | An architecture (or a package) | `<=` | When the process that assigned it suspends |
+| `variable` | A process (or a function) | `:=` | Immediately |
+| `constant` | Almost anywhere | `:=` once, in the declaration | Never changes |
+
+```vhdl
+constant WIDTH : positive := 8;                  -- a name for a number
+signal   count : unsigned(WIDTH - 1 downto 0);   -- a wire or a register
+...
+process (all)
+  variable total : unsigned(4 downto 0);         -- local to this process
+begin
+  total := (others => '0');                      -- := updates at once
+  ...
+```
+
+A **signal** is a wire, or the output of a register: something that exists in the circuit and that other statements can read. A **variable** belongs to one process and holds intermediate results while it runs, like a local variable in a function. `:=` is also how you give a signal an initial value in its declaration, which simulation uses and FPGA flip-flops honour at power-up.
+
+## When does the value change?
+
+This is the difference that matters. First Steps puts it plainly: a variable assignment takes effect at once, so the next line of the process sees the new value; a signal assignment takes effect only after the process finishes, so every line of the process still sees the old one.
+
+In a clocked process, that difference changes the hardware. This design copies `d` to two outputs, one through a variable and one through a signal:
+
+<CodeBlock language="vhdl" title="exercises/rtl/sig_var.vhd">{sigVarVhd}</CodeBlock>
+
+<WaveDraw puzzle={sigVarPuzzle} />
+
+So a variable in a clocked process is a wire inside the process, and a signal is a register. Use variables for intermediate results that you consume in the same process, as module 12 does to count bits. If you want a register, use a signal: it is clearer, and the next person to read your code will not have to work out whether a variable became a flip-flop.
+
+## std_logic and its nine values
+
+A real wire is not just 0 or 1. It can be undriven, driven by two gates at once, or pulled weakly. `std_logic` models that with nine values:
+
+| Value | Meaning | Where you meet it |
+| --- | --- | --- |
+| `'U'` | Uninitialized | Every signal starts here in simulation until something drives it |
+| `'X'` | Unknown: driven both ways at once | Two drivers disagree, or an `'X'` input propagates |
+| `'0'` | Driven low | |
+| `'1'` | Driven high | |
+| `'Z'` | High impedance: not driven | Tri-state buses and bidirectional pins |
+| `'W'` | Weak unknown | Rare |
+| `'L'` | Weak low: a pull-down | Pins with pull resistors |
+| `'H'` | Weak high: a pull-up | I2C lines |
+| `'-'` | Don't care | Choices and matching comparisons (module 15) |
+
+Only `'0'` and `'1'` exist inside an FPGA's logic. The other seven are there so simulation can show you trouble: a register that was never reset shows `'U'`, a bus fight shows `'X'`, and both spread through everything downstream, which makes them easy to trace.
+
+<Quiz
+  id="f2-std-logic"
+  title="Reading the nine values"
+  questions={[
+    {
+      prompt: "In your waveform, a counter output is `'U'` for the whole simulation. What is the most likely cause?",
+      choices: [
+        "Nothing ever assigned it: no reset, or the clock never reached the process",
+        {text: "Two processes assign it at once", why: "Two drivers that disagree give 'X', not 'U'."},
+        {text: "It is a tri-state output", why: "An undriven tri-state output shows 'Z'."},
+      ],
+      answer: 0,
+      explain: "'U' means no assignment has happened yet. Check the reset and the clock first.",
+    },
+    {
+      prompt: "Two concurrent statements drive the same `std_logic` signal, one with `'0'` and one with `'1'`. What does simulation show?",
+      choices: [{text: "'0'", why: "Neither driver is stronger; both are forcing values."}, "'X'", {text: "'Z'", why: "'Z' means nobody drives the signal. Here two do."}],
+      answer: 1,
+      explain: "std_logic is a resolved type: the simulator combines every driver, and a forcing '0' against a forcing '1' resolves to 'X'.",
+    },
+  ]}
+/>
+
+## Vectors and numbers
+
+`std_logic_vector(7 downto 0)` is eight `std_logic` bits with bit 7 on the left. It is just bits: it has no numeric meaning, which is why module 6 warned against comparing two of them.
+
+For numbers, `numeric_std` gives two types with the same bits and a meaning attached:
+
+- `unsigned(7 downto 0)`: 0 to 255.
+- `signed(7 downto 0)`: two's complement, -128 to 127.
+
+The convention in this course, and in most professional code: **ports are `std_logic_vector`**, so any block can connect to any other, and **arithmetic is done in `unsigned` or `signed`** inside the architecture.
+
+## Integers
+
+`integer` is a 32-bit signed number, and `natural` (0 and up) and `positive` (1 and up) are its subtypes. Give every integer signal a range: synthesis sizes the register from the range, and simulation stops with an error if the value ever leaves it, which catches overflow bugs for free.
+
+```vhdl
+signal count : natural range 0 to 868;   -- synthesis builds a 10-bit counter
+```
+
+Integers are ideal for counters, indexes and generics. Use `unsigned` or `signed` for data that has a fixed width on a bus.
+
+<NumericAnswer
+  id="f2-int-bits"
+  title="How wide is it?"
+  prompt="How many flip-flops does synthesis need for `signal count : natural range 0 to 999;`?"
+  answer={10}
+  tolerance={0.1}
+  traps={[
+    {value: 32, why: "That is an integer with no range. The range tells synthesis it only needs enough bits for 999."},
+    {value: 9, why: "9 bits reach 511. 999 needs one more."},
+  ]}
+  explain="2^9 = 512 is not enough and 2^10 = 1024 is, so 10 bits hold 0 to 999."
+/>
+
+## Your own types
+
+Declare types in the architecture (or in a package, to share them):
+
+```vhdl
+type state_t is (idle, start_bit, data_bits, stop_bit);           -- an enumeration
+type mem_t   is array (0 to 15) of std_logic_vector(7 downto 0);  -- 16 bytes
+type sample_t is record                                            -- a bundle of fields
+  i, q  : signed(15 downto 0);
+  valid : std_logic;
+end record;
+subtype byte_t is std_logic_vector(7 downto 0);                    -- a name for a constraint
+```
+
+**Enumerations** name the states of a state machine (module 9), and synthesis picks the encoding. **Arrays** describe memories and register files (module 16's FIFO uses one). **Records** keep fields that travel together in one signal. **Subtypes** give a name to a range or width so you only write it once.
+
+## Conversions
+
+Because nothing converts by itself, you write every conversion. These cover almost all of them:
+
+| From | To | Write |
+| --- | --- | --- |
+| `std_logic_vector` | `unsigned` / `signed` | `unsigned(v)` / `signed(v)` |
+| `unsigned` / `signed` | `std_logic_vector` | `std_logic_vector(u)` |
+| `unsigned` / `signed` | `integer` | `to_integer(u)` |
+| `integer` | `unsigned` | `to_unsigned(n, width)` |
+| `integer` | `signed` | `to_signed(n, width)` |
+| `unsigned` / `signed` | a different width | `resize(u, width)`; for `signed` it copies the sign bit |
+
+`unsigned(v)` is a **type conversion**: the same bits, relabelled, possible because the types are closely related. `to_unsigned(n, 8)` is a **function** that builds the bits for a number, so it needs to know how many. To go from an integer to a port, chain them: `std_logic_vector(to_unsigned(n, 8))`.
+
+<Parsons
+  id="f2-convert"
+  title="Add two ports"
+  prompt="`a` and `b` are `std_logic_vector(7 downto 0)` holding unsigned numbers. Build `sum <= ...` so that `sum`, a `std_logic_vector(8 downto 0)`, gets their full 9-bit total. Two lines do not belong."
+  lines={[
+    "sum <= std_logic_vector(",
+    "         resize(unsigned(a), 9)",
+    "       + resize(unsigned(b), 9)",
+    "       );",
+  ]}
+  distractors={[
+    {text: "       + b", why: "b is a std_logic_vector: it has no `+`. Convert it to unsigned first."},
+    {text: "         unsigned(a + b)", why: "`a + b` on std_logic_vector does not exist in numeric_std, and even if it did, the 8-bit sum would already have lost its carry."},
+  ]}
+  explain="Convert each operand to unsigned, widen both to 9 bits before adding so the carry has somewhere to go, then convert the result back to std_logic_vector."
+/>
+
+## Lab: a saturating adder
+
+Adding two signed 8-bit numbers can overflow: 100 + 100 is 200, which does not fit in -128 to 127, and in plain 8-bit arithmetic it wraps around to -56. Audio and radio signal paths cannot afford that, because a wrap turns the loudest positive sample into a negative one. They **saturate** instead: anything above 127 becomes 127, anything below -128 becomes -128.
+
+**`sat_add8`** does that. Its ports are `std_logic_vector`; inside, you:
+
+1. convert `a` and `b` to `signed` and `resize` them to 9 bits, so their sum cannot overflow;
+2. add them;
+3. clamp the 9-bit sum to -128..127, output the result as `std_logic_vector`, and set `sat` when you clamped.
+
+```bash
+cd ~/rfsoc-university/courses/f2-vhdl/labs/types
+make test      # all 65,536 input pairs
+```
+
+The test tries every input pair, so a passing design is correct for every input it will ever see.
+
+## What to remember
+
+- Signals take their new value when the process suspends; variables take it at once. In a clocked process, that is the difference between a register and a wire.
+- `std_logic` has nine values so simulation can show undriven (`'U'`) and conflicting (`'X'`) wires.
+- Ports are `std_logic_vector`; arithmetic is `unsigned` or `signed`; integers get a range.
+- Every conversion is written out: `unsigned(v)`, `std_logic_vector(u)`, `to_integer`, `to_unsigned`, `resize`.
+
+<Sources from={{'free-range-vhdl': 'chapter 10', 'fpgas-vhdl-first-steps': 'sections 4.2 and 4.4'}} />

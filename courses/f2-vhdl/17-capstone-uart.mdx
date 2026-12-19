@@ -1,0 +1,146 @@
+---
+title: "Capstone: a UART transmitter and receiver"
+sidebar_label: "17. Capstone: UART"
+sidebar_position: 17
+description: Build a serial port from scratch. The 8N1 frame, a transmitter, an oversampling receiver with a synchronizer, an echo top level with a FIFO, and a Vivado build that checks timing.
+tools: [ghdl, cocotb, vivado]
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import txVhd from '!!raw-loader!./labs/uart/rtl/uart_tx.vhd';
+import echoVhd from '!!raw-loader!./labs/uart/rtl/uart_echo.vhd';
+import xdc from '!!raw-loader!./labs/uart-vivado/uart_echo.xdc';
+import framePuzzle from './exercises/uart-frame.wave.json';
+
+A UART, a universal asynchronous receiver-transmitter, is the serial port: two wires, no clock, and the oldest way for an FPGA to talk to a computer. Almost every FPGA board has one wired to a USB bridge, and it is often the first thing you get working on new hardware, because once you can print, you can debug. This capstone uses most of the course: state machines (module 9), RTL (module 11), standard circuits (module 14), testbenches (modules 13 and 16) and a structural top level (module 10). By the end, you will have a design that simulates byte-perfect and builds in Vivado.
+
+**You need:** modules 1 to 16, the virtual environment active, and for the last part, Vivado from S2.
+
+## The frame
+
+A UART line idles high. To send a byte, the transmitter holds it low for one bit time, the **start bit**; sends the eight data bits, **least significant first**; then holds it high for at least one bit time, the **stop bit**, and the line is idle again. That is **8N1**: 8 data bits, no parity bit, 1 stop bit, the format almost everything uses. Optional parity bits and longer stop bits exist, and both ends must agree on them.
+
+There is no clock wire, which is what makes the interface **asynchronous**. Instead, both ends agree on the **baud rate**, the number of bits per second, and each times the bits with its own clock. At 115,200 baud a bit lasts about 8.68 µs; with a 100 MHz FPGA clock, that is 868 clock cycles. The designs call that number `CLKS_PER_BIT`, and it is a generic, so the same code runs at any clock and baud rate.
+
+<NumericAnswer
+  id="f2-clks-per-bit"
+  title="Clocks per bit"
+  prompt="Your board clock is 125 MHz and the link runs at 115,200 baud. What is `CLKS_PER_BIT`, to the nearest whole number?"
+  answer={1085}
+  tolerance={0.6}
+  traps={[{value: 868, why: "That is for a 100 MHz clock."}, {value: 1085.07, why: "Close, but a counter counts whole cycles. Round to the nearest integer; the 0.007 % error is far inside what a UART tolerates."}]}
+  explain="125,000,000 / 115,200 = 1085.07, so 1085 cycles per bit."
+/>
+
+## The transmitter
+
+`uart_tx` is a one-process state machine with four states, one per part of the frame. In each it counts down `CLKS_PER_BIT` cycles, then moves on. Read it with the frame in mind:
+
+<CodeBlock language="vhdl" title="labs/uart/rtl/uart_tx.vhd">{txVhd}</CodeBlock>
+
+The byte is loaded into a shift register when `start` arrives, and each data bit is taken from bit 0 as the register shifts right: module 14's shift register, doing its main job. `busy` tells the outside world not to start another byte yet. Draw one frame with `CLKS_PER_BIT = 1`, so each bit is one cycle:
+
+<WaveDraw puzzle={framePuzzle} />
+
+## The receiver
+
+Receiving is the hard half, because the receiver has no clock edge that marks each bit. First Steps describes how to read the line anyway, in the same way you read a timing diagram by eye: you know the frame's shape, so once you see the line fall, you know where every bit will be.
+
+1. Wait in idle for the line to go low: a start bit may be beginning.
+2. Wait **half** a bit time and look again. Still low means a real start bit, and you are now in the middle of it. High means it was a glitch: go back to idle.
+3. Eight times: wait one **whole** bit time and sample a data bit. Because you started in the middle of the start bit, every sample lands in the middle of its bit, as far as possible from the edges where the line changes.
+4. Wait one more bit time and sample the stop bit. High: the byte is good, so present it with `valid`. Low: something is wrong (a baud mismatch, noise, a break), so flag `frame_err` instead.
+
+Sampling in the middle is what makes the scheme tolerant. The two ends' clocks are never exactly equal, so the receiver's sampling point drifts a little each bit. By the stop bit, 9.5 bit times after the start edge, it has drifted the most, and it must still be inside the stop bit. That allows a mismatch of about 5 % between the two ends in total; the lab's test sends bytes 2 % fast and 2 % slow and expects every one to arrive.
+
+### Bringing rx into the clock domain
+
+`rx` comes from outside the chip and changes whenever it likes, with no relation to the FPGA's clock. If it changes just as a flip-flop samples it, that flip-flop can briefly settle to neither `'0'` nor `'1'`, a condition called **metastability**. Two flip-flops in a row, the **synchronizer**, give it a whole clock cycle to resolve before any logic sees the signal:
+
+```vhdl
+rx_meta <= rx;        -- may go metastable
+rx_sync <= rx_meta;   -- has had a whole cycle to settle: use only this one
+```
+
+The receiver reads only `rx_sync`. F6 covers synchronizers properly; for now, every input that does not come from your own clock domain goes through two flip-flops before anything uses it.
+
+<Quiz
+  id="f2-uart"
+  title="Reading a serial line"
+  questions={[
+    {
+      prompt: "Why does the receiver wait half a bit after the falling edge before its first sample, and whole bits after that?",
+      choices: [
+        "So every sample lands in the middle of a bit, where the line is steadiest",
+        {text: "Because the start bit is only half a bit long", why: "Every bit, the start bit included, lasts one whole bit time."},
+        {text: "To save one counter", why: "The same counter does both. The half bit is about where the samples land."},
+      ],
+      answer: 0,
+      explain: "The middle of each bit is as far as possible from both edges, which leaves the most room for the two clocks to disagree.",
+    },
+    {
+      prompt: "A short spike pulls `rx` low for a quarter of a bit. What should the receiver do?",
+      choices: [
+        {text: "Receive a byte of all ones", why: "That is what a receiver without step 2 would do: the spike looks like a start bit."},
+        "Nothing: half a bit later the line is high again, so it returns to idle",
+        {text: "Raise frame_err", why: "There was never a frame. Step 2 discards the spike before any bit is sampled."},
+      ],
+      answer: 1,
+      explain: "Checking the start bit again in its middle filters out glitches shorter than half a bit. The lab tests exactly this.",
+    },
+  ]}
+/>
+
+## The top level: an echo with a FIFO
+
+`uart_echo` connects a receiver to a transmitter, so everything you type comes back. Between them sits the FIFO from module 16:
+
+<CodeBlock language="vhdl" title="labs/uart/rtl/uart_echo.vhd">{echoVhd}</CodeBlock>
+
+Why the FIFO? The receiver finishes a byte in the middle of its stop bit, and the transmitter needs a whole frame to send it. If the far end's clock is even slightly fast, its bytes arrive a little closer together than this transmitter can send them, and without a buffer the transmitter is still busy when the next byte arrives. The lab's test sends 40 bytes 1 % fast, back to back. Through the FIFO, all 40 come back. Wire the receiver straight to the transmitter instead and the same test gets 20 of the 40 back.
+
+## Lab: write the receiver
+
+`uart_tx`, `uart_echo` and the test are given. The starter `uart_rx` has the synchronizer, the state type and the idle state; write the `start_bit`, `data_bits` and `stop_bit` branches from steps 2 to 4 above. `uart_tx` counts clocks the same way, so it is a good model.
+
+```bash
+cd ~/rfsoc-university/courses/f2-vhdl/labs/uart
+make test
+```
+
+The tests run with `CLKS_PER_BIT = 16`, so simulation stays fast:
+
+| Test | Checks |
+| --- | --- |
+| `tx_sends_frames` | The given transmitter: start, data, stop, at the right bit times |
+| `rx_receives_bytes` | All 256 byte values, back to back, at the exact baud rate |
+| `rx_tolerates_clock_error` | 80 random bytes sent 2 % fast, then 2 % slow |
+| `rx_rejects_glitches_and_bad_frames` | A quarter-bit spike is ignored; a low stop bit raises `frame_err`; the next byte arrives |
+| `echo_returns_every_byte` | The whole echo: 40 bytes in, 40 bytes out, in order |
+
+## Build it in Vivado
+
+The last step takes the design out of simulation. `labs/uart-vivado` builds `uart_echo` with Vivado's **non-project flow**: a Tcl script that reads the sources, synthesizes, places and routes in memory, writes reports, and fails if timing is not met. Its constraints file declares the clock and tells timing analysis which inputs have no clock of their own:
+
+<CodeBlock language="tcl" title="labs/uart-vivado/uart_echo.xdc">{xdc}</CodeBlock>
+
+```bash
+source /tools/Xilinx/2026.1/Vivado/settings64.sh   # wherever S2 installed it
+cd ~/rfsoc-university/courses/f2-vhdl/labs/uart-vivado
+make test                  # with the reference receiver
+make test RX=rtl           # with yours
+```
+
+The default part is a Zynq UltraScale+ ZU1CG, which Vivado's free Basic tier covers; `make test PART=...` builds for another part your license includes. Read `build/utilization.txt` to see how small the whole echo is next to even the smallest Zynq UltraScale+, and `build/timing.txt` for how much slack is left at 100 MHz.
+
+The build stops before the bitstream on purpose: a bitstream needs a real board's pin assignments, and the Tier 0 board is chosen in F6. When you have a board, add its pins to the XDC where the comments show, add `write_bitstream` to the script, and type at your FPGA.
+
+## What to remember
+
+- 8N1: idle high, a low start bit, 8 data bits LSB first, a high stop bit. No clock: both ends agree on the baud rate.
+- `CLKS_PER_BIT` = clock frequency / baud rate.
+- Receive by oversampling: find the start edge, step to the middle of each bit, check the stop bit.
+- Every asynchronous input passes through a two-flip-flop synchronizer.
+- Put a FIFO between blocks whose rates can differ, even slightly.
+
+<Sources from={{'fpgas-vhdl-first-steps': 'appendix C'}} />

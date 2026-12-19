@@ -1,0 +1,116 @@
+---
+title: "Loops and generate"
+sidebar_label: "12. Loops and generate"
+sidebar_position: 12
+description: for and while loops, next and exit, and the generate statements that copy hardware. Why a loop in VHDL describes many circuits side by side, not one circuit used many times.
+tools: [ghdl]
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import delayVhd from '!!raw-loader!./labs/loops/rtl/delay_line.vhd';
+
+In a program, a loop runs the same code again and again, one pass after another. In synthesizable VHDL it never does. A loop is a way of writing many copies of a piece of hardware at once, and all the copies exist side by side. Keep that difference in mind and loops become one of the most useful tools in the language.
+
+**You need:** module 11, and the virtual environment active.
+
+## The for loop
+
+A `for` loop is a sequential statement, so it lives inside a process:
+
+```vhdl
+process (all)
+  variable total : unsigned(4 downto 0);
+begin
+  total := (others => '0');
+  for i in bits'range loop          -- i takes 15, 14, ... 0
+    if bits(i) = '1' then
+      total := total + 1;
+    end if;
+  end loop;
+  count <= total;
+end process;
+```
+
+`bits'range` is an **attribute**: the index range of `bits`, here `15 downto 0`, so the loop always matches the vector, whatever its width. The loop variable `i` is declared by the loop itself and is a constant inside each pass.
+
+Synthesis **unrolls** the loop: it writes out the body sixteen times, with `i` replaced by 15, 14, and so on down to 0, and builds the hardware for all sixteen copies. Each `total := total + 1` becomes an adder fed by the previous one, so this loop describes a chain of sixteen small adders that synthesis then simplifies into an adder tree. All of it works within one clock cycle, or none at all if the process is combinational; the loop takes no time.
+
+That is why the bounds of a synthesizable loop must be **constants**: synthesis has to know how many copies to build.
+
+## while, next and exit
+
+`while` loops run while a condition holds. Because the number of passes usually depends on data, synthesis tools support them poorly or not at all; use them in testbenches.
+
+Two statements steer a loop from inside:
+
+- `next;` skips to the next pass (`next when bits(i) = '0';` is the conditional form).
+- `exit;` leaves the loop (`exit when found;`).
+
+In synthesizable code both become multiplexers that select between "this pass happened" and "it did not". They are fine, and sometimes clearer than nested `if`s.
+
+## Generate: copying hardware outside a process
+
+A loop lives inside a process. When you want copies of **concurrent** statements, instances or whole processes, use a **generate** statement in the architecture:
+
+<CodeBlock language="vhdl" title="labs/loops/rtl/delay_line.vhd">{delayVhd}</CodeBlock>
+
+`for i in 1 to STAGES generate` makes one copy of the process per stage, each with its own flip-flop. The generic `STAGES` decides how many: the same entity is a 1-stage or a 100-stage delay line depending on how it is instantiated. A generate statement must have a label, here `stage`.
+
+**`if ... generate`** includes hardware only when a condition on constants holds, typically a generic, and VHDL-2008 adds `elsif` and `else` branches and **`case ... generate`**:
+
+```vhdl
+registered : if REGISTER_OUTPUT generate
+  ...                               -- a register on the output
+else unregistered : generate
+  ...                               -- a plain wire
+end generate registered;
+```
+
+With `for ... generate`, module 10's ripple-carry adder becomes five lines for any width: one generate loop over the bits, instantiating `full_adder` with `carry(i)` in and `carry(i + 1)` out.
+
+<Quiz
+  id="f2-loops"
+  title="Loops are hardware"
+  questions={[
+    {
+      prompt: "A clocked process contains a `for` loop that runs 16 times. How many clock cycles does the loop take?",
+      choices: [
+        {text: "16, one per pass", why: "That is how a program works. Synthesis unrolls the loop into 16 copies of hardware that all work at once."},
+        "None: the unrolled logic all settles within the one clock cycle of the process",
+        {text: "It depends on the simulator", why: "Simulation and synthesis agree: the whole loop runs inside one run of the process, at one moment in simulated time."},
+      ],
+      answer: 1,
+      explain: "A loop describes space, not time. If you want one step per clock, use a counter and a register, as a state machine does.",
+    },
+    {
+      prompt: "Which of these needs `generate` rather than a `for` loop?",
+      choices: [
+        {text: "Counting the ones in a vector", why: "That is sequential logic on a variable, so a loop inside a process does it."},
+        "Instantiating one full_adder per bit of a generic-width adder",
+        {text: "Checking every bit of a vector for 'X' in a testbench", why: "A loop in the testbench's process does that."},
+      ],
+      answer: 1,
+      explain: "Instances are concurrent statements, so they can only be copied by a generate statement in the architecture.",
+    },
+  ]}
+/>
+
+## Lab: popcount and a delay line
+
+`delay_line` above is given; its test runs it with 1, 3 and 8 stages and checks that `dout` repeats `din` exactly `STAGES` clocks later.
+
+Your exercise is **`popcount16`**: count the bits of a 16-bit word that are `'1'`. Population count turns up in error-correcting codes, in comparing two words bit by bit (popcount of their `xor` is the number of bits that differ), and in neural network accelerators. The starter sets `total` to zero; write the loop beneath it.
+
+```bash
+cd ~/rfsoc-university/courses/f2-vhdl/labs/loops
+make test      # popcount on all 65,536 words, delay_line at three depths
+```
+
+## What to remember
+
+- A loop in synthesizable VHDL makes copies of hardware, all working at once. It takes no clock cycles.
+- Loop bounds must be constants; `'range` keeps a loop matched to its vector.
+- Use `while` loops in testbenches. `next` and `exit` are fine in hardware.
+- `for ... generate` copies concurrent statements and instances; `if ... generate` includes them by a generic.
+
+<Sources from={{'free-range-vhdl': 'chapter 11'}} />

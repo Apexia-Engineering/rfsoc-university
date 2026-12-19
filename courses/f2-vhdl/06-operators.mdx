@@ -1,0 +1,180 @@
+---
+title: "Operators"
+sidebar_label: "6. Operators"
+sidebar_position: 6
+description: Logical, relational, shift, adding, multiplying and miscellaneous operators, their precedence, the traps in each, and an 8-bit ALU to build with them.
+tools: [ghdl]
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import factsVhd from '!!raw-loader!./labs/operators/tb/operator_facts.vhd';
+
+VHDL's operators look like the ones in any language, and most behave the way you expect. This module is about the ones that do not: logical operators that refuse to mix, comparisons that ignore the numbers, a minus sign that binds more loosely than you think. Every result quoted on this page is checked by a testbench in the lab, so if one ever changes, CI fails.
+
+**You need:** module 5, and the virtual environment active.
+
+## The operator classes
+
+From the tightest-binding class to the loosest:
+
+| Class | Operators | Works on |
+| --- | --- | --- |
+| Miscellaneous | `**` `abs` `not` | Numbers; `not` on bits and vectors |
+| Multiplying | `*` `/` `mod` `rem` | Numbers, `unsigned`, `signed` |
+| Sign | `+` `-` (in front of one operand) | Numbers |
+| Adding | `+` `-` `&` | Numbers, `unsigned`, `signed`; `&` joins vectors |
+| Shift | `sll` `srl` `sla` `sra` `rol` `ror` | Vectors |
+| Relational | `=` `/=` `<` `<=` `>` `>=` | Anything of the same type |
+| Logical | `and` `or` `nand` `nor` `xor` `xnor` | Bits, booleans, vectors |
+
+Higher classes are evaluated first, so `a + b * c` multiplies first, as in arithmetic. When in doubt, add parentheses: they cost nothing in hardware.
+
+## Logical operators
+
+`and`, `or`, `nand`, `nor`, `xor` and `xnor` work on `std_logic`, `boolean` and on whole vectors bit by bit, as long as both sides have the same length.
+
+Unlike most languages, VHDL gives all the logical operators the **same** precedence and then refuses to guess. `y <= a and b or c;` is an error:
+
+```text
+error: only one type of logical operators may be used to combine relation
+```
+
+Write `(a and b) or c`, which is what you almost certainly meant. A chain of the same operator, `a and b and c`, is fine, except for `nand` and `nor`, which do not chain either, because `(a nand b) nand c` and `a nand (b nand c)` are different functions.
+
+## Relational operators
+
+`=` and `/=` (not equal) work on any type. `<`, `<=`, `>` and `>=` need a type with an order, and the type decides what the order is:
+
+- On `unsigned` and `signed`, comparison is **numeric**: `unsigned'("0100") < unsigned'("1")` is false, because 4 is not less than 1.
+- On `std_logic_vector`, comparison is **dictionary order**, element by element from the left, like sorting words: `"0100" < "1"` is true, because `'0'` comes before `'1'`.
+
+That is a quiet source of bugs. A `std_logic_vector` carries no number, so never compare one as if it did: convert it to `unsigned` or `signed` first.
+
+## Shift operators
+
+| Operator | `"1011"` shifted by 1 | What it does |
+| --- | --- | --- |
+| `sll` | `"0110"` | Shift left, `'0'` in |
+| `srl` | `"0101"` | Shift right, `'0'` in |
+| `rol` | `"0111"` | Rotate left: the bit that leaves comes back in |
+| `ror` | `"1101"` | Rotate right |
+
+For numbers, use `numeric_std`'s `shift_left` and `shift_right` instead. They respect the type: `shift_right` copies the sign bit of a `signed` value, so `shift_right(signed'("1100"), 1)` is `"1110"`, and -6 becomes -3, while on an `unsigned` value it shifts in `'0'`.
+
+## Adding and concatenation
+
+`+` and `-` on `unsigned` and `signed` wrap at the width of the result: in four bits, `"1111" + 1` is `"0000"`. Module 8 shows how to widen operands so nothing is lost.
+
+`&` joins vectors: `"10" & "011"` is `"10011"`, and the result is as long as both inputs together. You will use it for shifting by hand (`q(6 downto 0) & sin`) and for building wide words from narrow ones.
+
+## Multiplying: mod and rem
+
+`*` on `unsigned` or `signed` gives a result as wide as both operands together. `/`, `mod` and `rem` are fine on constants and in testbenches; in hardware they are slow and large, so FPGA designs avoid dividing except by powers of two, which are just shifts.
+
+`mod` and `rem` agree for positive numbers and differ for negative ones:
+
+| Expression | Value | Rule |
+| --- | --- | --- |
+| `7 mod 3` | 1 | |
+| `(-7) mod 3` | 2 | `mod` takes the sign of the right operand |
+| `7 mod (-3)` | -2 | |
+| `(-7) rem 3` | -1 | `rem` takes the sign of the left operand |
+| `7 rem (-3)` | 1 | |
+| `(-7) / 2` | -3 | Division rounds toward zero |
+
+Look at the parentheses. A sign binds more loosely than `mod`, so **`-7 mod 3` means `-(7 mod 3)`, which is -1**, not 2. And `7 mod -3` does not even compile: a sign may only appear in front of the first operand of an expression.
+
+<NumericAnswer
+  id="f2-mod-sign"
+  title="Mind the sign"
+  prompt="What is the value of `-7 mod 3` in VHDL, written exactly like that, with no parentheses?"
+  answer={-1}
+  tolerance={0.1}
+  traps={[
+    {value: 2, why: "That is `(-7) mod 3`. Without parentheses, the sign applies to the result of `7 mod 3`."},
+    {value: 1, why: "That is `7 mod 3`, before the sign is applied."},
+  ]}
+  hint="Which binds tighter: the sign, or `mod`?"
+  explain="`mod` is in the multiplying class, which binds tighter than a sign. So `-7 mod 3` is `-(7 mod 3)` = -1."
+/>
+
+<NumericAnswer
+  id="f2-rem-neg"
+  title="rem with a negative left operand"
+  prompt="What is `(-11) rem 4`?"
+  answer={-3}
+  tolerance={0.1}
+  traps={[
+    {value: 1, why: "That is `(-11) mod 4`: mod takes the sign of the right operand. rem takes the sign of the left one."},
+    {value: 3, why: "Right size, wrong sign. rem follows the sign of the left operand, -11."},
+  ]}
+  explain="-11 = 4 × (-2) - 3, with division rounding toward zero, so the remainder is -3."
+/>
+
+<Quiz
+  id="f2-operator-traps"
+  title="Operator traps"
+  questions={[
+    {
+      prompt: "`a` and `b` are `std_logic_vector(7 downto 0)` holding 200 and 100. What does `a > b` return?",
+      choices: [
+        {text: "true, because 200 > 100", why: "Only by luck. On std_logic_vector, `>` compares bit patterns in dictionary order; it happens to agree here because the widths match and both are positive."},
+        "true here, but only because both vectors have the same width; it compares bit patterns, not numbers",
+        {text: "An error: std_logic_vector cannot be compared", why: "It can, in dictionary order. That is the trap: it compiles."},
+      ],
+      answer: 1,
+      explain: "With equal widths and unsigned meaning, dictionary order and numeric order agree. Change one width, or mean signed numbers, and they stop agreeing. Convert to `unsigned` or `signed` and compare numbers.",
+    },
+    {
+      prompt: "Which line compiles?",
+      choices: [
+        {text: "y <= a and b or c;", why: "Mixing logical operators without parentheses is an error."},
+        "y <= (a and b) or c;",
+        {text: "y <= a nand b nand c;", why: "nand and nor do not chain, because the grouping changes the result."},
+      ],
+      answer: 1,
+      explain: "VHDL makes you write the grouping. It costs nothing and removes a whole class of bugs.",
+    },
+  ]}
+/>
+
+## Lab: the facts, then an ALU
+
+The lab has two parts. First, `make facts` runs a testbench that checks every operator result on this page:
+
+<details>
+<summary>labs/operators/tb/operator_facts.vhd</summary>
+
+<CodeBlock language="vhdl" title="labs/operators/tb/operator_facts.vhd">{factsVhd}</CodeBlock>
+
+</details>
+
+Then the exercise: **`alu8`**, an arithmetic logic unit that applies one of eight operations to two 8-bit operands, chosen by a 3-bit `op`:
+
+| `op` | `y` |
+| --- | --- |
+| `000` | `a + b`, wrapping at 8 bits |
+| `001` | `a - b`, wrapping at 8 bits |
+| `010` | `a and b` |
+| `011` | `a or b` |
+| `100` | `a xor b` |
+| `101` | `a` shifted left one place |
+| `110` | `a` shifted right one place, keeping its sign (`a` is signed) |
+| `111` | `x"01"` when `a < b` as signed numbers, else `x"00"` |
+
+The ports are `std_logic_vector`, so every arithmetic branch converts: `unsigned(a)` to treat the bits as a number, then `std_logic_vector(...)` to turn the result back. Three branches are done; fill in the five marked `TODO`.
+
+```bash
+cd ~/rfsoc-university/courses/f2-vhdl/labs/operators
+make facts
+make test      # every op code on 349 operand pairs, against a Python model
+```
+
+## What to remember
+
+- Logical operators all share one precedence, so VHDL makes you write parentheses when you mix them.
+- Comparing `std_logic_vector`s is dictionary order. Compare numbers as `unsigned` or `signed`.
+- Use `shift_left` and `shift_right` from `numeric_std` for numbers; they respect the sign.
+- `mod` follows the right operand's sign, `rem` the left's. Put negative operands in parentheses.
+
+<Sources from={{'free-range-vhdl': 'sections 6.1 to 6.7'}} />

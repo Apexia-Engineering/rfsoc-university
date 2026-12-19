@@ -1,0 +1,157 @@
+---
+title: "Finite state machines"
+sidebar_label: "9. State machines"
+sidebar_position: 9
+description: Moore and Mealy machines, the two-process and one-process ways to write them, state encoding including one-hot, and a sequence detector to build.
+tools: [ghdl]
+---
+
+import seqPuzzle from './exercises/seq-detect.wave.json';
+
+Module 4 suggested building designs from small blocks that each follow a sequence of steps. A **finite state machine** is how you write those steps in hardware. It remembers where it is in the sequence (its **state**), and at every clock edge it looks at its inputs and decides where to go next. Traffic lights, serial receivers, bus controllers and the breakfast routine from module 4 are all state machines.
+
+**You need:** modules 7 and 8, and the virtual environment active.
+
+## Three parts
+
+Every state machine is the same three pieces of hardware:
+
+| Part | Kind | Job |
+| --- | --- | --- |
+| **State register** | Flip-flops | Holds the current state; changes only at a clock edge |
+| **Next-state logic** | Combinational | From the current state and the inputs, works out the next state |
+| **Output logic** | Combinational | Works out the outputs |
+
+There are two kinds of machine, and the difference is the output logic. In a **Moore** machine the outputs depend on the state alone, so they change only after a clock edge. In a **Mealy** machine they also depend on the inputs, so they can change in the middle of a cycle, as soon as an input does. Moore outputs are a cycle slower but glitch-free and easy to time; Mealy outputs react sooner. This course uses Moore machines unless there is a reason not to.
+
+## A worked example: detect 1011
+
+A serial line delivers one bit per clock. Raise `found` for one cycle after the bits 1, 0, 1, 1 arrive, and let matches overlap, so `1011011` contains two.
+
+Each state names how much of the pattern has been seen so far. From each state, a `0` or a `1` either extends the match or falls back to the longest part of the pattern that is still in play:
+
+| State | Seen so far | Next if `din` = 0 | Next if `din` = 1 | `found` |
+| --- | --- | --- | --- | --- |
+| `got_none` | nothing useful | `got_none` | `got_1` | 0 |
+| `got_1` | 1 | `got_10` | `got_1` | 0 |
+| `got_10` | 10 | `got_none` | `got_101` | 0 |
+| `got_101` | 101 | `got_10` | `got_1011` | 0 |
+| `got_1011` | 1011 | `got_10` | `got_1` | **1** |
+
+Two rows deserve a second look. From `got_101`, a `0` gives 1010, whose tail 10 is the start of another match, so the machine goes back to `got_10`, not to the beginning. From `got_1011`, the last `1` can start the next match. Getting these fallbacks right is the whole difficulty of sequence detectors.
+
+## Writing it: two processes
+
+Free Range VHDL writes state machines with one process per kind of hardware, which keeps the picture above visible in the code:
+
+```vhdl
+type state_t is (got_none, got_1, got_10, got_101, got_1011);
+signal state, next_state : state_t;
+...
+state_reg : process (clk)                 -- the state register
+begin
+  if rising_edge(clk) then
+    if rst = '1' then
+      state <= got_none;
+    else
+      state <= next_state;
+    end if;
+  end if;
+end process state_reg;
+
+next_state_logic : process (all)          -- combinational
+begin
+  case state is
+    when got_none =>
+      next_state <= got_1 when din = '1' else got_none;
+    ...
+  end case;
+end process next_state_logic;
+
+found <= '1' when state = got_1011 else '0';   -- Moore output
+```
+
+The state type is an **enumeration** (module 8): you name the states and synthesis picks the bits. Because `next_state_logic` is combinational, every branch must assign `next_state`, or you get a latch (module 7). The conditional assignment inside a `case` branch is VHDL-2008; module 15 covers it with the rest of the 2008 additions.
+
+## Writing it: one process
+
+First Steps prefers a single clocked process, with the `case` statement inside the `rising_edge` test, and finds the multi-process styles harder to read. Both are common, and you will meet both in other people's code. In one process, there is no `next_state`: each branch assigns `state` directly, and every output assigned in the process becomes a register, so outputs appear one cycle later than in the two-process Moore version. That is often what you want anyway: registered outputs cannot glitch.
+
+Pick one style per project and stick to it. The labs use two processes because the three parts stay easy to see.
+
+<WaveDraw puzzle={seqPuzzle} />
+
+## State encoding and one-hot
+
+Synthesis has to turn `got_none` to `got_1011` into bits. **Binary** encoding numbers them, so five states need three flip-flops. **One-hot** encoding gives every state its own flip-flop and keeps exactly one of them at `'1'`. That uses more flip-flops, but the next-state logic for each bit usually becomes a small OR of a few terms, which is fast. FPGAs have flip-flops to spare, which is why Free Range VHDL gives one-hot a section of its own.
+
+Vivado picks an encoding for you. To choose yourself, set the `fsm_encoding` attribute on the state signal:
+
+```vhdl
+attribute fsm_encoding : string;
+attribute fsm_encoding of state : signal is "one_hot";   -- or "sequential", "gray", "johnson", "auto"
+```
+
+<NumericAnswer
+  id="f2-one-hot-ffs"
+  title="Count the flip-flops"
+  prompt="A state machine has 12 states. How many flip-flops does its state register need with one-hot encoding?"
+  answer={12}
+  tolerance={0.1}
+  traps={[{value: 4, why: "That is binary encoding: 4 bits count to 16. One-hot uses one flip-flop per state."}]}
+  explain="One-hot: one flip-flop per state, 12. Binary would need 4, since 2^4 = 16 ≥ 12."
+/>
+
+## Safe state machines
+
+Two habits keep a state machine out of trouble:
+
+- **Reset it.** Without a reset, the state register starts wherever the hardware powers up. Every machine in this course resets to its idle state.
+- **Plan for impossible states.** Five states in three flip-flops leaves three bit patterns that name no state, and a one-hot register can end up with two bits set. In normal operation neither happens, but a glitch on a clock or a radiation upset can put the register there. A `when others` branch only helps if synthesis keeps it, and with an enumeration it usually does not. For designs that must recover, Vivado's `fsm_safe_state` attribute adds logic that steers the machine back to a known state.
+
+<Quiz
+  id="f2-fsm"
+  title="Moore, Mealy, one process, two"
+  questions={[
+    {
+      prompt: "A Moore machine's output must react to an input in the same cycle the input changes. Can it?",
+      choices: [
+        {text: "Yes, if the next-state logic is fast enough", why: "Speed is not the issue: a Moore output depends on the state only, and the state changes only at a clock edge."},
+        "No: its outputs depend on the state alone, so they change one edge after the input at the earliest",
+        {text: "Yes, if you add the input to the sensitivity list", why: "The sensitivity list does not change what the hardware computes."},
+      ],
+      answer: 1,
+      explain: "Reacting within the cycle is exactly what a Mealy output does. Moore trades that cycle for glitch-free outputs.",
+    },
+    {
+      prompt: "In a two-process machine, one branch of the combinational `case` forgets to assign `next_state`. What happens?",
+      choices: [
+        {text: "The machine stays in its state for that branch", why: "That is what you might intend, but in a combinational process 'keep the old value' needs memory without a clock: a latch."},
+        "Synthesis infers a latch on next_state",
+        {text: "GHDL refuses to compile", why: "It compiles. That is why the latch rule from module 7 matters."},
+      ],
+      answer: 1,
+      explain: "Give `next_state <= state;` as a default at the top of the process, or assign it in every branch.",
+    },
+  ]}
+/>
+
+## Lab: detect 1011
+
+**`seq_detect`** is the machine above. The starter has the state type, the state register and the `got_none` branch. Write the other four branches from the table, then drive `found` from the state.
+
+```bash
+cd ~/rfsoc-university/courses/f2-vhdl/labs/fsm
+make test      # hand-picked streams with overlaps, then 2,000 random bits
+```
+
+If a test fails, it prints the last few bits it sent. Find the state the machine should be in after them, and compare with your branch for that state; the fallback rows in the table are the usual culprits.
+
+## What to remember
+
+- A state machine is a state register, next-state logic and output logic.
+- Moore outputs depend on the state only; Mealy outputs also depend on the inputs.
+- Name states with an enumeration. Every branch of the combinational next-state logic assigns `next_state`.
+- One-hot uses a flip-flop per state and is often fastest in an FPGA. Reset every machine.
+
+<Sources from={{'free-range-vhdl': 'chapter 7', 'fpgas-vhdl-first-steps': 'section 5.2'}} />

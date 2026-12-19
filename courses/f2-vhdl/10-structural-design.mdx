@@ -1,0 +1,137 @@
+---
+title: "Structural design and the top level"
+sidebar_label: "10. Structural design"
+sidebar_position: 10
+description: Build designs out of other designs. Component and entity instantiation, port maps and generic maps, the top level, and the constraints file that ties it to pins.
+tools: [ghdl, vivado]
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import faVhd from '!!raw-loader!./labs/structural/rtl/full_adder.vhd';
+
+So far every design has been one entity. Real designs are a tree of them: a top level that instantiates a few large blocks, each of which instantiates smaller ones, down to counters and registers. Writing VHDL that connects existing blocks is called **structural** design, and it is the VHDL version of drawing a schematic.
+
+**You need:** module 9, and the virtual environment active.
+
+## Instantiating an entity
+
+An instance is a copy of an entity, placed in another architecture and wired up with a **port map**:
+
+```vhdl
+fa0 : entity work.full_adder
+  port map (
+    a    => a(0),        -- formal (the instance's port) => actual (a signal here)
+    b    => b(0),
+    cin  => carry(0),
+    s    => sum(0),
+    cout => carry(1)
+  );
+```
+
+`fa0` is the instance's label, which you need: there may be many copies of the same entity. `entity work.full_adder` names the entity and the library it was analyzed into. Each line of the port map connects one of the instance's ports, the **formal**, on the left, to a signal or port of the enclosing architecture, the **actual**, on the right.
+
+### Named or positional
+
+The map above is **named association**. You can also list the actuals in the order the entity declares its ports, without names: `port map (a(0), b(0), carry(0), sum(0), carry(1))`. That is **positional association**, and it is shorter, but if anyone ever reorders the entity's ports, every positional map silently connects the wrong wires, with no error. Use named association; this course always does.
+
+### Leaving an output unconnected
+
+If you do not need an output, map it to `open`: `frame_err => open`. An input must be connected to something, even a constant such as `en => '1'`, unless the entity gives it a default value.
+
+### Components
+
+Older code, and Free Range VHDL, instantiate in two steps: first a **component declaration** in the architecture's declarations, repeating the entity's ports, then an instance of the component:
+
+```vhdl
+component full_adder is
+  port (a, b, cin : in std_logic; s, cout : out std_logic);
+end component;
+...
+fa0 : full_adder port map (...);
+```
+
+The component is a socket, and the entity is bound to it at elaboration. It still has uses: instantiating a block whose VHDL source is not available when you analyze, such as vendor IP, or a Verilog module in a mixed-language Vivado project, which the tool binds at elaboration. For your own VHDL, **direct entity instantiation** (`entity work.full_adder`) is shorter and catches a mismatched port at analysis rather than elaboration. This course uses it.
+
+## Generics
+
+A **generic** is a parameter of an entity, fixed when the entity is instantiated. You have met them already: `blinker`'s `HALF_PERIOD` in module 1. The **generic map** sets them, and it comes before the port map:
+
+```vhdl
+blink : entity work.blinker
+  generic map (
+    HALF_PERIOD => 50_000_000     -- 100 MHz clock: one blink a second
+  )
+  port map (
+    clk => clk,
+    rst => rst,
+    led => led
+  );
+```
+
+Generics make one entity serve many uses: a counter of any width, a FIFO of any depth, a UART at any baud rate. A generic with a default value can be left out of the map.
+
+<Quiz
+  id="f2-structural"
+  title="Wiring instances"
+  questions={[
+    {
+      prompt: "A colleague reorders the ports of `full_adder` so `cin` comes first. Which port maps keep working?",
+      choices: [
+        "Named maps keep working; positional maps now connect the wrong signals, and may still compile",
+        {text: "Both keep working: GHDL matches ports by name either way", why: "Positional association matches by position, which is exactly what changed."},
+        {text: "Neither: both must be rewritten", why: "Named association does not depend on the order of the ports."},
+      ],
+      answer: 0,
+      explain: "With all ports of the same type, the positional map still compiles and quietly connects `a` to `cin`. Named association removes that risk.",
+    },
+    {
+      prompt: "You only need the `sum` output of an instance, not its `cout`. What do you write for `cout` in the port map?",
+      choices: [
+        {text: "Leave it out of the port map", why: "Leaving out an output is allowed, but writing `cout => open` says you meant it."},
+        "cout => open",
+        {text: "cout => '0'", why: "An output cannot be driven from outside. `'0'` is for tying an unused input."},
+      ],
+      answer: 1,
+      explain: "`open` leaves an output unconnected and records that you did it on purpose. Unused inputs need a value instead.",
+    },
+  ]}
+/>
+
+## The top level and its constraints
+
+The entity at the root of the tree is the **top level**. Its ports are not wires to another block; they are the FPGA's pins. First Steps makes the point that the HDL alone cannot say which pin each port uses or how fast each clock runs. That information lives in a separate **constraints file**, which for AMD tools is an XDC file written in Tcl commands:
+
+```tcl
+# Which pin, and what voltage standard
+set_property -dict {PACKAGE_PIN <pin> IOSTANDARD LVCMOS18} [get_ports rx]
+set_property -dict {PACKAGE_PIN <pin> IOSTANDARD LVCMOS18} [get_ports tx]
+
+# How fast the clock runs: every timing check starts here
+create_clock -name clk -period 10.000 [get_ports clk]
+```
+
+The pin and voltage come from the board's schematic. The lines are repetitive, which makes them easy to write by copying. Board vendors usually supply a master XDC with every pin listed; you uncomment the ones you use. The capstone in module 17 builds with a constraints file like this.
+
+## Lab: a 4-bit adder from full adders
+
+A **ripple-carry adder** chains full adders: each bit adds its two inputs and the carry from the bit below, and passes its own carry up. The building block is given:
+
+<CodeBlock language="vhdl" title="labs/structural/rtl/full_adder.vhd">{faVhd}</CodeBlock>
+
+In **`adder4`**, instance `fa0` is wired up. Add `fa1`, `fa2` and `fa3` with named association, so each `cout` feeds the next `cin` through the `carry` vector, then connect `carry(4)` to `cout`. Remove the two `TODO` assignments as you replace them.
+
+```bash
+cd ~/rfsoc-university/courses/f2-vhdl/labs/structural
+make test      # all 512 combinations of a, b and cin
+```
+
+Module 12 shows how a `for ... generate` writes the same chain for any width in five lines. Writing it out once by hand first is the best way to see what generate saves you.
+
+## What to remember
+
+- Instantiate with `label : entity work.name`, then a `generic map` and a `port map`.
+- Use named association (`formal => actual`); positional maps break silently when ports move.
+- Unused outputs map to `open`; unused inputs need a value.
+- The top level's ports are pins. The constraints file says which pins, and how fast the clocks run.
+
+<Sources from={{'free-range-vhdl': 'chapter 8', 'fpgas-vhdl-first-steps': 'sections 4.6 and 10.1'}} />

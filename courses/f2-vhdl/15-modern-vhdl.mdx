@@ -1,0 +1,146 @@
+---
+title: "Modern VHDL: 2008, 2019 and fixed point"
+sidebar_label: "15. Modern VHDL"
+sidebar_position: 15
+description: The VHDL-2008 features this course has used all along and a few more, habits for numeric_std, fixed-point arithmetic with fixed_pkg, and where VHDL-2019 stands in the tools.
+tools: [ghdl, vivado]
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import factsVhd from '!!raw-loader!./labs/modern-vhdl/tb/vhdl2008_facts.vhd';
+
+VHDL has been revised several times since 1987, and the 2008 revision changed everyday code more than any other. Every lab in this course compiles with `--std=08`, and you have already used several 2008 features without being told. This module names them, adds the rest that matter, and introduces fixed-point arithmetic, which you need as soon as a design handles real signals. It is an Apexia addition: neither book covers it.
+
+**You need:** modules 1 to 14, and the virtual environment active.
+
+## Which standard
+
+| Revision | What it means for you |
+| --- | --- |
+| VHDL-93 | What older code and many textbooks are written in |
+| VHDL-2008 | The standard this course uses. GHDL: `--std=08`. Vivado: mark files as VHDL 2008, or `read_vhdl -vhdl2008` in Tcl |
+| VHDL-2019 | The newest. Tool support is arriving now; see the end of this module |
+
+## VHDL-2008 features you have already used
+
+- **`process (all)`** (module 5): the tools work out the sensitivity list.
+- **Reading an `out` port** inside its own architecture (module 3). Before 2008 you needed an internal signal or the `buffer` mode.
+- **Conditional assignment inside a process** (module 9): `next_state <= got_1 when din = '1' else got_none;`.
+- **`if ... generate` with `else`**, and `case ... generate` (module 12).
+- **`std.env.finish`** (module 13) to end a simulation from VHDL.
+- **Block comments** `/* ... */` (module 2).
+
+## More VHDL-2008
+
+| Feature | Example | Result |
+| --- | --- | --- |
+| Matching equality, `'-'` matches anything | `"1-0" ?= "110"` | `'1'`, a `std_ulogic`, not a `boolean` |
+| Unary reduction | `xor "1011"`, `and v`, `or v` | One bit: here `'1'`, because there are three ones |
+| `case?` with don't-care choices | `when "01--" =>` | Matches `0100` to `0111` |
+| Bit-string literals with width and sign | `8SX"F"`, `8UX"F"` | `"11111111"` (sign-extended), `"00001111"` |
+| Text from vectors | `to_hstring(x"A5")`, `to_string(v)` | `"A5"`, `"0101"` |
+| `maximum` and `minimum` | `maximum(3, 7)` | `7` |
+
+Unary reduction replaces a loop or a long chain of operators: `xor data` is data's parity, and `or data` is "any bit set". `case?` is ideal for instruction decoders and priority logic, where many patterns share a prefix. The lab's `vhdl2008_facts` testbench checks every row of this table in GHDL:
+
+<details>
+<summary>labs/modern-vhdl/tb/vhdl2008_facts.vhd</summary>
+
+<CodeBlock language="vhdl" title="labs/modern-vhdl/tb/vhdl2008_facts.vhd">{factsVhd}</CodeBlock>
+
+</details>
+
+## numeric_std habits
+
+A few rules that prevent most arithmetic bugs:
+
+- **`numeric_std` only.** Never `std_logic_arith`, `std_logic_unsigned` or `std_logic_signed` (module 3).
+- **Say what a vector means.** VHDL-2008 also has `numeric_std_unsigned`, which lets you do arithmetic on `std_logic_vector` directly by treating it as unsigned. It saves typing and hides the decision; this course converts explicitly instead.
+- **Widen before you add.** The sum of two N-bit numbers needs N + 1 bits, and a product needs both widths added. `resize` the operands first (module 8).
+- **Give integers a range** (module 8).
+
+## Fixed point
+
+An ADC sample is not an integer: it is a fraction of full scale. FPGAs handle fractions as **fixed-point** numbers: an integer with an agreed binary point. The **Q format** names the split: **Q1.15** is 16 bits, signed, with 15 bits after the point, so it covers -1.0 to just under +1.0 in steps of 2<sup>-15</sup>. The integer 16,384 in Q1.15 means 16,384 / 32,768 = 0.5.
+
+You can do all of this with `signed` and careful bookkeeping, and many designs do. VHDL-2008's `fixed_pkg` does the bookkeeping for you. Its types `sfixed` and `ufixed` put the binary point at index 0, so negative indices are the fraction bits:
+
+```vhdl
+library ieee;
+use ieee.fixed_float_types.all;   -- fixed_saturate, fixed_round and friends
+use ieee.fixed_pkg.all;
+...
+signal a_fx : sfixed(0 downto -15);    -- Q1.15: bit 0 is the sign, bits -1 to -15 the fraction
+signal p_fx : sfixed(1 downto -30);    -- the exact product of two Q1.15 numbers
+```
+
+Arithmetic grows the result so nothing is lost: multiplying two `sfixed(0 downto -15)` gives `sfixed(1 downto -30)`. Bringing it back to 16 bits is a decision you make with `resize`, and it has two parts:
+
+- **Overflow**: `fixed_saturate` clamps to the largest or smallest value, `fixed_wrap` keeps the low bits. Saturate anything that carries a signal.
+- **Rounding**: `fixed_round` rounds to the nearest step, `fixed_truncate` drops the extra bits, which is cheaper but biases every result downward.
+
+One detail the lab's test pins down: when a value lies exactly halfway between two steps, `fixed_round` picks the **even** one, so 0.5 of a step rounds to 0 and 1.5 rounds to 2. That avoids the drift that always rounding halves upward would add to a long chain of operations.
+
+<NumericAnswer
+  id="f2-q15"
+  title="Q1.15 by hand"
+  prompt="What 16-bit integer represents -0.25 in Q1.15? Give it as a signed decimal number."
+  answer={-8192}
+  tolerance={0.5}
+  traps={[
+    {value: 8192, why: "That is +0.25. The sign matters."},
+    {value: 57344, why: "That is the same 16 bits read as unsigned. Read as signed, they are -8192."},
+    {value: -0.25, why: "That is the value. The question asks for the integer that encodes it: multiply by 2^15."},
+  ]}
+  explain="-0.25 × 2^15 = -8192, which is 0xE000 in 16-bit two's complement."
+/>
+
+<Quiz
+  id="f2-fixed"
+  title="Fixed point"
+  questions={[
+    {
+      prompt: "In Q1.15, what is (-1.0) × (-1.0), saturated back to Q1.15?",
+      choices: [
+        {text: "1.0", why: "Q1.15 cannot hold +1.0: its largest value is 1 - 2^-15. That is why the result needs saturating."},
+        "0.999969, the largest Q1.15 value",
+        {text: "-1.0, because the product wraps", why: "With fixed_wrap it would. Saturation clamps it to the largest positive value instead."},
+      ],
+      answer: 1,
+      explain: "The full product, sfixed(1 downto -30), holds +1.0 exactly. Resizing to Q1.15 with fixed_saturate clamps it to 32767 / 32768.",
+    },
+    {
+      prompt: "`\"1-0\" ?= \"110\"` in VHDL-2008. What type is the result?",
+      choices: [{text: "boolean", why: "That is what `=` returns. Matching operators return a logic value, so they can also say 'X'."}, "std_ulogic", {text: "integer", why: "It is a comparison, so it returns a truth value of some kind."}],
+      answer: 1,
+      explain: "`?=` returns `'1'`, `'0'` or `'X'`. Use it in an `if` directly: VHDL-2008 also lets a `std_ulogic` stand as a condition.",
+    },
+  ]}
+/>
+
+## VHDL-2019
+
+The 2019 revision adds, among other things, **interfaces with mode views**, which let one port carry a whole bus, such as AXI, with each signal's direction declared once; **conditional expressions** anywhere an expression is allowed; and **conditional analysis** directives for selecting code by tool or version. AMD lists conditional expressions, conditional return, empty records and mode views among the VHDL-2019 features added to Vivado's simulator in 2025.2, and says [Vivado 2026.1](https://www.amd.com/en/products/software/adaptive-socs-and-fpgas/vivado/vivado-whats-new/vivado-2026-1.html) supports new VHDL-2008 and VHDL-2019 constructs in both synthesis and simulation. Check [UG901's list of supported VHDL-2019 features](https://docs.amd.com/r/en-US/ug901-vivado-synthesis/Supported-VHDL-2019-Features) before you rely on one; AMD adds to it every release.
+
+The labs stay on 2008. The GHDL this course pins, Ubuntu 24.04's package, does not ship the 2019 standard libraries, and 2008 covers everything Tier 0 needs.
+
+## Lab: the facts, then a fixed-point multiplier
+
+`make facts` runs `vhdl2008_facts`. Then the exercise, **`fx_mul`**: multiply two Q1.15 numbers and return a Q1.15 result, rounded to nearest and saturated. The conversions in are done; write the product, the `resize`, and the conversion back to `std_logic_vector` with `to_slv`.
+
+```bash
+cd ~/rfsoc-university/courses/f2-vhdl/labs/modern-vhdl
+make facts
+make test      # corners, exact ties, 3,000 random pairs, against an exact model
+```
+
+The test's model uses Python fractions, so it knows the exact product and rounds it exactly. If you choose `fixed_truncate`, or forget to saturate, the first failing pair tells you which.
+
+## What to remember
+
+- This course is VHDL-2008: `--std=08` in GHDL, VHDL 2008 file type in Vivado.
+- `process (all)`, `?=`, `case?`, reduction operators, sized literals and `to_hstring` are all 2008.
+- Convert explicitly with `numeric_std`, and widen before adding or multiplying.
+- Fixed point is an integer with an agreed binary point. `fixed_pkg` tracks the point; `resize` chooses saturation and rounding.
+
+<Sources from={{}} note="An Apexia addition to the course: neither Free Range VHDL nor First Steps covers VHDL-2008 features or fixed point." />

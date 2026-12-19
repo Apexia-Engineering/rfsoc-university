@@ -1,0 +1,134 @@
+---
+title: "Verification frameworks: VUnit and OSVVM"
+sidebar_label: "16. Verification frameworks"
+sidebar_position: 16
+description: Why testbenches need a framework once they grow, how VUnit organizes test cases and runs them, how OSVVM adds random stimulus, and how they compare with cocotb.
+tools: [ghdl, vunit, cocotb]
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import runPy from '!!raw-loader!./labs/vunit/run.py';
+
+Module 13's testbench was a single process that ran one long story from reset to finish. That works for a counter. For a real block it stops working: you want dozens of separate tests, each starting from reset, each named, each runnable on its own; random stimulus with a seed you can repeat; results that CI can read. Writing that plumbing in every testbench is wasteful, so people built frameworks. This module uses the two most common open-source ones for VHDL, VUnit and OSVVM, together. It is an Apexia addition: neither book covers frameworks.
+
+**You need:** module 13, and the virtual environment active. VUnit came with `requirements.txt` in S1; `make doctor` lists it.
+
+## The landscape
+
+| Framework | What it is | Where you meet it |
+| --- | --- | --- |
+| **cocotb** | Testbenches in Python, driving the simulator from outside | Every lab in this course since S1 |
+| **VUnit** | A Python test runner plus VHDL libraries: test cases, checks, queues, logging | This module |
+| **OSVVM** | VHDL libraries: random stimulus, functional coverage, scoreboards, verification components | This module, through VUnit |
+| **UVVM** | VHDL libraries and verification components, with a structured testbench architecture | Vivado 2026.2 added support for compiling it for AMD's simulator |
+
+They are complementary. A common setup, and this lab's, is VUnit to find, compile and run tests, with OSVVM's packages inside the testbenches. cocotb suits teams who would rather write tests in Python; VUnit and OSVVM suit teams who want tests in VHDL, next to the design.
+
+## VUnit: a testbench is a set of test cases
+
+A VUnit testbench has one extra generic, `runner_cfg`, and its main process is a loop over test cases:
+
+```vhdl
+test_runner_setup(runner, runner_cfg);
+while test_suite loop
+  -- code here runs before every test case: reset, for example
+  if run("starts_empty") then
+    check_equal(empty, '1', "empty after reset");
+  elsif run("keeps_order") then
+    ...
+  end if;
+end loop;
+test_runner_cleanup(runner);
+```
+
+Each `if run("name")` branch is one **test case**. VUnit runs every test case in a **fresh simulation**, so one test's leftovers can never break the next, and a failing test does not stop the others. `check_equal(got, expected, message)` replaces hand-written `assert`s and prints both values when they differ. `test_runner_watchdog(runner, 1 ms)` fails a test that hangs instead of letting it run for ever.
+
+The other half is a short Python script that tells VUnit what to compile and how to run it:
+
+<CodeBlock language="python" title="labs/vunit/run.py">{runPy}</CodeBlock>
+
+`add_config` runs the whole testbench again with different generics: here, a 4-word and a 16-word FIFO, so every test case runs twice. The same script lists tests (`--list`), runs a subset (`python3 run.py "*overflow*"`), and runs them in parallel (`-p 4`).
+
+<NumericAnswer
+  id="f2-vunit-runs"
+  title="How many simulations?"
+  prompt="A VUnit testbench has 4 test cases, and run.py adds 2 configurations with `add_config`. How many separate simulations does `python3 run.py` start?"
+  answer={8}
+  tolerance={0.1}
+  traps={[{value: 4, why: "Each configuration runs every test case again."}, {value: 2, why: "VUnit runs each test case in its own simulation, not one simulation per configuration."}]}
+  explain="Each test case runs once per configuration, each in a fresh simulation: 4 × 2 = 8."
+/>
+
+## OSVVM: random stimulus
+
+Hand-picked tests check what you thought of. **Constrained random** tests check what you did not: thousands of inputs chosen at random within limits you set. OSVVM's `RandomPkg` provides the generator:
+
+```vhdl
+variable rnd : RandomPType;
+...
+rnd.InitSeed(rnd'instance_name);          -- the same seed every run: failures repeat
+wr  <= '1' when rnd.RandInt(0, 99) < 55 else '0';   -- write about 55 % of cycles
+din <= rnd.RandSlv(WIDTH);                -- a random data word
+```
+
+The seed matters. A random test that fails once and never again is useless; seeding from the instance name makes every run identical, so a failure reproduces until you fix it. OSVVM's `CoveragePkg` then measures which cases the random stimulus actually reached, so you know when to stop; it is the next thing to learn after this course.
+
+## A scoreboard
+
+Random traffic needs a checker that does not depend on knowing the inputs in advance. For a FIFO, the rule is simple: words come out in the order they went in. So the testbench keeps a **queue**, VUnit's `queue_t`: push every word the FIFO accepts, pop one every time the FIFO delivers, and `check_equal` the two. That pattern, a model of what the design must hold, compared at its outputs, is called a **scoreboard**, and it scales from FIFOs to whole network stacks.
+
+<Quiz
+  id="f2-frameworks"
+  title="Frameworks"
+  questions={[
+    {
+      prompt: "In a VUnit testbench, test case `keeps_order` leaves the FIFO full. What does test case `ignores_overflow`, which runs after it, find?",
+      choices: [
+        {text: "A full FIFO, left over from keeps_order", why: "VUnit gives every test case its own simulation from time zero."},
+        "A FIFO fresh from reset: each test case is a separate simulation",
+        {text: "It depends on the order of the elsif branches", why: "The order of the branches decides nothing: only one branch runs per simulation."},
+      ],
+      answer: 1,
+      explain: "Independence is the point: any test can run alone, in any order, and fail without taking others with it.",
+    },
+    {
+      prompt: "A random test fails in CI. You rerun it locally and it passes. What was most likely missing?",
+      choices: [
+        "A fixed seed, so the same random sequence runs every time",
+        {text: "More random iterations", why: "More iterations make a failure more likely to appear, but without a fixed seed you still cannot make it appear again."},
+        {text: "A watchdog", why: "A watchdog catches hangs. Repeatability comes from the seed."},
+      ],
+      answer: 0,
+      explain: "Seed the generator deterministically, and log the seed when you do vary it, so every failure can be replayed.",
+    },
+  ]}
+/>
+
+## Lab: test a FIFO
+
+`fifo_sync` is a 16-word first-in, first-out buffer (the capstone uses it). `tb_fifo` tests it with four test cases, each run at two depths:
+
+| Test case | Checks |
+| --- | --- |
+| `starts_empty` | After reset: `empty` high, `full` low |
+| `keeps_order` | Fill to `full`, read back, every word in order, then `empty` |
+| `random_traffic` | 2,000 cycles of random reads and writes against a scoreboard |
+| `ignores_overflow` | **Yours to write** |
+
+Three are written. Write **`ignores_overflow`**: fill the FIFO, write one more word while it is full, then read everything back and check that the extra word never appears and the FIFO ends empty. Replace the `check(false, ...)` line.
+
+```bash
+cd ~/rfsoc-university/courses/f2-vhdl/labs/vunit
+make test      # VUnit compiles OSVVM and its own libraries on the first run
+```
+
+VUnit prints one line per test and configuration, then a summary. `python3 run.py -v "*ignores_overflow*"` runs only your test and shows its full output.
+
+## What to remember
+
+- Frameworks give you named, independent test cases, readable checks and CI-friendly results.
+- VUnit: `runner_cfg`, `while test_suite loop`, `if run("name")`, `check_equal`, and a `run.py` that compiles and configures.
+- OSVVM: seeded random stimulus with `RandomPType`; coverage comes next.
+- A scoreboard compares a design's outputs with a model of what it must hold.
+
+<Sources from={{}} note="An Apexia addition to the course: neither Free Range VHDL nor First Steps covers verification frameworks." />
