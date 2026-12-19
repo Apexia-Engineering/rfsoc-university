@@ -11,6 +11,11 @@ import rehypeKatex from 'rehype-katex';
 const SITE_URL = process.env.SITE_URL ?? 'https://university.apexia-us.com';
 const BASE_URL = process.env.BASE_URL ?? '/';
 const REPO_URL = process.env.REPO_URL ?? 'https://github.com/Apexia-Engineering/rfsoc-university';
+// Learner profiles (supabase/README.md). Both values are public by design: the publishable key
+// only reaches what Row Level Security allows. Leave either empty to switch profiles off.
+// Project rfsoc-university, organization Apexia, East US.
+const SUPABASE_URL = process.env.SUPABASE_URL ?? 'https://sswkuamjuifalywjngmu.supabase.co';
+const SUPABASE_PUBLISHABLE_KEY = process.env.SUPABASE_PUBLISHABLE_KEY ?? 'sb_publishable_t7imvH-IuXmdskXIKexH1w_KZf6iXkN';
 
 const config: Config = {
   title: 'RFSoC University',
@@ -28,6 +33,8 @@ const config: Config = {
   customFields: {
     repoUrl: REPO_URL,
     repoSlug: REPO_URL.replace(/^https:\/\/github\.com\//, ''),
+    supabaseUrl: SUPABASE_URL,
+    supabasePublishableKey: SUPABASE_PUBLISHABLE_KEY,
   },
 
   onBrokenLinks: 'throw',
@@ -112,6 +119,7 @@ const config: Config = {
         {type: 'docSidebar', sidebarId: 'courses', position: 'left', label: 'Courses'},
         {to: '/courses/s1-free-sim-tools/smoke-test', label: 'First lab', position: 'left'},
         {href: REPO_URL, label: 'GitHub', position: 'right'},
+        {type: 'custom-account', position: 'right'},
       ],
     },
     footer: {
@@ -131,6 +139,8 @@ const config: Config = {
             {label: 'Contribute', href: `${REPO_URL}/blob/main/CONTRIBUTING.md`},
             {label: 'Style guide', href: `${REPO_URL}/blob/main/STYLE.md`},
             {label: 'Report a problem', href: `${REPO_URL}/issues/new/choose`},
+            {label: 'Your profile', to: '/account'},
+            {label: 'Privacy', to: '/privacy'},
           ],
         },
         {
