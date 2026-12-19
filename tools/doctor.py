@@ -58,6 +58,14 @@ CHECKS: list[tuple[str, list[str], str, str, str]] = [
     ("gtkwave", ["gtkwave", "--version"], r"v(\d+\.\d+\.\d+)", "recommended", "waveform-viewers"),
     ("surfer", ["surfer", "--version"], r"(\d+\.\d+\.\d+)", "recommended", "waveform-viewers"),
     ("vsg", ["vsg", "--version"], r"(\d+\.\d+\.\d+)", "optional", "editor-setup"),
+    # VUnit comes with requirements.txt; only F2 module 16 uses it
+    (
+        "vunit",
+        [sys.executable, "-c", "import vunit; print(vunit.__version__)"],
+        r"(\d+\.\d+\.\d+)",
+        "optional",
+        "python-and-cocotb",
+    ),
     ("docker", ["docker", "--version"], r"(\d+\.\d+\.\d+)", "optional", "container-and-codespaces"),
 ]
 

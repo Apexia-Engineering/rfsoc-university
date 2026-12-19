@@ -20,7 +20,16 @@ export type Course = {
   modules: string[];
 };
 export type Group = {id: string; title: string; blurb: string};
-export type Text = {title: string; authors: string; edition: string; url: string; license: string; may_adapt: boolean};
+export type Text = {
+  title: string;
+  authors: string;
+  edition: string;
+  url: string;
+  license: string;
+  may_adapt: boolean;
+  /** One line for the Sources box on each page that draws on the text. */
+  credit?: string;
+};
 export type Tool = {label: string; version: string; note?: string; host?: string; [k: string]: unknown};
 
 export const catalog = catalogJson as unknown as {

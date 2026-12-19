@@ -1,0 +1,105 @@
+---
+title: "Thinking in RTL"
+sidebar_label: "11. Thinking in RTL"
+sidebar_position: 11
+description: Register transfer level design. Why registers sit between blocks of logic, how VHDL maps onto registers, wires and logic, what sets the clock speed, and a glitch-free PWM to build.
+tools: [ghdl]
+---
+
+import accumPuzzle from './exercises/accum.wave.json';
+
+You now know enough VHDL to describe almost anything. This module is about describing it well: in a way that synthesizes into fast, predictable hardware, and that you can reason about cycle by cycle. The style is called **register transfer level**, RTL, and it is how almost all FPGA logic is written.
+
+**You need:** modules 7 to 10, and the virtual environment active.
+
+## Why registers
+
+First Steps builds its case for registers on one small circuit, and it is worth following. Two flip-flops feed an AND gate, and a third flip-flop samples the gate's output. Real wires and gates have delay, and the two paths into the AND gate have different lengths, so when both inputs change at the same edge, one arrives before the other. For a moment the gate sees a combination that never existed at the flip-flops, and its output twitches: a **glitch**.
+
+If that output drove a pin directly, the glitch would escape. Because a register samples it at the next clock edge, after everything has settled, the glitch never gets past. That is the reason for clocked logic: **registers sample signals only once they have settled**, so the momentary disagreements inside combinational logic never escape it.
+
+## Register transfer
+
+RTL describes a design as **registers**, plus the **combinational logic** that computes each register's next value from the current values. At every clock edge, every register takes its next value at once: a transfer from logic into registers. Then the logic computes the next set of values, and the cycle repeats.
+
+In VHDL, First Steps reduces this to one habit: put your operations between `if rising_edge(clk) then` and the matching `end if;`. And it gives four rules for reading VHDL as hardware, which you can now check against everything you have built:
+
+1. A signal assigned inside a clocked process becomes a **register**.
+2. A signal assigned anywhere else is a **wire**.
+3. Operations (arithmetic, comparisons, `if` and `case`) become **combinational logic**.
+4. A variable in a clocked process is part of that logic, unless its value must survive from one clock to the next, in which case it becomes a register too.
+
+The accumulator below is one register transfer: at each edge, `acc` becomes `acc + x` when `en` is high, or 0 when `clr` is high. Clock it by hand:
+
+<WaveDraw puzzle={accumPuzzle} />
+
+## What sets the clock speed
+
+Between two registers there is a path through combinational logic. A signal leaves one register just after a clock edge, ripples through the logic and the wiring, and must arrive at the next register, settled, a little before the following edge. The slowest such path, the **critical path**, sets the fastest clock the design can run at.
+
+So the amount of logic you put between registers matters. Add four numbers in one cycle and the critical path goes through three adders; add two pairs in one cycle and their sums in the next, and each path goes through one. That is a **pipeline**: more registers, one cycle more latency, a much faster clock. FPGA design is constantly balancing those two.
+
+<NumericAnswer
+  id="f2-fmax"
+  title="Fastest clock"
+  prompt="Timing analysis reports that the slowest path between two registers takes 6.4 ns, including the flip-flops' own timing. What is the highest clock frequency the design can run at, in MHz?"
+  answer={156.25}
+  tolerance={0.1}
+  unit="MHz"
+  traps={[{value: 6.4, why: "That is the delay in nanoseconds. Frequency is one over the period."}, {value: 312.5, why: "That would be a 3.2 ns period. The whole 6.4 ns path has to fit in one clock period."}]}
+  explain="f = 1 / 6.4 ns = 156.25 MHz. To run faster, shorten the path: less logic between registers, or a pipeline stage in the middle."
+/>
+
+<Quiz
+  id="f2-rtl"
+  title="Registers, wires and logic"
+  questions={[
+    {
+      prompt: "In a clocked process, `total := a + b; y <= total * 2;`. How many registers does this describe?",
+      choices: [
+        "One, for y: total is computed and used in the same run, so it is logic",
+        {text: "Two, one for total and one for y", why: "A variable that is written before it is read in the same run never needs to remember anything. It is part of the logic feeding y."},
+        {text: "None: variables and multiplications are combinational", why: "y is a signal assigned in a clocked process, so it is a register."},
+      ],
+      answer: 0,
+      explain: "Rule 1 makes y a register. Rule 4 makes total part of the logic, because its value never has to survive to the next clock.",
+    },
+    {
+      prompt: "A path is too slow by 1 ns. Which change is the RTL way to fix it?",
+      choices: [
+        {text: "Remove the register at the end of the path", why: "That makes the path longer, not shorter: it now continues into whatever came after."},
+        "Split the logic with a register in the middle, and account for the extra cycle of latency",
+        {text: "Add the slow signals to the sensitivity list", why: "The sensitivity list has nothing to do with hardware speed."},
+      ],
+      answer: 1,
+      explain: "Pipelining halves the logic per cycle. Everything downstream must expect the result one cycle later.",
+    },
+  ]}
+/>
+
+## Lab: a glitch-free PWM
+
+**Pulse-width modulation** drives LEDs, motors and power converters with a square wave whose high time sets the average. `pwm8` has a 256-cycle period: a counter runs from 0 to 255 and wraps, and the output is high while the counter is below the duty value.
+
+There is one catch, and it is a register-transfer problem. If `duty` changes in the middle of a period, a direct comparison could cut that period short or stretch it, and a motor driver would see a pulse that was never asked for. The fix is a **shadow register**: `duty_q` copies `duty` only when the counter is about to wrap, so each period runs with the value it started with.
+
+Three registers, then: `count`, `duty_q` and the output `pwm`. `count` is written. Add the two `TODO` transfers:
+
+- `duty_q` loads `duty` when `count` is 255;
+- `pwm` is `'1'` while `count` is below `duty_q`.
+
+```bash
+cd ~/rfsoc-university/courses/f2-vhdl/labs/pwm
+make test
+```
+
+The tests measure the high time of every period for several duty values, then change `duty` part-way through periods. Without the shadow register, the last test finds a period that is neither the old duty nor the new one.
+
+## What to remember
+
+- Registers sample settled values, so glitches inside the logic never escape.
+- In RTL, a signal assigned in a clocked process is a register; everything else is wires and logic.
+- The slowest register-to-register path sets the clock speed. Pipelining trades latency for speed.
+- When a value must not change in the middle of an operation, give it a shadow register that loads at the boundary.
+
+<Sources from={{'free-range-vhdl': 'chapter 9', 'fpgas-vhdl-first-steps': 'sections 7.3 to 7.5'}} />

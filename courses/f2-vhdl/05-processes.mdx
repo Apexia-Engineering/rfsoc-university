@@ -1,0 +1,138 @@
+---
+title: "Processes and sequential statements"
+sidebar_label: "5. Processes"
+sidebar_position: 5
+description: The process, its sensitivity list, and the sequential statements inside it (if, case, signal assignment), with the rules that keep simulation and synthesis in agreement.
+tools: [ghdl]
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import segVhd from '!!raw-loader!./labs/processes/rtl/seg7.vhd';
+
+Concurrent assignments are good for gates and multiplexers, but some logic is easier to state as a short list of decisions: if this, then that; otherwise, in this case, something else. The **process** lets you write that list. It is the most used construct in VHDL, and the one where the gap between "reads like a program" and "is a circuit" matters most.
+
+**You need:** module 4, and the virtual environment active.
+
+## Anatomy of a process
+
+```vhdl
+decode : process (all)          -- label (optional) and sensitivity list
+  -- declarations: variables, constants (module 8)
+begin
+  -- sequential statements, run top to bottom
+end process decode;
+```
+
+From the outside, a whole process is **one concurrent statement**: a block of hardware working alongside every other statement in the architecture. Inside, its statements are **sequential**: the simulator runs them top to bottom, like lines of a program. Synthesis then builds the hardware that produces the same results.
+
+## The sensitivity list
+
+The list in brackets names the signals whose changes wake the process up. A process runs once when simulation starts, then sleeps until something in its list changes, runs again from the top, and sleeps again. That gives two patterns, and almost every process you write is one of them:
+
+| Pattern | Sensitivity list | Becomes |
+| --- | --- | --- |
+| **Combinational** | Every signal the process reads: write `process (all)` (VHDL-2008) | Gates and multiplexers |
+| **Clocked** | The clock, and an asynchronous reset if there is one | Flip-flops (module 7) |
+
+Getting the list wrong is a classic trap, because the two tools treat it differently. **Synthesis ignores it**, perhaps with a warning, and builds hardware from the statements alone. **Simulation obeys it** exactly, with no warning. Leave a signal out of a combinational process and the simulated process does not wake when that signal changes, so its outputs go stale, while the hardware updates as normal. Your simulation then no longer tells you what the chip does. `process (all)` makes the problem impossible for combinational logic: the tools work out the list for you.
+
+<Quiz
+  id="f2-sensitivity"
+  title="The missing signal"
+  questions={[
+    {
+      prompt: "`process (a) begin y <= a and b; end process;` In simulation, `a` stays at `'1'` and `b` changes from `'0'` to `'1'`. What does `y` do?",
+      choices: [
+        {text: "y goes to '1' straight away", why: "That is what the hardware does. The simulated process only wakes when `a` changes, and `a` did not."},
+        "y stays '0' until a changes, so simulation and hardware disagree",
+        {text: "GHDL stops with an error about the sensitivity list", why: "An incomplete list is legal VHDL. That is what makes the mistake dangerous."},
+      ],
+      answer: 1,
+      explain: "The simulator only runs the process when a signal in its list changes. Write `process (all)` for combinational logic and the list is always complete.",
+    },
+  ]}
+/>
+
+## Sequential statements
+
+### Signal assignment, and the last one wins
+
+Inside a process, `<=` does not update a signal immediately. It schedules the new value, and every scheduled value lands together when the process suspends. Two things follow:
+
+- If a process assigns a signal twice, **the last assignment wins**. That makes this pattern safe and common:
+
+  ```vhdl
+  valid <= '1';          -- default for every path
+  if req = "00000000" then
+    valid <= '0';        -- the exception
+  end if;
+  ```
+
+- A process that reads a signal it has just assigned sees the **old** value, not the new one. Module 8 shows the timing in full and introduces variables, which do update at once.
+
+### if, elsif, else
+
+```vhdl
+if req(7) = '1' then
+  idx <= "111";
+elsif req(6) = '1' then
+  idx <= "110";
+else
+  idx <= "000";
+end if;
+```
+
+Exactly like `when ... else`: conditions in order, the first true one wins. It builds a priority chain. Note `elsif`, one word, without the second `e`.
+
+### case
+
+```vhdl
+case digit is
+  when x"0"   => seg <= "0111111";
+  when x"1"   => seg <= "0000110";
+  when others => seg <= (others => 'X');
+end case;
+```
+
+Like `with ... select`: one value, many choices, no priority, and the choices must cover every value, so end with `when others`. A choice can list several values with `|`, as in `when "00" | "11" =>`. When a branch should do nothing, write `null;`. In a clocked process that is fine; in a combinational process, module 7 explains why it builds a latch.
+
+`if` suits conditions on different signals or with priority. `case` suits decoding one value, and reads better once there are more than three or four choices.
+
+## Lab: a decoder to read, an encoder to write
+
+`seg7` drives a seven-segment display. It is one `case` statement with a choice per hexadecimal digit:
+
+<CodeBlock language="vhdl" title="labs/processes/rtl/seg7.vhd">{segVhd}</CodeBlock>
+
+`x"A"` is a hexadecimal bit-string literal: four bits, `"1010"`. The `others` branch drives `'X'` because the sixteen choices already cover every value the hardware can produce; the remaining choices only exist in simulation, when `digit` is `'U'` or `'X'`.
+
+Your exercise is **`prio_enc8`**, a priority encoder. It takes eight request lines and outputs the number of the highest one that is set, plus `valid`, which is `'0'` when no request is set at all. Interrupt controllers and arbiters are built around one. Write it as a single `if ... elsif ... else` chain inside the `process (all)` the starter gives you, and assign both outputs on every path.
+
+```bash
+cd ~/rfsoc-university/courses/f2-vhdl/labs/processes
+make test      # prio_enc8 on all 256 request words, seg7 on 16 digits
+```
+
+<NumericAnswer
+  id="f2-prio-idx"
+  title="Highest wins"
+  prompt={'`req` is `"00101100"` (bit 7 on the left). What number does `prio_enc8` put on `idx`?'}
+  answer={5}
+  tolerance={0.1}
+  traps={[
+    {value: 2, why: "Bit 2 is the lowest bit set. The encoder wants the highest."},
+    {value: 3, why: "That counts the bits that are set. The encoder reports the position of the highest one."},
+    {value: 44, why: "That is the whole word as a number. `idx` is a bit position, 0 to 7."},
+  ]}
+  explain="Reading from the left, bit 7 is '0', bit 6 is '0', bit 5 is '1'. The chain stops at the first true condition: `idx` = 5."
+/>
+
+## What to remember
+
+- A process is one concurrent statement on the outside and a list of sequential statements on the inside.
+- Combinational processes: `process (all)`. Clocked processes: the clock, plus an asynchronous reset if any.
+- Synthesis ignores the sensitivity list; simulation obeys it. An incomplete list makes them disagree.
+- Inside a process, signal assignments land when it suspends, and the last one wins. Assign defaults at the top.
+- `if` is a priority chain; `case` is a plain decoder and needs `when others`.
+
+<Sources from={{'free-range-vhdl': 'chapter 5', 'fpgas-vhdl-first-steps': 'section 4.3 and appendix B'}} />

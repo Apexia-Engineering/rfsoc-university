@@ -1,0 +1,125 @@
+---
+title: "A library of standard circuits"
+sidebar_label: "14. Standard circuits"
+sidebar_position: 14
+description: The circuits every design is built from (registers, counters, shift registers, comparators, decoders, multiplexers, tick generators), each in its standard VHDL form.
+tools: [ghdl]
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import regVhd from '!!raw-loader!./labs/circuits/rtl/reg_en.vhd';
+import cmpVhd from '!!raw-loader!./labs/circuits/rtl/comparator.vhd';
+import decVhd from '!!raw-loader!./labs/circuits/rtl/decoder3to8.vhd';
+import tickVhd from '!!raw-loader!./labs/circuits/rtl/tick_gen.vhd';
+
+Module 1's second golden rule was to know what hardware you want before you write it. This module is the vocabulary for that: a small set of circuits that almost every design is made of, each written the standard way. When you sketch a design, sketch it in these blocks; when you read someone else's code, look for them.
+
+**You need:** module 13, and the virtual environment active.
+
+Every circuit here is in the lab with a test, and all are written with a generic width where it makes sense, so one file serves every size.
+
+## Storage
+
+**The D flip-flop** (module 7) copies `d` to `q` at a clock edge. `rising_edge` is the norm; `falling_edge` exists, but a design that uses both edges of one clock halves the time its logic has, so keep to one edge unless you have a reason. Free Range VHDL also shows a flip-flop with an active-low asynchronous preset, the kind found in older logic families; module 7 explains why this course prefers synchronous resets.
+
+**The register with load** is a row of flip-flops that share a clock and an enable:
+
+<CodeBlock language="vhdl" title="labs/circuits/rtl/reg_en.vhd">{regVhd}</CodeBlock>
+
+`(others => '0')` is an **aggregate**: it sets every bit to `'0'`, whatever `WIDTH` is.
+
+## Counting
+
+**Counters** you have built twice: `blinker` (module 1), which counts to a limit and wraps, and `updown` (module 13), which counts both ways. Most counters are one of those two, plus a load or a clear.
+
+**The tick generator** deserves its own section, because it answers a question every beginner asks: how do I make a slow clock?
+
+<CodeBlock language="vhdl" title="labs/circuits/rtl/tick_gen.vhd">{tickVhd}</CodeBlock>
+
+The answer is: you do not. First Steps explains why at length. The FPGA's clock generators cannot go down to a few hertz; dividing a clock with logic and using the result as a clock means extra clock buffers, extra timing constraints and a new clock domain whose crossings must be handled (F6). A **tick** avoids all of that. It is an ordinary signal, high for one cycle every `DIVIDE` cycles of the fast clock, and slow logic uses it as an enable:
+
+```vhdl
+if rising_edge(clk) then        -- the one fast clock, everywhere
+  if tick = '1' then            -- but only act once per DIVIDE cycles
+    led <= not led;
+  end if;
+end if;
+```
+
+The tick is as accurate as the clock it came from, needs no constraints, and keeps the whole design in one clock domain. The capstone's UART times its bits with the same idea. First Steps calls it a toggle.
+
+<NumericAnswer
+  id="f2-tick-divide"
+  title="A 1 kHz tick"
+  prompt="Your clock is 100 MHz and you need a tick once every millisecond. What value of `DIVIDE`?"
+  answer={100000}
+  tolerance={0.5}
+  traps={[
+    {value: 50000, why: "That is half a millisecond. The tick fires once per DIVIDE cycles, so DIVIDE is the whole interval."},
+    {value: 1000, why: "That is the tick rate in hertz. DIVIDE counts clock cycles between ticks."},
+  ]}
+  explain="100,000,000 cycles per second × 0.001 s = 100,000 cycles between ticks."
+/>
+
+## Moving data
+
+**The shift register** moves its contents one place per clock, taking a new bit in at one end and passing a bit out at the other. It turns serial data into parallel and back, delays signals, and builds pseudo-random sequences. Adding a **parallel load** lets you start it from a whole word, which is how a UART transmitter turns a byte into bits. That one is this module's exercise.
+
+**The multiplexer** (module 4) picks one of several inputs.
+
+## Deciding
+
+**The comparator** orders two numbers:
+
+<CodeBlock language="vhdl" title="labs/circuits/rtl/comparator.vhd">{cmpVhd}</CodeBlock>
+
+The comments say why it converts to `unsigned` first: module 6's dictionary-order trap.
+
+**The decoder** turns a binary code into one active line, one line per value. Address decoding, register selects and one-hot state machines all use one:
+
+<CodeBlock language="vhdl" title="labs/circuits/rtl/decoder3to8.vhd">{decVhd}</CodeBlock>
+
+Note the default assignment at the top of the process (module 5) and `to_integer` to turn `sel` into an index (module 8). **The seven-segment decoder** (module 5) is a decoder with a lookup table on the end.
+
+<Quiz
+  id="f2-tick"
+  title="Ticks, not slow clocks"
+  questions={[
+    {
+      prompt: "A design needs part of its logic to run at 1 kHz and the rest at 100 MHz. What is the better design?",
+      choices: [
+        {text: "Divide the 100 MHz clock by 100,000 with a counter and clock the slow logic from the counter's top bit", why: "That makes a second clock domain from logic: extra clock buffers, extra constraints, and every signal between the two parts needs a synchronizer."},
+        "Clock everything at 100 MHz and enable the slow logic with a tick once per 100,000 cycles",
+        {text: "Ask the FPGA's clock generator for 1 kHz", why: "The clock generators cannot produce frequencies that low."},
+      ],
+      answer: 1,
+      explain: "One clock, many enables. The tick keeps the design in a single clock domain, so timing analysis covers all of it with one constraint.",
+    },
+  ]}
+/>
+
+## Lab: write the shift register
+
+All five circuits are in the lab, with a test each. Four are given. Write the fifth, **`shift_reg`**:
+
+| Inputs | `q` at the next edge |
+| --- | --- |
+| `load = '1'` | `d` |
+| `load = '0'`, `shift = '1'` | `q` moved one place toward the MSB, with `sin` in at bit 0 |
+| neither | unchanged |
+
+`sout` is always `q(WIDTH - 1)`, the bit that leaves next. Shift with the concatenation operator from module 6. `WIDTH` is a generic, and the test runs your design at widths 8 and 3, so a number where `WIDTH` belongs will fail.
+
+```bash
+cd ~/rfsoc-university/courses/f2-vhdl/labs/circuits
+make test
+```
+
+## What to remember
+
+- Sketch designs in standard blocks: registers, counters, shift registers, multiplexers, comparators, decoders.
+- One clock edge per design; synchronous resets; generics for width.
+- Never make a slow clock from logic. Make a tick, and use it as an enable.
+- `(others => '0')` fills a vector of any width.
+
+<Sources from={{'free-range-vhdl': 'chapter 12', 'fpgas-vhdl-first-steps': 'appendix D'}} />

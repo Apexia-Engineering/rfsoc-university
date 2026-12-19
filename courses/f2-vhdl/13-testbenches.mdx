@@ -1,0 +1,164 @@
+---
+title: "Testbenches and simulation"
+sidebar_label: "13. Testbenches"
+sidebar_position: 13
+description: Write self-checking VHDL testbenches. Clocks, stimulus, assertions, a reference model, simulation-only code, and a lab that grades your testbench by the bugs it catches.
+tools: [ghdl]
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import specVhd from '!!raw-loader!./labs/testbench/dut/updown.vhd';
+
+First Steps describes a style of testing it calls burn and crash: build the bitstream, load the board, poke it with lab equipment, watch it fail, and then try to work out why, with no way to see inside the chip. Simulation is the alternative. It shows every signal inside the design, at every moment, for the cost of a few seconds on a laptop. A **testbench** is the VHDL that drives a design in simulation and, if you write it well, checks it too.
+
+**You need:** module 12, and the virtual environment active.
+
+## The shape of a testbench
+
+A testbench is an entity with **no ports**: it is the whole world the design lives in.
+
+```vhdl
+entity tb_updown is
+end entity tb_updown;
+
+architecture sim of tb_updown is
+  constant PERIOD : time := 10 ns;
+  signal clk   : std_logic := '0';
+  signal rst   : std_logic := '0';
+  signal en, up : std_logic := '0';
+  signal count : unsigned(3 downto 0);
+  signal done  : boolean := false;
+begin
+  dut : entity work.updown port map (clk => clk, rst => rst, en => en, up => up, count => count);
+
+  clk <= not clk after PERIOD / 2 when not done;   -- the clock, until done
+
+  stimulus : process is
+  begin
+    ...                                             -- drive, wait, check
+    done <= true;                                   -- stop the clock: simulation ends
+    wait;
+  end process stimulus;
+end architecture sim;
+```
+
+Four parts, in almost every testbench you will write:
+
+- **Signals** for every port of the design, with initial values so nothing starts as `'U'`.
+- **The design under test**, instantiated with named association (module 10).
+- **A clock**: one line that inverts `clk` every half period. Stopping it when `done` is set ends the simulation, because nothing else is left to happen.
+- **A stimulus process** with no sensitivity list, which drives inputs, waits, and checks outputs. `wait;` with nothing after it suspends the process for good.
+
+## Drive and check without races
+
+If the testbench changes an input at the same instant as the rising edge that samples it, which value does the flip-flop see? Simulators have precise rules for this, but you should never need them. The labs follow a simple discipline that avoids the question:
+
+- **Drive inputs on the falling edge**, half a cycle away from the rising edge that samples them.
+- **Check outputs a moment after the rising edge**, once they have settled: `wait until rising_edge(clk); wait for 1 ns;`.
+
+## Checking with assert
+
+```vhdl
+assert count = expected
+  report "count = " & integer'image(to_integer(count)) & ", expected " & integer'image(to_integer(expected))
+  severity error;
+```
+
+`assert` checks a condition and, when it is false, prints the report with a **severity**: `note`, `warning`, `error` or `failure`. `report` on its own prints a message without checking anything. `integer'image(n)` turns a number into text; VHDL-2008's `to_string` and `to_hstring` do the same for vectors (module 15).
+
+GHDL's `--assert-level=error` stops the simulation at the first assertion of severity `error` or worse and returns a failing exit code, so `make` and CI see the failure. Every lab in this course runs that way.
+
+## A reference model
+
+A testbench that only prints values leaves the checking to you, every time you run it. A **self-checking** testbench knows the right answer. The easiest way to get it is a **model**: the specification written once more, in plain sequential VHDL, inside the testbench:
+
+```vhdl
+if r = '1' then
+  expected := (others => '0');
+elsif e = '1' and u = '1' then
+  expected := expected + 1;
+elsif e = '1' then
+  expected := expected - 1;
+end if;
+```
+
+The model is not hardware, so write it the most obvious way you can. If the design and the model, written differently, agree on every input you try, both are probably right.
+
+## Initialization and simulation-only code
+
+Every signal starts as `'U'` until something drives it (module 8). First Steps recommends initial values in the testbench's declarations, `signal rst : std_logic := '0';`, so the design never sees an undefined input. In the design itself, rely on the reset instead: it is what puts the real hardware in a known state.
+
+Testbenches may use VHDL that hardware cannot have. Synthesis rejects it, which is a good reason to keep testbench files apart from design files:
+
+| Simulation only | Example |
+| --- | --- |
+| Waiting for a time | `wait for 10 ns;`, `clk <= not clk after 5 ns;` |
+| The current time | `now` |
+| Files and text | `std.textio` to read stimulus or write results |
+| Ending the simulation | `std.env.finish;` (VHDL-2008) |
+| Real numbers at run time | `real` signals and `ieee.math_real` functions on them |
+
+<Quiz
+  id="f2-testbench"
+  title="Testbench habits"
+  questions={[
+    {
+      prompt: "A testbench prints every value of `count` with `report` and finishes with \"done\". The design has a bug. What does `make` say?",
+      choices: [
+        {text: "It fails, because the printed values are wrong", why: "Nothing compares them with anything. Only an assert that fails, or a missing PASS line, can make the run fail."},
+        "It passes: a testbench that checks nothing cannot fail",
+        {text: "GHDL warns that the testbench has no assertions", why: "It does not. A testbench with no checks is legal and useless."},
+      ],
+      answer: 1,
+      explain: "Printing is for reading; asserting is for checking. That is the whole lesson of this module's lab.",
+    },
+    {
+      prompt: "Why does the lab's testbench drive inputs on the falling edge of the clock?",
+      choices: [
+        {text: "Because the design samples on the falling edge", why: "It samples on the rising edge. Driving half a cycle away keeps the two apart."},
+        "So inputs never change at the same instant as the rising edge that samples them",
+        {text: "Because GHDL cannot change signals on a rising edge", why: "It can. The question is only which value the flip-flop sees, and driving at the falling edge makes the answer obvious."},
+      ],
+      answer: 1,
+      explain: "Half a cycle between driving and sampling makes the testbench's timing as clear as a timing diagram.",
+    },
+  ]}
+/>
+
+## Lab: a testbench that catches bugs
+
+This lab turns things around: the design is given and correct, and you write the testbench. Here is the specification:
+
+<CodeBlock language="vhdl" title="labs/testbench/dut/updown.vhd">{specVhd}</CodeBlock>
+
+How do you know a testbench is good? By the bugs it catches. `make test` runs your testbench against this counter, which it must pass, and against four broken copies in `dut/mutants/`, each with one realistic bug, every one of which it must fail. A testbench that passes everything, or that fails the good counter, fails the lab.
+
+```bash
+cd ~/rfsoc-university/courses/f2-vhdl/labs/testbench
+make test
+```
+
+The starter runs the counter and prints a few values but asserts nothing, so it lets every bug through:
+
+```text
+good counter         passes  ...tb_updown done
+down_ignores_en      MISSED
+resets_to_1          MISSED
+saturates_at_0       MISSED
+saturates_at_15      MISSED
+
+grade_tb: FAIL: good counter passes, 0 of 4 broken counters caught
+```
+
+Add a model and assertions, and stimulus that exercises **every line of the specification**: the reset, counting up past 15, counting down past 0, holding while `en` is low in both directions, and a reset while `en` is high. Try not to read the mutants first; a good testbench comes from the specification, not from knowing the bugs. `make waves` runs your testbench on the good counter and writes `build/tb_updown.ghw` when you need to see what is going on.
+
+This way of grading a testbench, by planting bugs and counting how many it catches, is called **mutation testing**. Professional verification teams use it to measure their own testbenches.
+
+## What to remember
+
+- A testbench is an entity with no ports: signals, the design, a clock, and a stimulus process.
+- Drive inputs on the falling edge; check outputs just after the rising edge.
+- `assert ... severity error`, run with `--assert-level=error`, turns a wrong value into a failing run.
+- Compare against a model written the obvious way. A testbench that checks nothing passes everything.
+
+<Sources from={{'fpgas-vhdl-first-steps': 'chapter 6'}} />

@@ -1,0 +1,169 @@
+---
+title: "Why VHDL, the golden rules, and the tools"
+sidebar_label: "1. Why VHDL"
+sidebar_position: 1
+description: What VHDL describes, the two rules that keep beginners out of trouble, the tools that turn it into a circuit, and your first analyze, elaborate, run.
+tools: [ghdl, vivado]
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import blinkerVhd from '!!raw-loader!./labs/ghdl-flow/rtl/blinker.vhd';
+
+VHDL looks like a programming language, and that is the first trap. A C program is a list of steps a processor takes one after another. A VHDL file is a description of a circuit: gates, wires and flip-flops that all exist at once and all work at once. This course teaches you to write that description so that a simulator can check it and a synthesis tool can build it.
+
+**You need:** S1 finished, so GHDL runs and you have the repository at `~/rfsoc-university`.
+
+## What VHDL is for
+
+VHDL (VHSIC Hardware Description Language) does two jobs:
+
+- **Modelling.** You describe what a digital circuit does, precisely enough that a **simulator** can run the description and show you every signal over time. Nothing physical exists yet; this is where you find almost all your bugs.
+- **Building.** A **synthesis** tool reads the same description and infers the hardware it implies: lookup tables, flip-flops, adders, memories. Implementation then places that hardware in an FPGA and wires it up.
+
+The same file serves both, but not every line can be built. A `wait for 10 ns` makes sense to a simulator and means nothing to a chip. Module 13 sorts out which is which; until then, the labs keep simulation-only code in files called `tb_*.vhd`.
+
+## The golden rules
+
+Free Range VHDL opens with two rules worth taping to your monitor.
+
+**1. You are designing hardware, not writing a program.** Outside a few constructs, every statement in a VHDL architecture is a piece of circuit that runs all the time, in parallel with every other. If your VHDL reads like C, with long chains of steps that only make sense one after another, it is probably bad VHDL: hard to understand, hard to synthesize, and slow or large when it does build.
+
+**2. Know roughly what hardware you want before you write it.** Every circuit in this course breaks down into a small set of building blocks: gates, multiplexers, adders, comparators, flip-flops and memories. If you cannot sketch your design in those terms, synthesis will build something, but probably not what you meant.
+
+<Quiz
+  id="f2-golden"
+  title="Hardware, not a program"
+  questions={[
+    {
+      prompt: "An architecture contains these two lines, in this order:\n\n`y <= a and b;`\n`z <= y or c;`\n\nWhich statement is true?",
+      choices: [
+        {text: "y is computed first, then z, because that is the order in the file", why: "That is how a program works. In an architecture both lines are pieces of circuit that are always active; the file order means nothing."},
+        "They describe two gates that always run; swapping the lines changes nothing",
+        {text: "z uses the old value of y from the last time the code ran", why: "There is no 'last time the code ran'. The OR gate sees the AND gate's output continuously, through a wire."},
+      ],
+      answer: 1,
+      explain: "Concurrent statements describe hardware that exists all at once. Module 4 builds on this.",
+    },
+    {
+      prompt: "Which tool turns your VHDL into lookup tables and flip-flops?",
+      choices: [
+        {text: "The simulator (GHDL)", why: "A simulator runs a model of the circuit on your computer. It never builds hardware."},
+        "The synthesis tool (Vivado)",
+        {text: "The testbench", why: "A testbench is VHDL too, written to drive and check a design in simulation. It is never built."},
+      ],
+      answer: 1,
+      explain: "Synthesis infers hardware from your description. Implementation then places and routes it, and the bitstream configures the FPGA.",
+    },
+  ]}
+/>
+
+## The tools
+
+Two kinds of tool do the work, and you have one of them already.
+
+| Tool | What it does | In this course |
+| --- | --- | --- |
+| **Simulator** | Runs your VHDL as a model and records every signal | GHDL, free and open source, from S1. Every lab runs on it |
+| **Synthesis and implementation** | Turns VHDL into a circuit for one FPGA, checks its timing, writes a bitstream | AMD Vivado, from S2. The capstone builds in it |
+
+Every FPGA vendor supplies its own design suite, and that suite is the only way to build for their chips. Most have a free version. For AMD, Vivado's free Basic tier covers the 7 Series and the smaller UltraScale+ parts, including the Zynq UltraScale+ ZU1 to ZU7 and the Kria modules, which is enough for everything in Tier 0. The RFSoC devices need a paid tier; S2 covers licensing.
+
+### The vendor flow
+
+First Steps describes the path every vendor's tools follow from an empty project to a working board. In Vivado's terms:
+
+1. **Create a project**, or a Tcl script, naming the exact FPGA part.
+2. **Add your HDL.**
+3. **Add IP**: blocks the vendor supplies, such as clock generators and memory controllers.
+4. **Simulate**, to check that the logic does what you meant.
+5. **Add constraints**: which pin each port uses, and how fast each clock runs.
+6. **Synthesize**: infer a circuit from the HDL.
+7. **Implement**: place that circuit in the FPGA, route its wires, and analyze its timing.
+8. **Check, correct, repeat** until timing passes.
+9. **Generate the bitstream**, the file that configures the FPGA.
+10. **Program the FPGA.**
+
+Tier 0 lives almost entirely in step 4. That is not a shortcut: a design that has not been simulated thoroughly is not ready for steps 5 to 10, and finding a bug in simulation costs minutes where finding it on a board can cost days.
+
+## Lab: analyze, elaborate, run
+
+GHDL runs a design in three steps, and every lab in this course goes through them, usually hidden inside `make test`. Here you run them by hand once.
+
+The design blinks an LED. It counts clock cycles and flips its output every `HALF_PERIOD` of them:
+
+<CodeBlock language="vhdl" title="labs/ghdl-flow/rtl/blinker.vhd">{blinkerVhd}</CodeBlock>
+
+Do not worry about every line yet; modules 3 to 7 explain them all. With a 100 MHz board clock, `HALF_PERIOD = 50_000_000` gives one blink a second. The testbench uses `HALF_PERIOD = 4` so the simulation is short.
+
+```bash
+cd ~/rfsoc-university/courses/f2-vhdl/labs/ghdl-flow
+mkdir -p build
+ghdl -a --std=08 --workdir=build rtl/blinker.vhd tb/tb_blinker.vhd
+ghdl -e --std=08 --workdir=build tb_blinker
+ghdl -r --std=08 --workdir=build tb_blinker --assert-level=error
+```
+
+| Step | Command | What it does |
+| --- | --- | --- |
+| **Analyze** | `ghdl -a` | Checks each file's syntax and meaning, and stores the result in the `build` library. Most of your errors appear here |
+| **Elaborate** | `ghdl -e tb_blinker` | Builds the whole design from the top unit down, connecting every instance |
+| **Run** | `ghdl -r tb_blinker` | Simulates it. `--assert-level=error` stops at the first failed check |
+
+`--std=08` selects VHDL-2008, which every lab in this course uses. The run prints:
+
+```text
+tb/tb_blinker.vhd:51:7:@46ns:(report note): toggle 1: led = '1'
+tb/tb_blinker.vhd:51:7:@86ns:(report note): toggle 2: led = '0'
+tb/tb_blinker.vhd:51:7:@126ns:(report note): toggle 3: led = '1'
+tb/tb_blinker.vhd:51:7:@166ns:(report note): toggle 4: led = '0'
+tb/tb_blinker.vhd:58:5:@166ns:(report note): tb_blinker PASS
+```
+
+Each line names the file, line and column that printed it, then the simulated time. `make test` runs the same three commands and checks for the PASS line, and `make waves` writes `build/tb_blinker.ghw` for GTKWave or Surfer.
+
+<NumericAnswer
+  id="f2-blink-rate"
+  title="Pick HALF_PERIOD"
+  prompt="Your board's clock runs at 125 MHz and you want the LED to blink twice a second: on for a quarter second, off for a quarter second. What value of `HALF_PERIOD` do you need?"
+  answer={31250000}
+  tolerance={0.5}
+  traps={[
+    {value: 62500000, why: "That is half a second of clock cycles: one blink a second. Twice a second means each half lasts a quarter second."},
+    {value: 125000000, why: "That is one whole second of clock cycles."},
+    {value: 50000000, why: "That is the value for a 100 MHz clock and one blink a second. Start from 125 MHz."},
+  ]}
+  hint="`HALF_PERIOD` counts clock cycles for half a blink. How many 125 MHz cycles fit in a quarter second?"
+  explain="125,000,000 cycles per second times 0.25 s = 31,250,000 cycles for each half of the blink."
+/>
+
+<Quiz
+  id="f2-ghdl-steps"
+  title="Which step?"
+  questions={[
+    {
+      prompt: "You misspell `std_logic` as `std_logik` in a port list. Which GHDL step reports it?",
+      choices: ["Analyze (`ghdl -a`)", {text: "Elaborate (`ghdl -e`)", why: "Elaboration never sees the file: analysis rejects it first, because `std_logik` is not declared anywhere."}, {text: "Run (`ghdl -r`)", why: "A file with an undeclared type never gets as far as running."}],
+      answer: 0,
+      explain: "Analysis checks each file on its own: syntax, and that every name it uses is declared.",
+    },
+    {
+      prompt: "You analyze `tb/tb_blinker.vhd` on its own, before `rtl/blinker.vhd`, and GHDL stops with `unit \"blinker\" not found in library \"work\"`. What fixes it?",
+      choices: [
+        "Analyze `rtl/blinker.vhd` first, or name both files in one command with the design first",
+        {text: "Run `ghdl -e` before `ghdl -a`", why: "Elaboration needs every unit analyzed already, so it cannot come first."},
+        {text: "Add `library work;` to the testbench", why: "The `work` library is always visible; it is not missing. What is missing is the entity inside it."},
+      ],
+      answer: 0,
+      explain: "`entity work.blinker` refers to a unit that must already be in the library when the testbench is analyzed. Analyze each file after the files it uses. Several files in one `ghdl -a` command are analyzed left to right.",
+    },
+  ]}
+/>
+
+## What to remember
+
+- VHDL describes hardware that exists all at once. File order is not execution order.
+- Know what hardware you want before you write it.
+- A simulator checks your design; a synthesis tool builds it. This course simulates everything and synthesizes the capstone.
+- GHDL works in three steps: analyze (`-a`), elaborate (`-e`), run (`-r`).
+
+<Sources from={{'free-range-vhdl': 'chapter 1', 'fpgas-vhdl-first-steps': 'chapters 2 and 3'}} />
