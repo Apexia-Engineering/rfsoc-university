@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Apexia LLC
 # SPDX-License-Identifier: MIT
-"""Find labs by their lab.yaml and run `make test` in each.
+"""Find labs by their lab.yaml and run `make test` in each (or the lab.yaml `target`).
 
     python tools/run_labs.py --ci sim            run every sim lab, stop on nothing, report all
     python tools/run_labs.py --ci vivado --list  print the matching lab folders as JSON (CI matrix)
@@ -32,10 +32,16 @@ def find_labs(ci: str | None) -> list[Path]:
     return labs
 
 
+def target(lab: Path) -> str:
+    """The make target CI runs: `test` unless lab.yaml names another (F2 labs use `check`)."""
+    info = yaml.safe_load((lab / "lab.yaml").read_text(encoding="utf-8")) or {}
+    return str(info.get("target", "test"))
+
+
 def run(lab: Path) -> tuple[bool, float]:
     start = time.monotonic()
     print(f"\n=== {lab.relative_to(ROOT)} ===", flush=True)
-    result = subprocess.run(["make", "-C", str(lab), "test", f"PYTHON={sys.executable}"])
+    result = subprocess.run(["make", "-C", str(lab), target(lab), f"PYTHON={sys.executable}"])
     subprocess.run(["make", "-C", str(lab), "clean"], stdout=subprocess.DEVNULL)
     return result.returncode == 0, time.monotonic() - start
 

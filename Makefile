@@ -24,8 +24,9 @@ catalog:
 labs:
 	$(PYTHON) tools/run_labs.py --ci sim
 
-# The two files below are wrong on purpose: S1 module 5 has learners fix them.
-STYLE_SKIP := courses/s1-free-sim-tools/labs/lint-and-style/rtl/messy.vhd courses/s1-free-sim-tools/labs/lint-and-style/rtl/lint_me.v
+# These files are wrong on purpose: S1 module 5 and F2 module 2 have learners fix them.
+STYLE_SKIP := courses/s1-free-sim-tools/labs/lint-and-style/rtl/messy.vhd courses/s1-free-sim-tools/labs/lint-and-style/rtl/lint_me.v \
+              courses/f2-vhdl/labs/fix-the-errors/rtl/parity_check.vhd
 VHDL_SRC   := $(filter-out $(STYLE_SKIP),$(shell find courses -name '*.vhd' -not -path '*/build/*' | sort))
 VLOG_SRC   := $(filter-out $(STYLE_SKIP),$(shell find courses -path '*/rtl/*.v' -not -path '*/build/*' | sort))
 
