@@ -1,0 +1,202 @@
+---
+title: "Networking and logging into Jupyter Lab"
+sidebar_label: "3. Network and Jupyter"
+sidebar_position: 3
+description: Reach the board over USB or Ethernet, log into JupyterLab, open a terminal, and change the default passwords.
+tools: [pynq]
+board_check: pending
+image: /img/social/s4.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+By the end of this module JupyterLab is open in your browser, running on the board, and you have a root terminal on the board, a serial console for when the network fails, and passwords that are no longer the ones printed in every PYNQ guide.
+
+**You need:** a board that boots from the card you wrote in [module 2](./02-flash-the-image.mdx).
+
+## 1. Make a network link
+
+Pick one. The RFSoC 4x2 can use all three; the ZCU208 has Ethernet only.
+
+<Tabs groupId="link">
+<TabItem value="usb" label="USB cable (4x2)" default>
+
+The micro-USB 3.0 cable from the kit turns into a network link: the board appears on your computer as a USB Ethernet adapter, runs a small DHCP server, and takes the address **192.168.3.1**. Your computer gets an address between 192.168.3.100 and 192.168.3.150.
+
+- **Linux and Windows** use the link as it is. Windows may take a minute to install the driver the first time.
+- **macOS** does not support the link's default mode (RNDIS). The same cable also shows a small USB drive called `PYNQ-USB` with a file `delete-for-mac.txt` on it. Delete that file, eject the drive, and reboot the board: it comes back in the mode macOS supports (ECM), and the drive then holds `delete-for-windows.txt` to switch back.
+
+Check your computer got an address: `ip -4 addr` (Linux), `ifconfig` (macOS) or `ipconfig` (Windows) should show one starting `192.168.3.`. The link carries no internet, so for [module 4](./04-update-and-packages.mdx) you will want Ethernet as well.
+
+</TabItem>
+<TabItem value="router" label="Ethernet to a router">
+
+Plug the board into a router or a switch on a network with a DHCP server. The board takes an address from it.
+
+- **RFSoC 4x2:** the OLED shows it, as `IP Addr(eth0):` followed by the address.
+- **ZCU208:** read it on the serial console (section 4 below) with `ip -4 addr`, or look in your router's list of clients.
+
+This is the simplest way to give the board internet access, which [module 4](./04-update-and-packages.mdx) needs.
+
+</TabItem>
+<TabItem value="direct" label="Ethernet straight to your computer">
+
+With no router, the board still answers on a fixed second address, **192.168.2.99**, as well as trying DHCP. Give your computer's Ethernet port a fixed address on the same network: **192.168.2.1**, netmask **255.255.255.0**, no gateway. Then use 192.168.2.99.
+
+</TabItem>
+</Tabs>
+
+<Quiz
+  id="s4-which-address"
+  title="Which address?"
+  questions={[
+    {
+      prompt: "Your ZCU208 is cabled straight to your laptop's Ethernet port, and the laptop is set to 192.168.2.1/24. Which address reaches the board?",
+      choices: [
+        "192.168.2.99",
+        {text: "192.168.3.1", why: "That is the board's end of the 4x2's USB link. The ZCU208 has no USB network link, and this is Ethernet anyway."},
+        {text: "Whatever the router gave it", why: "There is no router on a direct cable, so DHCP gets no answer. The board falls back on its fixed second address."},
+      ],
+      answer: 0,
+      explain: "Every PYNQ image gives Ethernet a fixed second address of 192.168.2.99 next to DHCP, for exactly this case.",
+    },
+    {
+      prompt: "On a Mac, the 4x2's USB cable is in and the board has booted, but no 192.168.3.x address appears. What do you do?",
+      choices: [
+        {text: "Install an RNDIS driver from the web", why: "Unsigned third-party network drivers are a poor trade when the board can switch to a mode macOS already supports."},
+        "Delete `delete-for-mac.txt` from the PYNQ-USB drive, eject it, and reboot the board",
+        {text: "Set the Mac to 192.168.3.1", why: "That is the board's own address. Two devices with one address break the link."},
+      ],
+      answer: 1,
+      explain: "The image switches its USB link from RNDIS to ECM when that file is gone at boot. macOS supports ECM without a driver.",
+    },
+  ]}
+/>
+
+## 2. Log into JupyterLab
+
+1. Browse to `http://192.168.3.1:9090/lab`, replacing the address with your board's. Plain `http://192.168.3.1` also works: the board redirects port 80 to 9090.
+2. The password is **xilinx**.
+
+JupyterLab opens on `/home/xilinx/jupyter_notebooks`, where the image keeps its example notebooks. Open **File, New, Terminal**: this terminal runs on the board, as **root**, with PYNQ's Python environment already active. Check both:
+
+```bash
+whoami
+python3 -c "import pynq; print(pynq.__version__)"
+```
+
+```text
+root
+4.0.0
+```
+
+## 3. SSH and files
+
+The board runs an SSH server. The account is **xilinx**, password **xilinx**:
+
+```bash
+ssh xilinx@192.168.3.1
+sudo -i
+```
+
+`sudo -i` gives you a root login shell, which also loads PYNQ's Python environment. PYNQ code needs root, because it maps the programmable logic's registers and loads bitstreams.
+
+To move files, use `scp` or `rsync` over SSH, or the board's Windows share at `\\192.168.3.1\xilinx` (macOS: `smb://192.168.3.1/xilinx`), user **xilinx**, password **xilinx**. In JupyterLab you can also drag a file into the file browser, or right-click a file and choose **Download**.
+
+## 4. The serial console
+
+When the network is down, the serial console still works. It logs in as **xilinx** by itself, at 115200 baud, 8 data bits, no parity, 1 stop bit.
+
+<Tabs groupId="board">
+<TabItem value="4x2" label="RFSoC 4x2" default>
+
+Two ways in:
+
+- the micro-USB 2.0 port labelled **PROG UART**: its FTDI chip shows up as two serial ports, JTAG first and the UART second;
+- the same micro-USB 3.0 cable as the network link, which also carries a serial port (`/dev/ttyACM0` on Linux, `/dev/cu.usbmodem…` on macOS, a COM port on Windows).
+
+</TabItem>
+<TabItem value="zcu208" label="ZCU208">
+
+Connect **J24**. Its FT4232 chip shows up as four serial ports: A is JTAG, **B is the processor's UART**, C is a PL UART and D is the system controller. Use the second one.
+
+</TabItem>
+</Tabs>
+
+On Linux or macOS:
+
+```bash
+screen /dev/ttyUSB1 115200        # Linux; macOS: ls /dev/cu.usb* and use the matching name
+```
+
+On Windows, use PuTTY or Tera Term on the COM port Device Manager shows. Press Enter once if the screen stays blank.
+
+## 5. Change the default passwords
+
+Every PYNQ board ships with the same passwords, and they are printed in every guide, this one included. On a USB link to your own laptop that matters little. On a shared network, anyone who finds the board can log into JupyterLab, which runs as root. Change all four:
+
+```bash
+passwd                    # the xilinx account (log in as xilinx: SSH or serial)
+sudo passwd root          # root
+sudo smbpasswd xilinx     # the Windows file share
+```
+
+JupyterLab's password is a hash in `/root/.jupyter/jupyter_server_config.py`. Make a new hash, put it in place of the old one, and restart the server (over SSH, not from a JupyterLab terminal, which the restart would close):
+
+```bash
+sudo -i
+python3 -c "from jupyter_server.auth import passwd; print(passwd())"   # asks for the new password twice
+nano /root/.jupyter/jupyter_server_config.py      # replace the hash on the hashed_password line
+systemctl restart jupyter
+```
+
+Write the new passwords down somewhere safe. [Module 7](./07-backups-and-recovery.mdx) explains why a forgotten one usually means a fresh card.
+
+<Quiz
+  id="s4-why-passwords"
+  title="Why bother"
+  questions={[
+    {
+      prompt: "Your board is on the lab network. A colleague browses to it and types `xilinx` at the JupyterLab prompt. What can they do?",
+      choices: [
+        {text: "Only read the example notebooks", why: "JupyterLab runs as root on the board. A terminal there can change anything."},
+        "Anything root can do: load bitstreams, drive the DACs, delete your work",
+        {text: "Nothing, because the network blocks port 9090", why: "Nothing in the image blocks it, and port 80 redirects there too."},
+      ],
+      answer: 1,
+      explain: "With the default password, the board is open to anyone on the network who has read a PYNQ guide.",
+    },
+  ]}
+/>
+
+## 6. Run the image's self-test
+
+PYNQ 4.0 images include a self-test. In a JupyterLab terminal (or after `sudo -i`):
+
+```bash
+pynq-selftest --no-peripherals
+```
+
+`--no-peripherals` runs the checks that need nothing connected: the root filesystem resize, networking, the Jupyter server, the Python stack and the RFSoC drivers. A few checks need the internet (one of them downloads and installs Strathclyde's QPSK overlay package from GitHub), so on the USB link alone they fail, and that is expected. `pynq-selftest --list` names every check, and `pynq-selftest` with no options also exercises board hardware such as the LEDs, buttons and RF clocks.
+
+## Check your work
+
+- [ ] JupyterLab opens from your browser and a terminal there says `root` and `4.0.0`.
+- [ ] You can reach the serial console.
+- [ ] The four default passwords are changed and written down.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| Browser: **This site can't be reached** at 192.168.3.1 | No USB network link: your computer has no 192.168.3.x address | macOS: do the `delete-for-mac.txt` step; others: try another USB port, then the serial console |
+| Browser times out at 192.168.2.99 | Your computer is not on 192.168.2.0/24 | Set your Ethernet port to 192.168.2.1, netmask 255.255.255.0 |
+| JupyterLab: **Invalid credentials** | Wrong password | The default is `xilinx`; if you changed it and lost it, see module 7 |
+| `ssh: connect to host 192.168.3.1 port 22: Connection refused` | The board is still booting | Wait for the OLED to show the address, then try again |
+| Serial console shows nothing | Wrong port or speed | Use the second FTDI port, 115200 baud, and press Enter |
+
+<Sources
+  from={{}}
+  note={<><a href="https://www.rfsoc-pynq.io/rfsoc_4x2_getting_started.html">RFSoC 4x2 getting started guide</a> and <a href="https://www.rfsoc-pynq.io/accessories.html">accessories</a>. PYNQ documentation: <a href="https://pynq.readthedocs.io/en/latest/getting_started/network_connection.html">network connection</a> and FAQ (accounts, serial console). The PYNQ 4.0.0 image build scripts in the <a href="https://github.com/Xilinx/PYNQ/tree/master/sdbuild/packages">PYNQ repository</a>: USB gadget, Ethernet, Jupyter and self-test packages. AMD UG1410 v1.0 (ZCU208 USB-UART bridge).</>}
+/>

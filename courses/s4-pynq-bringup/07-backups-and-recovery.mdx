@@ -1,0 +1,174 @@
+---
+title: "Backups and SD card recovery"
+sidebar_label: "7. Backups and recovery"
+sidebar_position: 7
+description: Back up your work and the whole card, practise a restore with no board at risk, and recover a board that will not boot.
+tools: [pynq]
+board_check: pending
+image: /img/social/s4.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import drill from '!!raw-loader!./labs/backup-drill/drill.sh';
+
+By the end of this module you have a copy of your work off the board, a tested image of the whole card, and a plan for the day the board will not boot. SD cards wear out and get corrupted by power cuts. With these two backups, a dead card costs you the time it takes to write a new one, not your work.
+
+## Two backups, for two reasons
+
+| | Your work | The whole card |
+| --- | --- | --- |
+| What | notebooks, scripts, data, your package list | every byte of the card: Ubuntu, PYNQ, your settings, your work |
+| Size | megabytes | the card's full size (see below) |
+| When | every session | after you set up a board the way you like it, and before big changes such as `apt upgrade` |
+| Restores | onto any fresh PYNQ 4.0.0 card | the board exactly as it was, onto a card at least as large |
+
+## Shut down before you pull anything
+
+Cutting the power while Linux is writing is the commonest way to corrupt a card. Shut down first, from a JupyterLab terminal or after `sudo -i`:
+
+```bash
+shutdown -h now
+```
+
+Wait half a minute, then switch the board off or take the card out.
+
+## Back up your work
+
+1. On the board, record what you added to Python ([module 4](./04-update-and-packages.mdx)):
+
+   ```bash
+   pip freeze > /home/xilinx/jupyter_notebooks/my-packages.txt
+   ```
+
+2. On your laptop, copy the notebooks folder off the board:
+
+   ```bash
+   rsync -av xilinx@192.168.3.1:/home/xilinx/jupyter_notebooks/ ./rfsoc4x2-work/
+   ```
+
+   Run it again next time and `rsync` copies only what changed. On Windows, copy from the `\\192.168.3.1\xilinx` share instead. Better still, keep the master copy on your laptop in Git and push to the board, as in [module 6](./06-pynq-remote.mdx).
+
+## Back up the whole card
+
+Shut the board down, take the card out and put it in your laptop's reader. Find it as you did in [module 2](./02-flash-the-image.mdx), then read the whole disk, compressing on the way:
+
+<Tabs groupId="os">
+<TabItem value="linux" label="Linux" default>
+
+```bash
+lsblk -d -o NAME,SIZE,MODEL,TRAN
+sudo dd if=/dev/sdX bs=4M status=progress | gzip > rfsoc4x2-$(date +%F).img.gz
+gzip -t rfsoc4x2-$(date +%F).img.gz && echo backup OK
+```
+
+</TabItem>
+<TabItem value="macos" label="macOS">
+
+```bash
+diskutil list external
+diskutil unmountDisk /dev/disk4
+sudo dd if=/dev/rdisk4 bs=4m | gzip > rfsoc4x2-$(date +%F).img.gz
+gzip -t rfsoc4x2-$(date +%F).img.gz && echo backup OK
+```
+
+</TabItem>
+<TabItem value="windows" label="Windows">
+
+In Win32DiskImager, type a new file name such as `rfsoc4x2-backup.img`, select the card's drive letter, and click **Read**. Then compress the file with 7-Zip if you want to save space.
+
+</TabItem>
+</Tabs>
+
+Note the direction: when backing up, the card is `if=` (input) and the file is the output. In module 2 it was the other way round.
+
+**How big is it?** On its first boot the image grows its root partition to fill the card, so the raw copy is the size of the whole card: a 32 GB card gives a 32 GB image before compression. `gzip` shrinks space that has never been written, but not space where deleted files once were.
+
+<NumericAnswer
+  id="s4-backup-size"
+  title="Will it fit?"
+  prompt="You back up a booted 64 GB card with dd and no compression. How many GB does the image file take?"
+  answer={64}
+  tolerance={0.5}
+  unit="GB"
+  traps={[
+    {value: 7, why: "That is roughly the size of the PYNQ image you wrote. After its first boot the root partition fills the card, and dd copies every byte of it."},
+    {value: 16, why: "That is the smallest card the image needs, not the size of this one."},
+  ]}
+  explain="dd reads the whole device, 64 GB. Compression helps only where the card was never written."
+/>
+
+## Restore
+
+Write the backup to a card **at least as large** as the one it came from. Two "32 GB" cards from different makers often differ by a few hundred megabytes, and an image does not fit on a card even one byte smaller.
+
+```bash
+gunzip -c rfsoc4x2-2026-12-20.img.gz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
+```
+
+balenaEtcher also writes a `.img.gz` directly, and checks the card afterwards.
+
+<Parsons
+  id="s4-restore-order"
+  title="Restore a card"
+  prompt="The board's card is corrupt and you have last week's tested backup. Put the steps in order. Two steps do not belong."
+  lines={[
+    "Shut the board down and take the card out",
+    "Put a card at least as large as the original in your laptop's reader",
+    "Find the new card with lsblk (or diskutil list)",
+    "gunzip -c backup.img.gz | sudo dd of=/dev/sdX bs=4M conv=fsync",
+    "Put the card in the board and boot it",
+    "Copy back the work you did since the backup, from your rsync folder",
+  ]}
+  distractors={[
+    {text: "sudo dd if=/dev/sdX of=backup.img bs=4M", why: "That reads the card into the file: it would overwrite your good backup with the corrupt card."},
+    {text: "Format the new card as FAT32 first", why: "The image brings its own partition table and file systems. Formatting first changes nothing, because dd overwrites it all."},
+  ]}
+/>
+
+## Practise on a file first
+
+The drill in `labs/backup-drill` runs the same `dd` and `gzip` pipeline on a 64 MiB file that stands in for the card, so a slip costs nothing. It writes some data to the stand-in, backs it up, tests the archive, overwrites the start of the stand-in as a corrupt card would be, restores it, and proves with SHA-256 that every byte came back. It runs on Linux and macOS with no board and no root:
+
+```bash
+cd courses/s4-pynq-bringup/labs/backup-drill
+make test
+```
+
+The drill prints:
+
+```text
+card     67108864 bytes  sha256 d88ecd0e0fe130a7
+backup   8450288 bytes  (empty space compresses away)
+damaged  sha256 d84b3d7613b040b9
+restored sha256 d88ecd0e0fe130a7
+drill PASS
+```
+
+Your hashes differ, because the drill writes random data, but the card's first hash and the restored one always match. Then `make test` runs the drill a second time with the backup cut in half, the way a full disk or an interrupted copy leaves it, and passes only if the drill refuses to restore it. That is what `gzip -t` is for. The run ends with `damaged backup refused, as it should be`.
+
+<CodeBlock language="bash" title="labs/backup-drill/drill.sh">{drill}</CodeBlock>
+
+## When the board will not boot
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| No DONE LED, a card that used to work | Corrupt boot partition, or a failing card | Write your card backup, or a fresh PYNQ image, to a new card; then copy your work back |
+| Boots, but the terminal says `Read-only file system` | Linux found errors and protected the card | Copy your work off now; then write a new card from a backup |
+| `No space left on device` | The card is full, often from captured data | Move data off the board; `du -sh /home/xilinx/jupyter_notebooks/*` shows what is big |
+| Forgot the xilinx password | `sudo` asks for it, so you cannot become root | If JupyterLab still lets you in, its terminal is root: `passwd xilinx` sets a new one. If not, put the card in a Linux computer and copy your work from its second partition, then write a fresh card |
+| Forgot the JupyterLab password | Its hash is in `/root/.jupyter/jupyter_server_config.py` | Over SSH, `sudo -i` and set a new hash as in module 3 |
+
+Most rows end the same way for a reason: with a work backup and a spare card, a dead card is an inconvenience, not a loss.
+
+## Check your work
+
+- [ ] `make test` in `labs/backup-drill` ends with `drill PASS` and `damaged backup refused, as it should be`.
+- [ ] Your notebooks folder is on your laptop.
+- [ ] You have a `.img.gz` of your set-up card that passed `gzip -t`, and a spare card at least as large.
+
+<Sources
+  from={{}}
+  note={<>PYNQ documentation, <a href="https://pynq.readthedocs.io/en/latest/appendix/sdcard.html">Writing an SD card image</a> (Win32DiskImager and dd). The PYNQ 4.0.0 first-boot resize script in the <a href="https://github.com/Xilinx/PYNQ/tree/master/sdbuild/packages/resizefs">PYNQ repository</a>. The drill on this page runs in CI on every change.</>}
+/>

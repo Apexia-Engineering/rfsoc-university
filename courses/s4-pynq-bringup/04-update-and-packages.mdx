@@ -1,0 +1,166 @@
+---
+title: "Updating pynq and installing packages"
+sidebar_label: "4. Updates and packages"
+sidebar_position: 4
+description: Find where PYNQ's Python lives on the board, add Python and Ubuntu packages without breaking it, and install an overlay package.
+tools: [pynq]
+board_check: pending
+image: /img/social/s4.png
+---
+
+By the end of this module you know what the image contains, you can add Python and Ubuntu packages without breaking PYNQ, and you have installed an overlay package from GitHub. The board needs internet for this module: use the Ethernet link from [module 3](./03-network-and-jupyter.mdx).
+
+## Where PYNQ lives on the board
+
+| What | Where |
+| --- | --- |
+| PYNQ's Python (3.12) and every package PYNQ uses | the virtual environment `/usr/local/share/pynq-venv` |
+| The line that activates it for every login shell | `/etc/profile.d/pynq_venv.sh` |
+| JupyterLab | runs as root, from that environment |
+| Notebooks | `/home/xilinx/jupyter_notebooks` |
+| The `pynq` package's own source | linked at `/home/xilinx/pynq` |
+
+The environment was made with `--system-site-packages`, so it also sees Python packages installed by Ubuntu's `apt` (SciPy arrives that way). A JupyterLab terminal already has it active. Over SSH, `sudo -i` gives you a root shell with it active.
+
+Check what you have:
+
+```bash
+python3 -c "import pynq, numpy; print(pynq.__version__, numpy.__version__)"
+pip list 2>/dev/null | grep -i -E "^(pynq|xrfdc|xrfclk|rfsystem|jupyterlab) "
+```
+
+On the PYNQ 4.0.0 image the first line prints `4.0.0 1.26.4`.
+
+## Rule 1: a new PYNQ release is a new card
+
+The kernel, the drivers, the overlays and the Python packages on an image were built and tested together for one PYNQ release and one Vivado version. Move to a new release by writing its image to a fresh card ([module 2](./02-flash-the-image.mdx)), then copying your work across ([module 7](./07-backups-and-recovery.mdx)). Do not `pip install --upgrade pynq` across releases.
+
+Within a release, a bug-fix update of the `pynq` package is fine, and this is the PYNQ project's own command for it:
+
+```bash
+pip install --upgrade --upgrade-strategy only-if-needed pynq
+```
+
+`only-if-needed` leaves every dependency alone unless the new version demands a change. As of this writing 4.0.0 is the newest release on PyPI, so there is nothing to update yet.
+
+## Rule 2: protect the image's packages when you add your own
+
+`pip` checks what a new package needs, but not what the packages already installed need. PYNQ 4.0.0 requires NumPy older than 2.0. Ask pip for anything that wants NumPy 2 and it upgrades NumPy anyway, then prints a warning after the damage is done:
+
+```text
+ERROR: pip's dependency resolver does not currently take into account all the packages that are installed. This behaviour is the source of the following dependency conflicts.
+pynq 4.0.0 requires numpy<2.0, but you have numpy 2.5.5 which is incompatible.
+```
+
+From then on, `import pynq` may fail in every notebook. The fix is to make the image's versions a hard limit. Do this once, before you install anything:
+
+```bash
+pip freeze | grep "==" > /home/xilinx/image-packages.txt
+```
+
+and then install everything with that file as a constraint:
+
+```bash
+pip install sigmf -c /home/xilinx/image-packages.txt
+```
+
+Now a package that needs a newer NumPy stops pip with `ResolutionImpossible` instead of breaking PYNQ, and you decide what to do. (The `grep` keeps only `name==version` lines, because pip does not accept the image's locally built packages as constraints.)
+
+After you add packages, keep a list of them for the day you rebuild the card:
+
+```bash
+pip freeze > /home/xilinx/jupyter_notebooks/my-packages.txt
+```
+
+<Quiz
+  id="s4-pip-where"
+  title="Where did it go?"
+  questions={[
+    {
+      prompt: "Logged in over SSH as xilinx, you run `sudo pip install sigmf` and get `error: externally-managed-environment`. What happened?",
+      choices: [
+        {text: "sigmf does not support the board's processor", why: "The error comes before pip looks at the package at all."},
+        "`sudo` reset the PATH, so the command reached Ubuntu's own Python, which refuses pip installs",
+        {text: "The board has no internet", why: "No internet gives a name-resolution or connection error, not this one."},
+      ],
+      answer: 1,
+      explain: "Ubuntu 24.04 protects its system Python from pip. Run `sudo -i` first: the root login shell activates PYNQ's environment, and pip then installs into it.",
+    },
+    {
+      prompt: "In a JupyterLab terminal you run `pip install sigmf -c /home/xilinx/image-packages.txt`. Which notebooks can import it?",
+      choices: [
+        "Every notebook on the board: they all run in PYNQ's environment",
+        {text: "None until you reboot", why: "New packages are importable at once; only a kernel that already imported an old version needs a restart."},
+        {text: "Only notebooks in the folder where you ran pip", why: "pip installs into the environment, not into a folder of notebooks."},
+      ],
+      answer: 0,
+      explain: "JupyterLab's kernels and its terminals share `/usr/local/share/pynq-venv`. Restart a kernel only if it had already imported an older version.",
+    },
+  ]}
+/>
+
+## Ubuntu packages
+
+The image is Ubuntu 24.04, so `apt` works as usual (as root, or with `sudo` from the xilinx account):
+
+```bash
+apt update
+apt install iperf3
+```
+
+Install what you need, and back up the card ([module 7](./07-backups-and-recovery.mdx)) before a broad `apt upgrade`: the PYNQ project tests its images as released, not after an upgrade.
+
+## Install an overlay package
+
+Overlays travel as Python packages that carry a bitstream, its drivers and notebooks. The image's own self-test installs the University of Strathclyde's QPSK transceiver this way, so it makes a good first example:
+
+```bash
+pip install https://github.com/strath-sdr/rfsoc_qpsk/releases/download/v1.5.0/rfsoc_qpsk.tar.gz
+python3 -m rfsoc_qpsk install
+```
+
+The second command copies the overlay's notebooks into JupyterLab's file browser. Open them from there.
+
+Packages that follow PYNQ's packaging rules deliver their notebooks with `pynq get-notebooks`:
+
+```bash
+pynq get-notebooks --list
+pynq get-notebooks <module> -p /home/xilinx/jupyter_notebooks
+```
+
+<Parsons
+  id="s4-safe-install"
+  title="Add a package over SSH"
+  prompt="You are on your laptop and want SigMF on the board without risking PYNQ's packages. Put the steps in order. Two steps do not belong."
+  lines={[
+    "ssh xilinx@192.168.3.1",
+    "sudo -i",
+    "pip freeze | grep \"==\" > /home/xilinx/image-packages.txt",
+    "pip install sigmf -c /home/xilinx/image-packages.txt",
+    "pip freeze > /home/xilinx/jupyter_notebooks/my-packages.txt",
+  ]}
+  distractors={[
+    {text: "sudo pip install sigmf", why: "`sudo` alone reaches Ubuntu's system Python, which refuses with externally-managed-environment."},
+    {text: "pip install --upgrade numpy", why: "PYNQ 4.0.0 needs NumPy older than 2.0. Upgrading it is the one thing to avoid."},
+  ]}
+/>
+
+## Check your work
+
+- [ ] `python3 -c "import pynq, numpy; print(pynq.__version__, numpy.__version__)"` still prints `4.0.0 1.26.4` after everything you installed.
+- [ ] `/home/xilinx/image-packages.txt` exists, and you install with `-c` from now on.
+
+## If it does not work
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `error: externally-managed-environment` | pip ran in Ubuntu's system Python, usually through plain `sudo` | `sudo -i`, then `pip install` |
+| `Temporary failure in name resolution` | The board has no internet | Use Ethernet to a router (module 3) |
+| `pynq 4.0.0 requires numpy<2.0, but you have numpy 2.x` | A package pulled in NumPy 2 | `pip install "numpy==1.26.4"`, then install with `-c image-packages.txt` from now on |
+| `ERROR: ResolutionImpossible` | The constraint file did its job: the package needs a newer version of something the image pins | Look for an older release of the package that fits, or leave it off the board |
+| `ModuleNotFoundError` in a notebook, though pip said it installed | pip ran in a different Python | Install from a JupyterLab terminal or after `sudo -i`, then restart the kernel |
+
+<Sources
+  from={{}}
+  note={<>PYNQ <a href="https://github.com/Xilinx/PYNQ">README</a> (updating the pynq package) and the 4.0.0 image build scripts (virtual environment, package list, self-test overlay install). PyPI metadata for pynq 4.0.0 (requires numpy&lt;2.0). The pip behaviour on this page was reproduced with pynq 4.0.0 and NumPy 1.26.4 on Python 3.12.</>}
+/>

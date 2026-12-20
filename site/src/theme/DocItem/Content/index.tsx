@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Apexia LLC
 // SPDX-License-Identifier: MIT
 // Wraps every doc page:
-//   - a lesson whose front matter lists `tools` gets its version stamp above the title;
+//   - a lesson whose front matter lists `tools` gets its version stamp above the title
+//     (`board_check: pending` marks one whose board steps have not been run yet);
 //   - every lesson (not a course overview) gets the mark-done control at its end
 //     and is remembered as the last lesson visited.
 import React, {useEffect} from 'react';
@@ -17,7 +18,9 @@ type Props = WrapperProps<typeof ContentType>;
 
 export default function ContentWrapper(props: Props): React.ReactElement {
   const {frontMatter, metadata} = useDoc();
-  const tools = (frontMatter as {tools?: string[]}).tools ?? [];
+  const fm = frontMatter as {tools?: string[]; board_check?: string};
+  const tools = fm.tools ?? [];
+  const pending = fm.board_check === 'pending';
   const isLesson = !metadata.id.endsWith('/index');
 
   useEffect(() => {
@@ -37,7 +40,7 @@ export default function ContentWrapper(props: Props): React.ReactElement {
 
   return (
     <>
-      <ToolStamp tools={tools} />
+      <ToolStamp tools={tools} pending={pending} />
       <Content {...props} />
       {isLesson && <DoneButton docId={metadata.id} next={next} />}
     </>

@@ -1,0 +1,237 @@
+---
+title: "Smoke test: capture a tone and plot its spectrum"
+sidebar_label: "8. Smoke test"
+sidebar_position: 8
+description: Loop each RF-DAC into an RF-ADC with the kit cables, send a tone, and prove from its spectrum that the board's RF path works end to end.
+tools: [pynq]
+board_check: pending
+image: /img/social/s4.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import smokeTest from '!!raw-loader!./labs/smoke-test/smoke_test.py';
+
+This lab proves that everything from modules 1 to 5 works together: the image, the RF clocks, both RF-DACs, the RF-ADCs and your cables. One script sends a tone from each DAC in turn, captures every ADC, and checks four things in the spectra. If it ends with `PASS`, your board is ready for [101 First light](../c101-first-light).
+
+**You need:** your board running PYNQ 4.0.0 ([module 2](./02-flash-the-image.mdx)), JupyterLab open ([module 3](./03-network-and-jupyter.mdx)), and the loopback cables below. No signal generator, no attenuator: the board tests itself.
+
+## Connect the loopback
+
+<Tabs groupId="board">
+<TabItem value="4x2" label="RFSoC 4x2" default>
+
+Power the board down first. With the two SMA cables from the kit, connect, as PYNQ's own RF notebooks do:
+
+- **DAC A** to **ADC A**
+- **DAC B** to **ADC B**
+
+A cable from the board's own DAC to its own ADC needs no attenuator ([module 1](./01-kit-power-rf-safety.mdx), rule 3).
+
+</TabItem>
+<TabItem value="zcu208" label="ZCU208">
+
+Use AMD's configuration one from the ZCU208 base overlay notebook, through the XM655 card:
+
+- DAC tile 230 to ADC tile 224
+- DAC tile 231 to ADC tile 225
+
+Each path goes through the Carlisle cables, a male-to-male SMA adapter and a **DC block**, as AMD's notebook shows. Do not leave the DC block out.
+
+</TabItem>
+</Tabs>
+
+## Get the lab onto the board
+
+In a JupyterLab terminal, with the board on a network that reaches the internet:
+
+```bash
+cd /home/xilinx/jupyter_notebooks
+git clone --depth 1 https://github.com/Apexia-Engineering/rfsoc-university.git
+cd rfsoc-university/courses/s4-pynq-bringup/labs/smoke-test
+```
+
+With no internet on the board, download `smoke_test.py` from the repository on your laptop and drag it into JupyterLab's file browser. It is a single file and needs nothing but NumPy, which the image has.
+
+## Run it
+
+```bash
+python3 smoke_test.py --board
+```
+
+Here is what it does:
+
+1. Loads the base overlay and sets up the RF clocks, as in [module 5](./05-base-overlay-tour.mdx).
+2. For each DAC in turn, with every other DAC off: sets a tone (1000 MHz on channel 0, 1500 MHz on channel 1), gain 0.5, and captures 4096 samples from **every** ADC.
+3. Finds which ADC heard the tone, and checks:
+   - the tone is within 2 bins (1.2 MHz) of where it was sent;
+   - it stands at least 30 dB above the noise floor of its capture;
+   - every other ADC is at least 30 dB quieter at that frequency, so each cable reaches one ADC;
+   - halving the gain drops the tone by 6.02 dB, give or take 1 dB, so nothing is clipping.
+4. Turns every DAC off, even if something fails, and prints a report ending in `PASS` or `FAIL`.
+
+## Read the report
+
+This is the report from a **simulated** run (below), so you know its shape. On your board the levels, the noise floor and the SNR will differ: the real path has cable and balun losses, and the DAC's output falls with frequency. The checks have tens of dB of margin for that.
+
+```text
+SIMULATED CAPTURES: no board was used. This checks the analysis, not your hardware.
+S4 smoke test  N 4096  FS 2457.6 MSPS complex  CENTRE 1228.8 MHz  BIN 0.600 MHz
+DAC channel 0: 1000.0 MHz
+  ADC channel 0    -88.1 dBFS at  1001.400 MHz  SNR   6.8 dB
+  ADC channel 1    -93.4 dBFS at   999.000 MHz  SNR   1.3 dB
+  ADC channel 2    -15.4 dBFS at  1000.200 MHz  SNR  79.6 dB  <- cabled
+  ADC channel 3    -92.3 dBFS at  1000.200 MHz  SNR   2.5 dB
+  isolation 72.7 dB  half-gain step -6.02 dB
+DAC channel 1: 1500.0 MHz
+  ADC channel 0    -95.4 dBFS at  1498.800 MHz  SNR  -0.8 dB
+  ADC channel 1    -89.4 dBFS at  1501.200 MHz  SNR   5.2 dB
+  ADC channel 2    -86.8 dBFS at  1498.800 MHz  SNR   7.9 dB
+  ADC channel 3    -15.0 dBFS at  1500.000 MHz  SNR  79.6 dB  <- cabled
+  isolation 71.8 dB  half-gain step -6.02 dB
+PASS: loopback pairs DAC 0 -> ADC 2, DAC 1 -> ADC 3
+```
+
+- **dBFS** here means relative to a complex tone of amplitude 1.0 in the samples `transfer()` returns.
+- **SNR** is the tone's bin above the median of all the other bins in the same capture.
+- The **pairs** line says which receiver channel heard which transmitter. With the 4x2 cabled as above, PYNQ's own spectrum notebook finds transmitter channel 0 on receiver channel 2 and transmitter channel 1 on receiver channel 3, which is the mapping in this report. Any one-to-one mapping passes; the line tells you what your cables actually do.
+
+Why does a 1000 MHz tone show up at 1000.200 MHz?
+
+<NumericAnswer
+  id="s4-nearest-bin"
+  title="The nearest bin"
+  prompt="Bins are 0.6 MHz wide, and one bin sits exactly on the 1228.8 MHz centre. Which bin frequency is nearest to 1000 MHz, in MHz?"
+  answer={1000.2}
+  tolerance={0.01}
+  unit="MHz"
+  traps={[
+    {value: 1000, why: "1000 MHz is 228.8 MHz below the centre, which is 381.33 bins. No bin sits exactly there."},
+    {value: 999.6, why: "That is bin 382 below the centre, 0.4 MHz away. Bin 381 is only 0.2 MHz away."},
+  ]}
+  explain="228.8 / 0.6 = 381.33, so the nearest bin is 381 below the centre: 1228.8 − 381 × 0.6 = 1000.2 MHz. The tone sits a third of a bin off it and reads about 0.4 dB low, which the window's design keeps under 0.83 dB in the worst case."
+/>
+
+<NumericAnswer
+  id="s4-half-gain"
+  title="The linearity check"
+  prompt="The gain goes from 0.5 to 0.25, and the gain sets the tone's amplitude. By how many dB should the tone drop? Answer with a minus sign."
+  answer={-6.02}
+  tolerance={0.01}
+  unit="dB"
+  traps={[
+    {value: -3.01, why: "That is half the power. Halving the amplitude quarters the power: 20 log10(0.5)."},
+    {value: -6, why: "Close, but the check uses the exact value. 20 log10(0.5) = −6.0206."},
+  ]}
+  explain="20 × log10(0.25 / 0.5) = −6.02 dB. A clipping ADC drops less than that, because the top of the tone was already cut off."
+/>
+
+## Run it without a board
+
+On your laptop, from the repository with the virtual environment from [S1](../s1-free-sim-tools/04-python-and-cocotb.mdx) active:
+
+```bash
+cd courses/s4-pynq-bringup/labs/smoke-test
+python3 smoke_test.py --simulate
+make test
+```
+
+`--simulate` replaces the board with a model: each cabled tone arrives 9 dB below the DAC gain, every ADC adds white noise 60 dB below full scale, and samples are rounded to 16 bits. It checks the analysis and the decisions, not hardware, and it says so on its first line. `make test` runs 23 checks on that analysis and then fails the script on purpose in every way two cables can go wrong: a missing cable, a cable split to two ADCs, two DACs into one ADC, a clipping input and a mistuned DAC. CI runs it on every change.
+
+## Make it fail on purpose
+
+On the board, unscrew the cable from **ADC B** and run the test again. The second DAC goes unheard:
+
+```text
+DAC channel 1: 1500.0 MHz
+  ...
+  no ADC heard this DAC (not cabled)
+problem: found 1 loopback pair(s), expected 2: check the SMA cables go from a DAC port to an ADC port
+FAIL: loopback pairs DAC 0 -> ADC 2
+```
+
+Reconnect it and the test passes again. A test you have never seen fail proves nothing.
+
+<Quiz
+  id="s4-read-failures"
+  title="Read the failure"
+  questions={[
+    {
+      prompt: "The report says `only 0.0 dB between ADC 2 and the next loudest ADC (need 30): a split cable or crosstalk`. What is the likeliest cause?",
+      choices: [
+        "One DAC's cable reaches two ADCs, through a splitter or a T",
+        {text: "The ADC is clipping", why: "Clipping shows up in the half-gain step, not in isolation between channels."},
+        {text: "The DAC is on the wrong frequency", why: "That fails the frequency check. Isolation compares the same frequency on two ADCs."},
+      ],
+      answer: 0,
+      explain: "Two ADCs hear the tone equally loudly, so the signal is reaching both. Use one cable per DAC.",
+    },
+    {
+      prompt: "Every pair is found, but the report says `halving the gain moved the tone -4.30 dB`. What do you check?",
+      choices: [
+        {text: "That the cables are tight", why: "A loose cable lowers the level at both gains alike. The step between them stays 6.02 dB."},
+        "Whether something in the path is driving the ADC into clipping, such as an amplifier",
+        {text: "The noise floor", why: "The tone is far above the noise, so noise does not move the step by 1.7 dB."},
+      ],
+      answer: 1,
+      explain: "At the higher gain the tone is flattened at the ADC's full scale, so it reads lower than it should, and the drop to half gain looks smaller than 6.02 dB. The kit cables cannot do this on their own.",
+    },
+  ]}
+/>
+
+## Plot the spectrum
+
+The report is the test; a plot is how you look. In a notebook on the board, in the lab's folder:
+
+```python
+import matplotlib.pyplot as plt
+import smoke_test as st
+from pynq.overlays.base import BaseOverlay
+
+base = BaseOverlay('base.bit')
+base.init_rf_clks()
+tx = base.radio.transmitter.channel[0]
+tx.dac_block.MixerSettings['Freq'] = 1000
+tx.control.gain = 0.5
+tx.control.enable = True
+x = base.radio.receiver.channel[2].transfer(4096)
+tx.control.enable = False
+
+freqs, level = st.spectrum(x)
+plt.plot(freqs / 1e6, level)
+plt.title('CF 1228.8 MHz · SPAN 2457.6 MHz · BIN 0.6 MHz · N 4096')
+plt.xlabel('Frequency (MHz)')
+plt.ylabel('dBFS')
+plt.show()
+```
+
+Then move the tone to 300 MHz and to 2100 MHz, near the two edges of the captured band, and compare their levels with the 1000 MHz tone. The receive path's decimation filter and the DAC's own frequency response both shape them; [101 First light](../c101-first-light) takes each apart.
+
+## If it does not pass
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `found 0 loopback pair(s), expected 2` | No cables, or cables from ADC to ADC | Connect each DAC port to an ADC port |
+| `found 1 loopback pair(s), expected 2` | One cable missing or loose | Check both ends of each cable |
+| `two DACs reached the same ADC` | Both cables end on one ADC, through a combiner | One cable per DAC, each to its own ADC |
+| `a split cable or crosstalk` | One DAC reaches two ADCs | Remove the splitter or T |
+| `halving the gain moved the tone` | The ADC is clipping | Remove any amplifier; add attenuation |
+| `tone at ... MHz, expected ... MHz` | The DAC did not tune, or the clocks are wrong | Reboot the board and run again; if it persists, report it with the output |
+| `ModuleNotFoundError: No module named 'pynq'` | Run outside PYNQ's environment | Use a JupyterLab terminal, or `sudo -i` over SSH |
+
+<details>
+<summary>The whole script: <code>labs/smoke-test/smoke_test.py</code></summary>
+
+<CodeBlock language="python" title="labs/smoke-test/smoke_test.py">{smokeTest}</CodeBlock>
+
+</details>
+
+:::note[First board runs]
+This lab's analysis is tested in CI, but the board steps have not yet been run on hardware by the course team. If you run it on a real RFSoC 4x2 or ZCU208, please [open an issue](https://github.com/Apexia-Engineering/rfsoc-university/issues/new) with your board, the image version and the full report, whether it passed or not.
+:::
+
+<Sources
+  from={{}}
+  note={<>The base overlay's RF notebooks and <code>rfsystem</code> driver in the <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ repository</a> (loopback cabling, converter settings, capture limits). F. J. Harris, "On the use of windows for harmonic analysis with the discrete Fourier transform", Proc. IEEE 66(1), 1978 (the 4-term Blackman-Harris window and its 0.83 dB scalloping loss).</>}
+/>

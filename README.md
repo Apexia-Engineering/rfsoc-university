@@ -46,7 +46,7 @@ make site       # production build into site/build
 
 ## Tool versions
 
-Pinned in [`toolchains/versions.yaml`](toolchains/versions.yaml) as of 2026-12-07: Vivado and Vitis 2026.1, PYNQ 3.1.1, GHDL 4.1.0, Icarus Verilog 12.0, Verilator 5.020, cocotb 2.1.0, and the CASPER matrix for the RFSoC 4x2 (Ubuntu 20.04, MATLAB R2022a, Vivado 2023.1, branch m2022a).
+Pinned in [`toolchains/versions.yaml`](toolchains/versions.yaml) as of 2026-12-07 (PYNQ rechecked 2026-12-20): Vivado and Vitis 2026.1, PYNQ 4.0.0, GHDL 4.1.0, Icarus Verilog 12.0, Verilator 5.020, cocotb 2.1.0, and the CASPER matrix for the RFSoC 4x2 (Ubuntu 20.04, MATLAB R2022a, Vivado 2023.1, branch m2022a).
 
 RFSoC parts need a paid Vivado license (or an AMD University Program license). Every RFSoC lab ships a prebuilt bitstream, so you can run it with Vivado Lab Edition or PYNQ before you can build it.
 

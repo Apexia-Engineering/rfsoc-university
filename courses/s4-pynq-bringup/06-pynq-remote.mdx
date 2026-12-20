@@ -1,0 +1,188 @@
+---
+title: "PYNQ.remote: drive the board from your laptop"
+sidebar_label: "6. PYNQ.remote"
+sidebar_position: 6
+description: Work on the board from your own editor today, and see what PYNQ.remote changes, what it needs and where it stands.
+tools: [pynq]
+board_check: pending
+image: /img/social/s4.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+By the end of this module you edit and run code on the board from your own laptop, and you know what PYNQ.remote is, what it would take to use it on an RFSoC board, and whether you should yet.
+
+There are two ways to work from a laptop, and they are different things:
+
+| | Classic image, remote editing | PYNQ.remote |
+| --- | --- | --- |
+| Where your Python runs | on the board | on your laptop |
+| What runs on the board | the full PYNQ image from module 2 (Ubuntu, JupyterLab, about 7 GB) | a small server and the PYNQ.cpp library (about 238 MB for the 4x2) |
+| Image | the one you already have | none published: you build it |
+| Status | works today | beta in PYNQ 4.0.0 |
+
+## Part 1: your editor, the classic image
+
+**You need:** the board on the network from [module 3](./03-network-and-jupyter.mdx), and an SSH client (built into Linux, macOS and Windows 10 and later).
+
+1. Make a key and copy it to the board, so you stop typing the password:
+
+   ```bash
+   ssh-keygen -t ed25519
+   ssh-copy-id xilinx@192.168.3.1
+   ```
+
+   On Windows, where there is no `ssh-copy-id`, append the contents of `%USERPROFILE%\.ssh\id_ed25519.pub` to `/home/xilinx/.ssh/authorized_keys` on the board.
+
+2. Open the board in your editor. In VS Code, install the **Remote - SSH** extension, run **Remote-SSH: Connect to Host**, enter `xilinx@192.168.3.1`, and open `/home/xilinx/jupyter_notebooks`. Files you edit are the files on the board.
+
+3. Run PYNQ code as root, in the editor's terminal:
+
+   ```bash
+   sudo -i
+   cd /home/xilinx/jupyter_notebooks/my_project
+   python3 my_script.py
+   ```
+
+4. Keep the master copy of your work on your laptop, in Git, and push it to the board:
+
+   ```bash
+   rsync -av --exclude .git ./my_project/ xilinx@192.168.3.1:/home/xilinx/jupyter_notebooks/my_project/
+   ```
+
+   The board then holds nothing you cannot rebuild, which makes [module 7](./07-backups-and-recovery.mdx) easy.
+
+Notebooks still run best in JupyterLab in your browser, against the board's own server.
+
+## Part 2: PYNQ.remote
+
+PYNQ.remote moves the Python API to your laptop. Your laptop's `pynq` package sends every overlay download, register read and write, memory allocation and DMA transfer to the board over gRPC, and a small server on the board carries them out with PYNQ.cpp, a C++ version of the PYNQ API. Your notebooks run on the laptop with the laptop's CPU, memory and Python packages, and the board image shrinks to the essentials.
+
+As of PYNQ 4.0.0 the project calls it **beta**. It supports overlay download, MMIO, DMA, `allocate`, PS GPIO, multiple boards and, on RFSoC remote images, control of the RF clocks and data converters. Interrupts are not supported yet. The RFSoC-PYNQ boards are on its list of validated platforms.
+
+### The board side: you build the image
+
+No PYNQ.remote images are published. You build one with the PYNQ build container:
+
+```bash
+git clone --recursive https://github.com/Xilinx/RFSoC-PYNQ.git
+cd RFSoC-PYNQ
+make pynqremote BOARD=RFSoC4x2        # writes RFSoC4x2-4.0.0-remote.img
+```
+
+That needs Docker and **Vivado and Vitis 2025.2** on the build machine. The build runs Vivado on the XCZU48DR to export the board's processor configuration, so it also needs a Vivado license that covers that device; [S2](../s2-vivado-vitis) covers licensing. Boot the result like any image. It answers on 192.168.2.99 and on DHCP, and the first serial login, as `amd-edf`, asks you to set a password.
+
+### The laptop side: install and connect
+
+This part needs no board. The Linux steps below were tested as written with Python 3.12 and 3.13.
+
+Use **Python 3.10, 3.11 or 3.12**. `pynq` 4.0.0 pins `numpy<2.0` and `grpcio==1.64.0`, and neither has prebuilt packages for Python 3.13, so on 3.13 pip starts compiling NumPy 1.26 from source and does not get far. On Python 3.12 the install takes well under a minute.
+
+<Tabs groupId="os">
+<TabItem value="unix" label="Linux and macOS" default>
+
+```bash
+python3.12 -m venv ~/pynq-remote
+source ~/pynq-remote/bin/activate
+PYNQ_REMOTE=1 pip install pynq
+```
+
+</TabItem>
+<TabItem value="windows" label="Windows (PowerShell)">
+
+```powershell
+py -3.12 -m venv $HOME\pynq-remote
+& $HOME\pynq-remote\Scripts\Activate.ps1
+$env:PYNQ_REMOTE="1"; pip install pynq
+```
+
+</TabItem>
+</Tabs>
+
+`PYNQ_REMOTE=1` at install time picks the client: gRPC instead of the board's native libraries. A second variable, `PYNQ_REMOTE_DEVICES`, says which board to talk to, and it must be set **before** `import pynq`:
+
+```python
+import os
+os.environ['PYNQ_REMOTE_DEVICES'] = '192.168.2.99'
+
+from pynq import Overlay
+overlay = Overlay('base.bit')        # the .bit and .hwh files live on your laptop
+```
+
+With no board at that address, `import pynq` still works and the first call that needs the board fails after about five seconds with:
+
+```text
+RuntimeError: Failed to connect to remote device
+```
+
+The package also installs a host-side self-test. `pynq remote-selftest --ip 192.168.2.99 --list` names its stages: preflight, connectivity, connect, host packages, file and buffer round trips, overlay download, MMIO and GPIO, and RF data converter control. Run it without `--list`, and with `--bitstream` pointing at a base overlay, once you have a remote image booted.
+
+<Parsons
+  id="s4-remote-order"
+  title="Connect to a remote board"
+  prompt="Put the lines of a PYNQ.remote script in order. One line does not belong."
+  lines={[
+    "import os",
+    "os.environ['PYNQ_REMOTE_DEVICES'] = '192.168.2.99'",
+    "from pynq import Overlay",
+    "overlay = Overlay('base.bit')",
+  ]}
+  distractors={[
+    {text: "os.environ['PYNQ_REMOTE'] = '1'", why: "PYNQ_REMOTE matters when pip installs the package. At run time, PYNQ_REMOTE_DEVICES is the one that counts."},
+  ]}
+/>
+
+### Keep it on a private network
+
+The client opens an **unencrypted, unauthenticated** gRPC channel to port 7967 on the board. Anyone who can reach that port can load bitstreams and read and write the board's memory. Use PYNQ.remote only on a USB link, a direct cable or a lab network you control, and never forward port 7967 through a router.
+
+### Should you use it yet?
+
+For this course, not yet. The S4 smoke test imports the base overlay's own Python package, which lives on the classic image; `PYNQ_REMOTE=1 pip install pynq` installs no board overlays on your laptop. Come back to PYNQ.remote in [110 PYNQ](../c110-pynq), where you build your own overlays and can carry their files to the laptop.
+
+<Quiz
+  id="s4-remote-facts"
+  title="PYNQ.remote facts"
+  questions={[
+    {
+      prompt: "Your laptop has Python 3.13. `PYNQ_REMOTE=1 pip install pynq` sits compiling NumPy for minutes. What is the fix?",
+      choices: [
+        "Make the virtual environment with Python 3.12 (or 3.10 or 3.11) and install again",
+        {text: "Install NumPy 2 first", why: "pynq 4.0.0 requires NumPy older than 2.0, so pip would replace it with 1.26 anyway."},
+        {text: "Leave out PYNQ_REMOTE=1", why: "Then pip tries to install the board-side package, which builds native code for the board, not the client."},
+      ],
+      answer: 0,
+      explain: "pynq 4.0.0 pins numpy<2.0 and grpcio 1.64.0. Both have ready-made packages for Python 3.12 and older, and none for 3.13.",
+    },
+    {
+      prompt: "Why must PYNQ.remote stay on a network you control?",
+      choices: [
+        {text: "It sends a lot of data", why: "Bandwidth is a performance question. The risk is who can connect."},
+        "Its gRPC port has no encryption and no login: anyone who reaches it controls the board",
+        {text: "gRPC only works without a router", why: "gRPC routes like any TCP service. That is exactly why the port must not be exposed."},
+      ],
+      answer: 1,
+      explain: "The client uses an insecure gRPC channel to port 7967. Treat the port as root access to the board.",
+    },
+  ]}
+/>
+
+## Check your work
+
+- [ ] VS Code (or your editor) has the board's `/home/xilinx/jupyter_notebooks` open over SSH.
+- [ ] On your laptop, `python -c "import pynq; print(pynq.__version__)"` prints `4.0.0` inside the PYNQ.remote environment.
+
+## If it does not work
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `Permission denied (publickey,password)` | Wrong password, or the key was not copied | Log in once with the password, then repeat `ssh-copy-id` |
+| pip compiles `numpy-1.26.4.tar.gz` or `grpcio` for minutes | Python 3.13 or newer | Make the environment with Python 3.10 to 3.12 |
+| `RuntimeError: Failed to connect to remote device` | No PYNQ.remote server at that address: wrong IP, classic image, or board off | Check the address; a classic image does not run the remote server |
+| `ModuleNotFoundError: No module named 'pynq.overlays.base'` on the laptop | The client install carries no board overlays | Run base-overlay code on the board, as in part 1 |
+
+<Sources
+  from={{}}
+  note={<>PYNQ documentation: <a href="https://pynq.readthedocs.io/en/latest/pynq_remote.html">PYNQ.remote</a>, its quick start, image build guide, status page and environment variables. The <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> Makefile (remote image target) and the pynq 4.0.0 client code (gRPC port 7967, insecure channel). The laptop install and the connection error were reproduced with pynq 4.0.0 on Python 3.12 and 3.13.</>}
+/>

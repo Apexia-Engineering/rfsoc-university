@@ -1,0 +1,166 @@
+---
+title: "Tour of the base overlay"
+sidebar_label: "5. The base overlay"
+sidebar_position: 5
+description: Load the base overlay, drive its LEDs and switches from Python, and follow a tone from the RF-DAC settings to the RF-ADC samples.
+tools: [pynq]
+board_check: pending
+image: /img/social/s4.png
+---
+
+By the end of this module you can load the base overlay from Python, find its IP blocks, drive the board's LEDs and read its switches, and say exactly what happens to a tone between the DAC settings you write and the ADC samples you read back. Module 8's smoke test relies on every number on this page.
+
+**You need:** JupyterLab open on the board ([module 3](./03-network-and-jupyter.mdx)). Create a new notebook and run the cells below in it.
+
+## What an overlay is
+
+An overlay is a bitstream for the programmable logic plus a `.hwh` file that describes the hardware inside it. PYNQ reads the `.hwh`, finds every IP block, and gives each one a Python driver. The **base overlay** ships on the image and exercises most of the board: the RF data converters, the PL's DDR4, the LEDs, switches and buttons, two Pmod processors and, on the RFSoC 4x2, the SYZYGY port and the 100 Gb Ethernet core behind the QSFP28 cage. On the 4x2 the image's startup script loads it at every boot, which is why the user LEDs flash.
+
+```python
+from pynq.overlays.base import BaseOverlay
+
+base = BaseOverlay('base.bit')
+sorted(base.ip_dict)[:12]
+```
+
+`ip_dict` lists the IP blocks by name. A few have friendlier attributes on `base`, set up by the overlay's own Python class:
+
+| Attribute | What it is | RFSoC 4x2 | ZCU208 |
+| --- | --- | --- | --- |
+| `base.leds` | user LEDs, through an AXI GPIO block | 4 | 8 |
+| `base.switches` | DIP switches | 4 | 8 |
+| `base.buttons` | push buttons | 5 | 5 |
+| `base.radio` | the RF transmit and receive path | 2 DACs, 4 ADCs | see AMD's notebook |
+| `base.PMODA`, `base.PMODB` | the two Pmod processors | yes | no |
+
+```python
+base.leds[0:4].on()        # the same call the startup script uses
+base.switches.read()       # the 4x2's four switches as one number, 0 to 15
+base.leds[0:4].off()
+```
+
+On the RFSoC 4x2 the OLED is yours once the board has booted:
+
+```python
+from rfsoc4x2 import oled
+display = oled.oled_display()
+display.write("Hello from\nmodule 5")
+```
+
+## The notebooks that came with it
+
+The image puts example notebooks for the base overlay next to the general PYNQ ones in JupyterLab's file browser. For the RF converters, run these three in order:
+
+1. `01_rf_dataconverter_introduction.ipynb`: the radio hierarchy and the RF-DC settings you can change.
+2. `02_rf_spectrum_analysis.ipynb`: windowing, the FFT and a power spectral density, from a DAC-to-ADC loopback.
+3. `03_rf_spectrum_sweep.ipynb`: tuning across the band.
+
+They use the loopback cables described in [module 8](./08-smoke-test.mdx). The RFSoC 4x2's base folder also has notebooks for the buttons, LEDs and switches, the PL DDR4, register maps, the SYZYGY port, the OLED, the 100 Gb Ethernet core and the power monitors. The 4x2 image also installs the University of Strathclyde's spectrum analyzer, [rfsoc_sam](https://github.com/strath-sdr/rfsoc_sam).
+
+Run one RF notebook at a time. Two kernels that both load the base overlay and drive the converters fight over the same hardware; shut a kernel down (**Kernel, Shut Down Kernel**) before you start the next.
+
+## The RF path, step by step
+
+```python
+base.init_rf_clks()
+base.radio.transmitter.get_channel_description()
+base.radio.receiver.get_channel_description()
+```
+
+`init_rf_clks()` programs the board's clock chips (an LMK04828 and LMX2594s) to 245.76 MHz and 491.52 MHz. Every converter's PLL locks to the 491.52 MHz reference, so run it once per session before you touch the radio. The two descriptions map each channel number to its RF tile: ADC tiles are numbered from 224 and DAC tiles from 228.
+
+Here is what the base overlay does with a tone, using the settings its driver applies:
+
+1. **Transmit.** Each transmitter channel has an *amplitude controller* that feeds the DAC a constant, set by `control.gain` (0 to 1), while `control.enable` is true. The DAC's fine mixer multiplies that constant by its numerically controlled oscillator, so a constant becomes a tone at the mixer frequency, `dac_block.MixerSettings['Freq']`, in MHz. The DAC samples at 4915.2 MSPS.
+2. **Receive.** Each ADC also samples at 4915.2 MSPS. Its fine mixer is set to −1228.8 MHz, which moves 1228.8 MHz down to 0 Hz, and a decimate-by-2 filter halves the rate.
+3. **Capture.** `transfer(n)` asks the receive path's packet generator for `n` samples (16 to 32768), moves them to memory over two DMA engines (one for I, one for Q), and returns them as complex numbers scaled so that full scale is 1.0.
+
+```python
+tx = base.radio.transmitter.channel[0]
+tx.dac_block.MixerSettings['Freq'] = 900     # MHz
+tx.control.gain = 0.5
+tx.control.enable = True
+
+x = base.radio.receiver.channel[2].transfer(4096)
+tx.control.enable = False
+x[:4]
+```
+
+<NumericAnswer
+  id="s4-complex-rate"
+  title="The rate you capture at"
+  prompt="The ADC samples at 4915.2 MSPS and the receive path decimates by 2. At what rate do the complex samples from `transfer()` arrive?"
+  answer={2457.6}
+  tolerance={0.05}
+  unit="MSPS"
+  traps={[
+    {value: 4915.2, why: "That is the ADC's own rate, before the decimate-by-2 filter."},
+    {value: 1228.8, why: "That is the mixer frequency, the centre of the band you capture, not a sample rate."},
+  ]}
+  explain="4915.2 / 2 = 2457.6 MSPS. Because the samples are complex, they cover 2457.6 MHz of spectrum: 1228.8 MHz either side of the centre, which is the whole first Nyquist zone."
+/>
+
+<NumericAnswer
+  id="s4-baseband-offset"
+  title="Where the tone lands"
+  prompt="The DAC sends 900 MHz. The ADC's mixer moves 1228.8 MHz to 0 Hz. At what frequency is the tone in the complex samples, in MHz? Use a minus sign if it is below zero."
+  answer={-328.8}
+  tolerance={0.05}
+  unit="MHz"
+  traps={[
+    {value: 328.8, why: "Right size, wrong side. 900 MHz is below the 1228.8 MHz centre, so it lands below 0 Hz."},
+    {value: 2128.8, why: "The mixer moves 1228.8 MHz down to 0 Hz, so it subtracts 1228.8 MHz from every frequency."},
+  ]}
+  explain="900 − 1228.8 = −328.8 MHz. Complex samples tell positive from negative frequencies, so a spectrum of them puts this tone 328.8 MHz left of centre."
+/>
+
+<NumericAnswer
+  id="s4-bin-width"
+  title="Bin width"
+  prompt="You take an FFT of 4096 of those complex samples. How wide is each frequency bin, in MHz?"
+  answer={0.6}
+  tolerance={0.001}
+  unit="MHz"
+  traps={[
+    {value: 1.2, why: "That divides the ADC's 4915.2 MSPS. The samples you transform arrive at 2457.6 MSPS."},
+    {value: 0.3, why: "That would be true for real samples, which only show half the band. These are complex and show the whole 2457.6 MHz."},
+  ]}
+  explain="2457.6 MHz / 4096 = 0.6 MHz per bin."
+/>
+
+<Quiz
+  id="s4-no-tone"
+  title="Silent transmitter"
+  questions={[
+    {
+      prompt: "You set `tx.dac_block.MixerSettings['Freq'] = 1500` and `tx.control.gain = 0.5`, capture, and see only noise. The cable is fine. What did you most likely leave out?",
+      choices: [
+        "`tx.control.enable = True`",
+        {text: "`rx.adc_block.MixerSettings['Freq'] = 1500`", why: "The receive mixer stays at −1228.8 MHz, and 1500 MHz is inside the 0 to 2457.6 MHz band it captures. No change is needed."},
+        {text: "A Nyquist zone setting on the DAC", why: "The driver sets the first Nyquist zone, which covers 1500 MHz."},
+      ],
+      answer: 0,
+      explain: "With enable false, the amplitude controller sends zeros, and a mixer turns zeros into silence whatever its frequency.",
+    },
+  ]}
+/>
+
+## Check your work
+
+- [ ] `base.leds[0:4].on()` lights the user LEDs and `.off()` turns them off.
+- [ ] You can explain why a 900 MHz tone appears 328.8 MHz below the centre of a capture.
+- [ ] Your notebook ends with `tx.control.enable = False`, so nothing is left transmitting.
+
+## If it does not work
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| A `Permission denied` error when you load the overlay | The Python process is not root | Use a notebook in JupyterLab, or `sudo -i` over SSH |
+| `AttributeError: 'BaseOverlay' object has no attribute 'radio'` | A different bitstream is loaded | Load `BaseOverlay('base.bit')` again |
+| `ValueError: Packet size incorrect, should be in range 16 to 32768.` | `transfer()` was asked for too few or too many samples | Ask for 16 to 32768 |
+| `ValueError: Programmable Gain must be in range 0 to 1.` | Gain outside 0 to 1 | It is a fraction of the DAC's full scale |
+
+<Sources
+  from={{}}
+  note={<><a href="https://www.rfsoc-pynq.io/rfsoc_4x2_base_overlay.html">RFSoC 4x2 base overlay</a> and its notebooks. The base overlay's Python class, startup script and <code>rfsystem</code> radio driver in the <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ repository</a> (converter rates, mixer settings, gain and capture limits). AMD PG269 (RF Data Converter mixers and decimation).</>}
+/>

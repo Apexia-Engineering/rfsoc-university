@@ -1,0 +1,189 @@
+---
+title: "Kit contents, power, cables and RF safety"
+sidebar_label: "1. Kit, power and RF safety"
+sidebar_position: 1
+description: Unpack the RFSoC 4x2 or ZCU208, power it correctly, and learn what may and may not go into its RF ports.
+tools: [pynq]
+board_check: pending
+image: /img/social/s4.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+By the end of this module your board is on the bench with the right power supply, and you know the three rules that keep its RF converters alive. The RF ports are wired straight to the RFSoC's data converters. A mistake here costs the board, so this module comes before the software.
+
+**You need:** the kit, a flat bench with some airflow, and nothing plugged in yet.
+
+## What is in the box
+
+<Tabs groupId="board">
+<TabItem value="4x2" label="RFSoC 4x2" default>
+
+Real Digital ships the RFSoC 4x2 kit with:
+
+- the RFSoC 4x2 board, built on the Zynq UltraScale+ RFSoC Gen 3 XCZU48DR;
+- a 120 W power supply, 12 V at 10 A, with a 2.1 mm center-positive barrel plug;
+- a 16 GB microSD card with a PYNQ image already on it;
+- a micro-USB 3.0 cable, which carries the network link to your computer in module 3;
+- two SMA cables, for looping the board's outputs back into its inputs in module 8.
+
+Six of the board's SMA ports carry RF: four inputs to RF-ADCs and two outputs from RF-DACs, named on the silkscreen (PYNQ's notebooks use the names DAC A, DAC B, ADC A and ADC B). Each one passes through a MACOM MABA-011118 balun, rated for 10 MHz to 10 GHz, on its way to the chip.
+
+Worth having as well: a microSD card reader, a second branded 16 GB or larger card (module 2), a micro-USB 2.0 cable for the PROG UART serial console, and an Ethernet cable.
+
+</TabItem>
+<TabItem value="zcu208" label="ZCU208">
+
+AMD's ZCU208 evaluation kit includes:
+
+- the ZCU208 board, also built on the XCZU48DR;
+- the CLK104 RF clock card, which the base overlay needs for its converter clocks;
+- the XM655 breakout card, which brings the converter channels out to SMAs through baluns, and the XM650 loopback card;
+- a 12 V power adapter;
+- a Vivado license locked to the XCZU48DR device ([S2](../s2-vivado-vitis) explains how to use it).
+
+To loop a DAC into an ADC through the XM655 you also need Carlisle cables, SMA adapters and DC blocks. AMD's own loopback notebook uses a DC block in every DAC-to-ADC path. If your kit has no microSD card, buy a branded 16 GB or larger one.
+
+</TabItem>
+</Tabs>
+
+## Power
+
+<Tabs groupId="board">
+<TabItem value="4x2" label="RFSoC 4x2" default>
+
+Use the kit's supply. The board accepts 10.7 V to 13.3 V, and its hot-swap controller cuts the power above about 110 W. The power switch is labelled **ON-OFF**, in the upper right corner.
+
+</TabItem>
+<TabItem value="zcu208" label="ZCU208">
+
+Power goes into **J50**, a 6-pin Mini-Fit connector, and the switch is **SW15**. Never plug a PC ATX or PCIe 6-pin cable into J50, even though it fits. Its pinout is different, and AMD's guide warns that it damages the board.
+
+</TabItem>
+</Tabs>
+
+Before you handle either board, touch bare metal to discharge yourself, hold the board by its edges and keep it on its antistatic bag. A static spark on an SMA center pin goes straight to the converter, through nothing but a balun and a capacitor.
+
+## The three RF rules
+
+### 1. Board on before any signal, signal off before the board
+
+AMD's data sheet is blunt: do not apply input signals unless the ADC supplies are present. A signal generator driving an ADC port on an unpowered board can damage the input. So the order is always:
+
+1. Board powered and booted.
+2. Signal source on, starting at its lowest level.
+3. Signal source off.
+4. Board shut down.
+
+<Parsons
+  id="s4-power-order"
+  title="Power-up with a signal generator"
+  prompt="You want to look at a signal generator's tone on ADC A. Put the steps in order. Two steps do not belong."
+  lines={[
+    "Set the generator's RF output to off",
+    "Connect the generator to ADC A through a 20 dB attenuator",
+    "Power on the board and wait for it to finish booting",
+    "Turn the generator's output on at its lowest level",
+    "Raise the level while you watch the spectrum",
+    "Turn the generator's output off",
+    "Shut the board down",
+  ]}
+  distractors={[
+    {text: "Power on the generator's output, then the board", why: "That drives the ADC input while its supplies are off, which the data sheet forbids."},
+    {text: "Unplug the board's power while the generator is still on", why: "Same problem on the way down: the signal outlives the ADC supplies."},
+  ]}
+/>
+
+### 2. Full scale is about +1 dBm
+
+The Gen 3 RF-ADC reaches full scale at about **+1 dBm** into its 100 Ω on-die termination, which is about 1 V peak-to-peak across the differential pair. Anything bigger clips. The data sheet allows up to +14.6 dBm only after the ADC's digital step attenuator has been set to 15 dB or more, and nothing you do in this course sets it. Treat +1 dBm at the SMA as the ceiling, and use fixed SMA attenuators to stay below it.
+
+<NumericAnswer
+  id="s4-fullscale-vpp"
+  title="Check the data sheet's arithmetic"
+  prompt="Full scale is +1 dBm into 100 Ω. What is that as a peak-to-peak voltage, in volts?"
+  answer={1.0035}
+  tolerance={0.02}
+  unit="V"
+  traps={[
+    {value: 0.3548, why: "That is the RMS voltage. A sine wave's peak-to-peak value is 2√2 times its RMS value."},
+    {value: 0.5017, why: "That is the peak, from zero to the top. Peak-to-peak is twice that."},
+    {value: 0.7096, why: "That assumes 50 Ω. The ADC's on-die termination is 100 Ω across the differential pair."},
+  ]}
+  hint="Turn dBm into watts first: P = 10^(dBm/10) mW. Then V_rms = √(P·R)."
+  explain="P = 10^(0.1) mW = 1.259 mW. V_rms = √(1.259 × 10⁻³ × 100) = 0.355 V. V_pp = 2√2 × 0.355 = 1.00 V, which matches the data sheet's 1 VPPD."
+/>
+
+<NumericAnswer
+  id="s4-attenuator"
+  title="Pick an attenuator"
+  prompt="A lab signal generator can put out +20 dBm. You want no more than −10 dBm at the ADC, even if someone turns it all the way up. How much attenuation do you need, at least?"
+  answer={30}
+  tolerance={0.1}
+  unit="dB"
+  traps={[
+    {value: 20, why: "That brings +20 dBm down to 0 dBm, which is still above the −10 dBm you allowed yourself."},
+    {value: 10, why: "That only gets +20 dBm down to +10 dBm, which is over full scale."},
+  ]}
+  explain="+20 dBm − 30 dB = −10 dBm. A 30 dB SMA attenuator (or a 20 dB and a 10 dB in series) makes the worst case safe, whatever the generator is set to."
+/>
+
+### 3. The board's own DACs are safe; other transmitters are not
+
+A cable from one of the board's DACs straight into one of its ADCs is safe. The RF-DAC cannot drive more than a few dBm, so at worst the ADC clips. That is why PYNQ's own notebooks, and module 8, loop the kit cables from DAC to ADC with no attenuator.
+
+Everything with more power behind it is a hazard: a radio, a transmitter's output, a power amplifier, or an antenna placed next to a strong transmitter. Put an attenuator, and usually a filter, in front of the ADC first.
+
+The DAC outputs work the other way. Connect them to cables, attenuators and test equipment, never to an antenna. Transmitting over the air without a license is illegal in most bands, and a stray tone can disturb nearby equipment, pacemakers and emergency radios included. Every PYNQ RF notebook carries the same warning.
+
+<Quiz
+  id="s4-rf-rules"
+  title="Safe or not"
+  questions={[
+    {
+      prompt: "Which of these can go straight into an ADC port with no attenuator?",
+      choices: [
+        "One of the board's own DAC outputs, through a kit SMA cable",
+        {text: "A handheld radio's antenna port while it transmits", why: "A handheld puts out watts, which is +30 dBm or more. That is far beyond the ADC's +1 dBm full scale."},
+        {text: "A signal generator set to +10 dBm", why: "+10 dBm is 9 dB over full scale. Put at least 10 dB of attenuation in front of it, and more if someone else might turn it up."},
+      ],
+      answer: 0,
+      explain: "The RF-DAC's maximum output is a few dBm, so a DAC-to-ADC loopback can at worst clip the ADC. That is how module 8 tests the board.",
+    },
+    {
+      prompt: "The board is off and a signal generator is still driving ADC B at −20 dBm. Is that fine because the level is low?",
+      choices: [
+        {text: "Yes, −20 dBm is far below full scale", why: "The data sheet's rule does not depend on the level: apply no input signal unless the ADC supplies are present."},
+        "No: turn the source off before the board goes off, whatever the level",
+      ],
+      answer: 1,
+      explain: "The data sheet's maximum input ratings only hold while both ADC supplies are present. Sources go off before the board, every time.",
+    },
+  ]}
+/>
+
+## Cables and connectors
+
+- Turn the SMA's coupling nut, not the cable body. Twisting the body grinds the center pin.
+- Tighten by finger, or with an SMA torque wrench at 0.9 N·m (8 in-lb). A plain spanner makes it easy to overtighten and crack a connector.
+- On the ZCU208, AMD warns that the XM655's Carlisle cables kink easily. Screw them on by their housings, and keep loose male pins away from the SMA leads so nothing shorts.
+
+## Check your work
+
+- [ ] The supply on your bench is the one from the kit (4x2) or the 12 V adapter into J50 (ZCU208).
+- [ ] Nothing is connected to any SMA port yet.
+- [ ] You have an attenuator ready for anything that is not the board's own DAC.
+
+## If something goes wrong
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| No LEDs at all when you switch on | Supply not plugged in at the wall, or switched off at the board | Check both ends; on the 4x2 the switch is ON-OFF at the upper right |
+| The 4x2 switches itself off under load | The hot-swap controller cut power above about 110 W, or the supply is not the kit's | Use the kit's 12 V 10 A supply; check nothing on the SYZYGY or Pmod headers is shorted |
+| A tone is flat-topped or the spectrum is full of harmonics | The ADC is clipping: more than about +1 dBm at the input | Add attenuation until the level drops 1 dB for every 1 dB you add |
+
+<Sources
+  from={{}}
+  note={<>Real Digital, <a href="https://www.realdigital.org/hardware/rfsoc-4x2">RFSoC 4x2 product page</a> and Reference Manual Rev A6 (kit contents, power, baluns). AMD, <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926 v1.14</a> (RF-ADC full scale, maximum input, absolute maximum ratings) and UG1410 v1.0 (ZCU208 power and switches). AMD, <a href="https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu208.html">ZCU208 kit page</a>. <a href="https://www.rfsoc-pynq.io/accessories.html">RFSoC-PYNQ accessories</a> and the base overlay's RF notebooks (loopback setup and transmit warning).</>}
+/>
