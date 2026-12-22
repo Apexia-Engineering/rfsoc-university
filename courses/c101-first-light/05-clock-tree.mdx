@@ -1,0 +1,165 @@
+---
+title: "The clock tree: from a 10 MHz reference to 4915.2 MSPS"
+sidebar_label: "5. The clock tree"
+sidebar_position: 5
+description: Follow the RFSoC 4x2's clocks from its reference through the LMK04828 and LMX2594 to each tile's PLL, check the plan's arithmetic, see what jitter costs, and read lock status from Python.
+tools: [pynq]
+board_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import plan from '!!raw-loader!./labs/clock-plan/clock_plan.py';
+
+By the end of this module you can draw the RFSoC 4x2's clock tree from its 10 MHz reference to the 4915.2 MHz sample clock, check that a clock plan's dividers and VCOs work, work out the signal-to-noise ratio a clock's jitter allows, and confirm on the board that every tile's PLL is locked. Every sample the converters take is timed by this tree, and most "my spectrum looks wrong" problems on a new design start here.
+
+**You need:** Python 3 on your laptop for the checker in `labs/clock-plan`, and the board for the last section.
+
+## The tree
+
+When `base.init_rf_clks()` runs, PYNQ writes two sets of register values, made with TI's TICS Pro tool, into the board's clock chips over SPI. Together with the board's fixed parts, they give this chain:
+
+1. **Si5395 synthesizer**, factory-programmed, running from a 48 MHz crystal. It makes a **10 MHz** reference.
+2. **LMK04828 jitter cleaner**, in two loops.
+   - **PLL1** locks a 160 MHz VCXO to the 10 MHz reference, with its phase detector at 80 kHz. The narrow loop keeps the reference's long-term accuracy and throws away its jitter.
+   - **PLL2** multiplies the clean 160 MHz up to a **2457.6 MHz** VCO, with its phase detector at 6.4 MHz.
+   - Dividers on that VCO make every board clock at once: **245.76 MHz** for the RF synthesizers, **7.68 MHz SYSREF** for the converter tiles and the PL, and **122.88 MHz** for the PL.
+3. **Two LMX2594 RF synthesizers.** Each divides the 245.76 MHz by 10 into a 24.576 MHz phase detector, runs its VCO at **7864.32 MHz**, and divides by 16 to give **491.52 MHz** on both outputs: the reference clocks for the ADC and DAC tiles.
+4. **Each tile's own PLL** ([module 3](./03-gen3-converters.mdx)) multiplies 491.52 MHz by 20 and divides by 2: **4915.2 MHz**, the sample clock.
+
+Every frequency in the tree comes from the one 10 MHz reference, so every clock on the board is locked to every other.
+
+<NumericAnswer
+  id="c101-lmk-divider"
+  title="One VCO, many clocks"
+  prompt="The LMK04828's VCO runs at 2457.6 MHz. By what whole number must it divide to make the 7.68 MHz SYSREF?"
+  answer={320}
+  tolerance={0}
+  traps={[
+    {value: 32, why: "2457.6 / 32 = 76.8 MHz, ten times too fast."},
+    {value: 64, why: "64 is the ratio between the 491.52 MHz tile reference and SYSREF, one level further down the tree."},
+  ]}
+  explain="2457.6 / 7.68 = 320. The same VCO divides by 10 for 245.76 MHz and by 20 for 122.88 MHz."
+/>
+
+## Why SYSREF divides everything
+
+SYSREF is the slow clock that lines up the converter tiles with each other and with the PL, for multi-tile synchronization. It can only do that if it divides every clock it aligns by a whole number, so that its edges fall at the same place in each clock's cycle every time. In the 4x2 plan, 7.68 MHz goes 64 times into the 491.52 MHz tile reference, 640 times into the 4915.2 MHz sample clock, 40 times into the 307.2 MHz fabric clock and 16 times into the 122.88 MHz PL reference.
+
+## Check a plan yourself
+
+`labs/clock-plan/clock_plan.py` holds the 4x2 plan as numbers and checks every rule above: each divider a whole number, each VCO inside its chip's range, the tile PLL reachable, SYSREF dividing every clock. Change a number and it tells you what broke. It needs only Python 3:
+
+```bash
+cd courses/c101-first-light/labs/clock-plan
+python3 clock_plan.py
+make test
+```
+
+```text
+10 MHz -> LMK04828 (VCO 2457.6) -> 245.76 MHz -> LMX2594 (VCO 7864.32) -> 491.52 MHz -> tile PLL -> 4915.2 MSPS;  SYSREF 7.68 MHz,  PL 122.88 MHz
+plan OK
+```
+
+`make test` also makes five broken plans and checks that each one fails for the right reason. Try one yourself: change `sysref` to 7.0 in the `Plan` class and run it again.
+
+## What jitter costs
+
+A sample clock that arrives a little early or late turns into noise, and more of it at higher input frequencies, because a fast signal changes more in the same time error. For RMS jitter $t_j$ and an input at $f_\text{in}$, the best signal-to-noise ratio you can get is
+
+$$
+\text{SNR} = -20 \log_{10}\left(2 \pi f_\text{in} t_j\right)
+$$
+
+<NumericAnswer
+  id="c101-jitter-snr"
+  title="Jitter budget"
+  prompt="The sample clock has 100 fs of RMS jitter, and your signal is at 2 GHz. What is the best SNR the clock allows, in dB?"
+  answer={58}
+  tolerance={0.1}
+  unit="dB"
+  traps={[
+    {value: 64, why: "That is the answer at 1 GHz, or with 50 fs. Doubling the frequency costs 6 dB."},
+    {value: 52, why: "That is the answer at 4 GHz."},
+  ]}
+  explain="2π × 2×10⁹ × 100×10⁻¹⁵ = 1.257×10⁻³, and −20 log10 of that is 58.0 dB. Every doubling of frequency or jitter costs 6 dB, which is why RF-sampling designs spend so much effort on clean clocks."
+/>
+
+```bash
+python3 clock_plan.py --jitter 100 --fin 2000
+```
+
+## On the board
+
+Ask each tile whether its PLL is locked and where its clock comes from:
+
+```python
+from pynq.overlays.base import BaseOverlay
+base = BaseOverlay('base.bit')
+base.init_rf_clks()
+
+for name, chans in [('ADC', base.radio.receiver.channel), ('DAC', base.radio.transmitter.channel)]:
+    seen = set()
+    for ch in chans:
+        tile = ch.adc_tile if name == 'ADC' else ch.dac_tile
+        if id(tile) in seen:
+            continue
+        seen.add(id(tile))
+        print(name, 'tile', 'PLL lock', tile.PLLLockStatus, ' clock source', tile.ClockSource)
+```
+
+`PLLLockStatus` is **2** when the tile's PLL is locked and 1 when it is not. `ClockSource` is **1** (`xrfdc.CLK_SRC_PLL`) when the tile makes its sample clock with its own PLL, as every tile does in the base overlay. Expect 2 and 1 on every tile.
+
+`init_rf_clks()` only knows the frequencies it has register files for. It programs the LMK04828 first and then the LMX2594s, so a bad LMX frequency is refused after the LMK04828 has already been written:
+
+```python
+import xrfclk
+xrfclk.set_ref_clks(lmk_freq=245.76, lmx_freq=500.0)
+```
+
+```text
+RuntimeError: Frequency 500.0 MHz is not valid.
+```
+
+If you see that error, run `base.init_rf_clks()` again with the defaults before you capture anything. A different clock plan needs new register files from TICS Pro; the multi-tile and multi-board courses (201 and 220) build them. Leave the **CLK IN** and **SYNC IN** SMAs unconnected for this course: everything here runs from the board's own reference, and locking several boards to one reference is the subject of 220.
+
+<Quiz
+  id="c101-clock-faults"
+  title="Read the symptoms"
+  questions={[
+    {
+      prompt: "After loading a new overlay, every capture is noise and `PLLLockStatus` reads 1 on every tile. What did you most likely skip?",
+      choices: [
+        "`base.init_rf_clks()`, so the tiles' 491.52 MHz references are not running",
+        {text: "Setting the DSA", why: "The DSA changes the input level. It has nothing to do with the sample clock."},
+        {text: "Enabling the transmitter", why: "A disabled DAC gives silence, but the ADC tiles' PLLs would still lock."},
+      ],
+      answer: 0,
+      explain: "A tile PLL cannot lock without its reference, and the reference comes from the LMX2594s, which init_rf_clks programs.",
+    },
+  ]}
+/>
+
+## Check your work
+
+- [ ] You can draw the tree from 10 MHz to 4915.2 MSPS, with every frequency on it.
+- [ ] `clock_plan.py` passes, and you have seen it fail on a plan you broke.
+- [ ] Every tile on your board reports `PLLLockStatus` 2.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `RuntimeError: Frequency ... MHz is not valid.` | No register file for that frequency | Run `base.init_rf_clks()` with the defaults, 245.76 and 491.52 |
+| `PLLLockStatus` 1 on some tiles | The references are not running | Run `base.init_rf_clks()` and read again |
+
+<details>
+<summary>The checker: <code>labs/clock-plan/clock_plan.py</code></summary>
+
+<CodeBlock language="python" title="labs/clock-plan/clock_plan.py">{plan}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>Real Digital RFSoC 4x2 Reference Manual Rev A6 (clock chips and reference frequencies). The TICS Pro files PYNQ programs, <code>LMK04828_245.76.tcs</code> and <code>LMX2594_REF-245M76__491M52</code>, and the <code>xrfclk</code> driver, in the <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> and <a href="https://github.com/Xilinx/PYNQ">PYNQ</a> repositories. AMD PG269 v2.6 (tile PLL ranges) and the RF-DC driver header <code>xrfdc.h</code> in AMD's <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a> repository (lock status values). TI LMK04828 and LMX2594 data sheets (VCO ranges).</>}
+/>

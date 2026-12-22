@@ -1,0 +1,210 @@
+---
+title: "Nyquist zones and calibration modes"
+sidebar_label: "4. Nyquist and calibration"
+sidebar_position: 4
+description: Predict where any input frequency lands after sampling, why a DAC makes images and how its output mode moves them, and which RF-ADC calibration mode fits your signal.
+tools: [pynq]
+board_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import nyquist from '!!raw-loader!./labs/nyquist/nyquist.py';
+
+By the end of this module you can say, for any frequency, where it lands after the RF-ADC samples it, what images the RF-DAC makes of a tone, and which calibration mode the ADC should use. You also measure the real edges of the captured band on your board. RF sampling converters reach far past their first Nyquist zone, so this arithmetic is how you plan every frequency in an RFSoC design.
+
+**You need:** the board with the S4 loopback, and Python 3 on your laptop for the calculator in `labs/nyquist` (no NumPy needed).
+
+## Zones and aliases
+
+Sampling at $f_s$ cannot tell a frequency $f$ from $f + k f_s$, or from $k f_s - f$. Every input therefore folds into the **first Nyquist zone**, 0 to $f_s/2$. The zones are numbered from there:
+
+| Zone | Range at 4915.2 MSPS | Lands in zone 1 as |
+| --- | --- | --- |
+| 1 | 0 to 2457.6 MHz | itself |
+| 2 | 2457.6 to 4915.2 MHz | $f_s - f$, **mirrored** |
+| 3 | 4915.2 to 7372.8 MHz | $f - f_s$, the right way round |
+| 4 | 7372.8 to 9830.4 MHz | $2 f_s - f$, mirrored |
+
+Even zones arrive mirrored: a signal's upper edge becomes its lower edge, which matters for anything that is not a single tone.
+
+<NumericAnswer
+  id="c101-alias-3000"
+  title="Where does 3 GHz land?"
+  prompt="A 3000 MHz tone reaches an RF-ADC sampling at 4915.2 MSPS. At what frequency in the first zone does it appear, in MHz?"
+  answer={1915.2}
+  tolerance={0.05}
+  unit="MHz"
+  traps={[
+    {value: 3000, why: "3000 MHz is above fs/2 = 2457.6 MHz, so it cannot appear as itself. It folds back from fs."},
+    {value: 542.4, why: "That is 3000 − 2457.6: folding happens about fs/2, so the distance above fs/2 becomes the distance below it. 2457.6 − 542.4 = 1915.2."},
+  ]}
+  explain="3000 MHz is in zone 2, so it appears at fs − f = 4915.2 − 3000 = 1915.2 MHz, mirrored."
+/>
+
+<NumericAnswer
+  id="c101-alias-6000"
+  title="And 6 GHz?"
+  prompt="Same ADC, a 6000 MHz input. Where in the first zone, in MHz?"
+  answer={1084.8}
+  tolerance={0.05}
+  unit="MHz"
+  traps={[
+    {value: 3830.4, why: "That is 2fs − f, the rule for zone 4. 6000 MHz is in zone 3, which folds by subtracting fs once."},
+  ]}
+  explain="6000 MHz is in zone 3 (4915.2 to 7372.8 MHz), so it appears at f − fs = 1084.8 MHz, not mirrored."
+/>
+
+**The capture cannot tell zones apart.** A 3000 MHz input and a 1915.2 MHz input give the same samples. You choose which zone you listen to with an analog **filter** in front of the ADC, and you tell the RF data converter which zone you chose, with the ADC's `NyquistZone` setting, so that its calibration and mixer behave.
+
+## The calculator
+
+`labs/nyquist/nyquist.py` does these sums, so you can plan a frequency without a board. It runs anywhere Python 3 does:
+
+```bash
+cd courses/c101-first-light/labs/nyquist
+python3 nyquist.py 3000
+python3 nyquist.py 6000 --fs 3932.16
+make test
+```
+
+```text
+3000.0 MHz at 4915.2 MSPS: zone 2, appears at 1915.2 MHz (spectrum flipped), calibration mode 2
+```
+
+`make test` runs 26 checks, including every worked example on this page.
+
+## Images from the DAC
+
+A DAC does the same thing in reverse. To make a tone at $f$ it outputs samples at $f_s$, and the staircase it draws also contains **images** at $f_s - f$, $f_s + f$, $2f_s - f$ and so on. A normal DAC output holds each sample for a whole clock period (non-return-to-zero, NRZ), which shapes everything by
+
+$$
+|H(f)| = \left|\frac{\sin(\pi f / f_s)}{\pi f / f_s}\right|
+$$
+
+That falls to −3.92 dB at $f_s/2$ and to nothing at $f_s$: a strong first zone and weak images above it.
+
+<NumericAnswer
+  id="c101-first-image"
+  title="The first image"
+  prompt="The DAC samples at 4915.2 MSPS and sends a 1000 MHz tone. What is the lowest image frequency above it, in MHz?"
+  answer={3915.2}
+  tolerance={0.05}
+  unit="MHz"
+  traps={[
+    {value: 5915.2, why: "That is fs + f. The image at fs − f is lower."},
+    {value: 1457.6, why: "That mirrors about fs/2 the wrong way. The images sit around multiples of fs: fs − f = 3915.2 MHz."},
+  ]}
+  explain="fs − f = 4915.2 − 1000 = 3915.2 MHz, then fs + f = 5915.2 MHz, 2fs − f = 8830.4 MHz, and so on."
+/>
+
+To **transmit in the second zone**, a Gen 3 RF-DAC has a **mix-mode** output that returns to the complement for the second half of each clock period. It trades first-zone power for second-zone power, and you select it by setting the DAC's Nyquist zone to 2. The DAC's inverse-sinc filter, which flattens the NRZ roll-off, has a second-zone setting on Gen 3 as well.
+
+<Quiz
+  id="c101-loopback-images"
+  title="Why the loopback hides images"
+  questions={[
+    {
+      prompt: "In the S4 loopback, the DAC sends 1000 MHz and its image at 3915.2 MHz also reaches the ADC. Both converters sample at 4915.2 MSPS. Where does the image appear in your capture?",
+      choices: [
+        {text: "At 3915.2 MHz", why: "The capture only covers 0 to 2457.6 MHz. Everything above folds into that range."},
+        "At 1000 MHz, on top of the tone itself",
+        {text: "Nowhere: the ADC rejects it", why: "Nothing in front of the ADC filters it, and the balun passes up to 10 GHz."},
+      ],
+      answer: 1,
+      explain: "4915.2 − 3915.2 = 1000 MHz. With equal sample rates every DAC image folds exactly onto the tone, so a loopback can never show you the images. To see them, use a spectrum analyzer, or sample the ADC at a different rate.",
+    },
+  ]}
+/>
+
+## Calibration modes
+
+[Module 3](./03-gen3-converters.mdx) introduced the RF-ADC's background calibration, which learns from your signal. Gen 3 offers three choices, set per ADC block as `CalibrationMode`:
+
+| Value | Mode | Use it when your signal, folded into zone 1, sits |
+| --- | --- | --- |
+| 1 | Mode 1 | within 10% of $f_s$ of $f_s/2$: from 0.4 $f_s$ to 0.5 $f_s$ |
+| 2 | Mode 2 | anywhere from 0 to 0.4 $f_s$ |
+| 0 | AutoCal | anywhere: the converter optimizes for the signal it sees |
+
+The calibration's sensitivity falls near $f_s/2$, which is what mode 1 is for. Changing the mode is not free: after a change the whole tile must be restarted before the new mode works properly, and AMD has documented a case where switching a Gen 3 design built for mode 1 or 2 into AutoCal at run time raised the noise floor for inputs between 4.4 and 6.0 GHz. Choose the mode when you design, not on the fly.
+
+<NumericAnswer
+  id="c101-cal-mode"
+  title="Pick a mode"
+  prompt="Your signal is at 2300 MHz and the ADC samples at 4915.2 MSPS. Which calibration mode does AMD's rule give, 1 or 2?"
+  answer={1}
+  tolerance={0}
+  traps={[
+    {value: 2, why: "2300 / 4915.2 = 0.468 fs, which is inside 0.4 to 0.5 fs: the region near fs/2 that mode 1 is for."},
+  ]}
+  explain="0.4 × 4915.2 = 1966.08 MHz. 2300 MHz is above that and below fs/2 = 2457.6 MHz, so mode 1."
+/>
+
+Read your board's settings again from the module 3 printout, or directly:
+
+```python
+from pynq.overlays.base import BaseOverlay
+base = BaseOverlay('base.bit')
+base.init_rf_clks()
+rx = base.radio.receiver.channel[2]
+print(rx.adc_block.NyquistZone, rx.adc_block.CalibrationMode)
+```
+
+## Measure the band edges
+
+Run the calculator's sweep first. It predicts, for five DAC tones, where each one lands in the capture, how much the DAC's NRZ shape costs it, and whether it is inside the receive path's decimation filter, which passes 80% of the captured band:
+
+```text
+ DAC tone     offset  NRZ droop  passband
+  300.0 MHz   -928.8 MHz   -0.05 dB  yes
+ 1000.0 MHz   -228.8 MHz   -0.60 dB  yes
+ 1800.0 MHz   +571.2 MHz   -2.01 dB  yes
+ 2200.0 MHz   +971.2 MHz   -3.08 dB  yes
+ 2400.0 MHz  +1171.2 MHz   -3.72 dB  NO, filter edge
+```
+
+Then measure the same five on the board, with DAC_A (transmitter 1) looped to ADC_A:
+
+```python
+import sys
+sys.path.insert(0, '/home/xilinx/jupyter_notebooks/rfsoc-university/courses/s4-pynq-bringup/labs/smoke-test')
+import smoke_test as st
+
+tx = base.radio.transmitter.channel[1]
+tx.control.gain = 0.5
+tx.control.enable = True
+for f in [300, 1000, 1800, 2200, 2400]:
+    tx.dac_block.MixerSettings['Freq'] = f
+    rx.transfer(4096)
+    tone = st.measure(rx.transfer(4096), f * 1e6)
+    print(f"{f:6} MHz   {tone.level_db:6.1f} dBFS")
+tx.control.enable = False
+```
+
+Compare the measured levels with each other, not with the predicted numbers: cables, the baluns and the converters add their own frequency response. Expect the measured level to fall at least as fast as the NRZ column predicts, then drop sharply at 2400 MHz, where the tone is outside the decimation filter's passband. Did your inverse-sinc setting from module 3 read 0? If it was on, the NRZ droop is already corrected.
+
+## Check your work
+
+- [ ] For any frequency you can give its zone, where it lands, and whether it is mirrored, and `nyquist.py` agrees.
+- [ ] You can explain why a DAC-to-ADC loopback at equal rates hides the DAC's images.
+- [ ] Your sweep shows the level falling with frequency and dropping past the filter edge at 2400 MHz.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `python3: command not found` on Windows | Python is installed as `py` | Run `py nyquist.py 3000` |
+| The 2400 MHz tone is as strong as the others | The capture is measuring a different bin | Check the frequency you passed to `measure()` is in Hz: `f * 1e6` |
+| Every level reads the same, low value | Wrong receiver channel for ADC_A | Use your module 1 map |
+
+<details>
+<summary>The calculator: <code>labs/nyquist/nyquist.py</code></summary>
+
+<CodeBlock language="python" title="labs/nyquist/nyquist.py">{nyquist}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269 v2.6</a>: RF-DAC features (mixed-mode output, decimation and interpolation passband), datapath modes, inverse sinc modes, XRFdc_SetCalibrationMode (values and tile restart). AMD support articles 76018 (AutoCal at run time) and the NCO frequency-hopping article (calibration mode by aliased frequency). The calibration-mode rule as stated on AMD's support forum and in RFSoC papers: mode 1 within 10% of fs around fs/2.</>}
+/>

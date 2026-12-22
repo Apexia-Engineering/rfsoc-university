@@ -1,0 +1,220 @@
+---
+title: "First capture: frequency axis, dBFS and the ADC's NCO"
+sidebar_label: "6. First capture"
+sidebar_position: 6
+description: Turn the samples transfer() returns into a spectrum with a true frequency axis and levels in dBFS, see what the window and the record length do, and move the RF-ADC's NCO to look somewhere else.
+tools: [pynq]
+board_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import capture from '!!raw-loader!./labs/first-capture/first_capture.py';
+
+By the end of this module you can take a capture from the RF-ADC, put the right RF frequency on every FFT bin, read levels in dBFS, say how the record length sets the bin width and the noise floor, and move the ADC's NCO to centre the capture wherever you want inside the band. Every later measurement in this course starts from this.
+
+**You need:** the board with the S4 loopback, your channel map from [module 1](./01-board-tour.mdx), and Python 3 with NumPy on your laptop for the lab in `labs/first-capture`.
+
+## What `transfer()` gives you
+
+`rx.transfer(n)` returns `n` complex samples, I + jQ, between 16 and 32768 of them. Each comes from a 16-bit word that the driver scales by $2^{-15}$, so every value lies between −1 and +1. The samples run at **2457.6 MSPS**: the ADC samples at 4915.2 MSPS, and its mixer and decimate-by-2 filter turn that into a complex stream centred on the NCO, 1228.8 MHz in the base overlay ([module 3](./03-gen3-converters.mdx)).
+
+Each call is a separate burst. Two captures are not back to back in time, so you cannot join them into one longer record.
+
+<NumericAnswer
+  id="c101-record-length"
+  title="How long is a capture?"
+  prompt="You capture the maximum, 32768 samples, at 2457.6 MSPS. How long a stretch of signal is that, in microseconds?"
+  answer={13.333}
+  tolerance={0.01}
+  unit="µs"
+  traps={[
+    {value: 6.667, why: "That uses the 4915.2 MSPS converter rate. The samples transfer() returns have been decimated by 2."},
+    {value: 1.667, why: "That is 4096 samples, the default in the labs."},
+  ]}
+  explain="32768 / 2457.6×10⁶ = 13.33 µs. Every capture this overlay can take is shorter than 14 µs."
+/>
+
+## Put a frequency on every bin
+
+An $n$-point FFT of samples at $f_s$ has bins $f_s/n$ apart. After `fftshift` they run from $-f_s/2$ to just under $+f_s/2$, and because the mixer moved the NCO frequency to zero, the RF frequency of each bin is
+
+$$
+f = f_\text{NCO} + k \frac{f_s}{n}, \qquad k = -\frac{n}{2}, \dots, \frac{n}{2} - 1
+$$
+
+With $n$ = 4096 the bins are 600 kHz apart and the axis runs from 0 to 2457.0 MHz. Only the middle 80% of it is inside the decimation filter's passband ([module 4](./04-nyquist-and-calibration.mdx)).
+
+<NumericAnswer
+  id="c101-bin-width"
+  title="Bin width"
+  prompt="What is the bin spacing of a 32768-sample capture, in kHz?"
+  answer={75}
+  tolerance={0.1}
+  unit="kHz"
+  traps={[
+    {value: 150, why: "That uses 4915.2 MSPS. The capture is at 2457.6 MSPS."},
+    {value: 600, why: "That is the 4096-sample default."},
+  ]}
+  explain="2457.6 MHz / 32768 = 75 kHz. Eight times the samples gives bins eight times narrower."
+/>
+
+## Read levels in dBFS
+
+`labs/first-capture/first_capture.py` multiplies the capture by a **Blackman-Harris window** before the FFT and divides by the sum of the window. Two things follow:
+
+- **0 dBFS is a complex tone of amplitude 1.0** in the samples `transfer()` returns, when it sits exactly on a bin. A tone of amplitude 0.25 reads −12.0 dBFS. How many dBm that is at the SMA is what module 8 measures.
+- **Strong tones stay in their own bins.** Without a window, a tone that falls between bins smears across the spectrum: ten bins away it is still only 30 dB down, enough to hide a weaker signal there. The window's price is a wider peak, 8 bins between its first nulls, and a reading up to 0.83 dB low when the tone falls halfway between two bins.
+
+The noise floor the lab reports is the average power per bin away from the peak. Here is a simulated 1000 MHz tone at amplitude 0.25, with noise 60 dB below full scale:
+
+```bash
+cd courses/c101-first-light/labs/first-capture
+python3 first_capture.py --simulate
+```
+
+```text
+4096 samples, 600.0 kHz bins, centred on 1228.8 MHz: peak at 1000.2 MHz, -12.4 dBFS; floor -93.3 dBFS per bin
+```
+
+<Quiz
+  id="c101-peak-offset"
+  title="Why not 1000.0 MHz?"
+  questions={[
+    {
+      prompt: "The tone is at exactly 1000 MHz, but the peak reads 1000.2 MHz and −12.4 dBFS instead of −12.0. Why?",
+      choices: [
+        {text: "The simulated DAC is 200 kHz off", why: "The simulation puts the tone at exactly 1000 MHz. The 200 kHz comes from the analysis."},
+        "The nearest bin is 1000.2 MHz, so the peak is that bin, and a tone between bins reads a little low",
+        {text: "Quantizing to 16 bits moves the tone", why: "Rounding adds a little noise. It does not move a tone or change its level by 0.4 dB."},
+      ],
+      answer: 1,
+      explain: "The bins sit at 1228.8 + k × 0.6 MHz. 1000 MHz is a third of a bin from 1000.2 MHz, so the peak bin reads 1000.2 MHz and loses about 0.4 dB to the window's scalloping. Run with --n 32768 and the nearest 75 kHz bin reads 1000.0 MHz.",
+    },
+  ]}
+/>
+
+### What a longer capture buys
+
+The tone's level does not change with $n$, but the noise in each bin does: each bin is narrower, so it collects less of the noise. Every doubling of $n$ lowers the floor by 3 dB. Try it:
+
+```bash
+python3 first_capture.py --simulate --n 32768
+```
+
+```text
+32768 samples, 75.0 kHz bins, centred on 1228.8 MHz: peak at 1000.0 MHz, -12.4 dBFS; floor -102.2 dBFS per bin
+```
+
+<NumericAnswer
+  id="c101-processing-gain"
+  title="Floor versus record length"
+  prompt="Going from 4096 to 32768 samples, how many dB does the noise floor per bin drop?"
+  answer={9.03}
+  tolerance={0.1}
+  unit="dB"
+  traps={[
+    {value: 18.06, why: "That is 20 log10(8). Noise adds in power, so it is 10 log10(8)."},
+    {value: 3, why: "That is one doubling. 4096 to 32768 is three doublings."},
+  ]}
+  explain="10 log10(32768 / 4096) = 9.03 dB, which is what the two runs show (−93.3 and −102.2). The total noise has not changed; it is spread over more, narrower bins. This is why a weak tone that is invisible in 4096 samples can stand out in 32768."
+/>
+
+## Capture on the board
+
+Loop DAC_A (transmitter channel 1) to ADC_A, as in [module 2](./02-rf-safety.mdx). On the board, in a JupyterLab terminal:
+
+```bash
+cd /home/xilinx/jupyter_notebooks/rfsoc-university
+git pull
+cd courses/c101-first-light/labs/first-capture
+python3 first_capture.py --board --tx 1 --rx 2 --rf 1000
+```
+
+Use the receiver channel your module 1 map gives for ADC_A in place of `--rx 2` if it differs. To see the spectrum, run this in a notebook in that folder:
+
+```python
+import matplotlib.pyplot as plt
+import first_capture as fc
+from pynq.overlays.base import BaseOverlay
+
+base = BaseOverlay('base.bit')
+base.init_rf_clks()
+tx = base.radio.transmitter.channel[1]          # DAC_A
+rx = base.radio.receiver.channel[2]             # ADC_A on your map
+
+tx.dac_block.MixerSettings['Freq'] = 1000
+tx.control.gain = 0.5
+tx.control.enable = True
+rx.transfer(4096)                               # throw one capture away after a change
+x = rx.transfer(4096)
+
+plt.plot(fc.freq_axis(len(x)), fc.spectrum_dbfs(x))
+plt.xlabel('RF frequency (MHz)'); plt.ylabel('dBFS per bin')
+plt.show()
+print(fc.peak(x))
+```
+
+The peak should sit at 1000.2 MHz. Expect more than one line on a real board: the DAC's images and harmonics of the tone, some of them folded back into the band ([module 4](./04-nyquist-and-calibration.mdx) shows how to predict where), and small spurs from the converters themselves. Module 8 is about telling them apart.
+
+## Move the NCO
+
+The capture covers 2457.6 MHz centred on the ADC's NCO. To look somewhere else, move the NCO:
+
+```python
+fc.set_adc_nco(rx.adc_block, 1600)              # centre on 1600 MHz
+rx.transfer(4096)
+x = rx.transfer(4096)
+print(fc.peak(x, nco=1600))
+```
+
+`set_adc_nco` does two things. It writes the frequency as a negative number, because the base overlay mixes the ADC's input down by the NCO frequency. And it calls `UpdateEvent`, because the base overlay sets the ADC mixers to take new settings only on a tile event: until that event, a new `Freq` sits in the driver and the mixer keeps running at the old one. The DAC mixers are set to apply a change immediately, which is why `tx.dac_block.MixerSettings['Freq'] = 1000` works on its own.
+
+Keep the NCO and the axis together: pass the same `nco` to `freq_axis` and `peak` that you set on the block, or every frequency you read is off by the difference.
+
+<NumericAnswer
+  id="c101-nco-offset"
+  title="Where does the tone land?"
+  prompt="The NCO is at 1600 MHz and the tone at 1500 MHz. How far from the centre of the capture is the tone, in MHz? Use a minus sign for below the centre."
+  answer={-100}
+  tolerance={0.5}
+  unit="MHz"
+  traps={[
+    {value: 100, why: "The tone is below the NCO, so it lands below the centre. The sign tells you which side."},
+    {value: 271.2, why: "That uses the old NCO, 1228.8 MHz. The centre moved to 1600 MHz."},
+  ]}
+  explain="1500 − 1600 = −100 MHz, so the tone sits 100 MHz below the centre, about 167 bins below the centre (−100 / 0.6). The lab's --simulate --rf 1500 --nco 1600 run shows it at 1499.8 MHz."
+/>
+
+Set the NCO back when you are done, so the next module starts from the base overlay's setting:
+
+```python
+fc.set_adc_nco(rx.adc_block, 1228.8)
+tx.control.enable = False
+```
+
+## Check your work
+
+- [ ] `make test` passes in `labs/first-capture`, and you can explain both simulated output lines.
+- [ ] On the board, the 1000 MHz tone reads at 1000.2 MHz with 4096 samples, and at 1000.0 MHz with 32768.
+- [ ] With the NCO at 1600 MHz, the same tone still reads at its true frequency, because you passed `nco=1600`.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The tone reads 371.2 MHz too high or too low after moving the NCO | The axis still uses 1228.8 MHz | Pass the same `nco` to `peak` and `freq_axis` as you set on the block |
+| Moving the NCO changes nothing | `UpdateEvent` was not called | Use `fc.set_adc_nco`, which calls it |
+| `ValueError: Packet size incorrect, should be in range 16 to 32768.` | `n` outside the range `transfer()` accepts | Use 16 to 32768 samples |
+| `ModuleNotFoundError: No module named 'first_capture'` | The notebook is in another folder | Open it in `labs/first-capture`, or add that folder to `sys.path` as in module 2 |
+
+<details>
+<summary>The lab: <code>labs/first-capture/first_capture.py</code></summary>
+
+<CodeBlock language="python" title="labs/first-capture/first_capture.py">{capture}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>The base overlay's radio driver, <code>rfsystem/hierarchies.py</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (sample scaling, packet limits, mixer frequencies and event sources). The <code>xrfdc</code> driver in <a href="https://github.com/Xilinx/PYNQ">PYNQ</a> (<code>UpdateEvent</code>, <code>EVENT_MIXER</code>). AMD PG269 v2.6 (mixer and decimation filter). F. J. Harris, "On the use of windows for harmonic analysis with the discrete Fourier transform", Proc. IEEE 66(1), 1978 (Blackman-Harris window, scalloping loss and noise bandwidth).</>}
+/>
