@@ -15,7 +15,7 @@ from playwright.sync_api import sync_playwright
 
 HERE = Path(__file__).resolve().parent
 OUT = HERE.parent / "static" / "img" / "social"
-CARDS = ["default", "s1", "f2", "s4"]
+CARDS = ["default", "s1", "f2", "s4", "c101"]
 
 OUT.mkdir(parents=True, exist_ok=True)
 with sync_playwright() as p:

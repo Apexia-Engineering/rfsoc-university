@@ -1,0 +1,224 @@
+---
+title: "Measuring what you see: harmonics, SNR, SFDR and dBm"
+sidebar_label: "8. Measuring what you see"
+sidebar_position: 8
+description: Name every line in a capture, measure SNR, THD, SINAD, SFDR and ENOB the way data sheets define them, and turn the capture's dBFS into dBm at the SMA with a signal generator.
+image: /img/social/c101.png
+tools: [pynq]
+board_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import measure from '!!raw-loader!./labs/measure/measure.py';
+
+By the end of this module you can point at any line in a capture and say whether it is the tone, one of its harmonics or something else; measure SNR, THD, SINAD, SFDR and ENOB and say what each one means; and, with a signal generator, turn dBFS into dBm at the SMA. These are the numbers you will quote for every design you build after this course.
+
+**You need:** the board with the S4 loopback, Python 3 with NumPy on your laptop for the lab in `labs/measure`, and, for the last section only, a signal generator and a fixed 20 dB SMA attenuator.
+
+## Name the lines
+
+A converter is not perfectly linear, so a tone at $f$ also produces weaker tones at $2f$, $3f$ and so on: its **harmonics**. Most of them are far above the band, but the ADC samples them anyway, and each one folds into the first Nyquist zone exactly as [module 4](./04-nyquist-and-calibration.mdx) showed. For a 1500 MHz tone with the base overlay's settings:
+
+| Harmonic | Frequency | Lands at | In the passband? |
+| --- | --- | --- | --- |
+| 2 | 3000 MHz | 1915.2 MHz, mirrored | yes |
+| 3 | 4500 MHz | 415.2 MHz, mirrored | yes |
+| 4 | 6000 MHz | 1084.8 MHz | yes |
+| 5 | 7500 MHz | 2330.4 MHz, mirrored | no, past the filter edge |
+
+`labs/measure/measure.py` does this for any tone, using the module 4 calculator.
+
+<NumericAnswer
+  id="c101-harmonic-3"
+  title="Where the third harmonic lands"
+  prompt="You send a 1000 MHz tone. Where does its third harmonic appear in the capture, in MHz?"
+  answer={1915.2}
+  tolerance={0.5}
+  unit="MHz"
+  traps={[
+    {value: 3000, why: "3000 MHz is above fs/2 = 2457.6 MHz, so it cannot appear there. Fold it into zone 1."},
+    {value: 1084.8, why: "That is 4 × 1500 folded. Use 3 × 1000 = 3000 MHz."},
+  ]}
+  explain="3 × 1000 = 3000 MHz is in zone 2, so it lands at 4915.2 − 3000 = 1915.2 MHz, mirrored."
+/>
+
+In a loopback, the DAC and the ADC both make harmonics, at the same frequencies, so the capture cannot tell you which one made a line. To measure the ADC alone, feed it from a clean generator through a low-pass filter that removes the generator's own harmonics. Lines that are not harmonics are spurs the converters make themselves, or signals that reached the board from outside. The DAC's images do not show up as separate lines: in this loopback they land on the tone itself (module 4).
+
+## The figures
+
+All of them compare the tone's power with the power of something else in the passband:
+
+| Figure | What it compares | Good means |
+| --- | --- | --- |
+| **SNR** | tone to the noise, with harmonics left out | high |
+| **THD** | the sum of the harmonics to the tone, in dBc | very negative |
+| **SINAD** | tone to noise and harmonics together | high |
+| **SFDR** | tone to the largest other line, whatever it is | high |
+| **ENOB** | SINAD as a number of ideal bits: $(\text{SINAD} - 1.76) / 6.02$ | high |
+
+SINAD combines the other two in power: $\text{SINAD} = -10 \log_{10}\left(10^{-\text{SNR}/10} + 10^{\text{THD}/10}\right)$.
+
+<NumericAnswer
+  id="c101-sinad"
+  title="SINAD from SNR and THD"
+  prompt="A capture measures SNR 52 dB and THD −60 dBc. What is its SINAD, in dB?"
+  answer={51.36}
+  tolerance={0.05}
+  unit="dB"
+  traps={[
+    {value: 52, why: "That ignores the harmonics. They add to the noise, so SINAD is a little lower than SNR."},
+    {value: 56, why: "Averaging the dB values is not how powers add. Convert to power, add, convert back."},
+  ]}
+  explain="10^(−5.2) + 10^(−6.0) = 6.31×10⁻⁶ + 1.00×10⁻⁶ = 7.31×10⁻⁶, and −10 log10 of that is 51.36 dB. The harmonics are 8 dB below the noise, so they cost 0.64 dB."
+/>
+
+<NumericAnswer
+  id="c101-enob"
+  title="ENOB"
+  prompt="A capture measures SINAD 62 dB. How many effective bits is that?"
+  answer={10.01}
+  tolerance={0.05}
+  unit="bits"
+  traps={[
+    {value: 14, why: "14 bits is the converter's word size. ENOB says how many of them the measurement supports."},
+    {value: 10.3, why: "That divides 62 by 6.02 and forgets the 1.76 dB from the ideal quantizer's SNR formula."},
+  ]}
+  explain="(62 − 1.76) / 6.02 = 10.01 bits."
+/>
+
+Two cautions before you compare your numbers with a data sheet:
+
+- **Level.** The noise stays the same as the tone gets weaker, so SNR, SINAD and ENOB fall with the tone's level. Data sheets measure close to full scale. The lab says "at this level" for that reason.
+- **Bandwidth.** The lab counts noise in the passband, the middle 80% of the capture (1966.08 MHz). Data sheets count it over the whole first Nyquist zone, $f_s/2$ = 2457.6 MHz, which holds more noise.
+
+<NumericAnswer
+  id="c101-snr-bandwidth"
+  title="Passband to full band"
+  prompt="You measure SNR 50.0 dB in the 1966.08 MHz passband. With flat noise, what is the SNR over the whole 2457.6 MHz first Nyquist zone, in dB?"
+  answer={49.03}
+  tolerance={0.05}
+  unit="dB"
+  traps={[
+    {value: 50.97, why: "Wrong direction: the wider band holds more noise, so its SNR is lower."},
+  ]}
+  explain="10 log10(2457.6 / 1966.08) = 0.97 dB more noise, so 50.0 − 0.97 = 49.03 dB. The lab prints both."
+/>
+
+## Run it
+
+On a laptop, the lab analyses a simulated 1500 MHz tone at −12 dBFS with harmonics at −62 and −58 dBc, a stray line at 1700 MHz and noise:
+
+```bash
+cd courses/c101-first-light/labs/measure
+python3 measure.py --simulate
+```
+
+```text
+tone 1500.0 MHz at -12.0 dBFS
+  harmonic 2: 2 x tone lands at 1915.2 MHz, -62.0 dBc
+  harmonic 3: 3 x tone lands at 415.2 MHz, -58.0 dBc
+  harmonic 4: 4 x tone lands at 1084.8 MHz, in the noise
+  not a harmonic: 1699.9 MHz, -69.7 dBc
+  largest line besides the tone: 415.2 MHz, SFDR 58.0 dBc
+SNR 48.9 dB in the passband (47.9 dB over fs/2), THD -56.6 dBc, SINAD 48.2 dB, ENOB 7.7 bits at this level
+```
+
+It uses 16384 samples. Run it again with `--n 4096` and the 1700 MHz line is no longer reported: with four times wider bins, the noise per bin is 6 dB higher, and the line no longer stands 13 dB clear of it ([module 6](./06-first-capture.mdx)).
+
+<Quiz
+  id="c101-averaging"
+  title="Averaging spectra"
+  questions={[
+    {
+      prompt: "You average the power spectra of 16 captures of 4096 samples. What happens to the noise floor per bin?",
+      choices: [
+        {text: "It drops by 12 dB", why: "Averaging power spectra averages noise power. The mean stays where it was."},
+        "It stays at the same level but becomes much smoother, so smaller lines are easier to see",
+        {text: "It drops by 6 dB", why: "That would need a capture 4 times longer, not 16 captures averaged."},
+      ],
+      answer: 1,
+      explain: "Each bin's noise power averages to the same mean, but its scatter shrinks by about √16 = 4, so a line a few dB above the floor stops hiding in the scatter. To lower the floor itself, use longer captures. Averaging the samples themselves does not work either, because separate captures start at unrelated phases (module 7).",
+    },
+  ]}
+/>
+
+On the board, with DAC_A looped to ADC_A and after a `git pull` in your clone:
+
+```bash
+cd /home/xilinx/jupyter_notebooks/rfsoc-university/courses/c101-first-light/labs/measure
+python3 measure.py --board --tone 1500
+```
+
+It sends 1500 MHz at gain 0.25, so the DAC runs 9 dB below full scale (module 7). Try `--tone 1000` and `--tone 2000` too, and a higher `--gain`: watch which harmonics grow fastest as the level rises.
+
+## dBFS to dBm
+
+Your captures speak dBFS, and a signal generator speaks dBm. One measurement at a known level links them. A loopback cannot do it, because nothing tells you exactly how much power the DAC puts out.
+
+1. Turn every transmitter off, and connect the generator to ADC_A through a fixed **20 dB attenuator**, as rule 3 in [module 2](./02-rf-safety.mdx) asks.
+2. Set the generator to 1500 MHz at 0 dBm, so about −20 dBm reaches the SMA, well below full scale. Turn it on only after the board is on.
+3. Capture with the module 6 helpers and read the tone's level:
+
+```python
+import sys
+sys.path.insert(0, '/home/xilinx/jupyter_notebooks/rfsoc-university/courses/c101-first-light/labs/first-capture')
+import first_capture as fc
+from pynq.overlays.base import BaseOverlay
+
+base = BaseOverlay('base.bit')
+base.init_rf_clks()
+for ch in base.radio.transmitter.channel:
+    ch.control.enable = False
+rx = base.radio.receiver.channel[2]             # ADC_A on your map
+rx.transfer(16384)
+print(fc.peak(rx.transfer(16384)))              # (MHz, dBFS, floor)
+```
+
+4. Work out the offset, counting the attenuator and the cable's loss:
+
+```bash
+python3 measure.py --calibrate 0 -27.4 --cable-loss 20.5
+```
+
+<NumericAnswer
+  id="c101-dbm-offset"
+  title="The offset"
+  prompt="The generator is at 0 dBm, the attenuator and cables lose 20.5 dB, and the capture reads −27.4 dBFS. How many dB do you add to a dBFS reading to get dBm at the SMA?"
+  answer={6.9}
+  tolerance={0.05}
+  unit="dB"
+  traps={[
+    {value: 27.4, why: "That leaves out the 20.5 dB lost before the SMA. Only −20.5 dBm reaches the board."},
+    {value: 7.4, why: "That counts the 20 dB attenuator but not the cable's extra 0.5 dB."},
+  ]}
+  explain="(0 − 20.5) − (−27.4) = +6.9 dB. A tone that reads −40 dBFS is then −33.1 dBm at the SMA, at 1500 MHz."
+/>
+
+Repeat at a few frequencies: the offset changes with frequency, because the balun, the traces and the ADC's own response all do. Compare it with the +1 dBm full scale in module 2. Part of any difference is how the datapath scales a real input into complex samples: mixing a real cosine with a complex NCO keeps half its amplitude, 6 dB less, unless the datapath scales it back up. Your measurement settles it for your board.
+
+## Check your work
+
+- [ ] `make test` passes in `labs/measure`, and you can explain every line of the simulated report.
+- [ ] On the board, you can name the harmonic lines in a 1500 MHz capture, and you know your SFDR and SNR at gain 0.25.
+- [ ] If you have a generator, you know your board's dBFS-to-dBm offset at 1500 MHz and at one other frequency.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| A harmonic reads "in the noise" | It is weaker than the noise in its few bins | Use more samples, `--n 32768`, or a higher `--gain` |
+| SFDR is set by a line near the band edge | The capture's outer 20% is outside the passband and the lab ignores it | Only lines in the passband count; move the tone or the NCO |
+| The generator's tone is a few kHz off | The generator is not locked to the board's reference | Normal: only the level matters here |
+| The calibration offset changes from day to day by more than 0.5 dB | A connector or cable is moving | Tighten the SMAs with a torque wrench; use the same cables each time |
+
+<details>
+<summary>The lab: <code>labs/measure/measure.py</code></summary>
+
+<CodeBlock language="python" title="labs/measure/measure.py">{measure}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>IEEE Std 1241-2010, <i>Terminology and Test Methods for Analog-to-Digital Converters</i> (SNR, THD, SINAD, SFDR and ENOB). W. Kester, ed., <i>The Data Conversion Handbook</i>, Analog Devices, 2005, chapter 2 (the 1.76 + 6.02 N relation). AMD DS926 (RF-ADC full scale and dynamic performance tables). The base overlay's radio driver in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>.</>}
+/>

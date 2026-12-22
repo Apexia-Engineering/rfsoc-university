@@ -1,6 +1,7 @@
 ---
 title: "101 · First light"
 sidebar_position: 0
+image: /img/social/c101.png
 description: "Board tour, RF safety, Gen 3 converters and a first capture and transmit."
 ---
 
@@ -15,5 +16,5 @@ The first true RFSoC course. You map the RFSoC 4x2 port by port, learn the level
 **You need:** an RFSoC 4x2 that has passed the [S4 smoke test](../s4-pynq-bringup/08-smoke-test.mdx), with its two loopback cables. A signal generator and fixed SMA attenuators help in the later modules but are not required.
 
 :::note[Status]
-**Being written, one module at a time.** Modules 1 to 6 are up; the rest follow as they are finished. They are written against the PYNQ 4.0.0 sources and AMD's and Real Digital's documentation, and their board steps **have not yet been run on a board**: those pages say *Board run pending* at the top. If you run them, [tell us what happened](https://github.com/Apexia-Engineering/rfsoc-university/issues/new).
+**In review.** All nine modules are written against the PYNQ 4.0.0 sources and AMD's and Real Digital's documentation, and the five labs run in CI. The steps that need a board **have not yet been run on one**: those pages say *Board run pending* at the top. If you run them, [tell us what happened](https://github.com/Apexia-Engineering/rfsoc-university/issues/new), whether it worked or not.
 :::

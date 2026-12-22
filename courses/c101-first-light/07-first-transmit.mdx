@@ -1,0 +1,211 @@
+---
+title: "First transmit: where the tone comes from and how loud it is"
+sidebar_label: "7. First transmit"
+sidebar_position: 7
+description: See how the base overlay makes a tone from a constant and the RF-DAC's NCO, predict its level from the gain, find what the driver does with any frequency you ask for, and check that transmitter and receiver share one clock.
+image: /img/social/c101.png
+tools: [pynq]
+board_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import transmit from '!!raw-loader!./labs/first-transmit/first_transmit.py';
+
+By the end of this module you can explain how the base overlay makes its tones, predict how loud a tone is for any gain setting and measure where that stops being true, say exactly what frequency comes out for any setting you give the DAC's mixer, and show that the transmitter and receiver run from one clock. Module 6 took a signal in; this module looks at what goes out.
+
+**You need:** the board with the S4 loopback, your channel map from [module 1](./01-board-tour.mdx), and Python 3 with NumPy on your laptop for the lab in `labs/first-transmit`.
+
+## How the base overlay makes a tone
+
+Each transmitter channel in the base overlay has an **amplitude controller**: a small VHDL core in the PL. It has two registers, `enable` and `gain`. When enabled, it sends the same value on every sample of its AXI-Stream to the RF-DAC; when disabled, it sends zero. There is no waveform memory: the PL sends a constant.
+
+The tone comes from the RF-DAC's **fine mixer**, in complex-to-real (C2R) mode. It multiplies the constant by its NCO, $e^{j 2 \pi f_\text{NCO} t}$, and keeps the real part. A constant times a rotating phasor is a tone at the NCO frequency, so `MixerSettings['Freq']` is the tone's frequency and `control.gain` is its size.
+
+The gain register holds two copies of `int(gain × 0x7FFF)`, one for I and one for Q. The mixer's real output is
+
+$$
+I \cos(2 \pi f t) - Q \sin(2 \pi f t) = \sqrt{2}\, g \cos(2 \pi f t + 45^\circ) \qquad \text{for } I = Q = g
+$$
+
+so the tone's amplitude is **√2 × gain** of the DAC's full scale. PG269 offers a −3 dB fine mixer scale to keep a mixer's output from overflowing; the base overlay sets the scale to 1.0 (`MIXER_SCALE_1P0`) instead.
+
+<NumericAnswer
+  id="c101-dac-fullscale-gain"
+  title="Where full scale is"
+  prompt="At what gain setting does the tone's amplitude reach the DAC's full scale?"
+  answer={0.707}
+  tolerance={0.005}
+  traps={[
+    {value: 1, why: "That would be true if only I carried the gain. The register sends it on I and Q, so the tone is √2 times larger."},
+    {value: 0.5, why: "At 0.5 the tone is √2 × 0.5 = 0.707 of full scale, 3 dB below it."},
+  ]}
+  explain="√2 × g = 1 gives g = 1/√2 = 0.707. Above that, the mixer is asked for more than the DAC can produce."
+/>
+
+<NumericAnswer
+  id="c101-dac-level"
+  title="Level from gain"
+  prompt="You set the gain to 0.25. How far below the DAC's full scale is the tone, in dB? Give a negative number."
+  answer={-9.03}
+  tolerance={0.05}
+  unit="dB"
+  traps={[
+    {value: -12.04, why: "That is 20 log10(0.25), leaving out the √2 from I and Q both carrying the gain."},
+    {value: -6.02, why: "That is one halving from 0.5. Start from the amplitude, √2 × 0.25 = 0.354."},
+  ]}
+  explain="20 log10(√2 × 0.25) = 20 log10(0.354) = −9.03 dB. Each halving of the gain takes off 6.02 dB."
+/>
+
+## What frequency comes out
+
+The driver turns `Freq` into a 48-bit word: `word = Freq × 2^48 / f_s`, truncated toward zero, at the DAC's 4915.2 MSPS. Before that, a frequency outside −2457.6 to +2457.6 MHz is moved into that range by adding or subtracting 4915.2 MHz. The lab does the same arithmetic:
+
+```bash
+cd courses/c101-first-light/labs/first-transmit
+python3 first_transmit.py --freq 1000
+python3 first_transmit.py --freq 3000
+```
+
+```text
+1000.0 MHz asked: the driver sets 1000.0 MHz, 48-bit word 57266230613333, -5.9 uHz from it; the strongest tone comes out at 1000.0 MHz
+3000.0 MHz asked: the driver sets -1915.2 MHz, 48-bit word -109676284870656, +0.0 uHz from it; the strongest tone comes out at 1915.2 MHz
+```
+
+<NumericAnswer
+  id="c101-nco-resolution"
+  title="NCO step"
+  prompt="What is the smallest frequency step the DAC's 48-bit NCO can make at 4915.2 MSPS, in microhertz?"
+  answer={17.46}
+  tolerance={0.05}
+  unit="µHz"
+  traps={[
+    {value: 8.73, why: "That uses 2457.6 MSPS, the capture rate. The DAC's mixer runs at the converter rate, 4915.2 MSPS."},
+  ]}
+  explain="4915.2×10⁶ / 2⁴⁸ = 1.746×10⁻⁵ Hz, about 17.5 µHz. That is why 1000 MHz comes out 5.9 µHz low: the word is truncated to a whole number of steps."
+/>
+
+<NumericAnswer
+  id="c101-nco-wrap"
+  title="Asking for 3000 MHz"
+  prompt="With the base overlay's settings, you set a transmitter's Freq to 3000 MHz. At what frequency is the strongest tone at the SMA, in MHz?"
+  answer={1915.2}
+  tolerance={0.5}
+  unit="MHz"
+  traps={[
+    {value: 3000, why: "3000 MHz is there, but as an image in the second Nyquist zone, weaker than the zone 1 tone in NRZ mode (module 4)."},
+    {value: -1915.2, why: "That is the setting the driver writes. A real output cannot tell +f from −f: both are a tone at 1915.2 MHz."},
+  ]}
+  explain="3000 is above 2457.6, so the driver writes 3000 − 4915.2 = −1915.2 MHz. The DAC's real output puts that at 1915.2 MHz, with images at 4915.2 ± 1915.2 MHz, 3000 MHz among them. NRZ mode makes the zone 1 tone the strongest."
+/>
+
+<Quiz
+  id="c101-negative-freq"
+  title="A negative frequency"
+  questions={[
+    {
+      prompt: "You set Freq to −1000 MHz. What comes out of the DAC?",
+      choices: [
+        "A 1000 MHz tone, with a different phase from the +1000 MHz setting",
+        {text: "Nothing: the driver rejects negative frequencies", why: "Negative frequencies are in the driver's range, −2457.6 to +2457.6 MHz. The ADC side uses one all the time."},
+        {text: "A 3915.2 MHz tone", why: "3915.2 MHz is the image at fs − 1000, present for either sign. The strongest tone is in zone 1."},
+      ],
+      answer: 0,
+      explain: "The real part of a phasor turning either way is the same cosine, so ±1000 MHz both give a 1000 MHz tone. With I = Q the starting phase moves from +45° to −45°. A complex output, as on the ADC side, is where the sign matters.",
+    },
+  ]}
+/>
+
+## Measure the level against gain
+
+The prediction says the tone grows 6.02 dB for every doubling of gain up to about 0.71, where √2 × gain reaches full scale. What happens above that depends on how the DAC path handles a value it cannot make, so measure it. Loop DAC_A (transmitter channel 1) into ADC_A, then on the board, after a `git pull` in your clone:
+
+```bash
+cd /home/xilinx/jupyter_notebooks/rfsoc-university/courses/c101-first-light/labs/first-transmit
+python3 first_transmit.py --board --tx 1 --rx 2
+```
+
+It sends a 1500 MHz tone at gains from 0.05 to 1.0, captures each with the module 6 helpers, and compares every level with 20 log10 of the gain, starting from the smallest. On a laptop, `--simulate` shows the shape to look for, from a model of a DAC that clips at full scale:
+
+```text
+  gain   DAC fraction   measured   expected   error
+  0.05          0.071    -32.0 dB   -32.0 dB   +0.0 dB
+  ...
+  0.70          0.990     -9.1 dB    -9.1 dB   -0.0 dB
+  0.80          1.131     -8.3 dB    -7.9 dB   -0.4 dB
+  0.90          1.273     -8.0 dB    -6.9 dB   -1.1 dB
+  1.00          1.414     -7.7 dB    -6.0 dB   -1.7 dB
+follows 20 log10(gain) to within 0.5 dB up to gain 0.80
+```
+
+The simulated levels are only a model. On your board, note the gain where the error first passes 0.5 dB, and look at the spectrum there, as in module 6: clipping adds harmonics.
+
+If the captured level reaches −3 dBFS, the report warns that the ADC itself may be clipping. Set the DSA to 10 dB ([module 2](./02-rf-safety.mdx)) and run again. If the knee stays at the same gain, it comes from the DAC; if it moves, it came from the ADC.
+
+## One clock for both
+
+Module 5 showed every converter clock on the board coming from one reference. Here is the payoff. Put the transmitter and the ADC's NCO on the same frequency, and the tone lands at exactly 0 Hz in the capture. Its phase then depends only on the two NCOs and the cable, and none of those change between captures. Move the transmitter 10 kHz away, and the tone turns between captures by an amount that depends on when each capture started.
+
+```bash
+python3 first_transmit.py --board --coherence
+```
+
+Expect the ten phases at the same frequency to agree to within a degree or two, and the ten at 10 kHz to be scattered. Simulated:
+
+```text
+same frequency:   40.1   40.1   40.1   40.1   40.1   40.1   40.1   40.1   40.1   40.1   spread 0.0 deg
+10 kHz apart  : -149.7 -171.4   33.4  -83.0  -81.5  -30.2  155.5 -130.4 -130.8  -23.8   spread 139.5 deg
+```
+
+<Quiz
+  id="c101-why-coherent"
+  title="Why it stays put"
+  questions={[
+    {
+      prompt: "Why does the phase repeat from capture to capture when both NCOs are at 1000 MHz?",
+      choices: [
+        {text: "transfer() resets both NCOs at the start of every capture", why: "transfer() only starts the capture DMA. It does not touch the converters."},
+        {text: "The ADC's background calibration locks onto the tone", why: "Calibration corrects the converter's own errors. It does not track the phase of an input."},
+        "Both NCOs run from sample clocks locked to one reference, and their frequency words are exact opposites, so their phase difference never changes",
+      ],
+      answer: 2,
+      explain: "The DAC writes +1000 MHz and the ADC −1000 MHz, words that are negatives of each other after truncation. With both sample clocks locked to the same reference, the two NCOs advance by equal and opposite amounts every sample, so the phase between them is fixed.",
+    },
+  ]}
+/>
+
+## Sending your own waveforms
+
+The base overlay can only send one tone per DAC, because the PL sends a constant. To send a chirp, a modulated signal or a recording, the PL has to stream your samples to the RF-DAC, which needs an overlay of your own. Course 110, PYNQ, builds one.
+
+Turn the transmitter off when you are done. `control.enable = False` sends zeros:
+
+```python
+tx.control.enable = False
+```
+
+## Check your work
+
+- [ ] `make test` passes in `labs/first-transmit`, and you can explain the `--freq 3000` output.
+- [ ] Your board sweep follows 20 log10 of the gain at low gains, and you know the gain where it stops.
+- [ ] The coherence check shows a steady phase at the same frequency and a scattered one 10 kHz apart.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `ValueError: Programmable Gain must be in range 0 to 1.` | Gain outside 0 to 1 | Use 0 to 1; 0.707 is DAC full scale |
+| Every level in the sweep is the same, low value | The capture is on a channel the DAC_A cable does not reach | Pass `--rx` from your module 1 map |
+| The phase at the same frequency wanders | The ADC NCO was not moved to 1000 MHz, or another notebook is changing the converters | Run only this script, with every other kernel shut down |
+| `ModuleNotFoundError: No module named 'first_capture'` | The `first-capture` lab is missing next to this one | Run `git pull` in your clone |
+
+<details>
+<summary>The lab: <code>labs/first-transmit/first_transmit.py</code></summary>
+
+<CodeBlock language="python" title="labs/first-transmit/first_transmit.py">{transmit}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>The base overlay's drivers in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>: <code>rfsystem/transmitter.py</code> (the amplitude controller and its gain register) and <code>rfsystem/hierarchies.py</code> (C2R fine mixer, scale 1.0, immediate updates). AMD's RF-DC driver, <code>xrfdc_mixer.c</code> and <code>xrfdc.h</code> in <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a> (frequency wrapping and the 48-bit word). AMD PG269 (fine mixer scaling).</>}
+/>
