@@ -1,0 +1,162 @@
+---
+title: "Inside the Gen 3 RF data converters"
+sidebar_label: "3. Gen 3 converters"
+sidebar_position: 3
+description: What sits between an SMA and the fabric in a Gen 3 RF-ADC and RF-DAC, how each tile's PLL makes the sample clock, and how to read every setting from Python.
+tools: [pynq]
+board_check: pending
+---
+
+By the end of this module you can draw the path a sample takes through a Gen 3 RF-ADC and RF-DAC, work out how a tile's PLL turns a 491.52 MHz reference into a 4915.2 MHz sample clock, and read every one of those settings from your board in Python. These are the knobs every RFSoC flow turns: PYNQ, Vivado and CASPER all configure the same hardware.
+
+**You need:** the board running the base overlay, and JupyterLab.
+
+## What "Gen 3" buys you
+
+The RFSoC family has three converter generations. The XCZU48DR on the 4x2 and the ZCU208 is Gen 3. Against Gen 1 and Gen 2, it adds:
+
+| | Gen 1 and Gen 2 | Gen 3 |
+| --- | --- | --- |
+| RF-ADC resolution | 12-bit | **14-bit** |
+| RF-ADC decimation factors | 1, 2, 4, 8 | **1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 40** |
+| Input attenuation | none | **digital step attenuator (DSA), 0 to 27 dB** |
+| Output power control | none | **variable output power (VOP) on each RF-DAC** |
+| Calibration choice | mode 1 or mode 2 | mode 1, mode 2 or **AutoCal** |
+
+Both converters carry their samples in 16-bit words, with the 14 converter bits left-aligned.
+
+## Tiles, blocks and the PLL
+
+Converters come in **tiles**. On the XCZU48DR each tile holds two RF-ADCs or two RF-DACs, called **blocks** 0 and 1, and one **PLL** that makes the sample clock for both. Everything that sets the sample rate is per tile; everything about the signal (mixer, decimation, attenuation) is per block.
+
+The PLL multiplies a reference clock up to a voltage-controlled oscillator (VCO), then divides down:
+
+$$
+f_\text{VCO} = \frac{f_\text{ref}}{R} \times N \qquad f_s = \frac{f_\text{VCO}}{M}
+$$
+
+PG269 gives the ranges: R from 1 to 4, N from 13 to 160, M from 2, 3, 4 and then even numbers up to 64, and for the RF-ADC a VCO between 8.5 and 13.2 GHz. The RF-DAC's VCO range has a gap, and Vivado will not let you pick a rate inside it.
+
+<NumericAnswer
+  id="c101-pll-n"
+  title="Make 4915.2 MHz"
+  prompt="The reference is 491.52 MHz and R = 1. The sample rate must be 4915.2 MHz, and the VCO must sit between 8.5 and 13.2 GHz. Pick the smallest output divider M that works, then give the feedback divider N."
+  answer={20}
+  tolerance={0}
+  traps={[
+    {value: 10, why: "N = 10 makes a 4915.2 MHz VCO, which is below 8.5 GHz, and M = 1 is not allowed for the RF-ADC."},
+    {value: 30, why: "N = 30 with M = 3 puts the VCO at 14.7456 GHz, above the 13.2 GHz limit."},
+  ]}
+  hint="Try M = 2 first: the VCO must then run at twice the sample rate."
+  explain="M = 2 gives a VCO of 9830.4 MHz, inside 8.5 to 13.2 GHz. N = 9830.4 / 491.52 = 20, inside 13 to 160."
+/>
+
+Check your answer against the board:
+
+```python
+from pynq.overlays.base import BaseOverlay
+base = BaseOverlay('base.bit')
+base.init_rf_clks()
+
+rx = base.radio.receiver.channel[2]
+tx = base.radio.transmitter.channel[1]
+rx.adc_tile.PLLConfig
+```
+
+`PLLConfig` lists the reference frequency, the sample rate and the three dividers the driver chose.
+
+## Inside an RF-ADC
+
+From the SMA to the fabric, a Gen 3 RF-ADC block is:
+
+1. **Input network and DSA.** The 100 Ω on-die termination and the 0 to 27 dB step attenuator from [module 2](./02-rf-safety.mdx).
+2. **The ADC core.** Several slower sub-ADCs take turns (time interleaving) to reach the full rate. Their small differences in offset, gain and timing would show up as spurs, so the core runs **background calibration**: offset blocks, a gain block and a time-skew block. The gain and time-skew blocks learn from your signal, and stop learning usefully when it falls below about −40 dBFS; a design can freeze them while the input is quiet. Module 4 covers the calibration modes.
+3. **Quadrature modulation correction (QMC) and coarse delay**, for correcting gain and phase imbalance between I and Q, and for adjusting delay.
+4. **Mixer.** A *coarse* mixer shifts by fixed amounts (fs/2, fs/4 or −fs/4) for free; a *fine* mixer uses a numerically controlled oscillator (NCO) to shift by almost any frequency. The base overlay uses the fine mixer at −1228.8 MHz.
+5. **Decimation filters**, by any factor in the table above, with a passband of 80% of the new Nyquist band and 89 dB of stop-band rejection.
+6. **FIFO** to the fabric, as AXI4-Stream, several samples per clock.
+
+The base overlay runs each ADC block real-in, complex-out: real samples at 4915.2 MSPS go in, the mixer and a decimate-by-2 filter turn them into I and Q at 2457.6 MSPS, and the fabric receives them on a 307.2 MHz clock.
+
+<NumericAnswer
+  id="c101-samples-per-clock"
+  title="Samples per clock"
+  prompt="I samples leave the ADC block at 2457.6 MSPS, and the fabric clock is 307.2 MHz. How many I samples must each clock cycle carry?"
+  answer={8}
+  tolerance={0}
+  unit="samples"
+  traps={[
+    {value: 16, why: "That divides the ADC's 4915.2 MSPS. The decimate-by-2 filter halves the rate before the fabric."},
+    {value: 4, why: "That would carry only half the samples: 4 × 307.2 = 1228.8 MSPS."},
+  ]}
+  explain="2457.6 / 307.2 = 8. The base overlay's block design sets the ADC data width to 8 samples per stream for exactly this reason, and the Q stream carries another 8."
+/>
+
+## Inside an RF-DAC
+
+The RF-DAC runs the same chain in reverse: a FIFO from the fabric, **interpolation** filters that raise the rate, the **mixer** (coarse or fine NCO), QMC, an optional **inverse sinc** filter that flattens the DAC's natural roll-off with frequency, and the DAC core with its output current set by **VOP**. In the base overlay each DAC block is complex-in, real-out: the amplitude controller's constant goes in, the fine mixer at 1228.8 MHz turns it into a tone, and the DAC samples at 4915.2 MSPS after interpolating by 2.
+
+## Read your board's settings
+
+Everything above is a property of the block or tile objects PYNQ gives you:
+
+```python
+print('ADC mixer      ', rx.adc_block.MixerSettings)
+print('ADC decimation ', rx.adc_block.DecimationFactor)
+print('ADC Nyquist    ', rx.adc_block.NyquistZone)
+print('ADC calibration', rx.adc_block.CalibrationMode)
+print('ADC DSA        ', rx.adc_block.DSA)
+
+print('DAC mixer      ', tx.dac_block.MixerSettings)
+print('DAC interp.    ', tx.dac_block.InterpolationFactor)
+print('DAC Nyquist    ', tx.dac_block.NyquistZone)
+print('DAC inv. sinc  ', tx.dac_block.InvSincFIR)
+print('DAC current µA ', tx.dac_block.OutputCurr)
+```
+
+In the mixer settings, `MixerMode` says what goes in and out: 3 is real-to-complex (`xrfdc.MIXER_MODE_R2C`) and 2 is complex-to-real (`MIXER_MODE_C2R`). `MixerType` 2 is the fine mixer. Keep this printout. Module 4 changes some of these values, and it helps to have the originals.
+
+<Quiz
+  id="c101-which-knob"
+  title="Which knob?"
+  questions={[
+    {
+      prompt: "You want the ADC to deliver 491.52 MSPS complex instead of 2457.6 MSPS, without changing the 4915.2 MSPS sample clock. What do you change?",
+      choices: [
+        {text: "The tile's PLL", why: "That changes the converter's own sample rate, which you want to keep."},
+        "The block's decimation factor, from 2 to 10",
+        {text: "The DSA", why: "The DSA changes the input level, not the rate."},
+      ],
+      answer: 1,
+      explain: "4915.2 / 10 = 491.52 MSPS, and 10 is one of the Gen 3 decimation factors. The fabric clock and data width then have to change to match, which is why a new output rate usually means a new bitstream.",
+    },
+    {
+      prompt: "Two ADC blocks in the same tile must run at different sample rates. Can they?",
+      choices: [
+        {text: "Yes, set each block's PLL", why: "There is one PLL per tile, not per block."},
+        "No: both blocks share the tile's PLL, so they share its sample rate. Use decimation to get different output rates.",
+      ],
+      answer: 1,
+      explain: "The sample clock is per tile. Different output rates in one tile come from different decimation factors.",
+    },
+  ]}
+/>
+
+## Check your work
+
+- [ ] Your `PLLConfig` shows the dividers you calculated.
+- [ ] You can say, for one ADC block and one DAC block, what each line of the printout above means.
+- [ ] You know which settings are per tile (PLL, sample rate) and which are per block (mixer, decimation, DSA).
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `AttributeError: ... has no attribute 'adc_tile'` | The object is the receiver, not one of its channels | Index a channel first: `base.radio.receiver.channel[2].adc_tile` |
+| `PLLConfig` shows `Enabled: 0` | The tile is clocked directly, not by its PLL | Not the case in the base overlay; reload `BaseOverlay('base.bit')` |
+| Values change between runs of the printout | Another notebook is driving the converters | Shut down every other kernel first (S4 module 5) |
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269 v2.6</a>: features, RF-ADC and RF-DAC features, PLL parameters, background calibration, calibration modes. The base overlay's block design in the <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ repository</a> (sample rates, mixer modes, data widths, fabric clock). The <code>xrfdc</code> driver in the <a href="https://github.com/Xilinx/PYNQ">PYNQ repository</a> (property names and constants).</>}
+/>

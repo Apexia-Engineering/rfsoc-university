@@ -1,0 +1,178 @@
+---
+title: "Board tour: the RFSoC 4x2, port by port"
+sidebar_label: "1. Board tour"
+sidebar_position: 1
+description: Map every RF port of the RFSoC 4x2 to its converter tile and to the base overlay's channel numbers, and read the board's power rails from Python.
+tools: [pynq]
+board_check: pending
+---
+
+By the end of this module you can name every connector on the RFSoC 4x2's RF edge, say which converter tile inside the chip it reaches, match it to the channel numbers the base overlay uses, and read the board's power rails from Python. Every later module points at ports and channels by these names, so this map is worth getting right once.
+
+**You need:** a board that passed the [S4 smoke test](../s4-pynq-bringup/08-smoke-test.mdx), with its two loopback cables still connected, and JupyterLab open on it.
+
+## The chip and what the board brings out
+
+The board is built on the **Zynq UltraScale+ RFSoC XCZU48DR-1FFVG1517E**, a Gen 3 RFSoC. Inside are three things that matter to this course:
+
+- a **processing system (PS)**: four Arm Cortex-A53 cores running Linux and PYNQ;
+- **programmable logic (PL)**: the FPGA fabric, where overlays live;
+- **RF data converters**: 8 RF-ADCs (14-bit, up to 5 GSPS) and 8 RF-DACs (14-bit, up to 9.85 GSPS), grouped into **tiles** of two converters each.
+
+The 4x2 wires **4 RF-ADCs and 2 RF-DACs** to SMA connectors. The rest stay unused inside the chip. Everything else on the board hangs off either the PS or the PL:
+
+| Connected to the PS | Connected to the PL |
+| --- | --- |
+| 4 GB DDR4 (64-bit, 2400 MHz) | the 4 RF-ADCs and 2 RF-DACs |
+| microSD slot | another 4 GB DDR4 (64-bit, 2400 MHz) |
+| Gigabit Ethernet | QSFP28 cage (1 × 100G, 2 × 50G or 4 × 25G Ethernet) |
+| 2 USB 3.0 host ports, the USB 3.0 device port, mini DisplayPort | external reference clock and PPS inputs |
+| PROG UART (JTAG and serial, micro-USB 2.0) | SYZYGY standard port (32 differential signals) |
+| 1 push button, 2 LEDs, I2C power monitors | Pmod+ header, 4 switches, 5 buttons, 4 white LEDs, 2 RGB LEDs, the OLED |
+
+The split matters when you design your own overlays: Linux can use the PS memory and ports on its own, while anything on the PL side only works if the bitstream you load connects it.
+
+## The RF edge
+
+Nine SMA connectors carry RF and clocks:
+
+| Connector | What it is | Converter tile in the chip |
+| --- | --- | --- |
+| ADC_A, ADC_B | RF inputs | ADC tile **226** |
+| ADC_C, ADC_D | RF inputs | ADC tile **224** |
+| DAC_A | RF output | DAC tile **230** |
+| DAC_B | RF output | DAC tile **228** |
+| CLK IN | external reference clock input | into the board's clock circuit (module 5) |
+| SYNC IN | sync input for multi-board work | into the board's clock circuit |
+| PPS | pulse-per-second input | to the PL, through a comparator |
+
+Each tile holds two converters, but only one DAC in each of tiles 228 and 230 is wired to an SMA. Every RF port goes through a MACOM MABA-011118 balun, rated for 10 MHz to 10 GHz, which turns the single-ended 50 Ω SMA into the differential pair the converter needs.
+
+Tile numbers come from the chip's own naming: RF-ADC tiles are 224 to 227 and RF-DAC tiles 228 to 231, the numbers you see in Vivado and in PYNQ's drivers.
+
+## From connector to channel number
+
+The base overlay numbers its channels in tile order, then block order, starting from 0. Ask it:
+
+```python
+from pynq.overlays.base import BaseOverlay
+base = BaseOverlay('base.bit')
+base.radio.transmitter.get_channel_description()
+base.radio.receiver.get_channel_description()
+```
+
+The overlay builds these lists from its hardware, so with the base overlay you should see:
+
+| Overlay channel | Tile | Block |
+| --- | --- | --- |
+| transmitter 0 | 228 | 0 |
+| transmitter 1 | 230 | 0 |
+| receiver 0 | 224 | 0 |
+| receiver 1 | 224 | 1 |
+| receiver 2 | 226 | 0 |
+| receiver 3 | 226 | 1 |
+
+Put the two tables together and the transmitters are settled: **transmitter 0 is DAC_B** (tile 228) and **transmitter 1 is DAC_A** (tile 230). Receivers 2 and 3 are ADC_A and ADC_B, and receivers 0 and 1 are ADC_C and ADC_D, but which of each pair is which comes down to how the board routes each tile's two blocks. Find out the reliable way: by experiment.
+
+<Quiz
+  id="c101-which-port"
+  title="Name the port"
+  questions={[
+    {
+      prompt: "A notebook sets a tone on `base.radio.transmitter.channel[1]`. Which SMA does it come out of?",
+      choices: [
+        {text: "DAC_B", why: "DAC_B is tile 228, which is transmitter channel 0: the overlay numbers channels in tile order."},
+        "DAC_A",
+        {text: "Both", why: "Each transmitter channel drives one DAC block, and only one DAC block per tile reaches an SMA."},
+      ],
+      answer: 1,
+      explain: "Transmitter channel 1 is tile 230, and the board wires tile 230's DAC to DAC_A.",
+    },
+    {
+      prompt: "You capture from `base.radio.receiver.channel[0]`. Which pair of SMAs could the signal have entered by?",
+      choices: [
+        {text: "ADC_A or ADC_B", why: "Those reach tile 226, which is receiver channels 2 and 3."},
+        "ADC_C or ADC_D",
+        {text: "DAC_A or DAC_B", why: "The DACs are outputs. A receiver channel reads an RF-ADC."},
+      ],
+      answer: 1,
+      explain: "Receiver channel 0 is tile 224, block 0, and tile 224 serves ADC_C and ADC_D.",
+    },
+  ]}
+/>
+
+## Map the ADC blocks yourself
+
+Your loopback from S4 already answers the open question. Rerun the smoke test:
+
+```bash
+cd /home/xilinx/jupyter_notebooks/rfsoc-university/courses/s4-pynq-bringup/labs/smoke-test
+python3 smoke_test.py --board
+```
+
+Its last line names the pairs, such as `DAC 0 -> ADC 3`. Transmitter 0 is DAC_B, and your cable runs from DAC_B to ADC_B, so the receiver channel on that line **is** ADC_B. Do the same for DAC 1 and ADC_A. Then shut the board down, move the DAC_B cable's far end from ADC_B to ADC_C, boot, and run it again: the new pair names ADC_C, and ADC_D is the one channel left.
+
+Write the finished map on a label and keep it with the board. Put the cable back on ADC_B when you are done; later modules assume the S4 loopback.
+
+| SMA | Tile | Receiver channel (from your run) |
+| --- | --- | --- |
+| ADC_A | 226 | |
+| ADC_B | 226 | |
+| ADC_C | 224 | |
+| ADC_D | 224 | |
+
+## Read the power rails
+
+Nine TI INA220 monitors on the board measure the main supply rails, and PYNQ reads them through Linux:
+
+```python
+import pynq
+rails = pynq.get_rails()
+for name in ['VADC_AVCC', 'VADC_AVCCAUX', 'VDAC_AVCC', 'VDAC_AVCCAUX', 'VDAC_AVTT']:
+    print(f"{name:14} {rails[name].voltage.value:6.3f} V")
+```
+
+The image's self-test checks these same rails against these limits:
+
+| Rail | What it feeds | Self-test range |
+| --- | --- | --- |
+| VADC_AVCC | RF-ADC analog core | 0.83 to 1.02 V |
+| VADC_AVCCAUX | RF-ADC auxiliary | 1.62 to 1.98 V |
+| VDAC_AVCC | RF-DAC analog core | 0.83 to 1.02 V |
+| VDAC_AVCCAUX | RF-DAC auxiliary | 1.62 to 1.98 V |
+| VDAC_AVTT | RF-DAC output termination | 2.25 to 2.75 V |
+
+VDAC_AVTT deserves a second look. The RF-DAC has two output modes, and the data sheet ties them to this rail: **2.5 V gives the 20 mA mode** and 3.0 V the 32 mA mode, which can drive a few dB more power. Your reading tells you which mode your DACs are in. [Module 2](./02-rf-safety.mdx) uses that.
+
+<NumericAnswer
+  id="c101-avtt-mode"
+  title="Which DAC mode?"
+  prompt="`rails['VDAC_AVTT'].voltage.value` reads 2.497. Which output mode is the RF-DAC in? Answer with its full-scale current in mA."
+  answer={20}
+  tolerance={0.1}
+  unit="mA"
+  traps={[
+    {value: 32, why: "The 32 mA mode needs DAC_AVTT at 3.0 V. This rail is at 2.5 V."},
+  ]}
+  explain="2.5 V on DAC_AVTT is the 20 mA mode. The data sheet's DAC output power figures are quoted separately for the two modes, so this tells you which column applies to your board."
+/>
+
+The PMBus notebook in the base overlay's board folder (`rfsoc4x2_pmbus.ipynb`) goes further: it records a rail's power over time while the CPU works, as a plot.
+
+## Check your work
+
+- [ ] You can name the tile behind every RF SMA without looking.
+- [ ] Your map of receiver channels to ADC_A to ADC_D comes from your own smoke-test runs.
+- [ ] You know your RF-DACs' output mode from VDAC_AVTT.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `KeyError: 'VDAC_AVTT'` | Rail names differ, or the monitors did not load | Print `list(pynq.get_rails())` and use the names it shows |
+| `get_rails()` returns an empty dictionary | The hardware monitor drivers are not running | Run `pynq-selftest --no-peripherals` (S4 module 3) and read its power-rail line |
+
+<Sources
+  from={{}}
+  note={<>Real Digital, <a href="https://www.realdigital.org/hardware/rfsoc-4x2">RFSoC 4x2</a> Reference Manual Rev A6 (connectors, tile mapping, baluns, memory, power monitors). <a href="https://www.rfsoc-pynq.io/rfsoc_4x2_overview.html">RFSoC 4x2 overview</a> (device, PS and PL connections). The base overlay's block design and <code>rfsystem</code> driver in the <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ repository</a> (channel order). AMD DS926 (RF-DAC output modes and DAC_AVTT). The PYNQ 4.0.0 self-test's rail limits for the RFSoC 4x2.</>}
+/>

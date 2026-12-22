@@ -4,15 +4,16 @@ sidebar_position: 0
 description: "Board tour, RF safety, Gen 3 converters and a first capture and transmit."
 ---
 
-Board tour, RF safety, Gen 3 converters and a first capture and transmit.
+The first true RFSoC course. You map the RFSoC 4x2 port by port, learn the levels that keep its converters safe, see what is inside a Gen 3 RF-ADC and RF-DAC, and then capture and transmit your own signals and measure them properly. Everything runs on the PYNQ image from S4: no Vivado, no license.
 
 <CourseMeta id="c101-first-light" />
 
-## Planned modules
+## Modules
 
 <ModuleList id="c101-first-light" />
 
+**You need:** an RFSoC 4x2 that has passed the [S4 smoke test](../s4-pynq-bringup/08-smoke-test.mdx), with its two loopback cables. A signal generator and fixed SMA attenuators help in the later modules but are not required.
+
 :::note[Status]
-**Planned**, launching in Phase 1. Lessons appear here as they are written.
-Want to help? See [CONTRIBUTING](https://github.com/Apexia-Engineering/rfsoc-university/blob/main/CONTRIBUTING.md).
+**Being written, one module at a time.** Modules 1 to 3 are up; the rest follow as they are finished. They are written against the PYNQ 4.0.0 sources and AMD's and Real Digital's documentation, and their board steps **have not yet been run on a board**: those pages say *Board run pending* at the top. If you run them, [tell us what happened](https://github.com/Apexia-Engineering/rfsoc-university/issues/new).
 :::
