@@ -22,9 +22,9 @@ It exists because engineers asked for it. One of them was already porting Python
 
 ## Who it is for
 
-You know Python, and C helps. You need only a little HDL to begin: modules 1 to 3 have none, and module 4 asks you to read a page of it. From module 6 on you write some, in SystemVerilog or VHDL, whichever you prefer. If a clocked block is new to you, take the first modules of [F1](../f1-verilog) or [F2](../f2-vhdl) before module 4.
+You know Python, and C helps. You need only a little HDL to begin: modules 1 to 3 have none, and module 4 asks you to read a page of it. From module 6 on you write some, in SystemVerilog or VHDL, whichever you prefer. If a clocked block is new to you, take the first modules of [F1](../f1-verilog/index.md) or [F2](../f2-vhdl/index.md) before module 4.
 
-**You need:** the free simulators and the Python environment from [S1](../s1-free-sim-tools). No board and no license. Module 7 times a C program, so it wants a C compiler. Modules 6, 8 and 9 can count logic with Yosys, which is optional and free.
+**You need:** the free simulators and the Python environment from [S1](../s1-free-sim-tools/index.md). No board and no license. Module 7 times a C program, so it wants a C compiler. Modules 6, 8 and 9 can count logic with Yosys, which is optional and free.
 
 ## Modules
 

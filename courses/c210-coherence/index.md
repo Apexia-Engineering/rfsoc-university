@@ -14,9 +14,9 @@ You learn where the differences come from and how large each one is, what the co
 
 <ModuleList id="c210-coherence" />
 
-**Who it is for:** engineers who build or use receivers with more than one channel. You should be at home with complex samples and FFTs, and know what MTS does ([course 201](../c201-multi-tile-sync)). For the filters, [F4](../f4-dsp-for-fpgas) helps.
+**Who it is for:** engineers who build or use receivers with more than one channel. You should be at home with complex samples and FFTs, and know what MTS does ([course 201](../c201-multi-tile-sync/index.md)). For the filters, [F4](../f4-dsp-for-fpgas/index.md) helps.
 
-**You need:** Python 3 with NumPy, and the free simulators from [S1](../s1-free-sim-tools). All seven modules and all labs run on a laptop. A ZCU208 or ZCU216 is only needed for the last part of module 7.
+**You need:** Python 3 with NumPy, and the free simulators from [S1](../s1-free-sim-tools/index.md). All seven modules and all labs run on a laptop. A ZCU208 or ZCU216 is only needed for the last part of module 7.
 
 **If you have one hour:** read module 1 and the splitter section of module 5. They explain most of the alignment trouble people really have.
 

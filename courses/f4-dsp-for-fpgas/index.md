@@ -19,7 +19,7 @@ Signal processing as an FPGA does it: in integers, one clock at a time, with eve
 
 Engineers who know what a spectrum and a filter are for, and have not yet built one in hardware. If you come from software or MATLAB, this is where the numbers stop being free. If you come from digital design, this is where the signals come in.
 
-**You need:** the free simulators and the Python environment from [S1](../s1-free-sim-tools), and enough VHDL or Verilog to read a clocked process ([F2](../f2-vhdl) or [F1](../f1-verilog)). No board, no license. Two optional steps, in modules 3 and 6, run in Vivado.
+**You need:** the free simulators and the Python environment from [S1](../s1-free-sim-tools/index.md), and enough VHDL or Verilog to read a clocked process ([F2](../f2-vhdl/index.md) or [F1](../f1-verilog/index.md)). No board, no license. Two optional steps, in modules 3 and 6, run in Vivado.
 
 ## Modules
 

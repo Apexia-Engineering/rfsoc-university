@@ -83,8 +83,8 @@ export default function Home(): React.ReactElement {
             ))}
           </ol>
           <p className={styles.unitsNote}>
-            RFSoC builds need a licensed Vivado. Every RFSoC lab ships a prebuilt bitstream, so you can run it with
-            Vivado Lab Edition or PYNQ before you can build it.
+            RFSoC builds need a licensed Vivado. Labs on PYNQ's own base overlay do not, and the logic of every design
+            runs in free simulators on your laptop. Prebuilt bitstreams for our own designs are planned.
           </p>
         </section>
       </main>

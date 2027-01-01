@@ -23,7 +23,7 @@ At the end you can:
 
 <ModuleList id="c150-casper" />
 
-**You need:** [101](../c101-first-light), and the setup from [S5](../s5-casper-setup). To *build* designs: MATLAB with Simulink, Model Composer and Vivado, in versions that fit together. To *use* CASPER's finished designs: Python and an RFSoC 4x2. For the labs of this course: only Python 3 with NumPy. They run on models of the arithmetic and on a simulated board, and the same Python code then talks to the real one. Every exercise and every lab can be done that way, without a board and without a license.
+**You need:** [101](../c101-first-light/index.md), and the setup from [S5](../s5-casper-setup/index.md). To *build* designs: MATLAB with Simulink, Model Composer and Vivado, in versions that fit together. To *use* CASPER's finished designs: Python and an RFSoC 4x2. For the labs of this course: only Python 3 with NumPy. They run on models of the arithmetic and on a simulated board, and the same Python code then talks to the real one. Every exercise and every lab can be done that way, without a board and without a license.
 
 **How to use it.** Modules 1 to 5 explain the parts. Modules 6 to 8 put them together as CASPER's published designs do, 9 is your own design, and 10 is for the day when nothing works. If you have been given a running CASPER board and need results this week, begin with 3, 5 and 10.
 

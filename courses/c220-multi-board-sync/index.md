@@ -16,7 +16,7 @@ It is for engineers who have one board working and aligned. The examples come fr
 
 <ModuleList id="c220-multi-board-sync" />
 
-**You need:** [course 210](../c210-coherence), or an understanding of MTS and of phase calibration on one board. Every lab runs on a laptop with Python and the free simulators from [S1](../s1-free-sim-tools). The last part of module 5 uses two real boards of the same type, a 10 MHz source with two outputs, and two equal cables.
+**You need:** [course 210](../c210-coherence/index.md), or an understanding of MTS and of phase calibration on one board. Every lab runs on a laptop with Python and the free simulators from [S1](../s1-free-sim-tools/index.md). The last part of module 5 uses two real boards of the same type, a 10 MHz source with two outputs, and two equal cables.
 
 :::note[Status]
 **In review.** All five modules are written. The six labs run in CI: the HDL in both Icarus Verilog and GHDL, the Allan deviation code against NIST's published test data, and the clock plan checker against TI's worked examples. Statements about chips and boards were checked against the documents named at the foot of each page. **Nobody has run the two-board procedure on hardware yet**, no design was built in Vivado, and no engineer has reviewed the pages. If you try the board steps, [tell us what happened](https://github.com/Apexia-Engineering/rfsoc-university/issues/new), whether they worked or not.

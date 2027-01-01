@@ -33,8 +33,8 @@ Every lab starts with a test that passes and catches almost nothing. You are don
 
 It is for new engineers who can read a clocked process and have written a first testbench, and for experienced ones who want to know what their tests are worth. If you come from software, the Python will be easy and module 3 will be new.
 
-- [S1](../s1-free-sim-tools) finished, with the virtual environment active. No board, no license.
-- Enough Verilog ([F1](../f1-verilog)) or VHDL ([F2](../f2-vhdl)) to read a short design. Most designs come in both, and the tests do not care which one you use.
+- [S1](../s1-free-sim-tools/index.md) finished, with the virtual environment active. No board, no license.
+- Enough Verilog ([F1](../f1-verilog/index.md)) or VHDL ([F2](../f2-vhdl/index.md)) to read a short design. Most designs come in both, and the tests do not care which one you use.
 - Basic Python, and NumPy for modules 2 and 8.
 - For module 6, two more packages: `pip install yowasp-yosys z3-solver`.
 

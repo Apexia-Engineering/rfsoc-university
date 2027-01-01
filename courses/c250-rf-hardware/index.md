@@ -14,7 +14,7 @@ By the end you can design a front end that survives a 1 W accident, trace a poor
 
 <ModuleList id="c250-rf-hardware" />
 
-**You need:** sampling, noise and jitter from [F5](../f5-rf-sampling), and Python 3 with NumPy and SciPy. No board, no RF instruments and no licensed tool. If you have a board or an analyzer, several modules say what to try on it.
+**You need:** sampling, noise and jitter from [F5](../f5-rf-sampling/index.md), and Python 3 with NumPy and SciPy. No board, no RF instruments and no licensed tool. If you have a board or an analyzer, several modules say what to try on it.
 
 **The labs** are nine small Python projects. In six of them you complete the functions and the tests check your answer. They read and judge S-parameter files, walk an overload through a receiver, turn balun balance into harmonics, add up a clock chain, size capacitors and supply orders, solve for die temperature, and de-embed a fixture. The other three are tools to read, run and change: a trace calculator with a field solver beside it, and a model of a shielded box.
 

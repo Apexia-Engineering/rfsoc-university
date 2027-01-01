@@ -16,7 +16,7 @@ Take 1, 2, 6 and 7 in order. They are the core. Modules 3, 4 and 5 each look at 
 
 <ModuleList id="c160-model-based" />
 
-**You need:** [S6](../s6-matlab-setup), and the free tools from [S1](../s1-free-sim-tools). MATLAB with HDL Coder and DSP HDL Toolbox for the sections that generate HDL. An RFSoC 4x2 for the last step of module 6.
+**You need:** [S6](../s6-matlab-setup/index.md), and the free tools from [S1](../s1-free-sim-tools/index.md). MATLAB with HDL Coder and DSP HDL Toolbox for the sections that generate HDL. An RFSoC 4x2 for the last step of module 6.
 
 **No MATLAB?** You can still do most of it. Every design idea has a counterpart in Python or HDL that runs with free tools, and the tests are the same: fixed-point sizing, DSP counts, the AXI4-Stream shell in VHDL or SystemVerilog, a real HDL Coder FFT to open and simulate, the clock enable that hides a timing failure, and the capstone with a stand-in for the generated chain. What you miss is pressing the button.
 

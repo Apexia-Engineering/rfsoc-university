@@ -16,13 +16,13 @@ AMD has published its final PetaLinux release and moves new work to the Embedded
 
 ## Who it is for
 
-Engineers who can use a Linux command line and want their own software on the processors of an RFSoC. If you only want to use the board from Python, the ready-made PYNQ image in [S4](../s4-pynq-bringup) is enough, and you can come back here when you outgrow it.
+Engineers who can use a Linux command line and want their own software on the processors of an RFSoC. If you only want to use the board from Python, the ready-made PYNQ image in [S4](../s4-pynq-bringup/index.md) is enough, and you can come back here when you outgrow it.
 
 ## Modules
 
 <ModuleList id="s3-petalinux-yocto" />
 
-**You need:** an Ubuntu machine or virtual machine with 100 GB or more of free disk, 32 GB of memory if you can, and, for your own hardware design, Vivado from [S2](../s2-vivado-vitis). A ZCU208 or ZCU216 needs no Vivado: AMD's ready images and board packages cover it.
+**You need:** an Ubuntu machine or virtual machine with 100 GB or more of free disk, 32 GB of memory if you can, and, for your own hardware design, Vivado from [S2](../s2-vivado-vitis/index.md). A ZCU208 or ZCU216 needs no Vivado: AMD's ready images and board packages cover it.
 
 **No board and no AMD tools?** You can still do a good half of it. The labs for the host check, the device tree, the boot files, the serial line and the boot logs run on any Linux machine, and module 7 boots a real kernel on a software model of a Zynq UltraScale+ board.
 

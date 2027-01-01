@@ -23,7 +23,7 @@ It is written for engineers who can already write a clocked process in VHDL or V
 
 **With free tools.** Every idea has a lab that runs without a license and without a board. GHDL and Icarus simulate, Yosys synthesizes to real UltraScale+ cells, and a small timing analyzer written for this course reads the result and reports slack with the same arithmetic as Vivado. Its delays are teaching numbers, and its reports say so.
 
-**With Vivado.** The same designs build in Vivado from Tcl scripts in `labs/vivado-build`, for a small part that the no-cost license tier covers, or for an RFSoC if your license allows it. [S2](../s2-vivado-vitis) covers installing and licensing.
+**With Vivado.** The same designs build in Vivado from Tcl scripts in `labs/vivado-build`, for a small part that the no-cost license tier covers, or for an RFSoC if your license allows it. [S2](../s2-vivado-vitis/index.md) covers installing and licensing.
 
 ## Set up
 

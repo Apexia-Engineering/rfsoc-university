@@ -12,9 +12,9 @@ Control an RFSoC from Python, and know what happens underneath. You start with s
 
 <ModuleList id="c110-pynq" />
 
-**You need:** [101](../c101-first-light), Python at the level of functions and classes, and a laptop. Modules 1 to 6 can be done almost entirely without a board: their labs run on a model of the hardware that follows AMD's register descriptions, and you run the same driver files on the board afterwards. For the board parts you need an RFSoC 4x2 that has passed the [S4 smoke test](../s4-pynq-bringup/08-smoke-test.mdx). Building your own overlay needs Vivado with a license that covers the RFSoC ([S2](../s2-vivado-vitis)).
+**You need:** [101](../c101-first-light/index.md), Python at the level of functions and classes, and a laptop. Modules 1 to 6 can be done almost entirely without a board: their labs run on a model of the hardware that follows AMD's register descriptions, and you run the same driver files on the board afterwards. For the board parts you need an RFSoC 4x2 that has passed the [S4 smoke test](../s4-pynq-bringup/08-smoke-test.mdx). Building your own overlay needs Vivado with a license that covers the RFSoC ([S2](../s2-vivado-vitis/index.md)).
 
-**Who it is for:** engineers who want results from the board soon, and software people who have been handed a bitstream. If you would rather begin with the hardware design, [120](../c120-vivado-rtl) builds the same path from a blank project.
+**Who it is for:** engineers who want results from the board soon, and software people who have been handed a bitstream. If you would rather begin with the hardware design, [120](../c120-vivado-rtl/index.md) builds the same path from a blank project.
 
 **What to take from it:** the commands are easy to look up. What takes practice is judging what comes back: a register that agrees with you and does nothing, a DMA that says it is done and is not, a buffer that is half old. Every module has results to judge before you read the explanation. Make the call first.
 

@@ -16,7 +16,7 @@ You need no quantum physics beyond a first course. Each word that a qubit labora
 
 <ModuleList id="e1-quantum-qick" />
 
-**You need:** [course 101](../c101-first-light) for tones, mixers and I/Q, and Python on a laptop. Modules 1, 2, 4 and 5 need no board at all: you run real QICK programs on a simulated cable and a simulated qubit that we wrote for this course. Modules 3 and 6 have a part for an RFSoC 4x2 or a ZCU216, with **an SD card of its own**, because QICK does not run on the PYNQ release that the other courses use.
+**You need:** [course 101](../c101-first-light/index.md) for tones, mixers and I/Q, and Python on a laptop. Modules 1, 2, 4 and 5 need no board at all: you run real QICK programs on a simulated cable and a simulated qubit that we wrote for this course. Modules 3 and 6 have a part for an RFSoC 4x2 or a ZCU216, with **an SD card of its own**, because QICK does not run on the PYNQ release that the other courses use.
 
 :::note[Status]
 **In review.** All six modules are written. The seven labs run in CI, and the simulated qubit is tested against the textbook formulas for Rabi, Ramsey, T1 and a driven resonator. The QICK programs were compiled by the real library for the RFSoC 4x2 firmware and played on the simulated board. **Nobody has run the board steps of modules 3 and 6 for this course yet**, the simulated qubit is not a real device, and no engineer or physicist has reviewed the pages. If you try the board steps, [tell us what happened](https://github.com/Apexia-Engineering/rfsoc-university/issues/new), whether they worked or not.

@@ -6,7 +6,7 @@ description: "The MathWorks and AMD model-based tools, in versions that work tog
 
 Set up the tools that turn a model into hardware: HDL Coder, DSP HDL Toolbox, SoC Blockset and Vitis Model Composer. By the end you know which of them you can have, which versions go together, and you have taken one small filter from a formula to Verilog with every bit accounted for.
 
-This course is for engineers and students who want to do course [160](../c160-model-based), and for anyone who has to decide whether a model-based flow is worth its price. It says plainly what the tools do not do. The course's own board, the RFSoC 4x2, is not supported by SoC Blockset, and module 4 shows the way around that.
+This course is for engineers and students who want to do course [160](../c160-model-based/index.md), and for anyone who has to decide whether a model-based flow is worth its price. It says plainly what the tools do not do. The course's own board, the RFSoC 4x2, is not supported by SoC Blockset, and module 4 shows the way around that.
 
 <CourseMeta id="s6-matlab-setup" />
 
@@ -16,7 +16,7 @@ Modules 1 and 2 cost nothing and come before any download. After them, take only
 
 <ModuleList id="s6-matlab-setup" />
 
-**You need:** the free tools from [S1](../s1-free-sim-tools). MATLAB with HDL Coder, and the course's Vivado from [S2](../s2-vivado-vitis), for the parts that use them.
+**You need:** the free tools from [S1](../s1-free-sim-tools/index.md). MATLAB with HDL Coder, and the course's Vivado from [S2](../s2-vivado-vitis/index.md), for the parts that use them.
 
 **No MATLAB?** Do modules 1 and 2 to know what you are missing, skip 3, read the first half of 4, and do all of 5 except one section. The Python model, the Verilog and the comparison run with free tools.
 

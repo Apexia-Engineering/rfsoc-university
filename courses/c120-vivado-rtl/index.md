@@ -38,11 +38,11 @@ Modules 1 to 5 connect your logic to the processor. Modules 6 to 8 are the plumb
 
 **You need:**
 
-- [F7](../f7-building-blocks), or the same knowledge from work: block RAM, AXI, FIFOs and clocks.
-- [101](../c101-first-light), so that you know the board's connectors and the levels that keep them safe.
-- For the simulation labs: the free tools from [S1](../s1-free-sim-tools). You can do a large part of this course with nothing else.
-- For the builds: Vivado from [S2](../s2-vivado-vitis), with a license that covers RFSoC parts. The free tier does not. [S2, module 4](../s2-vivado-vitis/04-licensing.mdx) lists the ways to get one, including the one for universities.
-- For the last step of each module: an RFSoC 4x2 that boots the PYNQ image from [S4](../s4-pynq-bringup).
+- [F7](../f7-building-blocks/index.md), or the same knowledge from work: block RAM, AXI, FIFOs and clocks.
+- [101](../c101-first-light/index.md), so that you know the board's connectors and the levels that keep them safe.
+- For the simulation labs: the free tools from [S1](../s1-free-sim-tools/index.md). You can do a large part of this course with nothing else.
+- For the builds: Vivado from [S2](../s2-vivado-vitis/index.md), with a license that covers RFSoC parts. The free tier does not. [S2, module 4](../s2-vivado-vitis/04-licensing.mdx) lists the ways to get one, including the one for universities.
+- For the last step of each module: an RFSoC 4x2 that boots the PYNQ image from [S4](../s4-pynq-bringup/index.md).
 
 :::note[Status]
 **In review.** What was checked: the logic of every design is tested in simulation, and each exercise has been seen to fail before it is solved. In modules 1 to 5, the build scripts also run against a small stand-in for Vivado that checks names, connections and addresses. Pins come from Real Digital's constraint files and board settings from its board files. Statements about AMD's tools and blocks come from the AMD documents named at the foot of each page. What was **not** checked: no design here has been built in Vivado yet, and none has run on a board. Pages with such steps say so at the top. Expect to find a property name or an IP version that your Vivado wants differently, and please [tell us](https://github.com/Apexia-Engineering/rfsoc-university/issues/new) when you do. No engineer outside the project has read the course through yet.

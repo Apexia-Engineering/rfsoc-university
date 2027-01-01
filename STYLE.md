@@ -25,7 +25,7 @@ How RFSoC University lessons and labs are written. The goal: a learner can follo
   ---
   ```
 
-- `tools` prints the version stamp at the top of the page. **Never type a tool version in a lesson**; it goes stale. If you need a version in prose, change the pin in `toolchains/versions.yaml` and refer to the tool by name. The one exception is a version that is part of a file name, a command or an expected output, such as the PYNQ image `RFSoC4x2-4.0.0.zip` in S4. When that pin changes, search the course for the old version and update it in the same change.
+- `tools` prints the version stamp at the top of the page. **Never type a tool version in a lesson**; it goes stale. If you need a version in prose, change the pin in `toolchains/versions.yaml` and refer to the tool by name. The one exception is a version that is part of a file name, a command or an expected output, such as the PYNQ image `RFSoC4x2-4.1.0.zip` in S4. When that pin changes, search the course for the old version and update it in the same change.
 - `board_check: pending` marks a lesson whose steps on real hardware have not been run yet. The stamp then reads *Written for* instead of *Tested with* and adds *Board run pending*. Remove the line once someone has run every board step on the page and fixed what they found.
 - Section order for a lesson: what you will build, steps, check your work, if it does not work.
 - Show code from the lab with a raw import, so the page and the lab can never disagree:
@@ -135,6 +135,7 @@ import dffPuzzle from './exercises/dff-enable.wave.json';
   lines={["process (clk)", "begin", "  if rising_edge(clk) then", "..."]}
   distractors={[{text: "  if clk = '1' then", why: "That tests the level, not the edge: a latch."}]}
   swappable={[[3, 4]]}   // optional: solution lines that may come in either order
+  accept={[[0, 2, 1, 3]]}  // optional: other complete orders, when groups cannot say it (groups must not overlap)
 />
 ```
 

@@ -14,7 +14,7 @@ At the end you can:
 - connect to a board with `casperfpga`, and tell a healthy register from a dead one and from a byte-swapped one
 - build, inspect, load and test a first design on the RFSoC 4x2
 
-**Who it is for.** You are joining a group that uses CASPER, or you want to take [course 150](../c150-casper). If you are still choosing a flow, read [module 1](./01-version-matrix.mdx) and then decide. It makes the case against as well as the case for.
+**Who it is for.** You are joining a group that uses CASPER, or you want to take [course 150](../c150-casper/index.md). If you are still choosing a flow, read [module 1](./01-version-matrix.mdx) and then decide. It makes the case against as well as the case for.
 
 <CourseMeta id="s5-casper-setup" />
 

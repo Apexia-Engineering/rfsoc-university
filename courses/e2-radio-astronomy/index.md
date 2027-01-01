@@ -14,7 +14,7 @@ At the end you can work out the weakest signal an instrument can see, recover a 
 
 <ModuleList id="e2-radio-astronomy" />
 
-**Who it is for:** engineers and students who have finished [101](../c101-first-light). [150](../c150-casper) helps with the CASPER parts and is not required for the labs. Astronomy is explained as it comes up.
+**Who it is for:** engineers and students who have finished [101](../c101-first-light/index.md). [150](../c150-casper/index.md) helps with the CASPER parts and is not required for the labs. Astronomy is explained as it comes up.
 
 **You need:** Python 3 with NumPy for modules 1 to 4, and GHDL or Icarus Verilog with cocotb for the X-engine in module 5. The bench part of module 5 uses an RFSoC 4x2, a noise source or the board's own DAC, a splitter, a low-pass filter, an attenuator and cables of two lengths. Everything also runs on a simulated bench.
 
