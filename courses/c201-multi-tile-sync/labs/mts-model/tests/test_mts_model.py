@@ -68,6 +68,13 @@ def test_marginal_pl_sysref_jumps_by_one_fabric_clock():
     assert set(pinned.total[clean].tolist()) == {96, 104}  # by one fabric clock
 
 
+def test_a_loopback_cannot_see_a_late_pl_sysref():
+    """DAC and ADC use the same PL SYSREF, so its error leaves the sum and stays in each part."""
+    d = mm.loopback(OPEN, mm.Board(arrival_ps=1660), boots=200)
+    assert set(np.diff(np.unique(d[:, 0])).tolist()) == {8} and set(np.diff(np.unique(d[:, 1])).tolist()) == {8}
+    assert set(d[:, 2].tolist()) == {224}
+
+
 def test_skipping_the_scan_costs_one_sample():
     r = mm.power_ups(OPEN, boots=1000, scan=False)
     assert r.aligned.mean() < 0.4 and np.abs(r.skew).max() <= 2

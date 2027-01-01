@@ -233,6 +233,24 @@ def correct(lat: np.ndarray, plan: Plan, target: int = -1) -> tuple[np.ndarray, 
     return lat + offset * d, offset, status
 
 
+def loopback(plan: Plan, board: Board | None = None, boots: int = 12, dac_target: int = 120, adc_target: int = 104,
+             seed: int = 1) -> np.ndarray:
+    """Delays of one DAC tile, one ADC tile and the loop through both, with both latencies pinned, in T1.
+
+    Columns: DAC, from a fabric clock edge to the output sample; ADC, from a sample to the fabric clock
+    edge that carries it; and the two together. Edges are counted from the analog SYSREF, so the first
+    two columns are what an outside observer would see. Cables and the converters' own fixed delays are
+    left out. The DAC works the other way round from the ADC: PL SYSREF tags a word, and the tile
+    counts until it comes out."""
+    board = board or Board()
+    rng = np.random.default_rng(seed)
+    w, fabric_ps = plan.w, plan.w * plan.t1
+    late = np.floor((board.arrival_ps + rng.normal(0, board.boot_wander, boots) - board.aperture_ps) / fabric_ps).astype(int)
+    dac = dac_target - late * w  # the tagged word leaves on target, so a late tag means earlier data leaves there
+    adc = adc_target + late * w
+    return np.column_stack([dac, adc, dac + adc])
+
+
 # ------------------------------------------------------------------ what you would capture
 def capture(result: Result, boot: int, freqs_mhz, n: int = 4096, snr_db: float = 50.0, seed: int = 7,
             cable_ps=None) -> np.ndarray:
@@ -287,6 +305,7 @@ def main(argv=None) -> int:
     ap.add_argument("--arrival", type=float, help="when PL SYSREF reaches its flip-flop, ps after the clock edge")
     ap.add_argument("--sysref", type=float, help="SYSREF frequency, MHz, legal or not")
     ap.add_argument("--no-scan", action="store_true", help="skip the SYSREF delay scan and use code 0")
+    ap.add_argument("--loopback", action="store_true", help="delays of a DAC, an ADC and the loop, latencies pinned")
     ap.add_argument("--show-scan", action="store_true", help="print the delay scans")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(argv)
@@ -295,6 +314,12 @@ def main(argv=None) -> int:
         plan = Plan(plan.name, plan.fs, plan.decim, plan.words, a.sysref)
     if a.arrival is not None:
         board.arrival_ps = a.arrival
+    if a.loopback:
+        print(f"SIMULATED {plan.name}: targets pinned, PL SYSREF arrives at {board.arrival_ps:g} ps")
+        print("boot   DAC, T1   ADC, T1   DAC + ADC, T1")
+        for i, (d, c, both) in enumerate(loopback(plan, board, a.boots, seed=a.seed)):
+            print(f"{i + 1:4d}{d:10d}{c:10d}{both:12d}")
+        return 0
     r = power_ups(plan, board, a.boots, a.mts, a.target, seed=a.seed, scan=not a.no_scan)
     print(f"SIMULATED {plan.name}: {plan.fs:g} MSPS, T1 {plan.t1:.2f} ps, {plan.w} T1 per fabric clock of {plan.fabric:g} MHz")
     print(f"SYSREF {plan.sysref:g} MHz = {plan.period:g} T1. MTS {'on' if a.mts else 'off'}")

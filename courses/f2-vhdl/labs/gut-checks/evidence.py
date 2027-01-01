@@ -244,8 +244,9 @@ def run(name: str) -> str:
         out = f"$ ghdl -r {STD} {case.tb} --assert-level=error\n{out}$ echo $?\n{code}\n"
     if case.same_netlist:
         good = LABS / case.same_netlist
-        netlists = [call("synth", STD, "--out=verilog", str(f), "-e", good.stem) for f in (names[0], good)]
-        if netlists[0][0] or netlists[0] != netlists[1]:
+        netlists = [re.sub(r"/\*.*?\*/", "", call("synth", STD, "--out=verilog", str(f), "-e", good.stem)[1])
+                    for f in (names[0], good)]  # the comments hold file names, so leave them out
+        if "endmodule" not in netlists[0] or netlists[0] != netlists[1]:
             raise SystemExit(f"{name}: synthesis no longer gives the same netlist as {case.same_netlist}")
     if case.synth:
         args = ["synth", STD, names[0], "-e", case.synth]
