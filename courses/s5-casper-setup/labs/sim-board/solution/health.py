@@ -30,6 +30,6 @@ def classify(board_id: int, rev_rcs: int, scratch_ok: bool, clock_mhz: float, wa
     error = clock_mhz / want_mhz - 1
     if error < -0.001:
         return "wrong-clock"                      # delay only adds time, so low is never the network
-    if error <= 0.005:
+    if error <= 0.01:
         return "ok"
     return "slow-link" if error < 0.05 else "wrong-clock"

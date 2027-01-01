@@ -58,5 +58,5 @@ def test_solver():
 def test_limits_are_caught():
     assert any("VCO" in p for p in mmcm.problems(F(100), F(5), 1, F(5)))        # 500 MHz VCO
     assert any("phase detector" in p for p in mmcm.problems(F(100), F(128), 12, F(2)))
-    assert any("clock buffers" in p for p in mmcm.problems(F(100), F(14), 1, F(2)))  # 700 MHz on a -1 part
-    assert mmcm.problems(F(100), F(14), 1, F(2), grade=2) == []
+    assert any("clock buffers" in p for p in mmcm.problems(F(100), F(14), 1, F(2), grade=1))  # 700 MHz on a -1 part
+    assert mmcm.problems(F(100), F(14), 1, F(2)) == []  # and it is fine on a -2

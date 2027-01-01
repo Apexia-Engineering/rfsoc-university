@@ -63,7 +63,7 @@ export function judgeAlias(s: AliasState): Call {
     const onEdge = t.out.some((o) => o.fate === 'edge');
     return onEdge
       ? {verdict: 'suspicious', why: 'The tone falls on the edge of the decimation filter. It reads low and can fold back from the other side. Move the NCO.'}
-      : {verdict: 'wrong', why: `The decimation filter removes the tone. The NCO is tuned to another part of the band, so an empty spectrum is what you get.`};
+      : {verdict: 'wrong', why: `The decimation filter removes the tone, because the NCO is tuned to another part of the band. ${lines.slice(1).some((l) => l.out.some((o) => o.fate === 'kept')) ? 'What is still there are its harmonics. Do not take one for the signal.' : 'You get an empty spectrum and nothing is broken.'}`};
   }
   if (edge < 0.02 * s.fs) return {verdict: 'suspicious', why: `The tone is only ${num(edge, 0)} MHz from a zone edge. No analog filter is steep enough there to keep the next zone out.`};
   if (close.gap < 20) return {verdict: 'suspicious', why: `Harmonic ${close.order} lands ${num(close.gap, 1)} MHz from the tone. No filter after the ADC can take it out without touching the tone.`};

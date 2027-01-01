@@ -17,7 +17,7 @@ use ieee.numeric_std.all;
 entity packet_sum is
   port (
     clk     : in    std_logic;
-    rst     : in    std_logic; -- synchronous, active high
+    rst     : in    std_logic;           -- synchronous, active high
     s_data  : in    signed(15 downto 0);
     s_last  : in    std_logic;
     s_valid : in    std_logic;

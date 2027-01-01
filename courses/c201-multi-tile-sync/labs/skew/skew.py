@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -51,17 +52,24 @@ def tone(x: np.ndarray, f_mhz: float, fs_msps: float) -> complex:
     return tones(x, [f_mhz], fs_msps)[0]
 
 
+@lru_cache(maxsize=8)
+def _fit(n: int, freqs: tuple, fs_msps: float, is_complex: bool) -> np.ndarray:
+    """The matrix that turns n samples into tone amplitudes. Kept, because captures come in batches."""
+    w = 2 * np.pi * np.asarray(freqs) / fs_msps
+    k = np.arange(n)[:, None]
+    if is_complex:
+        basis = np.hstack([np.exp(1j * k * w), np.ones((n, 1))])
+    else:
+        basis = np.hstack([np.cos(k * w), -np.sin(k * w), np.ones((n, 1))])
+    return np.linalg.solve(basis.conj().T @ basis, basis.conj().T)
+
+
 def tones(x: np.ndarray, freqs_mhz, fs_msps: float) -> np.ndarray:
     """Least-squares complex amplitude of several known tones in one real or complex capture."""
     x = np.asarray(x)
-    w = 2 * np.pi * np.asarray(freqs_mhz, float) / fs_msps
-    n = np.arange(x.size)[:, None]
-    if np.iscomplexobj(x):
-        basis = np.hstack([np.exp(1j * n * w), np.ones((x.size, 1))])
-        return np.linalg.lstsq(basis, x, rcond=None)[0][: w.size]
-    basis = np.hstack([np.cos(n * w), -np.sin(n * w), np.ones((x.size, 1))])
-    c = np.linalg.lstsq(basis, x.astype(float), rcond=None)[0]
-    return c[: w.size] + 1j * c[w.size : 2 * w.size]
+    f = tuple(float(v) for v in freqs_mhz)
+    c = _fit(x.size, f, float(fs_msps), bool(np.iscomplexobj(x))) @ x
+    return c[: len(f)] if np.iscomplexobj(x) else c[: len(f)] + 1j * c[len(f) : 2 * len(f)]
 
 
 def wrap(deg):

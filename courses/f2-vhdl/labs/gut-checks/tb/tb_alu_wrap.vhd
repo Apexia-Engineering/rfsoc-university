@@ -43,7 +43,7 @@ begin
       op <= code;
       wait for 10 ns;
       write(output, "op " & to_string(op) & ":  " & justify(to_string(x), right, 3) & " " & sign & " "
-        & justify(to_string(z), right, 3) & " = " & justify(to_string(to_integer(unsigned(y))), right, 3) & LF);
+            & justify(to_string(z), right, 3) & " = " & justify(to_string(to_integer(unsigned(y))), right, 3) & LF);
 
     end procedure row;
 

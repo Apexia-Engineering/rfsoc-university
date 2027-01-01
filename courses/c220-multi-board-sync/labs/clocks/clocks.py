@@ -161,7 +161,7 @@ def main() -> int:
     elif a.gpsdo:
         show_gpsdo(a.hours, a.seed)
     elif a.judge:
-        t, p = np.loadtxt(a.judge, delimiter=",", unpack=True, comments="#")
+        t, p = np.loadtxt(a.judge, delimiter=",", unpack=True, comments="#", usecols=(0, 1))
         print("{}: {}".format(*judge(t, p, a.rf * 1e6)))
     else:
         ap.print_help()

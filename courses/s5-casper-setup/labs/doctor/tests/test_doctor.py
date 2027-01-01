@@ -30,8 +30,9 @@ def setup(tmp_path):
     touch(mat / "bin/matlab")
     touch(mat / "VersionInfo.xml", "<MathWorks_version_info><release>R2022a</release><description>Update 6</description></MathWorks_version_info>")
     touch(xil / "Vivado/2023.1/bin/vivado")
-    touch(xil / "Model_Composer/2023.1/settings64.sh")
-    touch(xil / "Model_Composer/2023.1/bin/dtc")
+    for tool in ("vivado", "xsct", "dtc"):
+        touch(xil / f"bin/{tool}")
+    touch(xil / "Model_Composer/2023.1/settings64.sh", f'PATH="{xil}/bin:/usr/bin:/bin"\n')
     clone(tmp_path / "mlib_devel", "m2022a")
     (tmp_path / "mlib_devel/casper_library").mkdir()
     touch(tmp_path / "mlib_devel/startsg")
@@ -72,7 +73,7 @@ def test_a_complete_setup_passes(setup):
     ("device-tree-xlnx", "device-tree", "device tree", "the end"),
     ("Model_Composer/2023.1", "Vitis/2023.1", "COMPOSER_PATH", "start"),
     ("Vivado/2023.1", "Vivado", "XILINX_PATH", "start"),
-    ("/venv", "/vnev", "Python", "minute 1"),
+    ("/venv", "/vnev", "Python", "early"),
     ("export PLATFORM", "export XILINXD_LICENCE_FILE=2100@host\nexport PLATFORM", "license", "start"),
 ])
 def test_one_wrong_line(setup, old, new, what, when):
@@ -91,6 +92,12 @@ def test_device_tree_on_the_wrong_release(setup):
     clone(setup / "device-tree-xlnx", "master")
     status, when, seen = run(setup)["device tree"]
     assert (status, when) == ("FAIL", "the end") and "xlnx_rel_v2023.1" in seen
+
+
+def test_a_tool_the_last_step_needs(setup):
+    (setup / "Xilinx/bin/xsct").unlink()
+    status, when, seen = run(setup)["xsct"]
+    assert (status, when) == ("FAIL", "the end") and "Vitis" in seen
 
 
 def test_python_problems(setup):

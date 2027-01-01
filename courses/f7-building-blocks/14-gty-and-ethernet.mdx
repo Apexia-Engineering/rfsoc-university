@@ -1,0 +1,340 @@
+---
+title: "GTY transceivers and Ethernet up to 100G"
+sidebar_label: "14. GTY and Ethernet"
+sidebar_position: 14
+description: How four pairs of pins carry 100 Gb/s, how much of it is left for your data, and what a link without errors does and does not prove.
+tools: [python, pytest]
+weight: useful
+matters: 100 Gb/s Ethernet is the only way off an RFSoC board that keeps up with its converters, and the size of your packets decides whether it does.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import goodputFig from './figures/goodput.json';
+import ethPy from '!!raw-loader!./labs/ethernet-math/work/ethernet.py';
+import prbsPy from '!!raw-loader!./labs/ethernet-math/prbs.py';
+
+By the end of this lesson you can explain how a 100 Gb/s port is built from four transceivers, calculate how much of it is left for your samples at any packet size, and say how long a link must run without errors before "no errors" means something.
+
+**You need:** modules [7](./07-fifos.mdx) and [8](./08-axi4-stream.mdx), and the virtual environment. You need no board and no Vivado. Course 230, [Wideband data paths](../c230-wideband-datapaths), builds the real link.
+
+## Why the board needs it
+
+One receiver channel of the RFSoC 4x2 base overlay produces 2,457.6 million complex samples a second. At 16 bits for I and 16 for Q, that is 78.6 Gb/s. The gigabit port next to the processor would carry little more than one percent of it. The four lanes of the QSFP28 cage carry 100 Gb/s.
+
+An ordinary pin of the fabric cannot do this. The chip has separate circuits for it, the <Term>GTY</Term> transceivers.
+
+## What a transceiver does
+
+A GTY turns wide, slow words into one fast pair of wires, and back:
+
+```mermaid
+flowchart LR
+  subgraph Send
+    A[Fabric<br/>wide word, slow clock] --> B[Encode<br/>64b/66b] --> C[Serialize] --> D[Driver]
+  end
+  D == one pair of wires ==> E
+  subgraph Receive
+    E[Equalizer] --> F[Recover the clock<br/>from the data] --> G[Deserialize,<br/>find the word start] --> H[Fabric<br/>wide word, its own clock]
+  end
+```
+
+Three things in there are new if you come from fabric logic:
+
+- **No clock travels with the data.** The receiver recovers it from the edges in the signal. So the signal needs enough edges, and your design gets a receive clock that belongs to the other end of the cable. It is close to your own clock and never the same. A clock crossing comes free with every link.
+- **Coding.** <Term>64b/66b</Term> sends two extra bits with every 64, which mark the start of a block, and scrambles the rest so that edges keep coming.
+- **Equalization.** At these rates, a cable or a board trace loses much of the signal's high frequencies. The driver and the receiver boost them again.
+
+GTYs come in groups of four, called quads, which share reference clock inputs and PLLs. The ZU48DR has 16 GTYs, so four quads. The data sheet allows a GTY up to 28.21 Gb/s in a -2 part such as the one on the RFSoC 4x2, and 25.785 Gb/s in a -1 part. Both are enough for what follows.
+
+The processor has four transceivers of its own, the PS-GTRs, up to 6 Gb/s, for USB 3, SATA, DisplayPort and PCI Express. They are not for your data path.
+
+### From 100 to 103.125
+
+100 Gb/s Ethernet over four lanes sends 25 Gb/s of data in each. With the two extra bits per 64, the wire has to run faster:
+
+$$
+\frac{100}{4} \cdot \frac{66}{64} = 25.78125\ \text{Gb/s per lane}
+$$
+
+That is the <Term>line rate</Term>. It is where the strange number comes from, and it also explains why a -1 part with its 25.785 Gb/s limit can just do it.
+
+<NumericAnswer
+  id="f7-line-rate"
+  title="The line rate of 10G Ethernet"
+  prompt="10 Gb/s Ethernet on one lane also uses 64b/66b. What is its line rate, in Gb/s?"
+  answer={10.3125}
+  tolerance={0.0005}
+  unit="Gb/s"
+  traps={[
+    {value: 12.5, why: "That is 8b/10b coding, as in gigabit Ethernet, which adds a quarter. 64b/66b adds only 1/32."},
+    {value: 9.697, why: "The wrong way round. The wire has to run faster than the data, not slower."},
+  ]}
+  explain="10 x 66 / 64 = 10.3125 Gb/s. Ten such lanes are the older form of 100G, and four lanes of 25.78125 are the one in a QSFP28 cage."
+/>
+
+## The Ethernet block, and its one hard rule
+
+You do not build the 100G protocol in fabric. The ZU48DR has two hard blocks for it, called <Term>CMAC</Term>. Towards you, each offers an AXI4-Stream that is 512 bits wide at 322.266 MHz. The block adds preamble, checksum and gaps, and spreads the data over the lanes.
+
+The stream on the sending side has one rule that no simulation of your own block will remind you of: **once you have started a packet, you must deliver it without a pause.** Ethernet cannot hold its breath in the middle of a frame. If your `tvalid` drops before `tlast`, the block runs dry, an underflow, and the packet is damaged.
+
+So put a FIFO in front that holds back a packet until all of it has arrived. AMD's AXI4-Stream Data FIFO calls it packet mode. The RFSoC 4x2 base overlay uses it on both sides of its CMAC.
+
+The receiving side has the opposite rule, one you know from the converters: **it has no TREADY.** Data comes, and you take it or lose it.
+
+<Quiz
+  id="f7-cmac-rules"
+  title="Feeding the block"
+  questions={[
+    {
+      prompt: "Your packets come from a DMA on a 100 MHz clock with a 512-bit stream. That is 51.2 Gb/s, and you only want to send 40 Gb/s. Do you need the packet FIFO?",
+      choices: [
+        {text: "No, 51.2 is more than 40", why: "On average, yes. But inside a packet the CMAC takes 512 bits at 322 MHz for as long as it can, and the DMA delivers at a third of that."},
+        "Yes: within one packet the block wants data faster than the DMA delivers it",
+        {text: "Only if the packets are larger than 1,500 bytes", why: "A packet of any length that takes more than one beat can run dry."},
+      ],
+      answer: 1,
+      explain: "The average rate does not matter to a packet that has started. The FIFO lets it out only when it is complete.",
+    },
+    {
+      prompt: "The stream is 512 bits at 322.266 MHz, which is 165 Gb/s. Why does your sender see TREADY go low so often?",
+      choices: [
+        {text: "The link has errors and sends again", why: "Ethernet never sends anything again by itself. What is lost stays lost unless your software asks for it."},
+        {text: "The clock crossing is too shallow", why: "TREADY goes low even in a perfect design."},
+        "The bus is faster than the line, so the block has to make it wait",
+      ],
+      answer: 2,
+      explain: "The bus is wider than it needs to be because the last beat of a packet is rarely full. A 65-byte packet takes two beats, and the line must still be kept busy.",
+    },
+  ]}
+/>
+
+## What is left for your data
+
+Your samples travel in UDP packets, usually. Each packet drags a fixed load with it:
+
+| On the wire | Bytes |
+| --- | --- |
+| Preamble and start mark | 8 |
+| Ethernet header | 14 |
+| IPv4 header | 20 |
+| UDP header | 8 |
+| **Your data** | **n** |
+| Checksum (FCS) | 4 |
+| Gap to the next frame | 12 |
+
+That is 66 bytes around your data, whatever its size, so the share that is yours, the <Term>goodput</Term>, is
+
+$$
+100\ \text{Gb/s} \cdot \frac{n}{n + 66}
+$$
+
+<Plot data={goodputFig} alt="Payload rate against UDP payload per packet, on a logarithmic axis. It rises from 21 Gb/s at 18 bytes to 49.2 at 64, 79.5 at 256, 95.7 at 1472 and 99.3 at 8972 bytes, and never reaches the line at 100." caption="Calculated from the table above. 1,472 bytes fill a standard packet, 8,972 a jumbo frame." />
+
+<Limits id="f7-udp-goodput" />
+
+<NumericAnswer
+  id="f7-goodput-512"
+  title="An unlucky packet size"
+  prompt="A designer sends one beat of the 512-bit bus in each packet, 64 bytes of samples, because it is so easy to build. How many Gb/s of samples can a 100 Gb/s link carry that way?"
+  answer={49.2}
+  tolerance={0.15}
+  unit="Gb/s"
+  traps={[
+    {value: 100, why: "The link carries 100 Gb/s, but it carries headers and gaps too."},
+    {value: 58.2, why: "You counted the headers and the checksum. The preamble and the gap take time on the wire as well."},
+    {value: 51.2, why: "That is the 512 bits at 100 MHz of a slow bus, not the limit of the link."},
+  ]}
+  explain="64 / (64 + 66) = 49.2 %. More than half of the link carries overhead. The single channel from above needs 78.6 Gb/s and would not fit."
+/>
+
+<GutCheck
+  id="f7-gut-too-good-ethernet"
+  title="99 percent of 100 gigabits"
+  ask="A colleague reports this rate for samples sent over UDP. What do you say?"
+  call="wrong"
+  callWhy={{
+    believe: "99 % sounds like excellent work. Put the packet size into the formula first.",
+    check: "You have the packet size and the link rate. That is enough for a verdict.",
+  }}
+  reasons={[
+    "With 1,472 bytes in each packet, 95.71 Gb/s is the most that fits, so this number counts something else than samples",
+    {text: "No computer can receive 99 Gb/s", why: "Some can, with large packets and the right network card. That is not what makes this impossible."},
+    {text: "UDP loses packets, so it can never be above 90 %", why: "UDP has no such limit. On a good link, hardly any are lost."},
+  ]}
+  reason={0}
+  tell="A goodput has a ceiling that you can work out in your head: n over n plus 66. Anything above it is a counting error, and the first suspect is a counter that includes headers and gaps. A link that is 99 % full carries 99.0 x 1472 / 1538 = 94.8 Gb/s of samples here, which is possible and very good. Ask which bytes the counter counts."
+>
+
+The report (an example):
+
+```text
+link            100GBASE, 4 lanes, no RS-FEC
+packets         UDP over IPv4, 1472 bytes of samples each
+measured with   the network card's own rate counter
+sample rate     99.0 Gb/s
+```
+
+</GutCheck>
+
+### Packets per second
+
+There is a second limit, and it sits in the computer. Every packet costs the receiver some work, whether it is large or small. At 1,472 bytes, a full link delivers 8.13 million packets a second, which leaves a single processor core 123 ns for each. At 8,972 bytes, a <Term>jumbo frame</Term>, it is 1.38 million and 723 ns.
+
+So use the largest packets that every device on the way accepts. Every device means: both ends and each switch between them. One that is still set to 1,500 bytes drops the large packets without a word.<FieldNote>A link that answers ping and carries small packets but loses every big one is almost always a frame size setting. Test with the packet size you will really use.</FieldNote>
+
+And **number your packets.** UDP does not tell you about a loss. A counter in the first eight bytes of each packet costs 0.1 % of a jumbo frame, and it turns "the phase looks odd sometimes" into "packet 18,204 is missing".
+
+## Lab: overhead and error rates
+
+```bash
+cd ~/rfsoc-university/courses/f7-building-blocks/labs/ethernet-math
+make test
+```
+
+`work/ethernet.py` forgets most of the overhead, and compares a stream with the line rate instead of the goodput. Repair both functions. Mind the smallest packets: Ethernet fills a frame up to 64 bytes if it has to.
+
+<CodeBlock language="python" title="labs/ethernet-math/work/ethernet.py (the starter)">{ethPy}</CodeBlock>
+
+When the tests pass, `make table` prints this:
+
+```text
+UDP payload   on the wire   goodput       packets/s
+     18 B          84 B   21.43 Gb/s   148.81 M
+     64 B         130 B   49.23 Gb/s    96.15 M
+    256 B         322 B   79.50 Gb/s    38.82 M
+   1024 B        1090 B   93.94 Gb/s    11.47 M
+   1472 B        1538 B   95.71 Gb/s     8.13 M
+   4096 B        4162 B   98.41 Gb/s     3.00 M
+   8192 B        8258 B   99.20 Gb/s     1.51 M
+   8972 B        9038 B   99.27 Gb/s     1.38 M
+```
+
+Before the repair, the same table promises 99.06 Gb/s for 1,472 bytes. Nothing in the output looks suspicious. Only your sense for the ceiling could tell you.
+
+## Is the link any good?
+
+To measure a link, send a pattern that the receiver can predict. The usual one is a <Term>PRBS</Term>, a sequence that looks random and follows a simple rule. In PRBS-31, each bit is the exclusive-or of the bits 28 and 31 places before it. The receiver checks the rule on what it receives, so it needs to know nothing else. The GTY has generators and checkers for it built in, and AMD's IBERT core gives them a user interface in Vivado.
+
+```bash
+make prbs
+```
+
+```text
+4000000 bits, 39 flipped; the rule is broken 117 times, so 39 wrong bits: BER 9.7e-06
+```
+
+Each wrong bit breaks the rule three times: on arrival, and again 28 and 31 bits later, when it is used in the sum. A checker that counts broken rules reports three times the true <Term>BER</Term>. Know which one yours does.
+
+### What zero errors prove
+
+Now the case you hope for: no errors at all. Then the BER is zero? No. It is only small enough for you not to have seen one yet. If the true rate is $p$, the chance that $N$ bits all arrive well is $(1-p)^N \approx e^{-pN}$. Ask for which $p$ this falls to 5 %, and you get the rule worth remembering:
+
+$$
+\text{BER} < \frac{3}{N} \quad \text{at 95 \% confidence}
+$$
+
+<Limits id="f7-error-free-time" />
+
+<NumericAnswer
+  id="f7-ber-time"
+  title="How long is long enough?"
+  prompt="Your specification asks for a BER below 1e-14 on one lane at 25.78125 Gb/s. How many minutes must the link run without an error before you can claim it at 95 % confidence?"
+  answer={194}
+  tolerance={1.5}
+  unit="minutes"
+  traps={[
+    {value: 64.6, why: "That is 1e14 bits. You need about three times as many."},
+    {value: 1.94, why: "That is for 1e-12. Every factor of ten takes ten times as long."},
+    {value: 11620, why: "That is in seconds."},
+  ]}
+  explain="3e14 bits / 25.78125e9 bits/s = 11,620 s, or 194 minutes. If you test all four lanes together and count them together, a quarter of that, but then you claim it for the average lane, and a single bad lane can hide."
+/>
+
+<GutCheck
+  id="f7-gut-zero-errors"
+  title="Zero errors in ten seconds"
+  ask="The link is to be signed off for a BER of 1e-12. Is this enough?"
+  call="check"
+  callWhy={{
+    believe: "How many bits went over this lane in ten seconds? Compare with the number you need.",
+    wrong: "Nothing contradicts the claim. The link may well be that good, it has only not been shown.",
+  }}
+  reasons={[
+    "Ten seconds are 2.6e11 bits. Without an error, they only show a BER below 1.2e-11",
+    {text: "PRBS-31 is too simple a pattern for 25 Gb/s", why: "It is the hard one: it has long runs without an edge. Shorter patterns are easier on the receiver."},
+    {text: "A BER of exactly 0 means that the checker is broken", why: "It may be, and injecting one error is a good test for it. But zero in ten seconds is also what a healthy link shows."},
+  ]}
+  reason={0}
+  tell="An error counter at zero is an upper limit, not a measurement. Divide 3 by the bits you sent. And before a long run, inject one error on purpose: the counter must move. Otherwise you may be watching a checker that never locked."
+>
+
+An example of a result sheet:
+
+```text
+pattern      PRBS-31, one lane, 25.78125 Gb/s
+run time     10 s
+errors       0
+BER          0.0e+00
+verdict      BER < 1e-12: PASS
+```
+
+</GutCheck>
+
+When a link is not good enough, 100G Ethernet has one more means, forward error correction. <Term>RS-FEC</Term> spends a little delay to repair errors on the way, and the CMAC has it built in. Both ends must agree about it. If one has it on and the other off, the link does not come up, although every lane is perfect.<FieldNote>When a 100G link stays down, compare the FEC setting at both ends before you touch the cable. The base overlay of the RFSoC 4x2 is built without RS-FEC, and many network cards and switches decide for themselves.</FieldNote>
+
+<Parsons
+  id="f7-link-bringup"
+  title="Bring up a link from the bottom"
+  prompt="Put these checks in an order in which each one rests on the one before. One line does not belong."
+  lines={[
+    "The transceiver's reference clock is present and its PLL is locked",
+    "PRBS inside the chip (near-end loopback) runs without errors",
+    "PRBS over the cable runs without errors, for as long as your BER claim needs",
+    "The Ethernet block reports that all lanes are aligned, with the same FEC setting at both ends",
+    "Numbered packets arrive at the computer with none missing",
+  ]}
+  distractors={[
+    {text: "Raise the packet size until the lanes align", why: "Alignment happens far below the packets. It does not depend on their size."},
+  ]}
+/>
+
+<Ask id="f7-ask-100g" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/ethernet-math`, and `make table` shows 95.71 Gb/s for 1,472 bytes.
+- [ ] You can derive the 25.78125 Gb/s of a lane.
+- [ ] You can say what ten minutes without an error prove on one lane. (3 / 1.55e13, so a BER below 1.9e-13.)
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The tests fail only for the smallest payloads | The frame is not filled up to 64 bytes | The minimum counts from the Ethernet header to the checksum |
+| Your goodput is a few percent too high | Preamble or gap forgotten | 8 and 12 bytes, for each packet |
+| On hardware: small packets arrive, large ones never | A frame size limit on the way | Allow jumbo frames at both ends and on the switch |
+| On hardware: packets arrive damaged when the source is slow | The sender ran dry in the middle of a packet | A FIFO in packet mode in front of the block |
+
+<details>
+<summary>PRBS-31 and the time to prove a BER: <code>labs/ethernet-math/prbs.py</code></summary>
+
+<CodeBlock language="python" title="labs/ethernet-math/prbs.py">{prbsPy}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Four lanes at 25.78125 Gb/s carry 100 Gb/s of data. The difference is 64b/66b.
+- UDP over IPv4 costs 66 bytes per packet. The ceiling is n / (n + 66), and nothing beats it.
+- Inside a packet, the sender must never pause. Hold packets back until they are complete.
+- Large packets save the link and, even more, the receiving computer.
+- No errors in N bits means a BER below 3 / N, and nothing more.
+
+Next: [module 15](./15-rf-data-converter-tiles.mdx), the blocks that give the RFSoC its name.
+
+<Sources
+  from={{}}
+  note={<>AMD UG578 (GTY: structure, PRBS, loopback), DS926 (GTY line rate for each speed grade), DS889 (transceivers and CMACs in each device), PG203 (CMAC: user interface, RS-FEC). Frame format: IEEE 802.3, RFC 791 (IPv4) and RFC 768 (UDP). CMAC settings of the base overlay from <code>base.tcl</code> in the RFSoC-PYNQ repository.</>}
+/>

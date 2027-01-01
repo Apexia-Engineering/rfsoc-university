@@ -1,19 +1,43 @@
 ---
-title: "AXI4-Stream: the handshake"
-sidebar_label: "8. AXI4-Stream handshake"
+title: "AXI explained: AXI4, AXI4-Lite and AXI4-Stream"
+sidebar_label: "8. AXI explained"
 sidebar_position: 8
-description: The two-wire handshake behind every streaming interface on the RFSoC, its three rules, and how to read and draw it.
-tools: [ghdl]
+description: The valid/ready handshake behind every interface on the RFSoC, its rules, a skid buffer that keeps them, and how AXI4-Lite and AXI4 build registers and memory bursts out of the same handshake.
+tools: [ghdl, iverilog, cocotb, pytest]
+weight: core
+matters: Every block you will connect on an RFSoC speaks AXI, and most bring-up bugs are one of its few rules being broken.
+engineer_review: pending
 ---
 
 import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
 import beatVhd from '!!raw-loader!./exercises/rtl/beat_counter.vhd';
 import beatsPuzzle from './exercises/axis-beats.wave.json';
 import sendPuzzle from './exercises/axis-send.wave.json';
+import skidPuzzle from './exercises/skid-stall.wave.json';
+import skidSv from '!!raw-loader!./labs/skid-buffer/rtl/axis_skid.sv';
+import skidVhd from '!!raw-loader!./labs/skid-buffer/rtl/axis_skid.vhd';
+import regsSv from '!!raw-loader!./labs/axil-regs/rtl/axil_regs.sv';
+import regsVhd from '!!raw-loader!./labs/axil-regs/rtl/axil_regs.vhd';
 
-Almost every block that moves samples on an RFSoC speaks AXI4-Stream: the RF data converter's ADC and DAC ports, FIFOs, DMA engines, FFTs and your own DSP. Learn one handshake and you can connect all of them. This lesson covers the handshake alone. AXI4 and AXI4-Lite, the memory-mapped protocols, come next in this module.
+By the end of this lesson you can read any AXI waveform, say who broke the rules when a channel stops, build a register block that a processor can talk to, and work out how a long transfer is cut into bursts.
 
-**You need:** nothing but a browser. The beat counter below is a real file that CI simulates on GHDL.
+Almost every block that moves samples on an RFSoC speaks AXI4-Stream: the RF data converter's ADC and DAC ports, FIFOs, DMA engines, FFTs and your own DSP. Learn one handshake and you can connect all of them. AXI4 and AXI4-Lite, the memory-mapped protocols, use the same handshake five times over, so they come second.
+
+**You need:** a browser for the first half. For the two labs, the virtual environment from [S1](../s1-free-sim-tools). The beat counter below is a real file that CI simulates on GHDL.
+
+## One handshake, three protocols
+
+<Term>AXI</Term> is a family. All three members move data with the same two wires:
+
+| Protocol | What it carries | Where you meet it |
+| --- | --- | --- |
+| <Term>AXI4-Stream</Term> | Data with no address, from a source to a sink | Samples: converters, FIFOs, FFTs, DMA |
+| <Term>AXI4-Lite</Term> | One 32-bit word to or from an address | Control and status registers |
+| **AXI4** | <Term>bursts</Term> of up to 256 words from one address | DDR and on-chip memory |
+
+Names differ between documents. Arm's current specification says *manager* and *subordinate*. AMD's tools, port names and register descriptions still say *master* and *slave*, and streams also have a *source* and a *sink*. This course uses source and sink for streams and AMD's words for the rest, because those are the ones on your screen.
 
 ## Two wires decide everything
 
@@ -24,7 +48,7 @@ An AXI4-Stream channel has a **source** that sends and a **sink** that receives.
 | `TVALID` | source | "The data on `TDATA` is real." |
 | `TREADY` | sink | "I can take data on this edge." |
 
-A **transfer**, also called a beat, happens on a rising clock edge where `TVALID` and `TREADY` are both high. At no other time does anything move. Optional signals ride along with each beat: `TLAST` marks the end of a packet, `TKEEP` marks which bytes are valid, and `TUSER` carries sideband data. They follow the same timing as `TDATA`.
+A **transfer**, also called a <Term>beat</Term>, happens on a rising clock edge where `TVALID` and `TREADY` are both high. At no other time does anything move. Optional signals ride along with each beat: `TLAST` marks the end of a packet, `TKEEP` marks which bytes are valid, and `TUSER` carries sideband data. They follow the same timing as `TDATA`.
 
 <WaveDraw puzzle={beatsPuzzle} />
 
@@ -38,7 +62,7 @@ The AMBA AXI4-Stream specification puts all of the burden of correctness on a fe
 2. **Once `TVALID` is high, keep it high until the transfer.** A source cannot change its mind about offering a beat.
 3. **Hold `TDATA` and the other payload signals steady while `TVALID` is high and `TREADY` is low.** The beat the sink eventually takes must be the one that was offered.
 
-The sink, on the other hand, may raise and lower `TREADY` whenever it likes, with or without `TVALID`. That freedom is called **backpressure**: it is how a slow block tells a fast one to wait.
+The sink, on the other hand, may raise and lower `TREADY` whenever it likes, with or without `TVALID`. That freedom is called <Term>backpressure</Term>: it is how a slow block tells a fast one to wait.
 
 Now play the source. The sink's `TREADY` is fixed; you draw the rest. The transfer row underneath shows every beat as it happens, so you can watch the rules play out while you draw.
 
@@ -82,18 +106,258 @@ Now play the source. The sink's `TREADY` is fixed; you draw the rest. The transf
   ]}
 />
 
+To see what valid and ready do to the rate, play with both sides at once:
+
+<AxisExplorer />
+
+## Registering ready without losing a beat
+
+`TREADY` travels backwards, from the last block to the first. In a chain of ten blocks that each compute `s_ready = not full or m_ready`, the last ready reaches the first block through ten layers of logic in one clock, and timing fails. The cure is to register it. The obvious code is wrong:
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="SystemVerilog" default>
+<CodeBlock language="verilog" title="labs/skid-buffer/rtl/axis_skid.sv (the starter)">{skidSv}</CodeBlock>
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+<CodeBlock language="vhdl" title="labs/skid-buffer/rtl/axis_skid.vhd (the starter)">{skidVhd}</CodeBlock>
+</TabItem>
+</Tabs>
+
+Follow one stall through it. The sink drops its ready. This block learns of it at the next edge, and its own ready falls one clock later still. In the clock between, the source sees ready high and hands over one more beat, and there is no free register to put it in. It is overwritten, silently.
+
+A <Term>skid buffer</Term> adds exactly one more place for that beat, like a car that needs a few metres to stop after the brake is pressed. With it, both directions are registered and the throughput is still one beat per clock. AMD's catalog calls the same thing a register slice.
+
+<WaveDraw puzzle={skidPuzzle} />
+
+**Lab 1.** Add the skid slot to the starter:
+
+```bash
+cd ~/rfsoc-university/courses/f7-building-blocks/labs/skid-buffer
+make test            # both languages; HDL=vhdl or HDL=sv for one
+```
+
+The starter's own run is worth reading before you change anything. It passes two tests out of four:
+
+```text
+test_axis_skid.one_stall             FAIL
+test_axis_skid.random_stalls         FAIL
+test_axis_skid.full_speed            PASS
+test_axis_skid.ready_is_registered   PASS
+
+AssertionError: beat 6: got 0x000000A7, expected 0x000000A6 (a beat was lost)
+```
+
+The full-speed test passes because nobody ever stalls in it.<FieldNote>A stream testbench whose sink keeps ready high for ever tests half of the protocol, and it is the half that seldom breaks. Random gaps on one side and random stalls on the other, with a compare of every beat, take ten more lines and find nearly everything.</FieldNote>
+
+<GutCheck
+  id="f7-gut-beats-the-bus"
+  title="A very fast stream"
+  call="wrong"
+  callWhy={{
+    believe: "Work out the most this stream could ever carry before you compare it with your hopes: width in bytes times clock.",
+    check: "There is nothing left to check: one of the numbers in the report contradicts the other two.",
+  }}
+  reasons={[
+    {text: "300 MHz is too fast for a 64-bit bus", why: "It is an ordinary fabric clock on UltraScale+."},
+    "8 bytes times 300 MHz is 2400 MB/s, and a stream cannot move more than one beat per clock",
+    {text: "A measured rate should never be a round fraction of the peak", why: "Many good ones are: 50 %, 80 % and 94 % all have simple causes."},
+  ]}
+  reason={1}
+  tell="Multiply width by clock first, every time: 8 bytes times 300 MHz is 2400 MB/s, so 2515 is impossible. Then look for the usual suspect: 2515 is 4.9 % too high, and a mebibyte is 4.9 % larger than a megabyte. If the test moved 1000 MB and not 1000 MiB, the rate is 2398 MB/s, 99.9 % of the bus, and everything fits."
+>
+
+```text
+stream width     64 bits
+stream clock     300 MHz
+bytes moved      1000 MiB
+time             0.417 s
+throughput       2515 MB/s
+```
+
+</GutCheck>
+
+## Registers: AXI4-Lite
+
+A processor controls your logic by reading and writing addresses that are really registers (<Term>MMIO</Term>). AXI4-Lite carries those accesses on five channels, and **each channel is a small stream** with its own valid and ready:
+
+| Channel | Direction | Carries |
+| --- | --- | --- |
+| AW, write address | master to slave | `AWADDR` |
+| W, write data | master to slave | `WDATA`, `WSTRB` |
+| B, write response | slave to master | `BRESP` |
+| AR, read address | master to slave | `ARADDR` |
+| R, read data | slave to master | `RDATA`, `RRESP` |
+
+A read is one transfer on AR and then one on R. A write is one on AW, one on W and then one on B:
+
+```mermaid
+sequenceDiagram
+  participant M as Master (processor)
+  participant S as Slave (your registers)
+  M->>S: AW: address 0x04
+  M->>S: W: data, byte strobes
+  S->>M: B: OKAY
+  M->>S: AR: address 0x04
+  S->>M: R: data, OKAY
+```
+
+Three things follow, and each one is a bug that people really write:
+
+- **Address and data are separate.** A master may send the address first, the data first, or both together. A slave that only works when they come together passes a simple test and hangs behind a real interconnect.
+- **The response comes last.** The slave raises `BVALID` only after it has taken both the address and the data, and keeps it up until `BREADY`.
+- **`WSTRB` counts.** It holds one <Term>byte strobe</Term> for each byte. When software writes a single byte, the processor sends the whole word with one strobe set. A slave that ignores the strobes destroys the other three bytes.
+
+The two response bits say how it went: `00` OKAY, `10` SLVERR (the slave refuses) and `11` DECERR (nobody has that address; the interconnect of [module 9](./09-interconnect.mdx) makes that one).
+
+<Parsons
+  id="f7-axil-write-order"
+  title="One register write, in order"
+  prompt="Put the events of one AXI4-Lite write in an order that is always legal. Two events do not belong."
+  lines={[
+    "master: raise AWVALID with the address, and WVALID with the data",
+    "slave: take the address and the data, in either order",
+    "slave: change the register, one byte for each strobe that is 1",
+    "slave: raise BVALID with the response",
+    "both: the response moves on the edge where BVALID and BREADY are 1",
+  ]}
+  distractors={[
+    {text: "master: wait for AWREADY before raising AWVALID", why: "A source never waits for ready. The slave may be waiting for valid, and then nothing ever moves."},
+    {text: "slave: raise BVALID as soon as the address is in", why: "The response also covers the data, so it has to come after both."},
+  ]}
+/>
+
+**Lab 2.** `axil_regs` holds an ID, two writable registers, sticky status bits and a counter. The read side is complete. You write the write side, in four steps that the comments name:
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="SystemVerilog" default>
+<CodeBlock language="verilog" title="labs/axil-regs/rtl/axil_regs.sv (the starter)">{regsSv}</CodeBlock>
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+<CodeBlock language="vhdl" title="labs/axil-regs/rtl/axil_regs.vhd (the starter)">{regsVhd}</CodeBlock>
+</TabItem>
+</Tabs>
+
+```bash
+cd ~/rfsoc-university/courses/f7-building-blocks/labs/axil-regs
+make test
+```
+
+Give every block a register like `ID`, with a fixed value that is not 0 and not all ones.<FieldNote>An ID register answers the first question of any bring-up in one read: am I talking to the block I think I am talking to? Zero and all ones are bad choices because broken buses like to read as exactly those.</FieldNote> The tests drive the block with small drivers from `labs/axi_bfm.py`. In a real project you would use `cocotbext-axi`; these are short enough to read.
+
+<Limits id="f7-axil-read-clocks" />
+
+<GutCheck
+  id="f7-gut-reads-back-different"
+  title="It does not read back what I wrote"
+  call="believe"
+  callWhy={{
+    wrong: "Not every register is a storage cell. What did the write ask for?",
+    check: "You can answer this from the register's description alone: bits that hardware sets and software clears.",
+  }}
+  reasons={[
+    "Address `0x0C` is a write-1-to-clear status register, so writing 1 is a request to clear the bit",
+    {text: "The write was ignored because the slave returned an error", why: "The response is OKAY, and the register did change."},
+    {text: "Reads on AXI4-Lite are one access behind", why: "A read that starts after the write's response sees the written value."},
+  ]}
+  reason={0}
+  tell="Before calling a register broken, look up its access type. `RO`, `R/W` and `R/WC` behave differently on purpose. Status bits are usually write 1 to clear, so this is exactly what acknowledging an event looks like."
+>
+
+Simulated, in the system of module 16:
+
+```text
+read  0x000C -> 0x00000001 OKAY
+write 0x000C <- 0x00000001 OKAY
+read  0x000C -> 0x00000000 OKAY
+```
+
+</GutCheck>
+
+## Memory: AXI4 bursts
+
+Sending an address for every word wastes most of a memory's speed. AXI4 keeps the five channels and lets one address cover a burst:
+
+| Signal | Says | Trap |
+| --- | --- | --- |
+| `AxLEN` | Number of beats **minus one**, 0 to 255 | `AxLEN = 16` is 17 beats |
+| `AxSIZE` | Bytes per beat, as a power of two: 3 means 8 bytes | It is the exponent, not the size |
+| `AxBURST` | How the address moves: `01` INCR goes up, `00` FIXED stays, `10` WRAP goes round | DDR traffic is INCR |
+| `WLAST`, `RLAST` | The last beat of the burst | Must agree with `AxLEN` |
+
+(`AxLEN` stands for both `AWLEN` and `ARLEN`.) One more rule shapes every DMA engine: **a burst may not cross a 4 KB boundary.** Slaves are at least 4 KB in size and aligned to it, so the rule guarantees that one burst never runs from one slave into the next. A transfer that starts near a boundary therefore begins with a short burst:
+
+$$
+\text{beats to the boundary} = \frac{4096 - (\text{address} \bmod 4096)}{\text{bytes per beat}}
+$$
+
+<NumericAnswer
+  id="f7-awlen"
+  title="What goes on AWLEN?"
+  prompt="You want to write 1,024 bytes in one burst over a 128-bit data bus. What value goes on `AWLEN`?"
+  answer={63}
+  tolerance={0.1}
+  traps={[
+    {value: 64, why: "That is the number of beats. `AWLEN` carries beats minus one, so 64 would be a burst of 65."},
+    {value: 1023, why: "`AWLEN` counts beats, not bytes. A 128-bit beat carries 16 bytes."},
+    {value: 7, why: "That is for 1,024 bits. The transfer is 1,024 bytes."},
+  ]}
+  explain="1,024 bytes / 16 bytes per beat = 64 beats, and AWLEN = 64 - 1 = 63."
+/>
+
+<NumericAnswer
+  id="f7-4k-first-burst"
+  title="The first burst"
+  prompt="A DMA with a 64-bit bus and bursts of up to 16 beats starts writing at address `0x2FE8`. How many beats may its first burst have?"
+  answer={3}
+  tolerance={0.1}
+  unit="beats"
+  traps={[
+    {value: 16, why: "16 beats from 0x2FE8 end at 0x3067. That crosses the 4 KB boundary at 0x3000."},
+    {value: 24, why: "24 is the number of bytes to the boundary. A beat carries 8 of them."},
+    {value: 2, why: "Count the beats at 0x2FE8, 0x2FF0 and 0x2FF8. The last one ends exactly at the boundary, which is allowed."},
+  ]}
+  explain="0x3000 - 0x2FE8 = 0x18 = 24 bytes, and 24 / 8 = 3 beats. The next burst starts at 0x3000 and can use all 16."
+/>
+
+AXI4 also has transaction IDs, which let a slave answer different IDs out of order, and cache and protection bits. Two of those matter on this chip and come up in [module 11](./11-ddr-and-coherency.mdx).
+
 ## Where you will meet it on the RFSoC
 
 - The RF data converter IP delivers each ADC's samples on an AXI4-Stream manager port (`m00_axis` and so on) and takes each DAC's samples on a subordinate port (`s00_axis` and so on).
-- AXI DMA moves streams between the PL and DDR memory; module 10 builds one.
+- AXI DMA moves streams between the PL and DDR memory; [module 10](./10-dma.mdx) builds one.
 - FIFOs, width converters and clock converters in Vivado's IP catalog all speak AXI4-Stream, so you can drop one between any two blocks.
 
 An RF-ADC cannot be paused: it keeps sampling whether the logic behind it is ready or not. Everything downstream has to accept a beat on every clock, or samples are lost. That is one of the first design constraints in Tier 1.
 
+<Ask id="f7-ask-axis-stall" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/skid-buffer` and `labs/axil-regs`.
+- [ ] You can say why the naive registered ready passes a full-speed test and still loses data.
+- [ ] Given a width and a clock, you name the peak rate of a stream before you look at a measurement.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `write to 0x4: bvalid never came in 202 clocks` | The address and the data were taken, but nothing raises the response | Step 4 of the lab: act when both slots are full |
+| `write to 0x4: awvalid was 1 for 200 clocks and awready never came` | The address slot is never freed | Clear `aw_full` and `w_full` when the write is done |
+| `a beat was lost` in `one_stall` only | The skid slot is written but not read first | When the output is free and the slot is full, the slot goes out before new data |
+| `full_speed` fails, the other tests pass | Ready goes low after every beat | Keep `s_axis_tready` high whenever the skid slot is empty |
+
 ## What to remember
 
-- A beat moves on each rising edge where `TVALID` and `TREADY` are both high, and only then.
-- Sources raise `TVALID` without waiting, hold it until the beat is taken, and keep the payload steady meanwhile.
-- Sinks drive `TREADY` freely. That is backpressure.
+- A beat moves on each rising edge where valid and ready are both high, and only then.
+- Sources raise valid without waiting, hold it until the beat is taken, and keep the payload steady meanwhile.
+- Sinks drive ready freely. That is backpressure, and registering it takes a skid buffer.
+- AXI4-Lite and AXI4 are five such channels: address and data arrive in any order, and the response comes last.
+- `AxLEN` is beats minus one, and no burst crosses a 4 KB boundary.
+- Width times clock is the most any AXI channel can carry. Do that sum first.
 
-Next: AXI4 and AXI4-Lite, the memory-mapped half of AXI.
+Next: [module 9](./09-interconnect.mdx), how an address finds its slave.
+
+<Sources
+  from={{}}
+  note={<>Arm, <i>AMBA AXI-Stream Protocol Specification</i> (IHI 0051) and <i>AMBA AXI Protocol Specification</i> (IHI 0022): handshake rules, channel dependencies, burst length and the 4 KB rule. AMD UG1037, <i>AXI Reference Guide</i>. AMD PG269 (converter stream ports). The labs follow the style of <a href="https://github.com/alexforencich/cocotbext-axi">cocotbext-axi</a> by Alex Forencich but share no code with it.</>}
+/>

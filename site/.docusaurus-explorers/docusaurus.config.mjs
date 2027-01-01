@@ -82,10 +82,10 @@ export default {
           ]
         },
         "blog": false,
+        "pages": false,
         "theme": {
           "customCss": "./src/css/custom.css"
-        },
-        "pages": false
+        }
       }
     ]
   ],

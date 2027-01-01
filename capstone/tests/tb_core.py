@@ -267,17 +267,19 @@ async def small_busy_rules(dut):
     i, q = noise(8 * N, 50)
     await tb.start_run(3)
     tb.send(i, q)
-    await tb.clocks(N)
     await tb.write(regs.AVG_LOG2, 0)
-    await tb.write(regs.CTRL, regs.CTRL_START)
-    assert await tb.read(regs.STATUS) == BUSY
-    assert await tb.read(regs.POWER) == 0
+    for _ in range(2):                       # while the FFT fills, and again while the averager works
+        await tb.clocks(N // 2)
+        await tb.write(regs.CTRL, regs.CTRL_START)
+        assert await tb.read(regs.STATUS) == BUSY
+        assert await tb.read(regs.POWER) == 0
+        await tb.clocks(2 * N)
     seen = []
     for _ in range(10 * N):
         if int(dut.irq.value):
             break
         seen.append(await tb.read(regs.FRAMES))
-    assert seen == sorted(seen) and set(range(1, 8)) <= set(seen), f"FRAMES went {sorted(set(seen))}"
+    assert seen == sorted(seen) and set(range(5, 8)) <= set(seen), f"FRAMES went {sorted(set(seen))}"
     same(await tb.power(), model.measure(i, q, 3, N), "the run that was interfered with")
     assert await tb.read(regs.FRAMES) == 8
     assert await tb.read(regs.AVG_LOG2) == 0

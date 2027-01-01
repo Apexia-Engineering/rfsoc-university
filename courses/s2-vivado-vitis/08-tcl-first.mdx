@@ -1,0 +1,266 @@
+---
+title: "Tcl first: settings64.sh, batch mode, project versus non-project"
+sidebar_label: "8. Tcl first"
+sidebar_position: 8
+description: Start Vivado from a terminal, run a build from a script you can review, make that script fail when it should, and read a log of thousands of lines in one minute.
+tools: [vivado, python]
+weight: core
+matters: Professional FPGA teams build from scripts, and being able to find the two lines that matter in a 3,600-line log is a skill people notice in your first week.
+engineer_review: pending
+tool_check: pending
+rfsoc_book:
+  chapters: [13]
+  note: The wider picture of design tools for RFSoC, from HDL to model-based flows.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import triage from '!!raw-loader!./labs/log-triage/vivado_triage.py';
+
+By the end of this module you can build a design without opening a window, you know why the script has to check its own work, and you can tell a healthy log from one that quietly lost your constraints.
+
+**You need:** [Vivado with a license](./04-licensing.mdx) for the steps in the tool. The log exercises need only Python.
+
+## Get the tools into your terminal
+
+```bash
+source /tools/Xilinx/2026.1/Vivado/settings64.sh
+vivado -version
+```
+
+`settings64.sh` adds Vivado to your `PATH` and sets a few variables, for **this terminal only**. That is a good thing. Do not put it into `~/.bashrc`: it also brings in AMD's own copies of common programs, which then get in the way of everything else, and it fixes one version for all your projects.
+
+Vivado starts in one of three ways:
+
+| Command | What you get | Use it for |
+| --- | --- | --- |
+| `vivado` | The graphical interface | Looking at a design, reading schematics, floorplans and waveforms |
+| `vivado -mode tcl` | A prompt, no windows | Trying commands, small questions |
+| `vivado -mode batch -source build.tcl` | Runs the script and ends | Every real build |
+
+The three are the same program with the same commands. Everything you click in the graphical interface writes its Tcl command into the log and into a **journal**, `vivado.jou`. That is how you learn the commands: click once, and copy the line from the journal into your script. From the Tcl prompt, `start_gui` opens the windows on whatever you have loaded.
+
+Start Vivado in a folder made for it. It drops its log, its journal and a `.Xil` folder wherever you stand.
+
+## Two ways to build
+
+**<Term>Project mode</Term>.** Vivado keeps a project: a file ending in `.xpr`, and folders full of generated files. It tracks which results are out of date and can run several builds in parallel. It is the normal way to work in the graphical interface, and block designs feel at home in it.
+
+**<Term>Non-project mode</Term>.** Your script reads the files, and runs each step itself, in memory. Nothing is stored unless you write it. This is the whole of it:
+
+```tcl
+read_verilog -sv blinky.sv
+read_xdc blinky.xdc
+synth_design -top blinky -part xczu48dr-ffvg1517-1-e
+opt_design
+place_design
+route_design
+report_timing_summary -file timing.txt
+write_bitstream -force blinky.bit
+```
+
+Which one should you choose? It matters less than people say. What matters is that **a script makes everything**. A project is fine as long as you can delete it and a script makes it again. So commit the script, the sources and the constraints. Never commit the `.xpr` and its folders: they change whenever somebody opens them, and nobody can review the difference.
+
+[F6](../f6-fpga-engineering) takes this flow apart step by step. Here you need only enough to run one safely.
+
+<Parsons
+  id="s2-build-order"
+  title="A build that checks itself"
+  prompt="Put a non-project build in order. The bitstream must not exist unless timing was checked first."
+  lines={[
+    "read_vhdl -vhdl2008 blinky.vhd",
+    "read_xdc blinky.xdc",
+    "synth_design -top blinky -part $part",
+    "opt_design",
+    "place_design",
+    "route_design",
+    "if {[get_property SLACK [get_timing_paths]] < 0} { exit 1 }",
+    "write_bitstream -force blinky.bit",
+  ]}
+  swappable={[[0, 1]]}
+  distractors={[{text: "launch_runs impl_1", why: "That is a project-mode command. Without a project there are no runs."}]}
+  explain="Read, synthesize, optimize, place, route, judge, write. The check has to come after routing, because only then are the wire delays real, and before the bitstream, because someone will use any bitstream that exists."
+/>
+
+## A script must be able to fail
+
+A build server knows one thing about your build: the **exit code**. Zero means good, anything else means bad. So the question for every script is: what makes it end with something other than zero?
+
+An ordinary Tcl error stops the script. These do **not**:
+
+- **A constraint that matched nothing.** Vivado prints a critical warning and carries on without it.
+- **Timing that failed.** You get a critical warning and a bitstream.
+- **A run that failed in project mode.** `wait_on_run` waits for the end, and it does not care which end. AMD's own manual says to ask for the run's progress afterwards:
+
+```tcl
+launch_runs synth_1 -jobs 4
+wait_on_run synth_1
+if {[get_property PROGRESS [get_runs synth_1]] != "100%"} { puts "synthesis failed"; exit 1 }
+```
+
+So add the questions yourself, and end with `exit 1` when an answer is wrong. The build script in [module 11](./11-smoke-test.mdx) asks five: is the part installed, are there registers, is there a clock, is the worst slack a positive number, and are there no critical warnings?
+
+One of those needs care. An unconstrained path has a slack of infinity, and Tcl thinks `inf` is a fine number that is larger than zero. A script that only asks "is the slack negative?" says PASS for a design whose timing was never checked.<FieldNote>Test your checks the way you test a design: break the thing they guard. Misspell a port in the constraints and run the build. If it still ends with zero, you do not have a check, you have a comment.</FieldNote>
+
+<Quiz
+  id="s2-exit-code"
+  title="Green for the wrong reason"
+  questions={[
+    {
+      prompt: "Your build server shows green. The log contains `CRITICAL WARNING: [Timing 38-282] The design failed to meet the timing requirements.` How is that possible?",
+      choices: [
+        {text: "The server is broken", why: "It did its job. It looked at the exit code, which was 0."},
+        "Failing timing is a critical warning and not an error, so Vivado finished, wrote the bitstream, and returned 0",
+        {text: "The log is from another run", why: "Possible, and always worth a look at the date. But this happens with the right log."},
+      ],
+      answer: 1,
+      explain: "The tool did everything it was asked to do. Nobody asked it to stop. Your script has to read the slack and exit with 1.",
+    },
+  ]}
+/>
+
+## Read a log in one minute
+
+Vivado has four kinds of message:
+
+| Kind | What it means | What you do |
+| --- | --- | --- |
+| `INFO` | It tells you what it did | Nothing |
+| `WARNING` | It did what you asked, and something looks unusual | Look at the kinds, not at each one |
+| <Term>`CRITICAL WARNING`</Term> | **Something you asked for was not done**, or breaks a strong rule | Read every single one |
+| `ERROR` | It stopped | Read the first one. The rest often follow from it |
+
+The trouble is the second line. A design with AMD's IP gives hundreds or thousands of ordinary warnings, and beginners do one of two things: read all of them, or none. Neither works. The lab's script sorts a log by what matters:
+
+```bash
+cd ~/rfsoc-university/courses/s2-vivado-vitis/labs/log-triage
+make demo
+python3 vivado_triage.py ~/my-build/vivado.log
+```
+
+To try it on something real, take a log that is public. CASPER's repository contains the log of a real synthesis run of a transceiver core:
+
+```bash
+curl -L -o real.log https://raw.githubusercontent.com/casper-astro/mlib_devel/0b8150e7eac330f9a32a30974579a92c6bc01218/jasper_library/hdl_sources/adc4x16g/ip_repo_0/adc4x16g_core/adc4x16g_core.runs/synth_1/runme.log
+python3 vivado_triage.py real.log
+```
+
+<GutCheck
+  id="s2-gut-4759-warnings"
+  title="4,759 warnings"
+  ask="That is the script's answer for the real log. A new colleague wants to stop work until all of them are gone. Is this synthesis run all right to carry on with?"
+  call="believe"
+  callWhy={{check: "The sorting is the check, and it has been done: no error, no critical warning, and one kind of message that makes up nearly all of the count.", wrong: "A large number is not a fault by itself. Which of these messages says that something you asked for was not done?"}}
+  reasons={[
+    "There is no critical warning, and nearly all the rest is one message: an unused port of an IP block",
+    {text: "Warnings never matter", why: "Some do. A latch or a signal with two drivers can be an ordinary warning in some settings. You look at the kinds, and you skip the count."},
+    {text: "Synthesis finished, so it must be right", why: "Synthesis also finishes when it has thrown your design away."},
+  ]}
+  reason={0}
+  tell="Count kinds, not lines. Synth 8-3331 says 'this port is not connected': a big IP block offers hundreds of ports and your design uses a few. Notice the other trap as well: the log prints each message only 100 times and then goes silent, so the lines you see are not the number there is."
+>
+
+```text
+0 errors, 0 critical warnings, 104 warnings printed
+synthesis counted 4759 warnings in all
+only the first 100 of [Synth 8-3331] were printed: the log hides the rest
+most common warnings: [Synth 8-3331] x100, [IP_Flow 19-3656] x1, [IP_Flow 19-1663] x1
+verdict: nothing here should stop you
+```
+
+</GutCheck>
+
+<Limits id="s2-synth-warnings" />
+
+<GutCheck
+  id="s2-gut-two-critical"
+  title="Only two lines"
+  ask="This log is short and clean: one warning, two critical warnings, and synthesis completed successfully. The author says it is fine to go on. Do you believe that?"
+  call="wrong"
+  callWhy={{believe: "Two is a small number. Read what the first of the two says about your clock.", check: "No further test is needed. The tool has told you which line it threw away."}}
+  reasons={[
+    "create_clock was thrown away because the port name does not exist, so the design has no clock constraint and no path will be checked",
+    {text: "An LED pin has no location", why: "True, and it will stop the build later, at the bitstream. The clock is the one that lets a bad design through."},
+    {text: "A clean log should have at least a hundred warnings", why: "A small design without IP can have none at all."},
+  ]}
+  reason={0}
+  tell="Four thousand warnings were harmless, and these two are fatal. 'No valid object found' means that a name in your constraints does not match a name in your design. What follows is worse than an error: timing will report no failing path, because there is no path it checks."
+>
+
+```text
+0 errors, 2 critical warnings, 1 warnings printed
+synthesis counted 1 warnings in all
+CRITICAL WARNING [Vivado 12-4739] x1: create_clock:No valid object(s) found for '-objects [get_ports sysclk_p]'. [/work/blinky_4x2.xdc:12]
+CRITICAL WARNING [Common 17-55] x1: 'set_property' expects at least one object. [/work/blinky_4x2.xdc:31]
+CONSTRAINTS THAT DID NOT APPLY: 2 (blinky_4x2.xdc:12, blinky_4x2.xdc:31)
+most common warnings: [Vivado 12-584] x1
+verdict: look before you trust this build
+```
+
+This one is a practice log, written for the lab with Vivado's message texts.
+
+</GutCheck>
+
+Not every log with critical warnings comes from a bad engineer. The same folder holds the log of an interactive session with 152 of them. That is what debugging looks like: somebody tries things. The question is never "did this happen?", it is "is it still there in the build I release?"
+
+<NumericAnswer
+  id="s2-hidden-warnings"
+  title="What the log does not show"
+  prompt="In the real log above, synthesis counted 4,759 warnings. 100 of them were printed before the limit was reached. How many can you not see in the log?"
+  answer={4659}
+  tolerance={2}
+  unit="warnings"
+  traps={[
+    {value: 4759, why: "That is all of them. 100 did appear in the log."},
+    {value: 4655, why: "You took away all 104 printed warnings. Four of those came from other steps and are not in synthesis's own count."},
+  ]}
+  explain="4,759 − 100 = 4,659. This is why searching the log for one message and counting the hits tells you very little. Vivado's own summary line has the real count. To see more of one message, raise its limit: `set_msg_config -id {Synth 8-3331} -limit 10000`."
+/>
+
+Vivado can also turn a message into an error. Use it for the ones that you never want to miss again:
+
+```tcl
+set_msg_config -id {Vivado 12-4739} -new_severity ERROR
+```
+
+## Settings for every start
+
+Vivado runs `~/.Xilinx/Vivado/Vivado_init.tcl` whenever it starts, and `~/.Xilinx/Vivado/2026.1/Vivado_init.tcl` for one version. It is the place for your board file path (module 7). It is the wrong place for anything that changes a build: the next person does not have your file, and their result will differ.
+
+<Ask id="s2-ask-tcl-build" />
+
+## Check your work
+
+- [ ] `vivado -mode batch -source hello.tcl`, with the single line `puts [version -short]` in the file, prints the version and returns to your shell.
+- [ ] You put `exit 1` at the end of that file, ran it again, and `echo $?` printed 1.
+- [ ] `make test` passes in `labs/log-triage`, and you ran the script on one real log.
+- [ ] You can name the five questions that a build script should ask.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `vivado: command not found` | This terminal has not sourced the settings | `source .../Vivado/settings64.sh` |
+| `Permission denied` for `vivado.log` | You are in a folder you cannot write to | `cd` into your own build folder |
+| Git or Python starts to fail in the same terminal | AMD's own libraries come first in this terminal | Use a second terminal for other work |
+| The script works in the graphical interface and not in batch mode | It uses a command that needs a window, or a path that depends on where you stand | Build paths from `[file dirname [info script]]` |
+| The prompt stays open after the script | You used `-mode tcl` | `-mode batch`, or `exit` at the end |
+
+<details>
+<summary>The lab: <code>labs/log-triage/vivado_triage.py</code></summary>
+
+<CodeBlock language="python" title="labs/log-triage/vivado_triage.py">{triage}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Source `settings64.sh` in the terminal that needs it, and nowhere else.
+- Everything that matters comes from a script: sources, constraints and Tcl go into git, and projects do not.
+- A failed constraint or failed timing does not stop Vivado. Your script has to ask, and to end with `exit 1`.
+- Read every critical warning. Count the kinds of ordinary warnings, not the lines.
+- "No valid object found" means that a constraint was thrown away. It is the most expensive short message in Vivado.
+
+<Sources
+  from={{}}
+  note={<>AMD UG892, <a href="https://docs.amd.com/r/2026.1-English/ug892-vivado-design-flows-overview/Launching-the-Vivado-Tools-Using-a-Batch-Tcl-Script">Design Flows Overview</a> (modes, project and non-project). AMD UG835, <a href="https://docs.amd.com/r/2026.1-English/ug835-vivado-tcl-commands/wait_on_runs">wait_on_runs</a>, <a href="https://docs.amd.com/r/2026.1-English/ug835-vivado-tcl-commands/set_msg_config">set_msg_config</a> (severities, limits) and <a href="https://docs.amd.com/r/2026.1-English/ug835-vivado-tcl-commands/Errors-Warnings-Critical-Warnings-and-Info-Messages">messages</a>. AMD UG894, <a href="https://docs.amd.com/r/2026.1-English/ug894-vivado-tcl-scripting">Using Tcl Scripting</a> (initialization scripts). AMD UG903, <a href="https://docs.amd.com/r/2026.1-English/ug903-vivado-using-constraints">Using Constraints</a> (review every critical warning). The real log: <a href="https://github.com/casper-astro/mlib_devel">casper-astro/mlib_devel</a>, written by Vivado 2019.2. The script's output is from running it on that file and on the lab's practice log.</>}
+/>

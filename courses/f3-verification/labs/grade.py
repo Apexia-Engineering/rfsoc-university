@@ -34,7 +34,8 @@ def main() -> int:
     ap.add_argument("--good", action="store_true", help="only the good design")
     ap.add_argument("--bug", help="only this planted bug, with details")
     ap.add_argument("--bugs", default="bugs.yaml", help="the bug list (default: bugs.yaml)")
-    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--first", action="store_true", help="stop at the first bug missed")
+    ap.add_argument("--seed", type=int, default=1, help="cocotb's random seed (default: 1)")
     args = ap.parse_args()
 
     lab = Path.cwd()
@@ -76,6 +77,8 @@ def grade(lab: Path, spec: dict, hdl: str, args) -> bool:
             raise SystemExit(f"{bug['name']}: {r.message}")
         caught += not r.passed
         print(f"  {bug['name']:<{wide}} {'MISSED' if r.passed else 'caught'}  {'' if r.passed else short(r.message)}".rstrip(), flush=True)
+        if args.first and r.passed:
+            return False
         if args.bug:
             print(f"\n  {bug['says']}\n  The design says:\n{indent(bug[hdl]['old'])}\n  The broken copy says:\n{indent(bug[hdl]['new'])}\n  log: {r.log}")
             return not r.passed

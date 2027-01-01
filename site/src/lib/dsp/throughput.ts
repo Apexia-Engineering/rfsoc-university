@@ -40,7 +40,7 @@ export function judgeThroughput(s: ThroughputState): Call {
   const worst = [...used].sort((a, b) => b.load / b.plan - a.load / a.plan)[0];
   const over = [...used].sort((a, b) => b.load - a.load)[0];
   if (over.load > 1.0001) return {verdict: 'wrong', why: `${over.name} would have to carry ${num(over.load * 100, 0)} % of its peak. Samples will be lost, whatever the software does. Decimate, drop channels or bits, or use a wider path.`};
-  if (worst.load > worst.plan) return {verdict: 'suspicious', why: `${worst.name} at ${num(worst.load * 100, 0)} % of its peak. On paper it fits. Refresh, bus turnaround and arbitration take their share, so plan for about ${num(worst.plan * 100, 0)} %.`};
-  if (worst.key === 'stream' && worst.load > 0.95) return {verdict: 'right', why: `The stream runs at ${num(worst.load * 100, 0)} % of its peak. For a converter that is normal: it has data on every clock. So nothing behind it may ever hold ready low.`};
+  if (worst.load > worst.plan) return {verdict: 'suspicious', why: `${worst.name} at ${num(worst.load * 100, 0)} % of its peak. On paper it fits. ${worst.key === 'eth' ? 'Headers are counted, but pauses between packets and other traffic are not' : 'Refresh, bus turnaround and arbitration take their share'}, so plan for about ${num(worst.plan * 100, 0)} %.`};
+  if (worst.key === 'stream' && worst.load > 0.95) return {verdict: 'right', why: `The stream runs at ${num(worst.load * 100, 0)} % of its peak. For a converter that is normal: it has data on every clock. So nothing after it may ever hold ready low.`};
   return {verdict: 'right', why: `${num(t.need, 1)} Gb/s fits: ${worst.name} is the tightest link, at ${num(worst.load * 100, 0)} % of its peak. Still measure it with a counter pattern, which shows a single lost word.`};
 }

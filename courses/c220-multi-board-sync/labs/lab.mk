@@ -4,19 +4,25 @@
 # Shared targets for the 220 HDL labs.
 #   make test       run the tests on the files in rtl/
 #   make solution   run them on the reference answer in solution/
+#   make show       run the tests and print only what they measured (SRC=solution for the answer)
 #   make check      CI: the solution passes, and the untouched starter in rtl/ fails
 #   make clean
 
 PYTHON ?= python3
 export PYTHONPATH := $(abspath ..):$(PYTHONPATH)
 
-.PHONY: test solution check clean
+.PHONY: test solution show check clean
+
+SRC ?= rtl
 
 test:
 	C220_SRC=rtl $(PYTHON) -m pytest -q tests
 
 solution:
 	C220_SRC=solution $(PYTHON) -m pytest -q tests
+
+show:
+	@C220_SRC=$(SRC) $(PYTHON) -m pytest -q -s tests 2>&1 | sed -n -e 's/.*cocotb\.two_boards  *//p' -e 's/.*\(AssertionError: .*\)/\1/p'
 
 check: solution
 	@mkdir -p build

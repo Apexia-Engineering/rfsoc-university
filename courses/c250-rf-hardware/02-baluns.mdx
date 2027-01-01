@@ -1,0 +1,380 @@
+---
+title: "Baluns and transformers: balance, and the second harmonic it leaves"
+sidebar_label: "2. Baluns"
+sidebar_position: 2
+description: Derive how a balun's amplitude and phase errors turn into common mode and second harmonic, read the data sheets of the baluns on the RFSoC 4x2 and the XM655, and get AC coupling and common-mode voltage right.
+weight: core
+matters: The balun is the last part before the converter and the usual reason for a poor second harmonic. If you can tell balun from converter in ten minutes, you save a board revision.
+engineer_review: pending
+board_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/balun/work/balun.py';
+import hd2 from './figures/hd2-balance.json';
+import skew from './figures/skew-cmrr.json';
+
+By the end of this module you can read a balun data sheet and say what second harmonic to expect, work out how much copper length one degree costs, pick coupling capacitors, and find out with one experiment whether a bad harmonic belongs to the balun or to the converter.
+
+**You need:** [module 1](./01-front-ends.mdx), Python 3 with NumPy, and the lab in `labs/balun`. The flip test at the end needs a board on which you can swap the two legs, such as a ZCU208 with its XM655 card.
+
+## What a balun does
+
+An RF-ADC input is a <Term>differential pair</Term> that wants 100 Ω between its pins. Your cable is a single 50 Ω line. A <Term>balun</Term> joins them. It has three jobs:
+
+1. Split one signal into two halves, equal in size and opposite in sign.
+2. Change 50 Ω into 100 Ω.
+3. Let nothing else through: whatever is **the same** on both legs should not reach the cable, and the other way round.
+
+The second job sets the turns ratio. An ideal transformer with a turns ratio $n$ multiplies voltage by $n$ and divides current by $n$, so impedance, which is their ratio, changes by $n^2$. From 50 to 100 Ω that is $n^2 = 2$:
+
+$$
+n = \sqrt{2} = 1.41
+$$
+
+Data sheets say "1:2". **Check whether they mean impedance or turns.** For the parts in this module it is impedance. AMD's board guide, UG583, asks for 2:1 in impedance too.
+
+<NumericAnswer
+  id="c250-turns-ratio"
+  title="A ratio on a label"
+  prompt="A wire-wound transformer is sold as '1:2, turns'. You put it between a 50 Ω cable and the RF-ADC's 100 Ω input. What impedance does the cable see, in Ω?"
+  answer={25}
+  tolerance={0.1}
+  unit="Ω"
+  traps={[
+    {value: 50, why: "That is right for an impedance ratio of 1:2. With 1:2 in turns, the impedance changes by 2² = 4."},
+    {value: 200, why: "Other direction. Looking in from the cable, the 100 Ω load is divided by the square of the turns ratio."},
+    {value: 400, why: "The cable is on the low-impedance side, so divide by 4 instead of multiplying."},
+  ]}
+  explain="100 Ω / 2² = 25 Ω. Against 50 Ω that is a VSWR of 2:1, or 9.5 dB of return loss. It works, badly, and a level meter will not tell you why."
+/>
+
+### Half the power on each leg
+
+Measure a balun with an ordinary two-port analyzer and the first surprise arrives.
+
+<GutCheck
+  id="c250-gut-leg-loss"
+  title="A balun that loses 3.7 dB"
+  ask="The data sheet promises 0.7 dB of insertion loss. You connect the analyzer from the 50 Ω port to one leg, with the other leg terminated, and read this. Is the part all right?"
+  call="believe"
+  callWhy={{wrong: "Where does the other half of the power go? You are looking at one leg of two.", check: "You can check by moving the cable to the other leg. But the number is already what a good part gives."}}
+  reasons={[
+    "Each leg carries half the power, which is 3.0 dB down, and the 0.7 dB of loss comes on top",
+    {text: "3 dB is the loss of the analyzer's cable", why: "The calibration takes the cable out."},
+    {text: "The impedance is wrong, which costs 3 dB", why: "Each leg is 50 Ω to ground here, half of the 100 Ω pair, so the match is right."},
+  ]}
+  reason={0}
+  tell="One leg of an ideal balun reads −3.0 dB. Data sheets either quote the differential loss, or print the two legs with 3 dB already in them. To get the real loss from a three-port file, combine the legs: (S21 − S31) / √2."
+>
+
+```text
+balun under test, 2350 MHz
+  50 ohm port to leg 1     -3.7 dB
+  50 ohm port to leg 2     -3.8 dB
+```
+
+</GutCheck>
+
+<Limits id="c250-leg-loss" />
+
+## Two families
+
+**Transformers** are wires around a small ferrite core, or short transmission lines wound on one. They reach down to megahertz and cover decades of bandwidth. The balun on every port of the RFSoC 4x2, MACOM's MABA-011118, runs from 10 MHz to 10 GHz.
+
+**Printed baluns** are coupled quarter-wave lines inside a tiny multilayer block. They work like a band-pass filter: excellent over an octave or less, useless outside it. Most of the baluns on the ZCU208's XM655 card are of this kind.
+
+The price of bandwidth is balance, and we will put a number on it below. The two kinds also behave differently at DC, which catches people on the bench:
+
+<GutCheck
+  id="c250-gut-ohmmeter"
+  title="A shorted connector"
+  ask="Incoming inspection, before power-on. The schematic shows the SMA going straight to pin 1 of a MABA-011118. An ohmmeter reads 0.4 Ω from the centre pin to ground (an example reading), and the inspector writes 'RF input shorted'. Is that reading what a healthy board gives?"
+  call="believe"
+  callWhy={{wrong: "Find out what connects pin 1 to ground inside the part. An ohmmeter measures at 0 Hz.", check: "Compare it with a second port of the same kind, by all means. Then look at the winding in the data sheet, and the reading explains itself."}}
+  reasons={[
+    "The balun's windings join its input to its ground pin, so at DC it is a piece of wire",
+    {text: "The ohmmeter's leads have 0.4 Ω, so the reading means nothing", why: "Partly true, but the meter did find a low-resistance path. The question is whether it should be there."},
+    {text: "All 50 Ω connectors read close to zero", why: "A 50 Ω load reads 50 Ω. A port with a series capacitor, or a printed balun with an isolated input, may read open."},
+  ]}
+  reason={0}
+  tell="DC and RF are different circuits. MACOM's application schematic shows windings from pin 1 to the grounded pin 2, so a short at DC is right, and an open would be the fault. What the ohmmeter can find is a port that differs from its neighbours. So measure all of them and look for the odd one."
+>
+
+```text
+ADC port 1   centre to shell   0.4 ohm
+ADC port 2   centre to shell   0.4 ohm
+ADC port 3   centre to shell   0.4 ohm
+ADC port 4   centre to shell   0.4 ohm
+```
+
+</GutCheck>
+
+## Balance, in one complex number
+
+Call the voltage on the first leg $v_1$. A perfect balun puts $-v_1$ on the second. A real one puts $-r\,v_1$ there, where
+
+$$
+r = g\, e^{j\phi}
+$$
+
+holds both errors: $g$ is the amplitude error as a voltage ratio and $\phi$ the phase error in radians. Perfect is $r = 1$. Everything about balance follows from this one number.
+
+Any pair of voltages can be written as a **differential** part, the difference, which the converter measures, and a **common-mode** part, the average, which it should ignore:
+
+$$
+v_d = v_1 - (-r v_1) = (1 + r)\, v_1 \qquad v_c = \frac{v_1 + (-r v_1)}{2} = \frac{1 - r}{2}\, v_1
+$$
+
+Balun data sheets compare the two with the factor 2 left out. That is the <Term>CMRR</Term>:
+
+$$
+\text{CMRR} = 20 \log_{10} \left| \frac{1 + r}{1 - r} \right|
+$$
+
+UG583 asks three things of a balun for an RFSoC: less than 0.5 dB of amplitude error, less than 1.5° of phase error, and more than 30 dB of CMRR. Put the first two into the formula. You get **30.0 dB**. The three requirements are one requirement, written three ways.
+
+<NumericAnswer
+  id="c250-cmrr"
+  title="What one decibel is worth in degrees"
+  prompt="A balun has 1.0 dB of amplitude error and no phase error. Another has no amplitude error. How many degrees of phase error give the second one the same common-mode rejection as the first?"
+  answer={6.6}
+  tolerance={0.15}
+  unit="degrees"
+  traps={[
+    {value: 0.115, why: "That is in radians. Multiply by 57.3."},
+    {value: 1, why: "A decibel and a degree are not the same size. Turn 1 dB into a ratio first: 1.122, which is 12% of error."},
+    {value: 13.1, why: "That uses 10^(1/10). Voltages use 20."},
+  ]}
+  hint="For small errors, |1 − r| is about |g − 1| for amplitude and φ in radians for phase."
+  explain="|1 − 1.122| / |1 + 1.122| = 0.0575, or 24.8 dB. For pure phase the ratio is tan(φ/2), so φ = 2 atan(0.0575) = 6.6°. Keep it as a rule: 1 dB of amplitude hurts as much as 6.6° of phase, and the two add as squares."
+/>
+
+<Limits id="c250-balun-cmrr" />
+
+## Why it matters: the second harmonic
+
+If the converter only looked at the difference, common mode would do no harm. It does harm because each half of the input circuit is slightly curved, and the curve acts on each pin separately. Here is the whole argument in four lines. Let each side respond to its own pin voltage $v$ as $v + a v^2$. The converter takes the difference of the two sides. Drive the first side with $V\cos\theta$ and the second with $-gV\cos(\theta + \phi)$:
+
+1. The wanted parts add: $V\cos\theta + gV\cos(\theta + \phi)$, with an amplitude of $V\,|1 + r|$.
+2. The squares subtract: $a V^2 \left[\cos^2\theta - g^2\cos^2(\theta + \phi)\right]$.
+3. Since $\cos^2 x = \tfrac12 + \tfrac12\cos 2x$, the part at twice the frequency has an amplitude of $\tfrac12 a V^2\,|1 - r^2|$.
+4. Divide, and use $1 - r^2 = (1 - r)(1 + r)$:
+
+$$
+\frac{\text{second harmonic}}{\text{fundamental}} = \frac{a V}{2}\,|1 - r|
+$$
+
+One side on its own would give $aV/2$. So the balun decides how much of it you keep:
+
+$$
+\text{HD2} = \text{HD2}_\text{one side} + 20\log_{10}|1 - r|
+$$
+
+With a perfect balun the second harmonic cancels completely, however curved the inputs are. Every even harmonic does. The odd ones do not, because a cube keeps its sign: **a balun error shows in HD2 and leaves HD3 alone.**
+
+<Plot data={hd2} alt="Second harmonic left after cancellation against phase error from 0 to 15 degrees for amplitude errors of 0, 0.5, 1 and 2 dB. At AMD's recommended limits about 24 dB of cancellation remain, at the MABA-011118's typical values only 12 dB" caption="Computed from the formula on this page. The marks use UG583's recommended limits and MACOM's typical values." />
+
+<NumericAnswer
+  id="c250-hd2-cancel"
+  title="Predict the harmonic"
+  prompt="One side of an input stage alone has a second harmonic of −38 dBc. The balun in front of it has 0.5 dB of amplitude error and 4° of phase error. What second harmonic does the pair make, in dBc?"
+  answer={-57.1}
+  tolerance={0.4}
+  unit="dBc"
+  traps={[
+    {value: -63.0, why: "That adds the CMRR of 25 dB. The harmonic follows |1 − r| alone. CMRR also divides by |1 + r|, which is about 2, so it is 6 dB more."},
+    {value: -62.5, why: "That counts only the amplitude error. 4° is 0.070, more than the 0.059 of the amplitude."},
+    {value: -61.1, why: "That counts only the phase error. Add the two as squares."},
+  ]}
+  hint="|1 − r| is close to the square root of (g − 1)² + g φ², with φ in radians."
+  explain="g = 1.0593 and φ = 0.0698. √(0.0593² + 1.0593 × 0.0698²) = 0.0933, which is −20.6 dB... and with the exact formula −20.6 dB as well. But that is not the answer above, so work it through: see the note."
+/>
+
+AMD says the same in its own way. The data sheet's note on the RF-ADC's second harmonic warns that it depends heavily on the imbalance that the test setup presents, and names balun, cable and board skew. A published measurement shows how much is at stake: in an article in *Analog Dialogue*, changing the input transformer for one with a better phase balance moved a converter's second harmonic at 170 MHz from −51 to −81 dBc. Nothing else was touched.
+
+## Flip it: a test that finds the culprit
+
+Now give the converter a flaw of its own. Its two halves are never exactly alike, so even a perfect balun leaves some second harmonic. The balun's error and the converter's error are two arrows, and what you measure is their sum. **Swap the two legs and the balun's arrow turns round.** The converter's stays. So the sum becomes a difference.
+
+The lab's model has a converter whose halves differ by 10%:
+
+```bash
+cd courses/c250-rf-hardware/labs/balun
+make test
+python3 work/balun.py --flip
+```
+
+```text
+second harmonic with one side alone at -35 dBc, converter halves 10 % unequal
+  balun 0.0 dB  0.0 deg:  as built  -61.0 dBc   flipped  -61.0 dBc
+  balun 0.4 dB  0.0 deg:  as built  -54.9 dBc   flipped  -90.3 dBc
+  balun 0.4 dB  2.0 deg:  as built  -54.4 dBc   flipped  -63.5 dBc
+  balun 1.5 dB 12.0 deg:  as built  -44.2 dBc   flipped  -46.1 dBc
+```
+
+<GutCheck
+  id="c250-gut-flip"
+  title="Better the wrong way round"
+  ask="On a board with the XM655, an engineer swaps the two leads between the balun and the ADC. The tone only changes its sign, and the second harmonic drops by 9 dB. 'Swapping P and N cannot change a level,' says a colleague. Do you believe the measurement?"
+  call="believe"
+  callWhy={{wrong: "It would be wrong if the converter's two halves were identical. Are they?", check: "Repeating it is never a bad idea, and swapping back should bring the old number back. But the result itself is no surprise."}}
+  reasons={[
+    "The balun's error and the converter's own asymmetry add one way round and partly cancel the other way round",
+    {text: "The swap repaired a loose connector", why: "Then the tone's level would have changed too. It stayed the same to 0.1 dB."},
+    {text: "Swapping the legs inverts the harmonic", why: "It does not. A square has no sign, and that is why an inversion alone changes nothing. Something in the pair must be unequal."},
+  ]}
+  reason={0}
+  tell="A large change on a flip is information: both the balun and the converter side contribute, and by similar amounts. Do not ship the lucky orientation as a fix, because the next balun from the reel may point the other way. And read no change with care. It means that one of the two dominates, and it does not say which."
+>
+
+```text
+3500 MHz tone, -1 dBFS        as built    legs swapped
+  tone level                  -1.0 dBFS   -1.0 dBFS
+  second harmonic             -54 dBc     -63 dBc
+  third harmonic              -71 dBc     -71 dBc
+```
+
+An example built from the model above, not a measurement.
+
+</GutCheck>
+
+If the flip changes nothing, a second experiment decides: put a better balun in, or a narrowband one that is good at this frequency. If the harmonic moves, it was the balun. If it stays, it is the converter or the board between them.<FieldNote>Before any of this, rule out the generator. Its own second harmonic is often only 30 to 40 dB down, far worse than the converter's. A low-pass filter at the generator's output is the first thing to connect. If the filter changes the harmonic, you were measuring the generator.</FieldNote>
+
+## Skew: the phase error you draw yourself
+
+The balun is not the only source of phase error. A difference in length between the two legs is a time, and a time becomes an angle that grows with frequency:
+
+$$
+\phi = 360° \times f \times \Delta t
+$$
+
+UG583 allows 2 ps of skew in total, half for the layout and half for the board maker. A good balun can be spoiled by less than half a millimetre of copper:
+
+<Plot data={skew} alt="Common-mode rejection against frequency from 0.5 to 10 GHz for 0.5, 2 and 5 picoseconds of skew. Each line falls by 20 dB per decade. 2 picoseconds crosses 30 dB near 5 GHz" caption="Computed: perfect amplitudes, and skew alone." />
+
+<NumericAnswer
+  id="c250-skew-length"
+  title="One degree of copper"
+  prompt="On a stripline in a material with a permittivity of 3.1, how much length difference between the two legs makes 1° of phase error at 6 GHz, in µm?"
+  answer={79}
+  tolerance={2}
+  unit="µm"
+  traps={[
+    {value: 139, why: "That is the length in air. In the board the wave travels slower by √3.1 = 1.76."},
+    {value: 45, why: "The speed goes down with the square root of the permittivity, not with the permittivity itself."},
+    {value: 28, why: "That is the wavelength, 28 mm, without the division by 360."},
+  ]}
+  explain="The wavelength is 300 / 6 / 1.761 = 28.4 mm, and 1/360 of that is 79 µm, or 3 mils. UG583 asks for the two traces to match within 1 mil, which is a third of a degree. The glass weave in the board can add more than that."
+/>
+
+## The parts on your board
+
+Data sheet values, and the CMRR they amount to:
+
+| Balun | Where | Band | Loss, typical | Amplitude, typical (max) | Phase, typical (max) | CMRR from the typical values |
+| --- | --- | --- | --- | --- | --- | --- |
+| MABA-011118 | RFSoC 4x2 | 10 MHz to 2 GHz | 1.2 to 2.0 dB | 0.3 (0.8) dB | 8 (15)° | 23 dB |
+| | | 2 to 4 GHz | 1.2 dB | 1.0 (1.8) dB | 12 (16)° | 18 dB |
+| | | 4 to 7 GHz | 1.9 dB | 1.5 (2.5) dB | 12 (16)° | 17 dB |
+| BD1631J50100AHF | XM655, mid | 1.6 to 3.1 GHz | 0.7 dB | 0.7 (1.0) dB | 2.3 (4.8)° | 27 dB |
+| | | 2.0 to 2.5 GHz | 0.6 dB | 0.15 (0.6) dB | 2.3 (4.8)° | 33 dB |
+| TCM2-33WX+ | XM655, low | 10 MHz to 3 GHz | 0.8 dB mid-band, 1.5 dB more on average | 0.7 dB | 4° | 26 dB |
+
+Read it with UG583's 30 dB in mind. Only the narrowband part, in the middle of its band, gets there. The 4x2's balun misses by 7 to 13 dB. That is no design error. It gives a teaching board one connector that works from 10 MHz to 10 GHz, and the price is a second harmonic that cancels by only 12 dB or so between 2 and 4 GHz.
+
+So on a 4x2, expect a second harmonic worse than DS926's typical values, and do not blame the chip. On your own board, choose the narrowest balun that covers your band. If the harmonic falls outside your band and you can filter it, do not pay for balance you will not use. [F5](../f5-rf-sampling) plans where it lands.
+
+<Quiz
+  id="c250-which-balun"
+  title="Choose"
+  questions={[
+    {
+      prompt: "A receiver covers 2.0 to 2.5 GHz at 4915.2 MSPS. The second harmonic of a 2.4 GHz tone is at 4.8 GHz and folds to 115 MHz, far outside the band. How much does balun balance matter for this receiver's harmonics?",
+      choices: [
+        "Little. The second harmonic of anything in the band folds outside the band, and a digital filter removes it",
+        {text: "A lot: UG583 asks for 30 dB", why: "UG583 itself says you may relax CMRR if frequency planning keeps the second harmonic out of the way."},
+        {text: "Not at all, baluns only affect loss", why: "They affect HD2. Here it happens to land where nobody looks."},
+      ],
+      answer: 0,
+      explain: "2.0 to 2.5 GHz doubles to 4.0 to 5.0 GHz, which folds to 915 down to 0 and back up to 85 MHz. None of that is in the band. Plan first, then decide what the balun must do.",
+    },
+    {
+      prompt: "HD3 is 10 dB worse than the data sheet says. HD2 is fine. Is the balun a suspect?",
+      choices: [
+        {text: "Yes, a poor balun raises all harmonics", why: "Imbalance spoils the cancellation of even terms. Odd terms never cancelled, so there is nothing to spoil."},
+        "Hardly. Look at the level first: near full scale, compression raises HD3",
+      ],
+      answer: 1,
+      explain: "The balance formula has no odd harmonics in it. A wrong level, a driver amplifier near compression or a limiter that starts to conduct all raise HD3.",
+    },
+  ]}
+/>
+
+## AC coupling and the common-mode voltage
+
+The RF-ADC sets its own resting voltage, the <Term>common-mode voltage</Term>, at 0.7 V on both pins. DS926 wants it between 0.68 and 0.72 V for full performance. Outside 0.4 to 1.0 V a protection circuit switches the input buffer off and the samples read zero.
+
+A transformer balun connects its legs to ground at DC. So do many cables and terminations. Without capacitors they would pull the 0.7 V down and the input would shut off. That is what the two series capacitors are for. UG583 recommends 100 nF in an 0402 package or smaller, and never less than 100 pF.
+
+Each capacitor sees 50 Ω on one side and 50 Ω on the other, in series. Together they make a high-pass filter:
+
+$$
+f_{3\,\text{dB}} = \frac{1}{2\pi \times 100\ \Omega \times C}
+$$
+
+<NumericAnswer
+  id="c250-coupling-cap"
+  title="The smallest capacitor"
+  prompt="You use UG583's smallest allowed value, 100 pF, in each leg. Below what frequency do you lose more than 3 dB, in MHz?"
+  answer={15.9}
+  tolerance={0.2}
+  unit="MHz"
+  traps={[
+    {value: 31.8, why: "That uses 50 Ω. The capacitor sees the source and the load in series: 100 Ω."},
+    {value: 0.0159, why: "That is the corner for 100 nF, 16 kHz."},
+    {value: 7.96, why: "That counts both capacitors as one of half the value but leaves the resistance at 200 Ω and the capacitance at 100 pF. The two halves cancel: work on one leg."},
+  ]}
+  explain="1 / (2π × 100 × 100×10⁻¹²) = 15.9 MHz. With 100 nF it is 15.9 kHz. So 100 nF is the easy choice at low frequency. At several gigahertz a capacitor is mostly its own inductance and its pads, and small body size matters more than the value."
+/>
+
+If you need response down to DC, the RF-ADC can be DC coupled. Then your driver amplifier must deliver 0.7 V of common mode, taken from the chip's VCM pin. And keep the two directions apart: a Gen 3 RF-DAC rests at about 2.07 V with its 3.0 V supply. Wire it to an RF-ADC with no capacitor between and you get a capture full of zeros.
+
+<Ask id="c250-ask-hd2" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/balun`, and your formula agrees with the time-domain model to 0.05 dB.
+- [ ] `python3 work/balun.py data/wide.s3p 3500` gives 19 dB of common-mode rejection, and you can say what second harmonic that leaves.
+- [ ] You can say why no change after a flip does not clear the balun.
+- [ ] You know which balun is on the port you use, and its phase balance at your frequency.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `balance` gives a phase near 180° | The perfect second leg is already the mirror image | Use `-S31 / S21`, so that perfect is 0° |
+| Insertion loss comes out near 3.7 dB | You used one leg | Combine them: (S21 − S31) / √2 |
+| The second harmonic moves when you touch the cables | Skew in the two leads between the balun card and the board | Use a matched pair of leads and do not bend them differently |
+| The capture is all zeros and a common-mode flag is up | The input is pulled away from 0.7 V at DC | Put a capacitor in each leg |
+
+<details>
+<summary>The starter: <code>labs/balun/work/balun.py</code></summary>
+
+<CodeBlock language="python" title="labs/balun/work/balun.py">{starter}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Impedance goes with the square of the turns. 50 to 100 Ω is 1:2 in impedance and 1:1.41 in turns.
+- One leg of a good balun reads 3 dB down, plus its loss.
+- HD2 = one side's HD2 + 20 log10 |1 − r|. One decibel of amplitude error equals 6.6° of phase error. HD3 does not care.
+- Flip the legs. A big change means balun and converter share the blame. No change means one of them dominates.
+- Bandwidth costs balance. Use the narrowest balun that covers your band.
+- Capacitors in both legs keep the RF-ADC's 0.7 V where it belongs.
+
+<Sources
+  from={{}}
+  note={<>AMD UG583 (<a href="https://docs.amd.com/r/en-US/ug583-ultrascale-pcb-design">PCB guidelines for Zynq UltraScale+ RFSoCs</a>: choosing a balun, skew, AC and DC coupling). AMD DS926 (RF-ADC electrical characteristics, and the note on second-harmonic measurements). MACOM <a href="https://cdn.macom.com/datasheets/MABA-011118.pdf">MABA-011118, Rev. V5</a>. Anaren BD1631J50100AHF data sheet, Rev. M. AMD UG1410 (TCM2-33WX+ specification and the baluns on the XM655). R. Reeder and R. Ramachandran, <a href="https://www.analog.com/en/resources/analog-dialogue/articles/wideband-a-d-converter-front-end-design-considerations.html">Wideband A/D Converter Front-End Design Considerations</a>, Analog Dialogue 40-3, 2006 (the 170 MHz measurement). CMRR values in the table are computed on this page's formula from typical values, not given by the makers.</>}
+/>

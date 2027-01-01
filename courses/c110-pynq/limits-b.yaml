@@ -1,0 +1,168 @@
+# Left and right limits for 110 modules 7 to 13. Shown with <Limits id="..." />.
+- id: c110-retune-move
+  quantity: How far a line moves on the RF axis when you move the NCO
+  context: Axis built from MixerSettings['Freq'], steady input, NCO moved by 10 MHz or more
+  unit: "% of the NCO change"
+  zones:
+    - {upto: 2, verdict: normal, says: "The line stays at its own RF frequency. The mixer really moved, and the axis is right."}
+    - {upto: 95, verdict: check, says: "A signal that is not steady, or a line folded around the edge of the span. Repeat with a smaller step."}
+    - {upto: 105, verdict: wrong, says: "The line moved with the axis, so the data did not change. The new frequency is stored but not applied: send UpdateEvent. If other lines stayed put, this one is made after the mixer, like the line at zero offset."}
+    - {upto: 195, verdict: check, says: "No single fault does this. Look at the raw offset from the centre, before you add the NCO."}
+    - {verdict: wrong, says: "It moved twice as far: a mirror image. Its offset has the wrong sign. I and Q are exchanged, the NCO has the wrong sign, or the signal comes from an even Nyquist zone."}
+  basis: arithmetic
+  why: "The axis shows NCO + offset. A true line at f has offset f − NCO, so the sum stays f. With the old NCO still running the offset stays and the sum moves with the axis. A mirrored line has offset NCO − f, so the sum is 2 × NCO − f."
+  lesson: c110-pynq/xrfdc
+- id: c110-tile-state
+  quantity: TileState from IPStatus
+  context: Gen 3 tile, read more than a second after StartUp
+  unit: state
+  zones:
+    - {upto: 5.5, verdict: wrong, says: "Stopped while the supplies or the configuration were being set up. A tile you shut down on purpose also rests here. Otherwise it is a power question, not a software one."}
+    - {upto: 10.5, verdict: wrong, says: "No usable clock. Nearly always the clock chips were never programmed: call init_rf_clks(), then StartUp on the tile."}
+    - {upto: 13.5, verdict: check, says: "Calibrating the ADC. This takes some tens of milliseconds, so read again. If it stays, the clock is there but not stable."}
+    - {upto: 14.5, verdict: check, says: "The converter is ready and waits for the fabric: its AXI4-Stream reset is still held, or the stream clock is not running."}
+    - {verdict: normal, says: "15: the sequence finished. It says nothing about whether the sample rate is the one you think."}
+  basis: datasheet
+  why: Each tile runs a fixed start-up sequence and stops at the step whose condition is not met, so the number names the missing thing.
+  source: AMD PG269, Power-on Sequence Steps
+  lesson: c110-pynq/xrfdc
+- id: c110-tone-error
+  quantity: A known tone's reading minus its true frequency
+  context: Generator on its own good reference, 1300 MHz, 75 kHz bins, no interpolation between bins
+  unit: kHz, without the sign
+  zones:
+    - {upto: 38, verdict: normal, says: "Half a bin. The nearest bin is all that an FFT without interpolation can tell you."}
+    - {upto: 150, verdict: check, says: "Up to about 115 ppm. A free-running crystal, a generator that is not locked, or the wrong neighbour bin. Lock both to one 10 MHz and repeat."}
+    - {upto: 2000, verdict: wrong, says: "Hundreds of ppm. No crystal is that far off. A clock file that does not make the frequency in its name does exactly this."}
+    - {verdict: wrong, says: "Megahertz. The sample rate, the NCO or the Nyquist zone is not what the software thinks. Move the generator and see whether the error grows with frequency."}
+  basis: arithmetic
+  why: "An error in the clock scales the whole axis, so it shows in parts per million: 1 ppm of 1300 MHz is 1.3 kHz. 500 MHz in place of 491.52 MHz is 17,253 ppm in the clock and reads 22 MHz low here."
+  lesson: c110-pynq/xrfclk
+- id: c110-capture-time
+  quantity: Time of a long capture, against samples divided by the assumed rate
+  context: "16,000,000 samples at 307.2 MSPS (52.08 ms), only the wait timed, best of ten"
+  unit: "% longer"
+  zones:
+    - {upto: -0.5, verdict: wrong, says: "Samples came faster than the assumed rate. Software can only make a wait longer, so the clock is fast. 500 MHz in place of 491.52 MHz gives −1.7 %."}
+    - {upto: 1, verdict: normal, says: "The rate is right to about a percent, which is enough to catch a wrong clock file and not enough to see a crystal's error."}
+    - {upto: 5, verdict: check, says: "Python was late to notice, or something else runs on the processor. Take more samples or the best of more runs."}
+    - {verdict: wrong, says: "The clock is slow, or samples are missing. A reference of 245.76 MHz in place of 491.52 would double the time."}
+  basis: arithmetic
+  why: The converter sets the pace, so time divided by samples measures the real sample rate with the processor's own clock. Delays in software only add, which is why the shortest of several runs is the honest one.
+  lesson: c110-pynq/xrfclk
+- id: c110-port-rate
+  quantity: Sustained complex sample rate into DDR through one port
+  context: 16-bit I and Q, 128-bit port at 310 MHz, one stream
+  unit: MSPS
+  zones:
+    - {upto: 900, verdict: normal, says: "Fits with room for the memory's own pauses. The capture path of module 9 needs 307.2."}
+    - {upto: 1240, verdict: check, says: "Under the port's limit, but with little or nothing to spare. It works until something else uses the memory. Watch the lost flag for a minute."}
+    - {verdict: wrong, says: "More than the port can carry. It can only be a burst that fits in a FIFO. Ask for the length: that is the real claim."}
+  basis: arithmetic
+  why: "16 bytes × 310 MHz = 4960 MB/s, and a complex sample is 4 bytes, so 1240 MSPS is the ceiling with no overhead at all. Refresh, turnarounds and other masters take their share below that."
+  lesson: c110-pynq/your-own-overlay
+- id: c110-line-spacing
+  quantity: Distance between the tone you sent and a second strong line
+  context: One clean tone in, complex samples from your own capture design
+  unit: "% of the sample rate"
+  zones:
+    - {upto: 24.9, verdict: check, says: "Not a pattern in the sample order. Look for a harmonic, a second signal, or a mirror image about the centre."}
+    - {upto: 25.1, verdict: wrong, says: "A quarter of the rate: something repeats every 4 samples. With 4 samples in a beat, suspect the order inside the beat."}
+    - {upto: 49.9, verdict: check, says: "As for the first zone. Measure the distance again with a tone at another frequency: a fault in the order keeps its distance."}
+    - {verdict: wrong, says: "Half the rate: something alternates from sample to sample. Pairs are exchanged, or every second sample is negated."}
+  basis: arithmetic
+  why: A fault that repeats every P samples multiplies or shuffles the signal with a pattern of period P, and that puts copies at multiples of fs / P from the tone.
+  lesson: c110-pynq/your-own-overlay
+- id: c110-phase-jump
+  quantity: Largest jump in a tone's phase, after its steady slope is removed
+  context: Loopback tone at −12 dBFS, 307.2 MSPS, noise 57 dB below it, one record
+  unit: radians
+  zones:
+    - {upto: 0.01, verdict: normal, says: "Noise only. About 0.001 rad rms a sample, so a few thousandths at most."}
+    - {upto: 0.05, verdict: check, says: "More than the noise explains. Look for a spur, a weak tone, or compression."}
+    - {verdict: wrong, says: "Samples are missing or repeated at that point. Divide the sample number by 4: a whole number means whole beats were lost."}
+  basis: arithmetic
+  why: "Losing 4 samples moves the phase by 4 × 360° × offset / fs. Choose an offset where that is not a whole turn: at 76.8 MHz four samples are exactly one turn, and the hole is invisible."
+  lesson: c110-pynq/your-own-overlay
+- id: c110-wheel-size
+  quantity: Size of the wheel that holds one RFSoC overlay
+  context: One .bit for a ZU48DR, its .hwh, some Python and a notebook
+  unit: MB
+  zones:
+    - {upto: 0.5, verdict: wrong, says: "The bitstream is not in it. List the contents with `unzip -l` and check the package-data lines of pyproject.toml."}
+    - {upto: 3, verdict: check, says: "Small, but a nearly empty design compresses very well. Look for the .bit in the list, and read its full size there."}
+    - {upto: 40, verdict: normal, says: "A full bitstream, compressed or not."}
+    - {verdict: check, says: "More than one bitstream's worth. An old build, a .git folder or captured data got in."}
+  basis: rule-of-thumb
+  why: A wheel is a zip file. A full ZU48DR bitstream is 34.4 MB before compression, and everything else in the package is small beside it.
+  lesson: c110-pynq/package-an-overlay
+- id: c110-same-words
+  quantity: Raw words that are the same in two frames, one after the other
+  context: Averaged power words or 16-bit samples of a live input with visible noise
+  unit: "% of the words"
+  zones:
+    - {upto: 10, verdict: normal, says: "Chance. Small 16-bit samples often repeat a value, averaged 48-bit powers almost never do."}
+    - {upto: 99.9, verdict: wrong, says: "Part of the frame is old. The plot reads the buffer while the DMA still fills it, or the transfer ended early."}
+    - {verdict: wrong, says: "The same frame again. No new capture ran: start was ignored, the buffer was not invalidated, or both names point at one array."}
+  basis: arithmetic
+  why: Noise does not repeat. The chance that one more frame has the same thousands of numbers is zero for every practical purpose, however steady the picture looks.
+  lesson: c110-pynq/dashboards
+- id: c110-dash-rate
+  quantity: New spectra drawn per second in a notebook
+  context: One trace of about 1000 points, Python on the board, browser on a laptop
+  unit: frames a second
+  zones:
+    - {upto: 2, verdict: check, says: "Something in the loop is slow. Time each step: too many points, a register read in a Python loop, or a new figure for every frame."}
+    - {upto: 30, verdict: normal, says: "Enough for the eye. Spend the rest of the time on averages."}
+    - {upto: 60, verdict: check, says: "Possible. Make sure they are different frames, and that the display does not fall behind: stop the source and see whether the plot stops too."}
+    - {verdict: wrong, says: "Most screens refresh 60 times a second. More than that is counted in Python and never seen."}
+  basis: rule-of-thumb
+  why: The number that matters is how often new data reaches the screen. A loop counter measures how often Python sent a message, which is a different thing once messages queue up.
+  lesson: c110-pynq/dashboards
+- id: c110-time-covered
+  quantity: Share of the time a live display is really listening
+  context: 4096-sample frames at 307.2 MSPS, 10 to 30 updates a second
+  unit: "%"
+  zones:
+    - {upto: 1, verdict: normal, says: "What any display gets that captures, computes and draws. Good for steady signals, blind to short ones."}
+    - {upto: 95, verdict: normal, says: "The fabric does the averaging while Python draws. Short signals are caught, though averaging makes them small."}
+    - {upto: 100, verdict: check, says: "Close to gap-free. Between runs the capstone core needs one frame to empty, plus your software's time. Work out both before you claim it."}
+    - {verdict: wrong, says: "More signal than time. The frame rate, the average count or the sample rate in the sum is wrong."}
+  basis: arithmetic
+  why: "Updates a second × averages × 4096 / 307.2 MHz. One frame is 13.33 µs, so 30 single frames a second cover 0.04 % of the time."
+  lesson: c110-pynq/dashboards
+- id: c110-level-vs-101
+  quantity: Level of the 1300 MHz tone, against the course 101 measurement
+  context: Same board, cable, gain and input. Spectrum analyzer with a Hann window, peak bin read
+  unit: dB difference, without the sign
+  zones:
+    - {upto: 1, verdict: normal, says: "Passes acceptance test 2. About 0.6 dB of it is the tone falling a third of the way between two bins."}
+    - {upto: 1.5, verdict: check, says: "A tone halfway between bins reads 1.42 dB low with this window. Move the tone by half a bin (37.5 kHz) and see whether the level comes back."}
+    - {upto: 5.5, verdict: check, says: "A cable, a connector, or the DSA is not as it was. Repeat the 101 measurement today before you look at the core."}
+    - {verdict: wrong, says: "6 dB is a factor of 2: a window gain left out, or I alone in place of I and Q. Tens of dB is a scale error: the average not divided, or the words read high half first."}
+  basis: arithmetic
+  why: Everything between the connector and the samples is the same, so only the window's shape and the scaling can differ, and both are known numbers.
+  lesson: c110-pynq/capstone
+- id: c110-floor-scatter-256
+  quantity: Scatter of the noise floor with 256 averages
+  context: Input terminated, standard deviation of the bins in dB, slope removed
+  unit: dB
+  zones:
+    - {upto: 0.2, verdict: wrong, says: "Smoother than 256 averages can be. Something also smooths across frequency, or the core averaged more frames than you asked for."}
+    - {upto: 0.35, verdict: normal, says: "0.27 dB is the number for 256 independent frames."}
+    - {upto: 2, verdict: check, says: "Fewer frames than you think, or frames that are not independent. Read AVG_LOG2 back, and compare with 4.34 / √M dB."}
+    - {verdict: wrong, says: "Near 5.6 dB the average does nothing: one frame, or the same frame added up again and again."}
+  basis: arithmetic
+  why: "The power of noise in one bin has a standard deviation equal to its mean. Averaging M frames divides it by √M, and a small relative error e is 4.34 × e in dB: 4.34 / 16 = 0.27 dB."
+  lesson: c110-pynq/capstone
+- id: c110-first-read-time
+  quantity: Time until the first register read of a new block returns
+  context: First access after loading an overlay, block on a converter clock
+  unit: seconds
+  zones:
+    - {upto: 0.01, verdict: normal, says: "It answered. Now check that the value is the ID you expect, and not 0 or 0xFFFFFFFF."}
+    - {upto: 2, verdict: check, says: "Reads take microseconds. Something else took this time, often PYNQ's first touch of `base.radio`, which restarts the tiles."}
+    - {verdict: wrong, says: "It will not come back. The block's clock is not running, so nothing answers the bus, and the processor waits. The board needs a power cycle."}
+  basis: rule-of-thumb
+  why: An AXI read has no timeout of its own. The interconnect and the processor wait for an answer, and a block without a clock cannot give one.
+  lesson: c110-pynq/debug

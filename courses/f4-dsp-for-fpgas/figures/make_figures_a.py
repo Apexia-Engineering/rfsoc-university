@@ -20,6 +20,7 @@ sys.path[:0] = [str(LABS), *(str(LABS / d) for d in ("fixed-point", "fir", "cic"
 import cic  # noqa: E402
 import coeffs  # noqa: E402
 import fft_model  # noqa: E402
+import floor  # noqa: E402
 import fx  # noqa: E402
 import nco  # noqa: E402
 import polyphase  # noqa: E402
@@ -142,21 +143,16 @@ def nco_spectra() -> None:
 
 # ---------------------------------------------------------------- module 6
 def floors() -> None:
-    n = [2**k for k in range(6, 17)]
-    def q(bits: float) -> list[float]:
-        return [round(-(fx.ideal_snr_db(bits) + 10 * np.log10(v) - 10 * np.log10(1.5)), 2) for v in n]
-    def own(w: int) -> float:
-        return round(10 * np.log10(fft_model.noise_lsb2(256) / 2 ** (2 * (w - 1))), 2)
-    def both(bits: int, w: int) -> list[float]:
-        # The Hann window takes 6 dB off a tone before the FFT, so the FFT's own noise counts 4 times more.
-        return [round(10 * np.log10(10 ** (a / 10) + 4 * 10 ** (own(w) / 10)), 2) for a in q(bits)]
+    """A tone and weak noise through fixed-point FFTs of growing length, against what the noise itself gives."""
+    n = [2**k for k in range(6, 15)]
+    series = [{"name": "the input's own noise", "x": n, "y": r([floor.input_floor(v) for v in n]), "dash": True}]
+    for name, width, halving, product in floor.CASES[:3]:
+        y = [floor.measure(v, width, halving, product)["floor"] for v in n]
+        series.append({"name": name, "x": n, "y": [round(v, 2) if np.isfinite(v) else None for v in y]})
     save("fft-floor", {
-        "settings": "COMPLEX INPUT · HANN · dBFS PER BIN · ARITHMETIC",
-        "x": {"label": "FFT length", "log": True, "min": 64, "max": 65536, "ticks": [64, 256, 1024, 4096, 16384, 65536]},
-        "y": {"label": "Mean noise floor (dBFS per bin)", "min": -150, "max": -80},
-        "series": [{"name": "16-bit data, perfect FFT", "x": n, "y": q(16), "dash": True},
-                   {"name": "16-bit data, 16-bit FFT", "x": n, "y": both(16, 16)},
-                   {"name": "16-bit data, 24-bit FFT", "x": n, "y": both(16, 24)}],
+        "settings": "COMPLEX INPUT · NOISE 18 LSB RMS · HANN · SCALED BY 1/2 PER STAGE",
+        "x": {"label": "FFT length", "log": True, "min": 64, "max": 16384, "ticks": [64, 256, 1024, 4096, 16384]},
+        "y": {"label": "Mean noise floor (dBFS per bin)", "min": -120, "max": -70}, "series": series,
     })
 
 

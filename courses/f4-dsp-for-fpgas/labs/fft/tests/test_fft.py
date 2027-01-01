@@ -17,6 +17,7 @@ import f4lab
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import fft_model as fm  # noqa: E402
+import floor  # noqa: E402
 
 N_LOG2 = int(os.environ.get("N_LOG2", "4"))
 N = 2**N_LOG2
@@ -94,6 +95,17 @@ def test_model_agrees_with_numpy() -> None:
 
 def test_noise_per_bin_does_not_depend_on_length() -> None:
     assert fm.noise_lsb2(64) == pytest.approx(fm.noise_lsb2(1024, frames=30), rel=0.1)
+
+
+def test_floor_of_a_quiet_signal() -> None:
+    """16 bits inside are too few for 4096 points: rounding loses the floor, truncation props it up."""
+    want = floor.input_floor(4096)
+    assert want == pytest.approx(-96.6, abs=0.1)
+    even, cut, wide = (floor.measure(4096, *c[1:]) for c in floor.CASES[:3])
+    assert even["floor"] < want - 10 and even["zeros"] > 0.9
+    assert cut["floor"] > want + 10
+    assert wide["floor"] == pytest.approx(want, abs=0.5) and wide["weak"] == pytest.approx(-89.5, abs=1)
+    assert floor.expected_floor(4096, 74.0, False) == pytest.approx(-105.4, abs=0.1)
 
 
 @pytest.mark.parametrize("hdl", f4lab.hdls())

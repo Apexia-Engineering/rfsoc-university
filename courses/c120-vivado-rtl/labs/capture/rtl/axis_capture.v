@@ -55,6 +55,7 @@ module axis_capture #(
 
   // TODO 1: can_load is true when the output register is empty or is being emptied now.
   wire can_load = 1'b1;
+  wire unused   = m_axis_tready;         // delete this line when TODO 1 uses it
   wire load     = wanted & can_load;
 
   // What the FPGA powers up with. The FIFO behind this has no reset and must not see an X.

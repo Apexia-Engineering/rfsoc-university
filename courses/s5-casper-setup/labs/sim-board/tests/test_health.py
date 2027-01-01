@@ -12,7 +12,8 @@ OK = dict(board_id=166, rev_rcs=1, scratch_ok=True, clock_mhz=246.1, want_mhz=24
     [
         ("ok", {}, "0.14 % high is the two reads' own travel time"),
         ("ok", {"clock_mhz": 245.77}, "a quick link"),
-        ("slow-link", {"clock_mhz": 248.3}, "1 % high: 20 ms of extra delay in a 2 s window"),
+        ("ok", {"clock_mhz": 247.6}, "0.75 % high: 15 ms, a busy computer"),
+        ("slow-link", {"clock_mhz": 250.7}, "2 % high: 40 ms of extra delay in a 2 s window"),
         ("wrong-clock", {"clock_mhz": 245.9, "want_mhz": 250.0}, "1.6 % low: delay cannot do that"),
         ("wrong-clock", {"clock_mhz": 122.9}, "half"),
         ("wrong-clock", {"clock_mhz": 491.7}, "double"),

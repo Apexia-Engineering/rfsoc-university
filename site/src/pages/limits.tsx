@@ -4,6 +4,7 @@
 // number, read the verdict. Prints as a set of cards.
 import React, {useCallback, useDeferredValue, useEffect, useMemo, useState} from 'react';
 import {flushSync} from 'react-dom';
+import Link from '@docusaurus/Link';
 import Layout from '@theme/Layout';
 import useBrokenLinks from '@docusaurus/useBrokenLinks';
 import limitsJson from '@site/src/data/limits.json';
@@ -88,7 +89,6 @@ export default function LimitsPage(): React.ReactElement {
 
   const filtered = Boolean(f.q || f.course || f.kind);
   const sheetName = [f.course && `${codeOf(f.course)} ${courseById(f.course)?.title}`, KINDS.find(([k]) => k === f.kind)?.[1], f.q && `"${f.q}"`].filter(Boolean).join(', ');
-  let group = '';
   return (
     <Layout title="Left and right limits" description="What a normal, a suspicious and an impossible result look like, for every number in the course. Type yours and see where it lands.">
       <main className="container margin-vert--lg">
@@ -112,8 +112,8 @@ export default function LimitsPage(): React.ReactElement {
               </Toggle>
             )}
           </div>
-          {found.slice(0, shown).map((x) => {
-            const head = !q && x.entry.course !== group ? courseById((group = x.entry.course ?? '')) : undefined;
+          {found.slice(0, shown).map((x, i) => {
+            const head = !q && found[i - 1]?.entry.course !== x.entry.course ? courseById(x.entry.course ?? '') : undefined;
             return (
               <React.Fragment key={x.entry.id}>
                 {head && (
@@ -129,7 +129,7 @@ export default function LimitsPage(): React.ReactElement {
           {found.length === 0 && ALL.length > 0 && (
             <p className={styles.none}>
               No limit matches. Try fewer words, or the unit on its own. If the course has no limit for what you measured, work one out first: see{' '}
-              <a href="/judging-results">how to judge a result</a>.
+              <Link to="/judging-results">how to judge a result</Link>.
             </p>
           )}
           {ALL.length === 0 && <p className={styles.none}>The limits are added with each lesson. None are on the site yet.</p>}

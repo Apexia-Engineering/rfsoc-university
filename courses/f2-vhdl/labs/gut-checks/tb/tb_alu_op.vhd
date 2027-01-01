@@ -37,10 +37,10 @@ begin
 
       wait for 1 ns;
       write(output, justify(to_string(now - 1 ns, ns), right, 5) & "   " & to_string(op)
-        & justify(to_string(to_integer(unsigned(a))), right, 5)
-        & justify(to_string(to_integer(unsigned(b))), right, 4)
-        & justify(to_string(to_integer(unsigned(y))), right, 5)
-        & justify(to_string(want), right, 9) & LF);
+            & justify(to_string(to_integer(unsigned(a))), right, 5)
+            & justify(to_string(to_integer(unsigned(b))), right, 4)
+            & justify(to_string(to_integer(unsigned(y))), right, 5)
+            & justify(to_string(want), right, 9) & LF);
       wait for 9 ns;
 
     end procedure row;

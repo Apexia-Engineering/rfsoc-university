@@ -13,7 +13,7 @@ end entity tb_alu_lt;
 
 architecture sim of tb_alu_lt is
 
-  type pairs_t is array (natural range <>, natural range <>) of integer;
+  type pairs_t is array(natural range <>, natural range <>) of integer;
 
   constant PAIRS : pairs_t := ((3, 5), (5, 3), (-5, -3), (-3, -5), (-3, 5), (100, -100));
 
@@ -42,7 +42,7 @@ begin
       b <= std_logic_vector(to_signed(PAIRS(i, 1), 8));
       wait for 10 ns;
       write(output, justify(to_string(PAIRS(i, 0)), right, 5) & justify(to_string(PAIRS(i, 1)), right, 6)
-        & justify(to_string(to_integer(unsigned(y))), right, 6) & LF);
+            & justify(to_string(to_integer(unsigned(y))), right, 6) & LF);
 
     end loop;
 

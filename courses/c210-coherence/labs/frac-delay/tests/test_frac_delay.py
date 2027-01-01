@@ -40,6 +40,6 @@ def test_a_delayed_tone_has_the_right_phase():
 
 
 def test_hdl_coefficients_are_the_ones_the_model_uses():
-    text = (LAB / "rtl" / "farrow_pkg.vhd").read_text()
+    text = "".join((LAB / "rtl" / "farrow_pkg.vhd").read_text().split())
     for row in fd.FARROW_COEFS:
-        assert "(" + ", ".join(str(int(v)) for v in row) + ")" in text
+        assert "(" + ",".join(str(int(v)) for v in row) + ")" in text

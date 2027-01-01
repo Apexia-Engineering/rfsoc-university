@@ -6,6 +6,12 @@ description: Work out the power at every point between an antenna and the RF-ADC
 image: /img/social/c101.png
 tools: [pynq]
 board_check: pending
+weight: core
+matters: "Adding up levels is the first thing an RF engineer does before connecting anything. It takes a minute, it protects expensive inputs, and it is a fair first question in an interview."
+engineer_review: pending
+rfsoc_book:
+  chapters: [9]
+  note: "The RF-ADC that all these levels lead to."
 ---
 
 [S4 module 1](../s4-pynq-bringup/01-kit-power-rf-safety.mdx) gave you three rules. This module gives you the arithmetic behind them, so you can check any setup before you connect it: what level arrives at the ADC, what the ADC's own attenuator can absorb, and where an amplifier turns a harmless antenna into a damaged input. You also measure the attenuator on your board.
@@ -15,7 +21,7 @@ board_check: pending
 ## The rules, once more
 
 1. Board on before any signal reaches an ADC; signal off before the board goes off.
-2. Full scale is about **+1 dBm** at the ADC. Above it the signal clips; far above it the input is damaged.
+2. <Term>Full scale</Term> is about **+1 dBm** at the ADC. Above it the signal clips; far above it the input is damaged.
 3. The board's own DACs cannot hurt its ADCs. Everything with more power behind it goes through an attenuator first.
 
 ## The level ladder
@@ -23,14 +29,14 @@ board_check: pending
 Follow a signal from the SMA to the number in your capture:
 
 1. **SMA and balun.** The MABA-011118 balun and the board traces lose a little, and more at high frequency. Count it as a small loss you measure later.
-2. **Step attenuator (DSA).** Every Gen 3 RF-ADC has a digital step attenuator in front of it, from **0 to 27 dB**. The base overlay leaves it at 0 dB.
+2. **<Term id="dsa">Step attenuator</Term> (DSA).** Every Gen 3 RF-ADC has a digital step attenuator in front of it, from **0 to 27 dB**. The base overlay leaves it at 0 dB.
 3. **ADC core.** It reaches full scale at about **+1 dBm** (1 V peak-to-peak differential, 100 Ω termination) with the DSA at 0 dB, and converts to 14 bits.
 4. **Digital datapath.** The 14-bit samples are left-aligned in 16-bit words, mixed, decimated, and handed to the PL.
 
 Two units keep this straight:
 
-- **dBm** is absolute power: 0 dBm is 1 mW. Your signal generator and the data sheet speak dBm.
-- **dBFS** is relative to the converter's full scale: 0 dBFS is the biggest signal before clipping. Your captures speak dBFS.
+- **<Term>dBm</Term>** is absolute power: 0 dBm is 1 mW. Your signal generator and the data sheet speak dBm.
+- **<Term>dBFS</Term>** is relative to the converter's full scale: 0 dBFS is the biggest signal before clipping. Your captures speak dBFS.
 
 At the ADC with the DSA at 0 dB, the two differ by the full-scale level: a sine at **−20 dBm** sits about **−21 dBFS** below full scale, before any board losses. Module 8 measures the real offset on your board.
 
@@ -50,7 +56,7 @@ At the ADC with the DSA at 0 dB, the two differ by the full-scale level: a sine 
 
 ## The ADC's step attenuator
 
-The DSA trades sensitivity for headroom. With attenuation set, a stronger signal fits before the ADC core clips, and the data sheet raises the maximum allowed input from the full-scale level to **+14.6 dBm**, but only with the DSA at **15 dB or more**.
+The DSA trades sensitivity for <Term>headroom</Term>. With attenuation set, a stronger signal fits before the ADC core clips, and the data sheet raises the maximum allowed input from the full-scale level to **+14.6 dBm**, but only with the DSA at **15 dB or more**.<FieldNote>The chip also protects itself. When an input is far too strong, it sets 15 dB of attenuation on its own, and keeps it until the design clears the alarm. If your level drops by about 15 dB after an overload and stays there, this is why. Reload the overlay and measure again.</FieldNote>
 
 <NumericAnswer
   id="c101-dsa-fullscale"
@@ -68,7 +74,7 @@ The DSA trades sensitivity for headroom. With attenuation set, a stronger signal
 
 ### Measure it on your board
 
-Send a tone from DAC_A, which is transmitter channel 1, and capture it on the receiver channel that your module 1 map says is ADC_A. Then step the DSA and watch the tone drop:
+Send a tone from DAC_A, which is transmitter channel 1, and capture it on ADC_A, which is receiver channel 3. Then step the DSA and watch the tone drop:
 
 ```python
 import sys
@@ -79,7 +85,7 @@ from pynq.overlays.base import BaseOverlay
 base = BaseOverlay('base.bit')
 base.init_rf_clks()
 tx = base.radio.transmitter.channel[1]          # DAC_A
-rx = base.radio.receiver.channel[2]             # ADC_A on your map: change this if it differs
+rx = base.radio.receiver.channel[3]             # ADC_A
 
 tx.dac_block.MixerSettings['Freq'] = 1500
 tx.control.gain = 0.5
@@ -96,7 +102,39 @@ rx.adc_block.DSA['Attenuation'] = 0
 tx.control.enable = False
 ```
 
-Each step should lower the tone by the attenuation you added, to within a fraction of a dB, while the noise floor barely moves. That last part is the cost of the DSA: the noise is mostly made inside the ADC, after the attenuator, so attenuating the input cuts your signal-to-noise ratio dB for dB. Use the DSA for headroom, and only as much as you need.
+Each step should lower the tone by the attenuation you added, to within a fraction of a dB, while the <Term>noise floor</Term> barely moves. That last part is the cost of the DSA: the noise is mostly made inside the ADC, after the attenuator, so attenuating the input cuts your signal-to-noise ratio dB for dB. Use the DSA for headroom, and only as much as you need.
+
+<Limits id="c101-dsa-step" />
+
+<Limits id="c101-dsa-floor" />
+
+<GutCheck
+  id="c101-gut-dsa-clipped"
+  title="A sweep that starts slowly"
+  ask="A generator drives ADC_A while you step the DSA. Would you trust the level you read with the DSA at 0 dB?"
+  call="wrong"
+  callWhy={{believe: "Look at the differences and not at the levels. How far should the tone move from one row to the next?", check: "The table already contains the check. Which rows move by as much as the attenuator did?"}}
+  reasons={[
+    "The first 5 dB moved the tone by 1.1 dB, and the later steps are exact, so the ADC was clipping at the start",
+    {text: "The attenuator has poor accuracy at small settings", why: "It would have to be wrong by 4 dB at 5 dB and exact at every other setting. An overloaded input explains all the rows at once."},
+    {text: "−4.3 dBFS is above full scale", why: "It is not. Here the trap is that the level looks reasonable: a clipped tone never reads higher than about −4 dBFS in these captures."},
+  ]}
+  reason={0}
+  tell="Steps are a better test than levels. A linear chain moves 5 dB for 5 dB. From 10 dB on, this one does. So work backwards: −10.0 plus 10 says that the tone at 0 dB should read 0.0, and it reads −4.3. The missing 4.3 dB is what the clipping took. This test needs no calibration and takes half a minute, so run it whenever a level is high."
+>
+
+```text
+DSA  0 dB   tone   -4.3 dBFS
+DSA  5 dB   tone   -5.4 dBFS
+DSA 10 dB   tone  -10.0 dBFS
+DSA 15 dB   tone  -15.0 dBFS
+DSA 20 dB   tone  -20.0 dBFS
+DSA 27 dB   tone  -27.0 dBFS
+```
+
+Simulated: an ADC that clips, driven 6 dB past its full scale.
+
+</GutCheck>
 
 <Quiz
   id="c101-dsa-cost"
@@ -135,6 +173,38 @@ An antenna on its own rarely delivers much power, but an antenna near a strong t
 
 A bench setup that cannot hurt the board looks like this, from the source to the SMA: **source, then a fixed attenuator sized for the source's maximum output, then a filter if you are near strong transmitters, then the ADC.** Size the attenuator for what the source *can* do, not for what you plan to set it to.
 
+Do the sum for the strongest signal the antenna can pick up, not for the one you are looking for.<FieldNote>The converter sees everything that the amplifier passes, all at once. A weak signal that you want and a strong one that you do not want share the same full scale.</FieldNote>
+
+An amplifier changes the noise as well:
+
+<GutCheck
+  id="c101-gut-floor-follows"
+  title="The floor follows the tone"
+  ask="The sweep above said that the DSA leaves the floor alone. Here an antenna and a 40 dB amplifier feed ADC_A, and the floor falls with the DSA. Is this result possible?"
+  call="believe"
+  callWhy={{check: "You have what you need. Ask where this noise is made: before the attenuator, or after it?", wrong: "The floor stays put only when the ADC makes the noise. What makes it here?"}}
+  reasons={[
+    "The amplifier's noise arrives through the attenuator, and it is about 20 dB above the ADC's own",
+    {text: "The ADC makes less noise at higher attenuation", why: "Its own noise is the same at every setting. You see it at the end of the sweep, where the floor stops falling."},
+    {text: "The antenna's signal is so strong that it raises the floor", why: "The floor would then depend on the signal. This one is there with the antenna replaced by a 50 Ω load."},
+  ]}
+  reason={0}
+  tell="Ask where the noise is made. With gain in front, the receiver's noise is set by the amplifier, as it should be, and attenuation lowers the noise and the signal together. From 0 to 10 dB it cost almost no signal-to-noise ratio. By 20 dB the floor lags behind: the ADC's own noise, near −99 dBFS, is showing through, and from there on every decibel costs you."
+>
+
+```text
+DSA  0 dB   tone  -20.0 dBFS   floor  -78.4 dBFS
+DSA 10 dB   tone  -30.0 dBFS   floor  -88.1 dBFS
+DSA 20 dB   tone  -40.0 dBFS   floor  -95.8 dBFS
+DSA 27 dB   tone  -47.0 dBFS   floor  -98.3 dBFS
+```
+
+Computed for 4096 samples from an amplifier with a 3 dB noise figure and the data sheet's −154 dBFS/Hz for the ADC.
+
+</GutCheck>
+
+<Ask id="c101-ask-attenuator" />
+
 ## The DAC side
 
 The DACs are outputs and cannot be damaged by an ADC or by an analyzer. What matters is where their output goes:
@@ -159,11 +229,11 @@ base.radio.transmitter.channel[0].dac_block.OutputCurr
 
 | What you see | Cause | Fix |
 | --- | --- | --- |
-| No tone at any DSA setting | The capture is on a receiver channel the DAC_A cable does not reach | Use the receiver channel your module 1 map gives for ADC_A |
+| No tone at any DSA setting | The capture is on a receiver channel the DAC_A cable does not reach | ADC_A is receiver channel 3. Check the cable against your module 1 map |
 | The tone does not move when the DSA changes | The capture came from before the new setting took effect | Keep the throwaway `transfer()` after each change |
 | `KeyError` or `TypeError` setting `DSA` | A different key name | Print `rx.adc_block.DSA` and use the key it shows for attenuation |
 
 <Sources
   from={{}}
-  note={<>AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a> (RF-ADC full scale and maximum input with the DSA, RF-DAC output modes). AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269 v2.6</a> (RF-ADC features, DSA range 0 to 27 dB). The <code>xrfdc</code> driver in the <a href="https://github.com/Xilinx/PYNQ">PYNQ repository</a> (the DSA and OutputCurr properties). Real Digital RFSoC 4x2 Reference Manual Rev A6 (baluns).</>}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a> (RF-ADC full scale and maximum input with the DSA, RF-DAC output modes). AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269 v2.6</a> (RF-ADC features, DSA range 0 to 27 dB, automatic attenuation on over-voltage). The <code>xrfdc</code> driver in the <a href="https://github.com/Xilinx/PYNQ">PYNQ repository</a> (the DSA and OutputCurr properties). Real Digital RFSoC 4x2 Reference Manual Rev A6 (baluns).</>}
 />

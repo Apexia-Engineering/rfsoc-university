@@ -22,12 +22,12 @@ architecture sim of tb_rx_baud is
 
   constant PERIOD : time := 10 ns;
 
-  type bytes_t is array (0 to BYTES - 1) of std_logic_vector(7 downto 0);
+  type bytes_t is array(0 to BYTES - 1) of std_logic_vector(7 downto 0);
 
   signal clk   : std_logic := '0';
   signal rst   : std_logic := '1';
   signal rx    : std_logic := '1';
-  signal sent  : bytes_t;                      -- every byte of this pass, in order
+  signal sent  : bytes_t;        -- every byte of this pass, in order
   signal data  : std_logic_vector(7 downto 0);
   signal valid : std_logic;
   signal good  : natural   := 0; -- bytes received so far, all of them right
@@ -113,6 +113,7 @@ begin
 
         wait for 2 * CPB * PERIOD;
         exit when good /= BYTES;
+
         if direction = 0 then
           slowest := quarter;
         else
@@ -124,8 +125,8 @@ begin
     end loop;
 
     write(output, "CLKS_PER_BIT = " & justify(to_string(CPB), right, 3) & ": every byte arrives with bits up to "
-      & to_string(real(slowest) / 4.0, 2) & " % too long or " & to_string(real(-fastest) / 4.0, 2) & " % too short"
-      & LF);
+          & to_string(real(slowest) / 4.0, 2) & " % too long or " & to_string(real(-fastest) / 4.0, 2) & " % too short"
+          & LF);
     done <= true;
     wait;
 

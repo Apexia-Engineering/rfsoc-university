@@ -13,7 +13,7 @@ const PRESETS: Preset<AliasState>[] = [
   {name: 'Second zone', set: {...BASE, tone: 3500}},
   {name: 'Tone at fs/4', set: {...BASE, tone: 1228.8}},
   {name: 'On a zone edge', set: {...BASE, tone: 2457.6}},
-  {name: 'NCO in the wrong place', set: {...BASE, tone: 900, decim: 8}},
+  {name: 'NCO in the wrong place', set: {...BASE, tone: 700, decim: 8}},
 ];
 const F_TOP = 6000; // MHz, analog input range of the Gen 3 RF-ADC
 const Y_MIN = -100;

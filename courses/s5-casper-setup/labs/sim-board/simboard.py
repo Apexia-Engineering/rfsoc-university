@@ -32,7 +32,7 @@ FAULTS = {
     "none": "a healthy board",
     "no-clock": "nobody programmed the clock chip, so the fabric gets no clock",
     "half-clock": "the clock chip sends half the frequency the design was built for",
-    "slow-link": "a healthy board behind a slow network: 20 ms more for each read",
+    "slow-link": "a healthy board behind a slow network: 40 ms more for each read",
     "all-zero": "every read returns zeros",
     "all-ones": "every read returns ones",
 }
@@ -51,7 +51,7 @@ class Board:
         self.fault = fault
         self.pl_hz = pl_mhz * 1e6 * {"no-clock": 0.0, "half-clock": 0.5}.get(fault, 1.0)
         self.hz = 0.0                                                 # the fabric clock, set by program()
-        self.latency = 0.02 if fault == "slow-link" else latency      # seconds added to each read
+        self.latency = 0.04 if fault == "slow-link" else latency      # seconds added to each read
         self.clock = clock
         self.map: dict[str, tuple[int, int]] = {}
         self.meta: list[list[str]] = []

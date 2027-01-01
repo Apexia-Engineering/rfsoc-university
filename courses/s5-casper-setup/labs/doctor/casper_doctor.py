@@ -10,7 +10,7 @@ It reads startsg.local with bash, as startsg does, and then looks at every path,
 the build will use. Each finding says when you would have met it without this script:
 
     start     startsg stops, or MATLAB does not open
-    minute 1  the Python half of the build fails straight away
+    early     a build stops in its first minutes, before Vivado starts
     the end   the build fails after Vivado has finished
 
 Exit code 1 if anything fails. Python 3.8 or newer, standard library only. It changes nothing.
@@ -72,6 +72,13 @@ def git_branch(repo: Path) -> str:
     return name or git("describe", "--tags", "--exact-match") or ("a detached commit" if git("rev-parse", "HEAD") else "")
 
 
+def tools_after(settings: Path) -> dict[str, str]:
+    """Where bash finds each program once AMD's settings script has run, as it has inside startsg."""
+    script = 'source "$1" >/dev/null 2>&1; for t in vivado xsct dtc; do echo "$t $(command -v $t)"; done'
+    out = subprocess.run(["bash", "-c", script, "bash", str(settings)], stdout=subprocess.PIPE).stdout.decode()
+    return {t: where for t, _, where in (line.partition(" ") for line in out.splitlines()) if where}
+
+
 class Findings(list):
     def ok(self, what, seen):
         self.append(("ok", "", what, seen))
@@ -106,7 +113,7 @@ def examine(config: Path, mlib: Path | None = None, os_release: Path = Path("/et
     out.test(os.access(mlib / "casper_library", os.W_OK), "start", "writable", "casper_library" if os.access(mlib / "casper_library", os.W_OK)
              else "casper_library is not writable by you", "startsg refuses to start. Clone it as your own user")
     if " " in str(mlib):
-        out.fail("minute 1", "spaces", f"the path {mlib} has a space in it. The tools split it there.")
+        out.fail("early", "spaces", f"the path {mlib} has a space in it. The tools split it there.")
 
     # ---- the three big installs ----
     roots = {}
@@ -137,7 +144,7 @@ def examine(config: Path, mlib: Path | None = None, os_release: Path = Path("/et
     # ---- what only an RFSoC build needs: the device tree, made after Vivado is done ----
     backend = val("JASPER_BACKEND") or "vivado"
     out.test(backend == "vitis", "the end", "JASPER_BACKEND", backend,
-             "With vivado you get an .fpg and no .dtbo, and an RFSoC needs both. Set it to vitis")
+             "With vivado you get an .fpg and no .dtbo, and a design with converters needs both. Set it to vitis")
     dt, exported = cfg.get("XLNX_DT_REPO_PATH", ("", False))
     if not dt:
         out.fail("the end", "device tree", "XLNX_DT_REPO_PATH is not set. The build stops after the .fpg is written.")
@@ -149,9 +156,12 @@ def examine(config: Path, mlib: Path | None = None, os_release: Path = Path("/et
         dt_branch, release = git_branch(Path(dt)), versions.get("XILINX_PATH", "")
         out.test(bool(release) and release in dt_branch, "the end", "device tree", f"{dt_branch or 'not a git clone'}",
                  f"Check out xlnx_rel_v{release}, the release your Vivado belongs to" if release else "Fix XILINX_PATH first, then check out the matching xlnx_rel branch")
-    path = f"{val('COMPOSER_PATH')}/bin:{val('XILINX_PATH')}/bin:{os.environ.get('PATH', '')}"
-    has = lambda tool: any((Path(p) / tool).exists() for p in path.split(":") if p)    # noqa: E731
-    out.test(has("dtc"), "the end", "dtc", "found" if has("dtc") else "not found", "sudo apt install device-tree-compiler")
+    if "COMPOSER_PATH" in roots:
+        path = tools_after(roots["COMPOSER_PATH"] / "settings64.sh")
+        for tool, when, fix in (("vivado", "early", "Install Vivado next to Model Composer, from the same installer"),
+                                ("xsct", "the end", "It comes with Vitis, and writes the .dtbo. Choose Vitis in the installer, not only Vivado"),
+                                ("dtc", "the end", "sudo apt install device-tree-compiler")):
+            out.test(tool in path, when, tool, path.get(tool, "not found after startsg sets up the tools"), fix)
 
     # ---- Python ----
     venv = val("CASPER_PYTHON_VENV_ON_START")
@@ -159,22 +169,22 @@ def examine(config: Path, mlib: Path | None = None, os_release: Path = Path("/et
     if not venv:
         out.warn("Python", "CASPER_PYTHON_VENV_ON_START is not set: activate your environment before every startsg")
     elif not python.exists():
-        out.fail("minute 1", "Python", f"no environment at {venv}. startsg carries on without one, and uses the system's Python.")
+        out.fail("early", "Python", f"no environment at {venv}. startsg carries on without one, and uses the system's Python.")
     else:
         code = "import importlib.util as u, sys\nprint('%d.%d' % sys.version_info[:2], *[m for m in sys.argv[1:] if u.find_spec(m) is None])\n" \
                "try:\n from importlib.metadata import version\n print(version('casperfpga'))\nexcept Exception: print('none')"
         said = subprocess.run([str(python), "-c", code, *MODULES], stdout=subprocess.PIPE).stdout.decode().splitlines()
         ver, *missing = said[0].split()
         if want and want["python"]:
-            out.test(ver in want["python"], "minute 1", "Python", ver, f"CASPER tests {' and '.join(want['python'])}")
+            out.test(ver in want["python"], "early", "Python", ver, f"CASPER tests {' and '.join(want['python'])}")
         else:
             out.ok("Python", ver)
-        out.test(not missing, "minute 1", "packages", "all found" if not missing else f"missing {', '.join(missing)}",
+        out.test(not missing, "early", "packages", "all found" if not missing else f"missing {', '.join(missing)}",
                  "pip install -r requirements.txt in mlib_devel, with the environment active")
         if said[1] == "none":
             out.warn("casperfpga", "not in this environment. You need it to talk to a board, not to build")
         else:
-            out.test(not said[1].startswith("0.1."), "minute 1", "casperfpga", said[1], "That is the 2019 release from PyPI. Install the py38 branch from GitHub")
+            out.test(not said[1].startswith("0.1."), "early", "casperfpga", said[1], "That is the 2019 release from PyPI. Install the py38 branch from GitHub")
 
     # ---- the rest ----
     if val("XILINXD_LICENCE_FILE"):

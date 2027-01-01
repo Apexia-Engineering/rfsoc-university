@@ -36,10 +36,10 @@ architecture rtl of freeze_ctrl is
   signal meta  : std_logic_vector(N_CH - 1 downto 0) := (others => '0');
   signal level : std_logic_vector(N_CH - 1 downto 0) := (others => '0');
   signal ready : std_logic;
-  signal quiet : natural range 0 to HOLD      := HOLD;
-  signal hush  : natural range 0 to DWELL - 1 := 0;
+  signal quiet : natural range 0 to HOLD             := HOLD;
+  signal hush  : natural range 0 to DWELL - 1        := 0;
   signal want  : std_logic;
-  signal frz   : std_logic                    := '1';
+  signal frz   : std_logic                           := '1';
 
 begin
 
@@ -66,7 +66,7 @@ begin
       if hush /= 0 then
         hush <= hush - 1;
       elsif want /= frz then
-        frz   <= want;
+        frz  <= want;
         hush <= DWELL - 1;
       end if;
 
@@ -74,7 +74,7 @@ begin
         meta  <= (others => '0');
         level <= (others => '0');
         quiet <= HOLD;
-        hush <= 0;
+        hush  <= 0;
         frz   <= '1';
       end if;
     end if;

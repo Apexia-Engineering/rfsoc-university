@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Apexia LLC
 // SPDX-License-Identifier: MIT
+import fs from 'node:fs';
+import path from 'node:path';
 import {themes as prismThemes} from 'prism-react-renderer';
 import type {Config} from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
@@ -17,6 +19,19 @@ const REPO_URL = process.env.REPO_URL ?? 'https://github.com/Apexia-Engineering/
 // Project rfsoc-university, organization Apexia, East US.
 const SUPABASE_URL = process.env.SUPABASE_URL ?? 'https://sswkuamjuifalywjngmu.supabase.co';
 const SUPABASE_PUBLISHABLE_KEY = process.env.SUPABASE_PUBLISHABLE_KEY ?? 'sb_publishable_t7imvH-IuXmdskXIKexH1w_KZf6iXkN';
+
+// The Reference menu, in the navbar and the footer. The explorers page joins once it exists.
+const hasPage = (name: string) => ['.tsx', '.mdx', '.md', '/index.tsx', '/index.mdx', '/index.md'].some((e) => fs.existsSync(path.join(__dirname, 'src/pages', name + e)));
+const REFERENCE = [
+  {to: '/limits', label: 'Left and right limits'},
+  {to: '/judging-results', label: 'How to judge a result'},
+  ...(hasPage('explore') ? [{to: '/explore', label: 'Explorers'}] : []),
+  {to: '/glossary', label: 'Glossary'},
+  {to: '/interview', label: 'Interview questions'},
+  {to: '/rfsoc-book', label: 'Learn with the RFSoC Book'},
+  {to: '/what-matters', label: 'What matters for a job'},
+  {to: '/without-a-board', label: 'Learn without buying a board'},
+];
 
 const config: Config = {
   title: 'RFSoC University',
@@ -73,6 +88,11 @@ const config: Config = {
           rehypePlugins: [rehypeKatex],
         },
         blog: false,
+        // The reference pages are MDX too: same maths, same <Term>, <Limits> and <Ask>.
+        pages: {
+          remarkPlugins: [remarkMath, registry],
+          rehypePlugins: [rehypeKatex],
+        },
         theme: {
           customCss: './src/css/custom.css',
         },
@@ -127,6 +147,12 @@ const config: Config = {
       items: [
         {type: 'docSidebar', sidebarId: 'courses', position: 'left', label: 'Courses'},
         {to: '/courses/s1-free-sim-tools/smoke-test', label: 'First lab', position: 'left'},
+        {
+          type: 'dropdown',
+          label: 'Reference',
+          position: 'left',
+          items: REFERENCE,
+        },
         {href: REPO_URL, label: 'GitHub', position: 'right'},
         {type: 'custom-account', position: 'right'},
       ],
@@ -142,6 +168,7 @@ const config: Config = {
             {label: 'F2 VHDL', to: '/courses/f2-vhdl'},
           ],
         },
+        {title: 'Reference', items: REFERENCE},
         {
           title: 'Project',
           items: [

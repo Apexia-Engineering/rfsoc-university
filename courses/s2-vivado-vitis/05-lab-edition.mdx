@@ -1,0 +1,226 @@
+---
+title: "Vivado Lab Edition for unlicensed learners"
+sidebar_label: "5. Lab Edition"
+sidebar_position: 5
+description: Program and debug an RFSoC with no license, read what a bitstream is for before you load it, and see how far you can honestly get without paying.
+tools: [vivado_lab, python]
+weight: useful
+matters: Labs, test benches and customer sites run Lab Edition, and the habit of checking a bitstream before loading it saves boards and days.
+engineer_review: pending
+tool_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import info from '!!raw-loader!./labs/bit-info/bit_info.py';
+
+By the end of this module you can load a bitstream into a board and watch its signals without any license, and you can tell which chip and which build a `.bit` file is for before you send it anywhere. You will also have a clear plan if you cannot pay for Vivado.
+
+**You need:** a computer from [module 1](./01-host-requirements.mdx). Its limits are far lower here: a laptop with little memory and a small disk is enough. A board helps, and is not needed for the lab.
+
+## Two jobs, two tools
+
+Building a bitstream and loading one are different jobs. Vivado does both. The <Term>Vivado Lab Edition</Term> does only the second, and AMD gives it away with **no license at all**, not even a free one.
+
+| | Vivado | Vivado Lab Edition |
+| --- | --- | --- |
+| Synthesis, placement, bitstreams | Yes | No |
+| Program a chip over JTAG | Yes | Yes |
+| On-chip logic analyzer (<Term id="vivado-ila">ILA</Term>) and virtual I/O | Yes | Yes |
+| Serial link tests (IBERT) | Yes | Yes |
+| Needs a license file | Yes, since 2026.1 | No |
+| Command | `vivado` | `vivado_lab` |
+| Download for 2026.1 | 98 GB, or the web installer | 3.8 GB |
+
+Professionals use it every day. The computer in the lab, next to the board, gets Lab Edition. The build server gets Vivado. Keeping them apart means nobody needs a paid seat to press "program".
+
+### Install it
+
+Download **Vivado Lab Edition** from AMD's download page for your release, unpack it and run `./xsetup`. Or start the Unified Installer from [module 3](./03-unified-installer.mdx) and choose **Lab Edition** as the product. Then find its settings file and start it:
+
+```bash
+find /tools/Xilinx -name settings64.sh -path '*Lab*'
+source <the path it printed>
+cd ~/some-folder-you-can-write-to
+vivado_lab
+```
+
+The last `cd` matters. The tool writes its log into the folder you start it from, and AMD warns of odd behavior if it cannot. Install the cable drivers too ([module 6](./06-jtag-and-udev.mdx)).
+
+**Use the same release as the one that built the bitstream** if you want to use the logic analyzer. For plain programming a newer one is normally fine.
+
+An even smaller choice is the **Hardware Server** alone, under 100 MB. It only connects a cable to the network, for a Vivado on another computer.
+
+## Know what you are about to load
+
+A bitstream is the setting of every switch and every table in the chip. Its length depends on the chip and **not on the design**: 275,498,848 bits for the XCZU48DR, whether it blinks one LED or receives a whole band.
+
+<Limits id="s2-bit-size" />
+
+<NumericAnswer
+  id="s2-bits-to-bytes"
+  title="How big should the file be?"
+  prompt="AMD's table gives 23,764,960 bits for an XCZU1, the small free-tier chip. How big is its uncompressed .bit file, in MB? (1 MB = 1,000,000 bytes)"
+  answer={2.97}
+  tolerance={0.03}
+  unit="MB"
+  traps={[
+    {value: 23.76, why: "Those are megabits. Eight bits make a byte."},
+    {value: 2.83, why: "That is in mebibytes, units of 1,048,576 bytes. File sizes here are in units of 1,000,000."},
+  ]}
+  explain="23,764,960 / 8 = 2,970,620 bytes, so 2.97 MB. Vivado adds a header of about a hundred bytes."
+/>
+
+Size tells you something, but not enough. A `.bit` file starts with a short header that says more: the design's name, the part, the date, and the Vivado version. The lab's script reads it:
+
+```bash
+cd ~/rfsoc-university/courses/s2-vivado-vitis/labs/bit-info
+curl -LO https://raw.githubusercontent.com/strath-sdr/rfsoc_sam/master/boards/RFSoC4x2/rfsoc_sam/bitstream/rfsoc_sam.bit
+python3 bit_info.py rfsoc_sam.bit --want xczu48dr
+```
+
+That file is the spectrum analyzer that the University of Strathclyde publishes for the RFSoC 4x2. This is what the script says about it:
+
+```text
+design   block_design_wrapper
+part     xczu48dr-ffvg1517-2-e
+built    2022/02/26 21:02:11 with Vivado 2020.2
+user ID  0XFFFFFFFF
+data     34,437,356 bytes
+         100.0 % of a full xczu48dr bitstream (34,437,356 bytes), marked not compressed
+IDCODE   04AA5093, as in other bitstreams for xczu48dr
+```
+
+34,437,356 bytes is AMD's 275,498,848 bits to the last one. The **IDCODE** near the start of the data is the chip's lock: the chip compares it with its own and refuses a stranger. The user ID says `FFFFFFFF`, which means that nobody set one. In [module 11](./11-smoke-test.mdx) you will, so that you can always tell which build is in the chip.
+
+<GutCheck
+  id="s2-gut-four-same-files"
+  title="Four files with one name"
+  ask="The project ships one file per board. You find a copy called `rfsoc_sam.bit`, 34,437,482 bytes, in a downloads folder. It has exactly the size you expect for the RFSoC 4x2. Load it?"
+  call="check"
+  callWhy={{believe: "The size fits three of these four boards. It cannot tell them apart.", wrong: "It may well be the right one. Nothing here says it is not. You just do not know yet."}}
+  reasonPrompt="What do you do first?"
+  reasons={[
+    "Read the header: the part name separates all the boards except those with the same chip",
+    {text: "Compare the size with AMD's table", why: "You have. An XCZU28DR bitstream has exactly as many bits as an XCZU48DR one."},
+    {text: "Load it, because the chip refuses a wrong one anyway", why: "It refuses a wrong chip. It does not refuse the right chip on a different board, and that is the dangerous case."},
+  ]}
+  reason={0}
+  tell="Size catches a cut-short file and a chip from another class. It cannot tell two chips of the same class apart, and a file name proves nothing. Read the part from the file, and keep the board's name in yours."
+>
+
+```text
+34437482  boards/RFSoC2x2/rfsoc_sam/bitstream/rfsoc_sam.bit
+34437482  boards/RFSoC4x2/rfsoc_sam/bitstream/rfsoc_sam.bit
+34437482  boards/ZCU111/rfsoc_sam/bitstream/rfsoc_sam.bit
+34437479  boards/ZCU208/rfsoc_sam/bitstream/rfsoc_sam.bit
+```
+
+</GutCheck>
+
+<GutCheck
+  id="s2-gut-zcu208-on-4x2"
+  title="Right chip, green light"
+  ask="Your board is an RFSoC 4x2, and this is what the script says about the file. Is it safe to load?"
+  call="wrong"
+  callWhy={{believe: "Compare the whole part name with your board's, letter by letter.", check: "There is enough here to decide. Look at the letters after the first dash."}}
+  reasons={[
+    "fsvg1517 is the package of the ZCU208. The chip inside is the same, so it will load, and then drive the wrong pins",
+    {text: "The IDCODE is wrong", why: "It is right, and that is the trap. The code names the chip inside and not its package."},
+    {text: "It was built with an old Vivado", why: "A bitstream does not age. The chip does not care which release wrote it."},
+  ]}
+  reason={0}
+  tell="Every automatic check passes, because the two boards carry the same silicon in different packages. Once it is loaded, outputs appear on pins where your board has inputs. The full part name is the only thing in the file that warns you: device, package, speed grade."
+>
+
+```text
+design   rfsoc_sam_wrapper
+part     xczu48dr-fsvg1517-2-e
+built    2023/05/18 19:31:07 with Vivado 2020.2
+user ID  0XFFFFFFFF
+data     34,437,356 bytes
+         100.0 % of a full xczu48dr bitstream (34,437,356 bytes), marked not compressed
+IDCODE   04AA5093, as in other bitstreams for xczu48dr
+```
+
+</GutCheck>
+
+## The honest path without a license
+
+You want to learn RFSoC and have no budget and no university. This is what you can do, and what you cannot.
+
+**1. Learn to design and verify, for nothing.** S1, F1 to F6 and most of the DSP courses run in open tools. Employers ask about exactly these skills.
+
+**2. Measure with real RF, on prebuilt designs.** PYNQ's images carry finished bitstreams, so [course 101](../c101-first-light/index.md) and much of 110 need no Vivado. You need a board.
+
+**3. Build for a smaller chip, for nothing.** The Basic tier covers small Zynq UltraScale+ MPSoCs. They have the same logic fabric, the same kind of DSP blocks and memories, and the same Arm processors as the RFSoC. What they lack are the RF converters. So you can take your own filter through synthesis, placement and timing, and read real reports. In module 11, `make any` does this with the blinky. Practice timing closure there, and your results carry over in kind, though not in exact numbers.
+
+**4. Load bitstreams that others built.** Lab Edition does that. The plan for this site is to publish prebuilt bitstreams for its labs. **They do not exist yet.** Until they do, this route works only with other projects' files, such as the one above.
+
+**5. Use the 60-day evaluation once, and plan it.** Have the design simulated and the scripts ready, and then start the clock.
+
+**What you cannot do without a paid or a university license is make a bitstream for an RFSoC.** No free tool can. If someone offers you a cracked license, say no: it is theft, you cannot know what else it installs, and you cannot show an employer what you build with it.
+
+<Quiz
+  id="s2-no-license-paths"
+  title="Which route?"
+  questions={[
+    {
+      prompt: "You have written a FIR filter in SystemVerilog and have no paid license. You want to know whether it can run at 300 MHz in UltraScale+ fabric. What is the best you can do?",
+      choices: [
+        {text: "Nothing, timing needs the RFSoC part", why: "The fabric is the same family. You learn nearly everything on a smaller part."},
+        "Build it for a Zynq UltraScale+ MPSoC with the free tier, and read the timing report",
+        {text: "Simulate it at 300 MHz", why: "A plain simulation has no delays in it. It runs at any frequency you type in."},
+      ],
+      answer: 1,
+      explain: "Choose a part with the same speed grade as your target. The result tells you whether the structure is fast enough. The last few percent depend on the real part and on what else is in it.",
+    },
+    {
+      prompt: "You load a bitstream with Lab Edition and want to see signals inside the chip. What must be true?",
+      choices: [
+        {text: "You must have the source code", why: "It helps you understand what you see. The tool does not need it."},
+        "Whoever built the bitstream must have put a logic analyzer core in it, and you need the .ltx file that names its signals",
+        {text: "The chip must be stopped first", why: "The analyzer watches the design while it runs."},
+      ],
+      answer: 1,
+      explain: "The ILA is hardware inside the design. Without it there is nothing to look with. Ask for the .ltx file together with the .bit.",
+    },
+  ]}
+/>
+
+<Ask id="s2-ask-no-license" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/bit-info`.
+- [ ] You ran the script on one real bitstream and can explain each line.
+- [ ] If you installed Lab Edition, `vivado_lab` starts and **Open Hardware Manager** works, with or without a board.
+- [ ] You know which of the five routes is yours.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `PROBLEM: the header promises ... it was cut short` | The download stopped early, or you saved a web page | Download the raw file again, and look at its size |
+| `this does not start like a .bit file` | A `.bin` file, a Git LFS pointer, or an error page | `head -c 200` the file. Text means it is not a bitstream |
+| `vivado_lab: command not found` | Its `settings64.sh` was not sourced | Use the `find` command above |
+| Warnings about the log when it starts | You started it in a folder you cannot write to | `cd` to a folder of your own first |
+| The ILA does not show up after programming | The design has none, or the `.ltx` file belongs to another build | Ask for the pair of files from one build |
+
+<details>
+<summary>The lab: <code>labs/bit-info/bit_info.py</code></summary>
+
+<CodeBlock language="python" title="labs/bit-info/bit_info.py">{info}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Building needs a license. Loading and debugging do not: use Lab Edition.
+- A full bitstream for one chip always has the same size. Another size means another chip, compression, or a damaged file.
+- The chip refuses a bitstream for a different chip. It accepts one for a different board with the same chip, so read the full part name first.
+- Without a license you can simulate, measure with prebuilt designs, and build for a smaller part. You cannot make an RFSoC bitstream.
+
+<Sources
+  from={{}}
+  note={<>AMD UG908, <a href="https://docs.amd.com/r/2026.1-English/ug908-vivado-programming-debugging/Vivado-Lab-Edition">Vivado Lab Edition</a> (its features, the writable folder; the download size here is from AMD's 2026.1 download page, because the guide's figure is older). AMD UG973, <a href="https://docs.amd.com/r/2026.1-English/ug973-vivado-release-notes-install-license/Installer-Download-Options">Installer Download Options</a> (no license needed). AMD UG1085, <a href="https://docs.amd.com/r/en-US/ug1085-zynq-ultrascale-trm/PL-Bitstream">PL Bitstream</a> (lengths). AMD UG570, <a href="https://docs.amd.com/r/en-US/ug570-ultrascale-configuration">UltraScale Architecture Configuration</a> (the device ID check). The four bitstreams: University of Strathclyde, <a href="https://github.com/strath-sdr/rfsoc_sam">rfsoc_sam</a>, BSD license. The script's output is from running it on those files.</>}
+/>

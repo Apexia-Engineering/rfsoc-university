@@ -36,7 +36,8 @@ waves:
 coverage:
 	@mkdir -p build/coverage
 	@$(VBUILD) --coverage --Mdir build/coverage dut/avg4.sv $(TB) $(CURDIR)/coverage/main.cpp > build/coverage/build.log || { cat build/coverage/build.log; exit 1; }
-	@cd build/coverage && ./sim && verilator_coverage --annotate-min 1 --annotate-all --annotate annotated coverage.dat
+	@cd build/coverage && ./sim
+	@verilator_coverage --annotate-min 1 --annotate-all --annotate build/coverage/annotated build/coverage/coverage.dat
 	@sed -n '/^ *module avg4/,$$p' build/coverage/annotated/avg4.sv
 
 check: solution

@@ -6,6 +6,8 @@
     python3 fft_model.py            noise against FFT length, from the model
     python3 fft_model.py --write    write rtl/fft_pkg.vhd and rtl/fft_pkg.sv
 
+For the noise floor of a real signal, see floor.py.
+
 Radix-2, decimation in frequency. Every stage halves the data with convergent
 rounding, so the whole transform computes X[k] / N and the sums cannot overflow.
 Outputs come in bit-reversed order, as they do in the hardware.
@@ -39,8 +41,12 @@ def bit_reverse(n: int) -> np.ndarray:
     return np.array([int(format(i, f"0{bits}b")[::-1], 2) for i in range(n)])
 
 
-def fft_fixed(re, im, w: int = W) -> tuple[np.ndarray, np.ndarray]:
-    """Frames of N samples in the last axis; returns X / N in bit-reversed order."""
+def fft_fixed(re, im, w: int = W, halving: str = "half_even", product: str = "half_even") -> tuple[np.ndarray, np.ndarray]:
+    """Frames of N samples in the last axis; returns X / N in bit-reversed order.
+
+    The RTL rounds to even everywhere. `halving` and `product` choose another mode for
+    the divisions by two and for the twiddle products, to see what it would cost.
+    """
     re, im = np.array(re, dtype=np.int64), np.array(im, dtype=np.int64)
     n = re.shape[-1]
     shape = re.shape
@@ -49,11 +55,11 @@ def fft_fixed(re, im, w: int = W) -> tuple[np.ndarray, np.ndarray]:
         re, im = re.reshape(-1, 2, d), im.reshape(-1, 2, d)
         sums, difs = [], []
         for v in (re, im):
-            sums.append(fx.rshift(v[:, 0] + v[:, 1], 1))
-            difs.append(fx.saturate(fx.rshift(v[:, 0] - v[:, 1], 1), w))  # max - min rounds up to one too many
+            sums.append(fx.rshift(v[:, 0] + v[:, 1], 1, halving))
+            difs.append(fx.saturate(fx.rshift(v[:, 0] - v[:, 1], 1, halving), w))  # max - min rounds up to one too many
         c, s = twiddle(2 * d)
-        tre = fx.saturate(fx.rshift(difs[0] * c - difs[1] * s, TW_FRAC), w)
-        tim = fx.saturate(fx.rshift(difs[0] * s + difs[1] * c, TW_FRAC), w)
+        tre = fx.saturate(fx.rshift(difs[0] * c - difs[1] * s, TW_FRAC, product), w)
+        tim = fx.saturate(fx.rshift(difs[0] * s + difs[1] * c, TW_FRAC, product), w)
         re = np.stack([sums[0], tre], axis=1).reshape(shape)
         im = np.stack([sums[1], tim], axis=1).reshape(shape)
         d //= 2

@@ -107,6 +107,23 @@ async def arming_across_a_sysref_splits_the_group(dut):
 
 
 @cocotb.test()
+async def a_gated_reset_repairs_a_split_group(dut):
+    b = Bank(dut)
+    await b.start()
+    for i in range(N_CH):                   # every channel on an event of its own
+        await b.arm(i)
+        await b.step(PERIOD + 3)
+    assert len(set(b.relative())) == N_CH, "the group should be split here"
+    dut.gate.value = 1
+    for i in range(N_CH):
+        await b.arm(i)
+        await b.step(PERIOD)
+    dut.gate.value = 0
+    await b.step(PERIOD + 5)
+    assert b.relative() == [0] * N_CH, "a reset must put a running accumulator back to zero"
+
+
+@cocotb.test()
 async def an_arm_in_the_event_cycle_waits(dut):
     b = Bank(dut)
     await b.start()

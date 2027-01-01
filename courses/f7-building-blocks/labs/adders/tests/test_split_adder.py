@@ -53,8 +53,9 @@ def test_split_adder(hdl, width):
 
 
 def test_carry_estimate():
-    """Each extra eight bits costs one hop and one pass: about 0.05 ns on a -1 part."""
-    delay = lambda w: sum(t for _, t in carry.adder_path(w))
-    assert delay(72) - delay(64) == pytest.approx(0.051, abs=1e-6)
-    assert delay(128) < 2.0 < delay(256)
+    """Each extra eight bits costs one hop and one pass: about 0.04 ns on a -2 part, 0.05 on a -1."""
+    delay = lambda w, grade=2: sum(t for _, t in carry.adder_path(w, grade))
+    assert delay(72) - delay(64) == pytest.approx(0.041, abs=1e-6)
+    assert delay(72, 1) - delay(64, 1) == pytest.approx(0.051, abs=1e-6)
+    assert delay(128) < 1.5 < delay(256)
     assert carry.fmax(carry.logic_path(4)) < carry.fmax(carry.adder_path(64))

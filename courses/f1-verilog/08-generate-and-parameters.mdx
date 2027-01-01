@@ -1,0 +1,332 @@
+---
+title: "Generate blocks and parameters: one file, every size"
+sidebar_label: "8. Generate and parameters"
+sidebar_position: 8
+description: Write a module once and build it at any width, depth or number of channels. Work out derived sizes with $clog2, copy hardware with generate, refuse sizes that cannot work, and predict the flip-flops of an adder tree.
+tools: [iverilog, verilator, cocotb]
+weight: core
+matters: RFSoC designs process 4, 8 or 16 samples per clock on several channels, so nearly every block you write or reuse is one module built at many sizes.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/generate/rtl/adder_tree.sv';
+
+By the end of this module you can write one module that builds correctly at every size it claims to support, stops with a clear message at the sizes it does not, and costs what you predicted.
+
+**You need:** modules 1 to 7.
+
+## Parameters
+
+A **parameter** is a number that is fixed when the design is built. Each <Term>instance</Term> can have its own value. You have used them already: `DEPTH` and `W` in module 7.
+
+```systemverilog
+module sample_buffer #(
+    parameter int W     = 16,              // the user may change these two
+    parameter int DEPTH = 1024,
+    localparam int AW   = $clog2(DEPTH)    // worked out, never set from outside
+) (
+    input  logic [AW-1:0] waddr,
+    ...
+```
+
+```systemverilog
+sample_buffer #(.DEPTH(4096), .W(32)) iq_capture (.clk, .we, ...);
+```
+
+- Set parameters **by name**. `#(4096, 32)` works until somebody swaps two lines in the module.
+- Use **`localparam`** for anything that follows from another parameter. If `AW` were a normal parameter, a user could ask for 4,096 words with a 10-bit address, and both tools would build it.
+- Give parameters a type, `int`, so that a string or a wide constant is caught early.
+
+After a build, a parameter is gone. It is no register and no wire, and it cannot change while the design runs. If a number must change at run time, such as a threshold that software sets, it has to be an input port. <FieldNote>Ask which of the two you want before you write the module. Changing a parameter means building the whole design again. An input costs a few LUTs and software can change it while the design runs. But logic built around a constant is smaller, because the tool can simplify it.</FieldNote>
+
+### How many bits?
+
+`$clog2(n)` is the base-2 logarithm of n, rounded up. Hardware needs it all the time, and it has one trap. It tells you how many bits you need to count `n` different things: 0 up to n − 1. A FIFO with 16 words has 16 addresses, 0 to 15, so `$clog2(16)` = 4 bits is right for the address. But the same FIFO can hold 0, 1, 2, and so on up to **16** words. That is 17 different values.
+
+<NumericAnswer
+  id="f1-clog2-count"
+  title="The fill counter"
+  prompt="A FIFO holds up to 64 words. How many bits does the register need that counts how many words are in it?"
+  answer={7}
+  tolerance={0.01}
+  unit="bits"
+  traps={[
+    {value: 6, why: "Six bits count 0 to 63. When the FIFO is full the count is 64, which wraps to 0, and a full FIFO reports that it is empty."},
+    {value: 64, why: "That would be one-hot. The count is a binary number."},
+  ]}
+  hint="How many different values can the count take, from empty to full?"
+  explain="0 to 64 is 65 values, so $clog2(64 + 1) = 7 bits. The rule: $clog2(DEPTH) for an address, $clog2(DEPTH + 1) for a count."
+/>
+
+## Generate: loops that build hardware
+
+A `for` loop outside any `always` block makes copies of whatever is inside it: instances, `assign` lines, `always` blocks. It is called a **generate loop**. It runs during <Term>elaboration</Term>, while the tool builds the design. In the finished circuit, there is no loop. There are N copies, side by side, all working at once.
+
+```systemverilog
+for (genvar ch = 0; ch < CHANNELS; ch++) begin : g_ch
+  sample_buffer #(.DEPTH(4096)) buffer (
+      .clk, .we(we[ch]), .waddr, .wdata(wdata[ch]), .raddr, .rdata(rdata[ch])
+  );
+end
+```
+
+- **`genvar`** is the loop variable. It exists only while the design is being built.
+- **The label matters.** `g_ch` becomes part of every name inside, so the second buffer is `g_ch[1].buffer`. You will look for that name in waveforms, timing reports and constraints files. Without a label, the tool invents `genblk1`, and the name can change when someone adds another loop above yours. Verilator warns about it (`GENUNNAMED`).
+
+You already know another `for` loop: the one inside `always_comb`. Both are unrolled, and neither takes time. The difference is what they may contain.
+
+| | `for` inside an `always` block | generate `for` |
+| --- | --- | --- |
+| Makes copies of | statements | instances, `assign`, whole `always` blocks |
+| Loop variable | `int i` | `genvar i` |
+| Each copy can have its own | nothing new | signals, registers and a name |
+| Use it for | bits of one result, such as a parity or a count of ones | channels, pipeline stages, arrays of blocks |
+
+### Choosing hardware with if and case
+
+`if` outside an `always` block decides which hardware **exists**:
+
+```systemverilog
+if (OUTPUT_REG) begin : g_reg
+  always_ff @(posedge clk) dout <= result;     // built only when OUTPUT_REG is 1
+end else begin : g_wire
+  assign dout = result;
+end
+```
+
+Compare that with an `if` inside an `always` block. There, both branches are built, and a multiplexer picks one while the circuit runs. Here, one branch is built, and the other leaves no trace. So the condition of a generate `if` must be known when the design is built: parameters and constants only.
+
+<Quiz
+  id="f1-generate-or-always"
+  title="Built or chosen?"
+  questions={[
+    {
+      prompt: "You write `if (mode) ... else ...` with a generate-if, and mode is an input port. What happens?",
+      choices: [
+        {text: "The tool builds both branches and a multiplexer", why: "That is what an if inside an always block does. Outside, the condition decides what to build, so it must be known beforehand."},
+        "The build stops with an error, because an input has no value while the design is being built",
+        {text: "The tool builds the branch for mode = 0", why: "It does not guess. It needs a constant."},
+      ],
+      answer: 1,
+      explain: "Parameters are decided at build time, ports at run time. Generate works at build time.",
+    },
+    {
+      prompt: "A generate loop makes 16 copies of a multiplier. How many clock cycles does it take to use them all?",
+      choices: [
+        {text: "16: one per pass of the loop", why: "The loop ran while the design was being built. In the circuit there are 16 multipliers, and they all exist at once."},
+        "One. All 16 work in the same clock, and you pay for 16 multipliers",
+        {text: "None, because generate blocks are free", why: "The loop costs nothing. The 16 multipliers inside it do."},
+      ],
+      answer: 1,
+      explain: "A generate loop trades area for time. If one multiplier is fast enough to do 16 jobs in turn, you would write a counter and a multiplexer instead, and spend 16 clocks.",
+    },
+  ]}
+/>
+
+## Worked example: an adder tree
+
+An RFSoC delivers several samples in every clock, and sooner or later you need their sum: for an average, a filter or a power meter. Adding eight numbers in a chain puts seven adders in one path. A **tree** adds them in pairs, then adds the pairs, so a sum of N numbers passes through only log2 N adders. With a register after every adder, it accepts a new set of inputs on every clock.
+
+```mermaid
+flowchart BT
+  subgraph inputs["inputs, W bits"]
+    n4[node 4] ~~~ n5[node 5] ~~~ n6[node 6] ~~~ n7[node 7]
+  end
+  n4 & n5 --> n2[node 2<br/>W + 1 bits]
+  n6 & n7 --> n3[node 3<br/>W + 1 bits]
+  n2 & n3 --> n1[node 1<br/>W + 2 bits]
+```
+
+The numbering makes the code short. Number the nodes like a tournament, from the final down: the output is node 1, and **node k adds nodes 2k and 2k + 1**. The inputs are nodes N to 2N − 1. One generate loop then describes the whole tree, for any power of two.
+
+### How wide, how late, how big
+
+Work these out before you write code.
+
+**Width.** Two W-bit signed numbers can add up to something that needs W + 1 bits. Each level adds one more bit, and there are log2 N levels:
+
+$$
+W_{\text{sum}} = W + \log_2 N
+$$
+
+Check it against the extremes. Eight numbers of −2048 add up to −16,384, which is exactly the lowest value of a 15-bit signed number, and 15 = 12 + 3. So the width is enough, and it is not one bit more than needed.
+
+<Limits id="f1-adder-growth" />
+
+**Latency.** One register per level, so log2 N clocks.
+
+**Flip-flops.** Level $l$ has $N / 2^l$ registers of $W + l$ bits. For N = 8 and W = 12: four of 13, two of 14 and one of 15, which is 52 + 28 + 15 = 95. The `out_valid` bit has to travel beside the data, one flip-flop per level: 3 more. Total: 98.
+
+<NumericAnswer
+  id="f1-tree-flops"
+  title="Predict the flip-flops"
+  prompt="The same tree with N = 4 inputs of 12 bits. How many flip-flops, with the valid bits?"
+  answer={42}
+  tolerance={0.1}
+  traps={[
+    {value: 40, why: "You counted the data: two of 13 and one of 14. The valid bit needs a flip-flop at each of the two levels as well."},
+    {value: 44, why: "You made every node 14 bits wide. That is how the code may be written, but the first-level sums need only 13 bits, and the tool removes a bit that always copies its neighbor."},
+    {value: 90, why: "You counted the inputs as registers too. They are wires here: the first registers come after the first adders."},
+  ]}
+  hint="Level 1: two sums of 13 bits. Level 2: one of 14. Then one valid bit per level."
+  explain="2 × 13 + 1 × 14 + 2 = 42. Yosys reports 42."
+/>
+
+The last trap hides a useful fact. The lab's code declares every node at the full width, because one array has one width. So the code mentions more bits than the circuit needs. Yosys sees that the top bits of a first-level sum are always equal and keeps one of them.
+
+<GutCheck
+  id="f1-gut-tree-sizes"
+  title="Off by two"
+  ask="You predicted the flip-flops at four sizes, and the last one is off by two. Would you trust the design?"
+  call="believe"
+  callWhy={{
+    wrong: "Three exact matches and one that is 1% high. What kind of mistake in the tree would give that?",
+    check: "You could find out which two bits the tool kept twice. But would any answer change what you do next?",
+  }}
+  reasons={[
+    "The growth from size to size is right, and two extra bits in 212 is a tool not finding every simplification",
+    {text: "The LUT count is lower than the flip-flop count, so nothing is missing", why: "In this design it is, and it proves nothing: a tree with an adder missing would show the same relation."},
+    {text: "Predictions are never exact, so any number near 200 is fine", why: "These should be nearly exact. Off by 12 would be a missing or an extra register, and worth an hour."},
+  ]}
+  reason={0}
+  tell="Look at the pattern before the digits. Each doubling of N a little more than doubles the flip-flops, as the formula says. A structural mistake, such as a missing level or a register of the wrong width, shows at every size and grows with N. A stray bit or two at one size is the tool."
+>
+
+From `make sizes`, with the reference design:
+
+```text
+  N   W  predicted  flip-flops   LUTs
+  2  12         14          14     12
+  4  12         42          42     37
+  8  12         98          98     88
+ 16  12        210         212    192
+```
+
+</GutCheck>
+
+## Every size is a different design
+
+A module with a parameter is a family of designs, and a test at the default size tests one member. The others fail in known ways:
+
+| Size | What goes wrong |
+| --- | --- |
+| The smallest: N = 1, DEPTH = 1 | `$clog2(1)` is 0, so `[AW-1:0]` becomes `[-1:0]`, which is two bits wide and not zero |
+| The next one: N = 2, one stage | `{q[L-2:0], d}` becomes `q[-1:0]` |
+| Not a power of two: DEPTH = 12 | A counter that wraps by overflowing counts to 15 and runs over the end |
+| The largest | Widths worked out as `int` overflow, or a table file is too short |
+
+The second row is worth a closer look, because everyone writes it. To delay a bit by `L` clocks you might write `valid_q <= {valid_q[L-2:0], in_valid};`. It works for L = 2 and up. For L = 1, Icarus stops with `part select valid_q[-1:0] is out of order`. This form works for every L:
+
+```systemverilog
+valid_q <= L'({valid_q, in_valid});   // L + 1 bits, then keep the low L
+```
+
+So choose test sizes the way you choose test inputs: the smallest legal one, the next one, a typical one, and one that should be refused.
+
+### Refuse what you cannot do
+
+If a module needs a power of two, say so in code. The natural place is a generate `if` around `$error`, which the tool evaluates while it builds the design:
+
+```systemverilog
+if (N < 2 || (N & (N - 1)) != 0) begin : g_check
+  $error("adder_tree: N must be a power of two, 2 or more");
+end
+```
+
+`N & (N - 1)` clears the lowest 1 bit of N, so the result is 0 only if N had a single 1, which is what a power of two looks like in binary.
+
+<GutCheck
+  id="f1-gut-silent-guard"
+  title="The guard is in place"
+  ask="The module contains the check above. You build it with N = 6 to see the check work. Is the module protected?"
+  call="wrong"
+  callWhy={{
+    believe: "You built it at a size that the check must refuse. What did Icarus say about it?",
+    check: "The two outputs already settle it. Compare them: one tool speaks up, the other accepts N = 6.",
+  }}
+  reasons={[
+    "Icarus built and ran the illegal size without a word, so in an Icarus simulation the guard does nothing",
+    {text: "6 is a power of two", why: "6 is 110 in binary: two 1 bits. 6 & 5 = 4, which is not 0."},
+    {text: "Verilator reported only a warning, so it accepts the size too", why: "Verilator's lint treats every warning as a failure unless told otherwise. It stopped with an error status."},
+  ]}
+  reason={0}
+  tell="Test the guard, not only the design. A check that has never fired is a hope. The tell is silence where you expected noise: you asked for something illegal, and nothing happened. Here the cure is to say it twice, once for the tools that check while building and once as an `initial` block for the simulator that does not."
+>
+
+```text
+$ iverilog -g2012 -Wall -P adder_tree.N=6 -o sim.vvp adder_tree.sv ; echo $?
+0
+$ vvp -n sim.vvp ; echo $?
+0
+$ verilator --lint-only -Wall -GN=6 adder_tree.sv
+%Warning-USERERROR: adder_tree.sv:36:5: adder_tree: N must be a power of two, 2 or more
+%Error: Exiting due to 1 warning(s)
+```
+
+</GutCheck>
+
+The course's Icarus does not act on `$error` in a generate block. So add a second check that runs at time zero of a simulation, and hide it from synthesis:
+
+```systemverilog
+`ifndef SYNTHESIS
+  initial if (N < 2 || (N & (N - 1)) != 0) $fatal(1, "adder_tree: N is %0d, not a power of two", N);
+`endif
+```
+
+```text
+FATAL: adder_tree.sv:40: adder_tree: N is 6, not a power of two
+```
+
+Module 10 returns to `SYNTHESIS`, which synthesis tools define and simulators do not.
+
+<FieldNote>A module that refuses bad sizes is a gift to the next person, who is often you. The alternative is a design that builds, simulates at the default size, and adds up six of eight channels on the day somebody turns two of them off.</FieldNote>
+
+## Lab: an adder tree of any size
+
+The starter has the ports, the checks and the leaves. You write the loop and the valid delay.
+
+<CodeBlock language="systemverilog" title="labs/generate/rtl/adder_tree.sv">{starter}</CodeBlock>
+
+Two rules of the language to know before you start:
+
+- `x` is declared as a packed array, `[N-1:0][W-1:0]`. An element of it, `x[i]`, is **unsigned**, whatever you meant it to be. The leaf uses `$signed(x[i])` before it makes the number wider, as module 5 explained.
+- `node` is driven by `assign` in the leaves. One array cannot be driven by `assign` in some places and by an `always` block in others: Icarus refuses with `Unable to assign words of unresolved wire array`. So give each node a register of its own inside the loop, and drive `node[k]` from it with `assign`. Each copy made by the loop gets its own.
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/generate
+make test      # N = 2, 4, 8 and 16 against NumPy, then N = 1 and 6, which must be refused
+make sizes     # your flip-flops against the formula
+```
+
+## Check your work
+
+- [ ] `make test` passes for all four sizes, and both bad sizes are refused.
+- [ ] `make lint` is clean.
+- [ ] `make sizes` matches the prediction, give or take two flip-flops. If it is off by more, find out which register you did not expect.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `Unable to assign words of unresolved wire array` | `node` has both `assign` and `always_ff` drivers | Declare a register inside the loop and `assign node[k]` from it |
+| `part select valid_q[-1:0] is out of order` | The valid delay does not work for L = 1 | `L'({valid_q, in_valid})` |
+| Large wrong sums as soon as an input is negative | `x[i]` was widened as an unsigned number | `$signed(x[i])` before the cast |
+| `out_valid is 1; a set sent at clock s should come out 1 clock(s) later` | The valid path and the data path have different lengths | One register per level in both |
+| Correct for N = 8 and wrong for N = 16 | A number where `L`, `N` or `W` belongs | Search your code for digits |
+
+<Ask id="f1-ask-parameter-sizes" />
+
+## What to remember
+
+- Parameters are fixed at build time. What must change while running is a port.
+- `localparam` for derived values. `$clog2(DEPTH)` for an address, `$clog2(DEPTH + 1)` for a count.
+- A generate loop makes copies. All of them exist at once. Label it, because the label is in every report.
+- A generate `if` decides what exists. An `if` in an `always` block decides what is selected.
+- Work out width, latency and flip-flops before you run the tool, and explain any difference.
+- Test the smallest size, the next one and one that must be refused.
+
+<Sources
+  from={{}}
+  note={<>IEEE Std 1800-2017, <i>SystemVerilog</i> (parameters, generate constructs, elaboration system tasks, signedness of part selects). The counts come from Yosys through <code>make sizes</code>. The messages were printed by this course's versions of Icarus Verilog and Verilator.</>}
+/>

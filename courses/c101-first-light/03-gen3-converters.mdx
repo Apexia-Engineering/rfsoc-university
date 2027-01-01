@@ -6,6 +6,12 @@ description: What sits between an SMA and the fabric in a Gen 3 RF-ADC and RF-DA
 image: /img/social/c101.png
 tools: [pynq]
 board_check: pending
+weight: core
+matters: "These blocks are the same whatever tool you use to reach them. If you work with an RFSoC, you should be able to draw this chain from memory."
+engineer_review: pending
+rfsoc_book:
+  chapters: [9, 11]
+  note: "The RF-ADC in chapter 9 and the RF-DAC in chapter 11."
 ---
 
 By the end of this module you can draw the path a sample takes through a Gen 3 RF-ADC and RF-DAC, work out how a tile's PLL turns a 491.52 MHz reference into a 4915.2 MHz sample clock, and read every one of those settings from your board in Python. These are the knobs every RFSoC flow turns: PYNQ, Vivado and CASPER all configure the same hardware.
@@ -21,16 +27,16 @@ The RFSoC family has three converter generations. The XCZU48DR on the 4x2 and th
 | RF-ADC resolution | 12-bit | **14-bit** |
 | RF-ADC decimation factors | 1, 2, 4, 8 | **1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 40** |
 | Input attenuation | none | **digital step attenuator (DSA), 0 to 27 dB** |
-| Output power control | none | **variable output power (VOP) on each RF-DAC** |
+| Output power control | none | **variable output power (<Term>VOP</Term>) on each RF-DAC** |
 | Calibration choice | mode 1 or mode 2 | mode 1, mode 2 or **AutoCal** |
 
 Both converters carry their samples in 16-bit words, with the 14 converter bits left-aligned.
 
 ## Tiles, blocks and the PLL
 
-Converters come in **tiles**. On the XCZU48DR each tile holds two RF-ADCs or two RF-DACs, called **blocks** 0 and 1, and one **PLL** that makes the sample clock for both. Everything that sets the sample rate is per tile; everything about the signal (mixer, decimation, attenuation) is per block.
+Converters come in **tiles**. On the XCZU48DR each tile holds two RF-ADCs or two RF-DACs, called **blocks** 0 and 1, and one **<Term>PLL</Term>** that makes the sample clock for both. Everything that sets the sample rate is per tile; everything about the signal (mixer, decimation, attenuation) is per block.
 
-The PLL multiplies a reference clock up to a voltage-controlled oscillator (VCO), then divides down:
+The PLL multiplies a <Term>reference clock</Term> up to a <Term>voltage-controlled oscillator</Term> (VCO), then divides down:
 
 $$
 f_\text{VCO} = \frac{f_\text{ref}}{R} \times N \qquad f_s = \frac{f_\text{VCO}}{M}
@@ -59,23 +65,52 @@ from pynq.overlays.base import BaseOverlay
 base = BaseOverlay('base.bit')
 base.init_rf_clks()
 
-rx = base.radio.receiver.channel[2]
-tx = base.radio.transmitter.channel[1]
+rx = base.radio.receiver.channel[3]             # ADC_A
+tx = base.radio.transmitter.channel[1]          # DAC_A
 rx.adc_tile.PLLConfig
 ```
 
 `PLLConfig` lists the reference frequency, the sample rate and the three dividers the driver chose.
+
+<GutCheck
+  id="c101-gut-pllconfig"
+  title="A thousand times too slow?"
+  ask="You set the tile to 4915.2 MSPS. Is this tile running at the right rate?"
+  call="believe"
+  callWhy={{check: "Work it out from the dividers: reference, times the feedback divider, divided by the output divider.", wrong: "4.9152 and 4915.2 have the same digits. What else could be different about them?"}}
+  reasons={[
+    "The driver gives the reference in MHz and the sample rate in GSPS: 491.52 x 20 / 2 = 4915.2",
+    {text: "The PLL is still settling and will reach 4915.2 later", why: "These are settings, not measurements. They do not change while you watch."},
+    {text: "The rate is shown after decimation", why: "Decimation by 2 gives 2457.6 MSPS, whatever the unit."},
+  ]}
+  reason={0}
+  tell="When a number is off by exactly 1,000, suspect the unit before the hardware. Real faults are almost never that tidy. The two frequencies sit side by side in the same dictionary with different units, and only the driver's source says so. The dividers have no units, so they settle it."
+>
+
+```text
+{'Enabled': 1, 'RefClkFreq': 491.52, 'SampleRate': 4.9152, 'RefClkDivider': 1,
+ 'FeedbackDivider': 20, 'OutputDivider': 2, 'FractionalMode': 0, 'FractionalData': 0,
+ 'FractWidth': 0}
+```
+
+The format comes from AMD's driver. The values are the ones you calculated above.
+
+</GutCheck>
+
+<Limits id="c101-tile-vco" />
+
+<Ask id="c101-ask-tile-pll" />
 
 ## Inside an RF-ADC
 
 From the SMA to the fabric, a Gen 3 RF-ADC block is:
 
 1. **Input network and DSA.** The 100 Ω on-die termination and the 0 to 27 dB step attenuator from [module 2](./02-rf-safety.mdx).
-2. **The ADC core.** Several slower sub-ADCs take turns (time interleaving) to reach the full rate. Their small differences in offset, gain and timing would show up as spurs, so the core runs **background calibration**: offset blocks, a gain block and a time-skew block. The gain and time-skew blocks learn from your signal, and stop learning usefully when it falls below about −40 dBFS; a design can freeze them while the input is quiet. Module 4 covers the calibration modes.
-3. **Quadrature modulation correction (QMC) and coarse delay**, for correcting gain and phase imbalance between I and Q, and for adjusting delay.
-4. **Mixer.** A *coarse* mixer shifts by fixed amounts (fs/2, fs/4 or −fs/4) for free; a *fine* mixer uses a numerically controlled oscillator (NCO) to shift by almost any frequency. The base overlay uses the fine mixer at −1228.8 MHz.
-5. **Decimation filters**, by any factor in the table above, with a passband of 80% of the new Nyquist band and 89 dB of stop-band rejection.
-6. **FIFO** to the fabric, as AXI4-Stream, several samples per clock.
+2. **The ADC core.** Several slower sub-ADCs take turns (time interleaving) to reach the full rate. Their small differences in offset, gain and timing would show up as <Term id="interleaving-spur">spurs</Term>, so the core runs **background calibration**: offset blocks, a gain block and a time-skew block. The gain and time-skew blocks learn from your signal, and stop learning usefully when it falls below about −40 dBFS; a design can freeze them while the input is quiet. Module 4 covers the calibration modes.
+3. **<Term>Quadrature modulation correction</Term> (QMC) and coarse delay**, for correcting gain and phase imbalance between I and Q, and for adjusting delay.
+4. **Mixer.** A *coarse* mixer shifts by fixed amounts (fs/2, fs/4 or −fs/4) for free; a *fine* mixer uses a <Term>numerically controlled oscillator</Term> (NCO) to shift by almost any frequency. The base overlay uses the fine mixer at −1228.8 MHz.
+5. **<Term>Decimation</Term> filters**, by any factor in the table above, with a passband of 80% of the new Nyquist band and 89 dB of stop-band rejection.
+6. **<Term>FIFO</Term>** to the fabric, as <Term>AXI4-Stream</Term>, several samples per clock.
 
 The base overlay runs each ADC block real-in, complex-out: real samples at 4915.2 MSPS go in, the mixer and a decimate-by-2 filter turn them into I and Q at 2457.6 MSPS, and the fabric receives them on a 307.2 MHz clock.
 
@@ -95,7 +130,7 @@ The base overlay runs each ADC block real-in, complex-out: real samples at 4915.
 
 ## Inside an RF-DAC
 
-The RF-DAC runs the same chain in reverse: a FIFO from the fabric, **interpolation** filters that raise the rate, the **mixer** (coarse or fine NCO), QMC, an optional **inverse sinc** filter that flattens the DAC's natural roll-off with frequency, and the DAC core with its output current set by **VOP**. In the base overlay each DAC block is complex-in, real-out: the amplitude controller's constant goes in, the fine mixer at 1228.8 MHz turns it into a tone, and the DAC samples at 4915.2 MSPS after interpolating by 2.
+The RF-DAC runs the same chain in reverse: a FIFO from the fabric, **<Term>interpolation</Term>** filters that raise the rate, the **mixer** (coarse or fine NCO), QMC, an optional **<Term>inverse sinc</Term>** filter that flattens the DAC's natural roll-off with frequency, and the DAC core with its output current set by **VOP**.<FieldNote>Read VOP on the 4x2, but do not set it. AMD says that DAC_AVTT must be 3.0 V for VOP, and this board supplies 2.5 V. So leave `SetDACVOP` alone here, and change the level with `gain`.</FieldNote> In the base overlay each DAC block is complex-in, real-out: the amplitude controller's constant goes in, the fine mixer at 1228.8 MHz turns it into a tone, and the DAC samples at 4915.2 MSPS after interpolating by 2.
 
 ## Read your board's settings
 
@@ -115,7 +150,11 @@ print('DAC inv. sinc  ', tx.dac_block.InvSincFIR)
 print('DAC current µA ', tx.dac_block.OutputCurr)
 ```
 
-In the mixer settings, `MixerMode` says what goes in and out: 3 is real-to-complex (`xrfdc.MIXER_MODE_R2C`) and 2 is complex-to-real (`MIXER_MODE_C2R`). `MixerType` 2 is the fine mixer. Keep this printout. Module 4 changes some of these values, and it helps to have the originals.
+In the mixer settings, `MixerMode` says what goes in and out: 3 is real-to-complex (`xrfdc.MIXER_MODE_R2C`) and 2 is complex-to-real (`MIXER_MODE_C2R`). `MixerType` 2 is the fine mixer. Keep this printout. Module 4 changes some of these values, and it helps to have the originals.<FieldNote>Save it in a file with today's date. When a capture looks wrong next month, the first question is which setting changed, and a comparison of two printouts answers it in seconds.</FieldNote>
+
+One of the lines has a right answer that depends on the board, and not only on the overlay:
+
+<Limits id="c101-dac-current" />
 
 <Quiz
   id="c101-which-knob"
@@ -159,5 +198,5 @@ In the mixer settings, `MixerMode` says what goes in and out: 3 is real-to-compl
 
 <Sources
   from={{}}
-  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269 v2.6</a>: features, RF-ADC and RF-DAC features, PLL parameters, background calibration, calibration modes. The base overlay's block design in the <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ repository</a> (sample rates, mixer modes, data widths, fabric clock). The <code>xrfdc</code> driver in the <a href="https://github.com/Xilinx/PYNQ">PYNQ repository</a> (property names and constants).</>}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269 v2.6</a>: features, RF-ADC and RF-DAC features, PLL parameters, output current modes and VOP, background calibration, calibration modes. AMD's RF-DC driver in C, in <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a> (units of PLLConfig, steps of OutputCurr). The base overlay's block design in the <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ repository</a> (sample rates, mixer modes, data widths, fabric clock). The <code>xrfdc</code> driver in the <a href="https://github.com/Xilinx/PYNQ">PYNQ repository</a> (property names and constants).</>}
 />

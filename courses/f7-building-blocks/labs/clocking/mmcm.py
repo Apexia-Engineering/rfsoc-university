@@ -3,7 +3,7 @@
 """Find MMCM settings for a clock, or check settings somebody gives you.
 
     python3 mmcm.py 300 310                       in MHz: best settings first
-    python3 mmcm.py 122.88 307.2 --grade 2
+    python3 mmcm.py 122.88 307.2 --grade 1        for a slower -1 part
     python3 mmcm.py 300 310 --check 120.125 30 3.875      M, D and O from a Clocking Wizard
 
     f_vco = f_in * M / D        f_out = f_vco / O
@@ -24,7 +24,7 @@ IN_MAX = {1: 800, 2: 933}
 OUT_MAX = {1: 667, 2: 775}
 
 
-def problems(f_in: Fraction, m: Fraction, d: int, o: Fraction, grade: int = 1) -> list[str]:
+def problems(f_in: Fraction, m: Fraction, d: int, o: Fraction, grade: int = 2) -> list[str]:
     """Every limit these settings break."""
     bad = []
     pfd, vco = f_in / d, f_in * m / d
@@ -43,7 +43,7 @@ def problems(f_in: Fraction, m: Fraction, d: int, o: Fraction, grade: int = 1) -
     return bad
 
 
-def solve(f_in: Fraction, f_out: Fraction, grade: int = 1, whole_o: bool = False) -> list[tuple]:
+def solve(f_in: Fraction, f_out: Fraction, grade: int = 2, whole_o: bool = False) -> list[tuple]:
     """(error in ppm, D, M, O), best first: smallest error, then smallest D, then the fastest VCO.
 
     A small D keeps the phase detector fast, which lets the loop track the input more closely and
@@ -80,7 +80,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("f_in", type=Fraction, help="input clock, MHz")
     ap.add_argument("f_out", type=Fraction, help="wanted output clock, MHz")
-    ap.add_argument("--grade", type=int, choices=[1, 2], default=1)
+    ap.add_argument("--grade", type=int, choices=[1, 2], default=2)
     ap.add_argument("--whole", action="store_true", help="whole-number O, as on CLKOUT1 to CLKOUT6")
     ap.add_argument("--check", nargs=3, type=Fraction, metavar=("M", "D", "O"), help="check these settings instead")
     args = ap.parse_args()

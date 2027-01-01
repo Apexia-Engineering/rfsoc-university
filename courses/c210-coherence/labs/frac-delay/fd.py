@@ -150,7 +150,7 @@ def write():
     head = ("SPDX-FileCopyrightText: 2026 Apexia LLC", "SPDX-License-Identifier: MIT", "",
             "Written by fd.py --write. Farrow branch filters: row p holds the taps that multiply mu**p.",
             f"Q2.16, fitted for delays of -0.5 to 0.5 samples up to {FARROW_BAND} of the sample rate.")
-    body = ",\n".join("    (" + ", ".join(f"{v}" for v in r) + ")" for r in rows)
+    body = ",\n".join("    (\n" + ",\n".join(f"      {v}" for v in r) + "\n    )" for r in rows)
     (here / "farrow_pkg.vhd").write_text("\n".join(f"-- {t}".rstrip() for t in head) + f"""
 
 library ieee;

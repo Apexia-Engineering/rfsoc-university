@@ -1,0 +1,551 @@
+---
+title: How to judge a result
+description: "How experienced engineers decide in seconds whether a number is right: estimate first, check units and conditions, know the physical limits, and recognise the factors that common mistakes leave behind."
+---
+
+import {RefNav} from '@site/src/components/reference';
+import RefTable from '@site/src/components/reference/RefTable';
+import Checklist from '@site/src/components/reference/Checklist';
+import floor from './_judging/floor.json';
+import sameRms from './_judging/same-rms.json';
+import comb from './_judging/comb.json';
+import clip from './_judging/clip.json';
+import mirror from './_judging/mirror.json';
+
+<RefNav />
+
+# How to judge a result
+
+At the end of this page you can look at a number, a plot or a report and say one of three things: I believe it, I want to check it first, or it is wrong. You can also say why. It is the skill that separates a new engineer from an experienced one, and it can be taught.
+
+Here is what the experienced engineer has that you may not: not a better memory for right answers, but a feel for where right answers can lie. Every result has a **left limit** and a **right limit**. Between them it is normal. Outside them something is wrong with the measurement, the design or the arithmetic, and it does not matter how clean the plot looks. The course has [a page with every limit](/limits). This page is about finding the limits yourself, for a result nobody has written down.
+
+## The ten-second check
+
+An engineer who glances at your screen and says "that can't be right" has run through these questions. They are fast because each one can end the matter.
+
+1. **What did I expect?** A number, said or written before looking.
+2. **In what units, and under what conditions?** Level, bandwidth, length, temperature, which port.
+3. **Is it the right order of magnitude?**
+4. **Is it possible at all?** Is it on the legal side of every physical limit?
+5. **Is it too good?**
+6. **If it is off, by what factor?** Factors have signatures.
+
+When all six pass, believe it and move on. When one fails, slow down: look at the raw data, change one thing, or measure it a second way. The rest of this page takes these in order, with numbers.
+
+## Estimate before you measure
+
+An estimate made after the result is not an estimate. You will find a way to agree with what you see. So write down a number first, even a rough one. If the measurement matches, two separate things agree. If it does not, you have found a fault in your design, your measurement or your understanding, and all three are worth finding today.
+
+You do not need precision. Round everything to one digit, keep track of the powers of ten, and do the gains and losses in dB so that they add.
+
+**An example, in full.** You will capture a tone at −6 <Term>dBFS</Term> in white noise. The noise totals −60 dBFS over the whole first <Term>Nyquist zone</Term>. You will use an 8192-point <Term>FFT</Term> with a Hann window. Where will the <Term>noise floor</Term> sit on the plot?
+
+- The noise is shared among 8192 / 2 = 4096 bins. Ten times the log of 4096 is 36.1 dB, so each bin gets −60 − 36.1 = −96.1 dBFS.
+- A Hann window makes each bin collect noise from 1.5 bins' width, which adds 1.8 dB. That gives **−94.4 dBFS per bin**.
+
+Now the measurement: the script behind this page made that signal, and its floor came out at −94.4 dBFS per bin. Nothing to chase. Had it come out at −88, you would know that 6 dB is missing somewhere, and you would know it in the first second.
+
+These are the numbers worth carrying in your head, because most estimates can be built from them:
+
+<RefTable
+  head={['Carry this', 'Because']}
+  widths={['38%', '62%']}
+  rows={[
+    ['Twice the power is 3 dB, ten times is 10 dB', '10·log10(2) = 3.01. Everything between comes from these two: 5 times is 10 − 3 = 7 dB.'],
+    ['Twice the voltage is 6 dB', 'Power goes as voltage squared, so 20·log10(2) = 6.02.'],
+    ['One more bit is 6 dB', 'One more bit halves the step, so it halves the error voltage.'],
+    ['Thermal noise is −174 dBm in 1 Hz', 'k·T at 290 K is 4.0 × 10⁻²¹ W per hertz. Add 60 dB for 1 MHz, which gives −114 dBm.'],
+    ['0 dBm in 50 Ω is 0.63 V peak to peak', '1 mW in 50 Ω is 0.224 V rms. Multiply by 2√2.'],
+    ['300 MHz is 3.3 ns per clock', '1 / 300 MHz. Ten logic levels have to share that.'],
+    ['Light goes 30 cm in 1 ns, and about 20 cm in coax', 'c = 3.0 × 10⁸ m/s, and common cables run at 66 to 85 % of it.'],
+    ['1 ppm of 1 GHz is 1 kHz', '10⁹ × 10⁻⁶.'],
+    ['128 bits at 300 MHz is 4.8 GB/s', '16 bytes × 300 million.'],
+  ]}
+/>
+
+<NumericAnswer
+  id="ref-estimate-port"
+  title="Say it before you measure it"
+  prompt="You are about to time a DMA transfer through a 128-bit AXI4-Stream port clocked at 250 MHz. What is the most it can move, in GB/s?"
+  answer={4}
+  tolerance={0.05}
+  unit="GB/s"
+  traps={[
+    {value: 32, why: "That is gigabits. Divide by 8 for bytes."},
+    {value: 2, why: "128 bits are 16 bytes, not 8."},
+    {value: 0.25, why: "That is the number of transfers, 250 million a second. Each one carries 16 bytes."},
+  ]}
+  explain="16 bytes × 250 million = 4.0 GB/s. This is a ceiling. A good measurement lands a little below it, and nothing can land above."
+/>
+
+## Units, conditions and bandwidth
+
+A result has three parts: a value, a unit, and the conditions it was taken under. If one of them is missing you do not have a result yet. You have a number.
+
+**Say the whole unit.** "−92 dB" means nothing. dB is a ratio, and the letter after it says to what:
+
+- **<Term>dBm</Term>** is power against 1 mW. It is absolute, and a power meter can check it.
+- **dBFS** is level against the converter's full scale. In this course, a sine that just reaches full scale is 0 dBFS. Some tools use the mean square of the samples without that correction, and then the same sine reads −3.01 dBFS.
+- **<Term>dBc</Term>** is level against the carrier, so it moves when the carrier moves.
+- **per bin** and **per hertz** are not decoration. They say how much bandwidth the number covers.
+
+**Bandwidth changes noise and leaves tones alone.** This one catches most people once. The two traces below come from one record. Nobody changed the signal, the noise or the converter.
+
+<GutCheck
+  id="ref-gut-floor"
+  title="A longer FFT"
+  ask="A colleague says: same capture, same noise, I only used a longer FFT, and the floor dropped by 12 dB. Would you trust that?"
+  call="believe"
+  callWhy={{
+    check: "There is something to check, and you can do it in your head. How many times narrower is each bin?",
+    wrong: "The noise did not get better, that is true. But the plot does not show the noise. It shows the noise in one bin.",
+  }}
+  reasons={[
+    "The bins are 16 times narrower, so each holds 16 times less noise, and the tone did not move",
+    {text: "A longer FFT averages the noise away", why: "Averaging would make the floor smoother, not lower. Here the noise is only divided among more bins."},
+    {text: "The Hann window removes more noise from a longer record", why: "The same window shape was used on both, and it adds the same 1.76 dB to each."},
+  ]}
+  reason={0}
+  tell="They look at the ratio of the lengths. 8192 / 512 = 16, and 10·log10(16) = 12.04 dB. The floor moved by 12.2 dB and the tone stayed at −6 dBFS, so the plot is right. They would also add: the signal-to-noise ratio has not changed at all."
+>
+
+<Plot
+  data={floor}
+  alt="Two spectra of one record. Both show a tone at 1000 MHz and minus 6 dBFS. The 512-point floor is near minus 82 dBFS per bin and the 8192-point floor is near minus 94."
+  caption="Simulated: a tone at 1000 MHz with white noise, 60 dB below full scale in total."
+/>
+
+</GutCheck>
+
+So never quote a noise floor without the FFT length and the window, or the resolution bandwidth. The same goes for other numbers that look complete and are not:
+
+<RefTable
+  head={['Number', 'Also say']}
+  widths={['30%', '70%']}
+  rows={[
+    ['SNR', 'The bandwidth it was counted over, the tone\'s frequency and its level'],
+    ['Throughput', 'Bytes or bits, 1000 or 1024, how long the transfer was, one direction or both'],
+    ['Worst slack', 'The clock, the speed grade, and that every clock was constrained'],
+    ['Resource use', 'The device, and whether it is a synthesis estimate or the placed design'],
+    ['Latency', 'From which edge to which edge, and in clocks of which clock'],
+    ['Bit error rate', 'How many bits were sent and how many errors were counted'],
+    ['Phase between channels', 'The frequency, and where the two signals were split'],
+  ]}
+/>
+
+## The order-of-magnitude check
+
+Before you ask whether 47 is better than 45, ask whether it should be 47 or 470. Many mistakes are not small. They come from a wrong prefix, a wrong clock or a stage that never ran, and they are off by 8, 1000 or 65,536.
+
+Do it out loud, with units: "A 32,768-sample burst at 2457.6 million samples a second. Thirty thousand over two and a half billion is about thirteen microseconds." If the screen says 13 ms, you have found a factor of 1000.
+
+Be quick to ask what the number would mean. A die temperature of 15 °C means the chip is colder than the room. A latency of half a clock means something changed between clock edges. A filter that uses no DSP slices means the tool threw your filter away. Each of these can be read straight past if you only check that a number appeared.
+
+<GutCheck
+  id="ref-gut-dma"
+  title="A very fast DMA"
+  call="wrong"
+  callWhy={{
+    believe: "Work out what a 128-bit port at 300 MHz can move in one second, then look again.",
+    check: "You can settle it now. Compare it with the width times the clock.",
+  }}
+  reasons={[
+    "It is about 2,000 times what the port can carry, so the timer stopped before the data did",
+    {text: "64 MiB is too small a transfer to time", why: "At the port's full rate it takes 14 ms, which is easy to time."},
+    {text: "It should be quoted in MiB/s, not GB/s", why: "That changes the number by 5 %. Look for something much bigger."},
+  ]}
+  reason={0}
+  tell="They multiply 16 bytes by 300 MHz and get 4.8 GB/s. Nothing through that port can beat it. A start command that returns at once is the usual cause: the timer measured how long it takes to ask, not how long it takes to finish. Waiting for the done flag gave 4.7 GB/s."
+>
+
+```text
+port   128 bits at 300 MHz
+moved  64 MiB in 6.8 us
+rate   9870.4 GB/s
+```
+
+The timing is real. The DMA engine is a stand-in written in Python: it accepts a transfer at once, then takes as long as a 128-bit, 300 MHz port would need.
+
+</GutCheck>
+
+## Limits set by physics and arithmetic
+
+Some limits are set by what a tool or a board can do. Those move from year to year. The ones below do not, and each can be worked out on the back of an envelope. When a result breaks one, you can stop: it is wrong, and no datasheet will rescue it.
+
+**Thermal noise, kTB.** Any matched source at temperature $T$ delivers noise power $kTB$ in bandwidth $B$. At 290 K that is
+
+$$
+10\log_{10}\left(\frac{1.381\times10^{-23} \times 290}{0.001}\right) = -174.0\ \text{dBm in 1 Hz.}
+$$
+
+Over 2457.6 MHz, add $10\log_{10}(2.4576\times10^{9}) = 93.9$ dB and get −80.1 dBm. A receiver fed from a room-temperature source cannot have less noise than that at its input. If yours seems to, the gain you divided by is wrong, or the bandwidth is.
+
+**Quantization.** An ideal $N$-bit converter has a step $\Delta$. Its error is spread evenly over one step, so the error power is $\Delta^2/12$. A full-scale sine has amplitude $2^{N-1}\Delta$ and power $2^{2N-2}\Delta^2/2$. The ratio is $1.5 \times 2^{2N}$, or
+
+$$
+\text{SNR} = 6.02\,N + 1.76\ \text{dB.}
+$$
+
+That is 74.0 dB for 12 bits and 86.0 dB for 14, counted over the whole first Nyquist zone. A narrower filter can do better, because it throws noise away. The converter cannot.
+
+**Sampling.** A real signal sampled at $f_s$ has room for $f_s/2$ of bandwidth, and a complex one for $f_s$. If a spectrum shows more, two different frequencies are sharing a place on the axis.
+
+**Clock jitter.** A sine at frequency $f$ has a steepest slope of $2\pi f$ times its amplitude. A timing error turns into a voltage error through that slope, which gives $\text{SNR} = -20\log_{10}(2\pi f \sigma)$ for an rms <Term>jitter</Term> of $\sigma$. With 100 fs at 1 GHz the best you can get is 64.0 dB, and at 4 GHz it is 52.0 dB. More bits do not help.
+
+**Clock times width.** A bus cannot carry more than its width times its clock. Eight complex samples of 32 bits at 307.2 MHz is 78.6 Gb/s, or 9.83 GB/s. That is a ceiling for every block on the path, and the narrowest one sets it.
+
+**The speed of light in cable.** One metre of coax with a velocity factor of 0.70 takes 1 / (0.70 × 2.998 × 10⁸) = 4.8 ns. A delay shorter than the cable is impossible. A delay much longer is in the logic.
+
+**Amdahl's law.** If a fraction $p$ of the run time is made $s$ times faster, the whole job gets faster by
+
+$$
+\frac{1}{(1-p) + p/s}.
+$$
+
+Even with $s$ infinite the gain stops at $1/(1-p)$. Speed up 90 % of a job and ten times is the end of the road.
+
+<NumericAnswer
+  id="ref-amdahl"
+  title="The accelerator worked. Did the program?"
+  prompt="A Python program takes 10 s, and 8.4 s of it is a filter. You move the filter to the FPGA, where it runs 40 times faster. How many times faster is the whole program?"
+  answer={5.52}
+  tolerance={0.05}
+  unit="times"
+  traps={[
+    {value: 40, why: "That is the filter on its own. The other 1.6 s still run at the old speed."},
+    {value: 33.6, why: "You cannot multiply the share by the speed-up. Add up the new times instead."},
+    {value: 6.25, why: "That is the limit with an infinitely fast filter, 10 / 1.6. Yours still takes 0.21 s."},
+  ]}
+  explain="The new time is 1.6 + 8.4 / 40 = 1.81 s, and 10 / 1.81 = 5.52. Before you start, 10 / 1.6 = 6.25 already tells you the most you could ever win."
+/>
+
+**Conservation.** Things that go in must come out or be accounted for. A cable, a splitter or a balun cannot add power. A filter that passes half the band passes half the noise. Samples into a decimate-by-8 equal eight times the samples out. When you average power over frequency and over time, you get the same total. When the books do not balance, the missing piece is the bug.
+
+<GutCheck
+  id="ref-gut-cable"
+  title="Two metres of cable"
+  ask="You measure the loopback delay with a 1 m cable, then with a 3 m cable of the same type. The correlation peak moves from sample 152 to sample 175. Would you trust it?"
+  call="believe"
+  callWhy={{
+    wrong: "Twenty-three samples sounds like a lot for a piece of wire. Work out how long one sample lasts here, and how far a signal travels in that time.",
+    check: "You can check it now: 2 m of cable, at 0.695 of the speed of light, against 0.407 ns per sample.",
+  }}
+  reasons={[
+    "2 m at 0.695 of the speed of light is 9.6 ns, which is 23.6 samples, and each peak is rounded to a whole sample",
+    {text: "The same 152 samples of fixed delay appear in both, so it must be right", why: "That shows the setup did not change. It does not show that the difference is the right size."},
+    {text: "The peak moved later, and a longer cable is slower", why: "The direction is right. A wrong sample rate would pass that test too. Check the size."},
+  ]}
+  reason={0}
+  tell="They think in centimetres per sample. At 2457.6 MSPS a sample lasts 0.407 ns, and a signal covers 8.5 cm of this cable in that time. 200 / 8.5 is 23.6. The measurement says 23, and two peaks rounded to whole samples can differ by up to one. It is right, and it also proves the sample rate is what you think it is."
+>
+
+```text
+sample rate      2457.6 MSPS
+cable            velocity factor 0.695
+lag, 1 m cable   152 samples
+lag, 3 m cable   175 samples
+```
+
+Simulated: band-limited noise with the delay of each cable, and noise added at the receiver.
+
+</GutCheck>
+
+## Too good to be true
+
+Beginners doubt bad results and celebrate good ones. Experienced engineers are more afraid of the good ones, because a bad result makes you look for the fault and a good one sends you home.
+
+Ask what an honest measurement would have to survive to look this good. Then look for the step where the trouble was left out:
+
+- **The error is exactly zero.** Real data has noise. Zero usually means a signal was compared with itself, or two files hold the same data. In a bit-true test zero is right, so break one bit on purpose and watch the test fail.
+- **The test passed the first time.** Maybe it never ran. Put a bug in the design and check that the test finds it.
+- **Timing has a huge margin.** Look for a clock without a constraint. A path nobody asked about is never reported as failing.
+- **The design became tiny.** An output that nothing reads gets removed, along with everything that feeds it.
+- **The noise is below the limit.** Either the wrong thing was measured or the wrong bandwidth was counted.
+- **The two channels match perfectly.** They may be the same channel.
+
+<GutCheck
+  id="ref-gut-snr"
+  title="A beautiful converter model"
+  ask="A Python model of a 12-bit converter reports this. Would you trust it?"
+  call="wrong"
+  callWhy={{
+    believe: "It is a clean result. Work out the best that 12 bits can do, then compare.",
+    check: "There is a formula with no exceptions in this band. Use it before you look at the code.",
+  }}
+  reasons={[
+    "12 bits over the full band cannot do better than 74 dB, and this is 24 dB past that",
+    {text: "A real converter never reaches 98 dB", why: "True, but this is a model, so that is no proof. Say what the model itself cannot do."},
+    {text: "The tone should be at exactly 0 dBFS", why: "Staying just below full scale is good practice. It costs 0.09 dB here."},
+  ]}
+  reason={0}
+  tell="6.02 × 12 + 1.76 = 74.0 dB, and the report says 98.1. The gap is 24.1 dB, which is four bits. So they ask which line of the code rounds to 16 bits. It was `np.round(x * 32767)`. With 2047 in its place the model gives 73.9 dB, as it should."
+>
+
+```text
+converter   12-bit model
+tone        996.9 MHz at -0.09 dBFS
+band        0 to 2457.6 MHz, the whole first Nyquist zone
+SNR         98.1 dB
+```
+
+</GutCheck>
+
+Counting errors needs its own rule. If you see **no errors in $n$ tries**, the true error rate $p$ is not zero. The chance of seeing none is $(1-p)^n$. Set that to 5 % and solve, and you get $p = 3.0/n$. So no errors in a million bits says, with 95 % confidence, that the rate is below 3 in a million. It says nothing more.
+
+<GutCheck
+  id="ref-gut-ber"
+  title="No errors at all"
+  ask="A link test prints this. The last line is a claim you are about to put in a report. Would you trust it?"
+  call="check"
+  callWhy={{
+    believe: "The count is honest. But how many errors would a link at 2 × 10⁻⁹ have shown in this test?",
+    wrong: "Nothing here is wrong as a count. The question is how much a million bits can prove.",
+  }}
+  reasons={[
+    "A million bits without an error only supports a rate below 3 × 10⁻⁶. The claim needs about 3 billion bits",
+    {text: "No real link has zero errors", why: "Over a short test, a good link often shows none. That is why the length of the test matters."},
+    {text: "A bit error rate should never be given as a power of ten", why: "It is the normal way to give one. Look at what the number rests on."},
+  ]}
+  reason={0}
+  tell="They count the bits before they read the rate. Three divided by a million is 3 × 10⁻⁶, and that is all this test can promise. In this case the claim is also false: the theory for this signal level gives 9 × 10⁻⁹, nine times worse than the report says. The test was simply too short to notice."
+>
+
+```text
+modulation  BPSK, Eb/N0 12.0 dB, white noise (simulated)
+bits sent   1000000
+errors      0
+result      BER better than 1e-9
+```
+
+</GutCheck>
+
+## Look at the raw data, not only the summary
+
+A summary answers the question you thought to ask. The raw data also answers the ones you did not. An rms value, an SNR, a worst slack: each throws away nearly everything in order to give you one number, and a fault can hide in what was thrown away.
+
+<Plot
+  data={sameRms}
+  alt="Four traces stacked vertically: a clean sine, a sine with flat tops, a sine with gaps, and noise."
+  caption="Simulated. All four records have an rms value of 0.250, so a level meter cannot tell them apart. One is good, one is clipped, one is losing samples, and one is not a signal at all."
+/>
+
+So before you trust a figure, look at the data it came from, in this order:
+
+1. **The first 50 samples, as numbers.** All zeros? All the same? Only even? Do they fill the range you expect?
+2. **The samples as a trace.** Flat tops, gaps, steps, a jump from +32,767 to −32,768?
+3. **A histogram.** Missing codes, or a pile at the largest value?
+4. **The spectrum, with no averaging and no smoothing.** Then average.
+5. **The summary.**
+
+It takes under a minute once you have a small script for it. Write that script once.
+
+## Common faults have signatures
+
+Faults repeat, and each leaves a mark you can learn to see. These two are worth recognising anywhere.
+
+<Plot
+  data={comb}
+  alt="Spectrum with evenly spaced lines at minus 36 dBFS across the whole band, on top of a much lower clean spectrum with a single tone at 1036.8 MHz."
+  caption="Simulated: one sample in every 64 reads zero. A fault that repeats every 64 samples makes lines 4915.2 / 64 = 76.8 MHz apart. Read the spacing, divide it into the sample rate, and you have the length of the pattern. Then ask what in your design has 64 of something."
+/>
+
+<Plot
+  data={clip}
+  alt="Spectrum of a clipped sine. The tone is at 246 MHz and lines marked 3, 5, 7 and 9 stand at its odd multiples. There is nothing at the even ones."
+  caption="Simulated: a sine 2 dB over full scale. The top and bottom are cut off equally, and a symmetric distortion makes odd harmonics only. If even ones show up too, the signal is clipping on one side first: look for a DC offset."
+/>
+
+<RefTable
+  head={['What you see', 'Usually means', 'Quick check']}
+  widths={['24%', '40%', '36%']}
+  rows={[
+    ['A flat line at zero', 'Nothing is arriving: reset held, clock missing, mixer not updated, cable on the other port, or the buffer was never written', 'Fill the buffer with a known pattern first. If the pattern is still there, nothing wrote to it.'],
+    ['A flat line, not zero', 'A register read once and repeated, or a signal stuck at a rail', 'Read twice with a changing input'],
+    ['Good data, then zeros', 'The transfer ended early, or the length was given in samples where bytes were meant', 'Divide the good length by the one you asked for. 1/2, 1/4 and 1/8 name the sample size.'],
+    ['A comb of evenly spaced lines', 'Something happens every N samples', 'N is the sample rate divided by the spacing'],
+    ['A mirror image around the centre', 'I and Q are not equal and at right angles. If the image is as strong as the signal, one of them is missing', 'Move the tone. The image moves the other way.'],
+    ['Everything on the wrong side of the centre', 'I and Q swapped, or the signal is in an even Nyquist zone', 'Swap them in software and look again'],
+    ['Lines that stay put when the input moves', 'The board makes them: clocks, interleaving, power supply', 'Disconnect the input'],
+    ['Jumps of 65,536', 'A 16-bit value wrapped, or a signed number was read as unsigned', 'Look at the samples just before the jump'],
+    ['Every second sample wrong', 'Two lanes swapped, or bytes in the wrong order', 'Send a counter instead of a signal'],
+    ['The data repeats', 'The buffer is longer than the capture, or a cache still holds old data', 'Change the input and read again'],
+    ['60 or 120 Hz, and its multiples', 'Mains. 60 Hz comes from a magnetic field or a ground loop, 120 Hz from a rectifier. In much of the world it is 50 and 100 Hz', 'Run from a battery, or move the cable'],
+    ['It works for a minute, then drifts', 'Temperature, or a counter that fills up', 'Plot it against time. Heat makes a curve, a counter makes a corner.'],
+  ]}
+/>
+
+Counters deserve a special mention. When you do not know which part of a data path is broken, replace the signal with a counter that adds one each sample. A dropped word, a swapped lane, a repeated buffer and a wrong byte order all show up in the first line of numbers.
+
+<GutCheck
+  id="ref-gut-mirror"
+  title="Two tones"
+  ask="You sent one tone, at +300 MHz from the centre. The capture shows two, and they are equally strong. Would you trust this capture?"
+  call="wrong"
+  callWhy={{
+    believe: "You sent one tone. What would put a second one at exactly minus the same frequency?",
+    check: "The picture already holds the answer. Compare the two levels, and compare them with the −6 dBFS you sent.",
+  }}
+  reasons={[
+    "Two equal lines at plus and minus the same frequency are what a real signal looks like, so either I or Q is missing",
+    {text: "The ADC is overloaded and made an image", why: "Overload makes harmonics, at multiples of the frequency. This line sits at minus the frequency."},
+    {text: "The gain of I and Q differs by a few percent", why: "That does make an image, but a weak one. A 5 % gain error puts it 32 dB down. This one is at full strength."},
+  ]}
+  reason={0}
+  tell="Equal and opposite: only half of the complex number is there. The levels confirm it. The tone was sent at −6.0 dBFS and both lines read −12.0, because the missing half took half of the amplitude with it. They would print the first ten samples and expect one column of zeros."
+>
+
+<Plot
+  data={mirror}
+  alt="Spectrum from minus 1228.8 to plus 1228.8 MHz with two equal lines at minus 300 and plus 300 MHz, both at minus 12.0 dBFS."
+  caption="Simulated: a complex capture with the Q samples all zero. The tone was sent at −6 dBFS."
+/>
+
+</GutCheck>
+
+## The suspicious factors and what usually causes them
+
+When a result is off, do not start by reading code. Divide the number you got by the number you expected. Mistakes are made of simple things: a forgotten half, a wrong log, a byte taken for a bit. So the ratio is often a number you can recognise.
+
+<RefTable
+  head={['Off by', 'In dB', 'What usually causes it', 'Why that number']}
+  widths={['13%', '12%', '40%', '35%']}
+  rows={[
+    ['2, in voltage', '6.02', 'Peak to peak taken for amplitude. Only one side of a two-sided spectrum. A real tone mixed to complex without the gain of 2. One bit of shift too many. A 50 Ω source driving an open input', 'cos ωt is half of e^(jωt) plus half of e^(−jωt), so each side holds half the amplitude. 20·log10(2) = 6.02'],
+    ['2, in power or count', '3.01', 'The rms and the peak of a sine. Twice the bandwidth. Two unrelated noise sources added. Both directions counted', 'A sine\'s power is A²/2. Unrelated powers add. 10·log10(2) = 3.01'],
+    ['1.5, in power', '1.76', 'The noise bandwidth of a Hann window. A sine compared with full-scale noise. 75 Ω taken for 50 Ω', 'N·Σw² / (Σw)² = (3/8) / (1/2)² = 1.5. Also (A²/2) / (A²/3), and 75/50'],
+    ['1.41', '3.01 as a voltage', 'rms taken for peak. Two unrelated noise voltages added as if they were the same signal', '√2'],
+    ['4', '12.04 as a voltage', 'A 14-bit sample left-aligned in a 16-bit word, read as if it were right-aligned. Four samples per clock counted as one', '2^(16 − 14)'],
+    ['8', '9.03 as a power', 'Bits taken for bytes. Eight samples per clock counted as one', '8 bits in a byte'],
+    ['16', '24.08 as a voltage', 'A 12-bit sample left-aligned in a 16-bit word', '2^(16 − 12), or four bits at 6.02 dB'],
+    ['The dB value is exactly double or half', '', '20·log10 used for a power, or 10·log10 for a voltage', 'The two differ by a factor of 2 in the dB value itself'],
+    ['1.024, 1.049 or 1.074', '', 'kB and KiB, MB and MiB, GB and GiB', '2^10 / 10^3, 2^20 / 10^6, 2^30 / 10^9'],
+    ['1000', '30', 'dBm and dBW. Milliseconds and microseconds. A clock given in kHz where MHz was asked for', '10·log10(1000)'],
+    ['6.28', '15.96 as a voltage', 'Radians per second taken for hertz', '2π'],
+    ['57.3', '', 'Radians taken for degrees', '180 / π'],
+    ['0.64', '3.92', 'A DAC\'s own roll-off at half its sample rate', 'sin(π/2) / (π/2) = 2/π'],
+    ['20', '13.01', 'dBV taken for dBm in 50 Ω', '1 V rms in 50 Ω is 20 mW'],
+    ['1.25 or 1.03', '', 'The line rate of a serial link taken for its data rate', '8b/10b sends 10 bits for 8. 64b/66b sends 66 for 64'],
+    ['Exactly 1', '', 'Off by one: a counter that stops at N instead of N − 1, N posts and N − 1 gaps, a register that shows its value one clock later', 'Counting from 0 and counting from 1 differ by 1'],
+    ['A power of two', '6.02 for each', 'A scaling stage in an FFT, a shift, an address bus one bit short, a wrap', 'Hardware drops, adds and moves whole bits'],
+    ['65,536, added', '', 'A signed 16-bit number read as unsigned', 'Two\'s complement stores −1 as 65,535'],
+  ]}
+/>
+
+Two warnings. First, a factor is a suspect, not a verdict. 1.76 dB has three common causes on its own, so prove yours by fixing it and watching the number move by exactly that much. Second, never add a "correction factor of 2" because it makes the plot match. If you cannot say where the 2 comes from, you now have two bugs.
+
+## Change one thing, and predict
+
+You have a strange line in a spectrum, and looking harder at it will not tell you what it is. Change something. But say first what each explanation predicts, or the experiment will teach you nothing.
+
+<RefTable
+  head={['You change', 'A real signal', 'Something the board makes', 'A harmonic of your signal']}
+  widths={['25%', '25%', '25%', '25%']}
+  rows={[
+    ['Input 10 dB lower', 'Falls 10 dB', 'Stays', 'The second falls 20 dB, the third 30 dB'],
+    ['Input 1 MHz higher', 'Moves 1 MHz: up in odd zones, down in even ones', 'Stays', 'The second moves 2 MHz, the third 3 MHz'],
+    ['Input disconnected and terminated', 'Goes away', 'Stays', 'Goes away'],
+    ['FFT 4 times longer', 'Stays, while the floor drops 6 dB', 'Stays', 'Stays'],
+    ['Cables of two channels swapped', 'Follows the cable', 'Stays with the channel', 'Depends on where it is made'],
+  ]}
+/>
+
+The harmonic column follows from a line of algebra. A small curve in an amplifier adds a term in $x^2$. With $x = A\cos\omega t$ that term is $\tfrac{1}{2}A^2(1 + \cos 2\omega t)$. Its size goes as $A^2$, so 10 dB less signal makes it 20 dB smaller. A term in $x^3$ goes as $A^3$. This holds for gentle curvature. Clipping, and the small steps inside a converter, do not follow it, and a harmonic that refuses to fall is a clue that you are looking at one of those.
+
+Change **one** thing at a time. If you change the cable and the sample rate together and the line goes away, you have learned that it was one of the two, or both, or the connector you touched.
+
+And write the prediction down. "If this is an alias, it will move down by 1 MHz." When it moves up, you have ruled something out. That is progress, even though it feels like failure.
+
+## Compare two independent methods
+
+One method can be wrong in a way that looks right. Two methods that agree are strong evidence, but only if they cannot share a mistake. Two FFT scripts built on the same wrong scaling will agree with each other to ten digits.
+
+For example, take one record of noise and measure its power twice:
+
+```text
+from the samples:              mean square                     -37.00 dBFS
+from the spectrum:             add up all the bins             -35.25 dBFS
+from the spectrum, corrected:  divide by 1.5 for the window    -37.01 dBFS
+```
+
+The first two differ by 1.75 dB. That is on the list above: the noise bandwidth of a Hann window. With it in place, two methods that have only the samples in common agree to 0.01 dB. Now you can trust the spectrum's scaling for everything else you do with it.
+
+Good pairs are easy to find once you look for them:
+
+<RefTable
+  head={['To check', 'Measure it this way', 'And then that way']}
+  widths={['24%', '38%', '38%']}
+  rows={[
+    ['Level', 'The peak of the spectrum', 'The rms of the samples, or a power meter'],
+    ['Delay', 'The peak of a correlation', 'The slope of phase against frequency, or the length of the cable'],
+    ['Throughput', 'A timer in software', 'A counter of valid beats in the fabric'],
+    ['A filter', 'The bit-true NumPy model', 'An impulse, which should return the coefficients'],
+    ['Resource use', 'The report', 'Count the multipliers in your block diagram'],
+    ['Sample rate', 'The register you wrote', 'A tone from a generator, which should land where you predict'],
+    ['Anything from a simulation', 'The simulator', 'One case worked by hand'],
+  ]}
+/>
+
+## Say how sure you are
+
+"It works" and "the noise floor is −94" are not things a colleague can use. A good statement says what was measured, how well, and what was not checked:
+
+> The noise floor is −94.4 dBFS per bin, from 8192-point Hann FFTs, averaged 16 times. I expected −94.4 from the noise I put in. This is a simulation: no board has run it.
+
+Know the scatter of your own measurement too. One spectrum of pure noise is very rough: a single bin has a standard deviation of 5.6 dB. Average $K$ separate spectra and the spread of the power falls as $1/\sqrt{K}$, which is about $4.34/\sqrt{K}$ dB once $K$ is more than a few. The constant is $10/\ln 10$: a small relative change $\epsilon$ in power is $4.34\,\epsilon$ dB.
+
+| Averages | Standard deviation of a bin |
+| --- | --- |
+| 1 | 5.6 dB |
+| 4 | 2.3 dB |
+| 16 | 1.1 dB |
+| 64 | 0.55 dB |
+| 256 | 0.27 dB |
+
+So with 16 averages, a 1 dB difference between two bins means nothing. With 256 it is worth a look. If you do not know the scatter of a number, take the measurement five times without touching anything. It costs a minute and it answers the question.
+
+Use words that say where a number comes from, and keep them apart: **measured**, **calculated**, **simulated**, **from the data sheet**, **assumed**, **guessed**. All of them are respectable. Passing one off as another is not. "I don't know yet, and here is how I will find out" is an answer that senior engineers give all the time.
+
+## When to stop and ask
+
+Ask at once when hardware or people could be hurt: a level you are not sure of, a supply that reads wrong, a part that is too hot to touch.
+
+Otherwise, stop and ask when any of these is true:
+
+- You have run out of experiments whose results you can predict, and are trying things to see what happens.
+- You have spent an hour without learning anything new about the fault.
+- You are about to change the test so that it passes.
+- Two things you are certain of contradict each other. One of them is wrong, and you cannot see which. Someone else can.
+
+Then ask in four sentences: what I expected, what I got, what I have ruled out, and what I think it is. Quite often you will find the answer while writing the third. If not, you will get a good answer, because you asked a good question.
+
+## The checklist
+
+Everything above, on one sheet.
+
+<Checklist
+  title="Before I believe a result"
+  groups={[
+    {name: 'Before I look', items: ['I wrote down the value I expect.', 'I know the best value that is possible, and the worst that is normal.']},
+    {name: 'The number', items: ['It has a unit, and the unit says what it is relative to.', 'It has its conditions: level, frequency, bandwidth, length, temperature.', 'The order of magnitude is right.', 'It is on the legal side of every limit: kTB, bits, jitter, sampling, clock × width, cable, Amdahl.', 'It is not better than it can be.']},
+    {name: 'The evidence', items: ['I looked at the raw samples, not only the summary.', 'I have seen this test fail when the design was broken.', 'I know how much the number moves when I change nothing.', 'A second method, which could not share the first one\'s mistake, agrees.']},
+    {name: 'If it is off', items: ['I divided what I got by what I expected, and I know that factor.', 'I changed one thing, and predicted the result first.', 'The fix moved the number by exactly the amount I said it would.']},
+    {name: 'When I report it', items: ['I say what was measured, calculated, simulated or assumed.', 'I say what I did not check.']},
+  ]}
+/>
+
+## What to remember
+
+- Write the estimate first. It turns every measurement into a test.
+- A number without a unit, a bandwidth and conditions is not a result yet.
+- Learn the limits that physics and arithmetic set. They end arguments in seconds.
+- Be most careful when the result is good.
+- Divide wrong by right. The factor often names the mistake.
+- Say how you know, and how well you know it.
+
+Next: try it on [every limit in the course](/limits), or start with <Term>SNR</Term>, <Term>SFDR</Term> and dBm on a real capture in [Measuring what you see](/courses/c101-first-light/measuring).
+
+<Sources
+  from={{'rfsoc-book': 'chapters 5, 9 and 12, for spectra, converters and their figures of merit'}}
+  note={<>The limits on this page are derived on it. The Boltzmann constant is exact in the SI, 1.380649 × 10⁻²³ J/K, and 290 K is the reference temperature that noise figures use. Every figure and every computed number comes from <code>site/src/pages/_judging/make_figures.py</code>, which you can run.</>}
+/>

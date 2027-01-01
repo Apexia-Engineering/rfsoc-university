@@ -65,16 +65,17 @@ def lost_samples(cycles: float, jump: float, beat: int = 1, top: int = 4096, tol
 
 
 def describe(r: Report, fs: float, samples: int) -> str:
-    head = f"{samples} samples, tone at {r.cycles * fs:+.3f} MHz from the centre, {r.snr_db:.0f} dB above the noise"
     if r.snr_db < 10:
-        return head + "\nno clear single tone here, so this test says nothing"
+        return (f"{samples} samples: no steady tone stands out, so this test says nothing. "
+                "Send a stronger tone, or if the jumps are closer than 64 samples use --window 8")
+    head = f"{samples} samples, tone at {r.cycles * fs:+.3f} MHz from the centre, {r.snr_db:.0f} dB above the noise"
     if not r.places:
         return head + "\nno phase jumps: nothing is missing, or only whole turns are"
-    lines = [f"  sample {i}: phase jumps {360 * j:+.0f} degrees" for i, j in r.places[:8]]
+    lines = [f"  sample {i}: {360 * j:+.0f} degrees" for i, j in r.places[:8]]
     if len(r.places) > 1:
         gaps = np.diff([i for i, _ in r.places])
         lines.append(f"  spacing: {gaps.min()} to {gaps.max()} samples")
-    return "\n".join([head, f"{len(r.places)} phase jumps:", *lines])
+    return "\n".join([head, f"{len(r.places)} phase jump{'s' if len(r.places) > 1 else ''}:", *lines])
 
 
 def demo_tone(n: int, offset_mhz: float = 71.2, fs: float = 307.2, amp: float = 0.25,
@@ -87,6 +88,19 @@ def demo_tone(n: int, offset_mhz: float = 71.2, fs: float = 307.2, amp: float = 
 
 def drop(x: np.ndarray, at: int, count: int) -> np.ndarray:
     return np.concatenate([x[:at], x[at + count:]])
+
+
+def slow_reader(x: np.ndarray, f_in: float, f_out: float, depth: int) -> np.ndarray:
+    """What is left of x after a FIFO whose reader runs at f_out, one sample per clock on both sides."""
+    keep, fill, credit = [], 0, 0.0
+    for i in range(len(x)):
+        credit = min(credit + f_out / f_in, 2.0)
+        if credit >= 1 and fill > 0:
+            fill, credit = fill - 1, credit - 1
+        if fill < depth:
+            fill += 1
+            keep.append(i)
+    return x[np.array(keep)]
 
 
 def demo(fs: float = 307.2) -> None:
@@ -104,6 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("file", nargs="?", help="complex samples, as numpy.save writes them")
     ap.add_argument("--fs", type=float, default=307.2, help="sample rate, MSPS")
+    ap.add_argument("--window", type=int, default=32, help="samples averaged on each side of a point")
     ap.add_argument("--demo", action="store_true")
     a = ap.parse_args(argv)
     if a.demo:
@@ -112,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
     if not a.file:
         ap.error("give a file, or --demo")
     x = np.load(a.file, allow_pickle=False)
-    r = check(x)
+    r = check(x, a.window)
     print(describe(r, a.fs, len(x)))
     return 1 if r.places or r.snr_db < 10 else 0
 

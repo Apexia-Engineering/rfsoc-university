@@ -112,15 +112,16 @@ module averager #(
   // ------------------------------------------- clock 4: add. Clock 5: write back
   always_ff @(posedge clk) sum4 <= (first3 ? 64'd0 : old3) + p3;
 
-  // -------------------- clock 5: peak search over the finished averages, as they
-  // are written. Comparing {value, ~bin} gives a tie to the lower bin number.
+  // ----------- clock 5: the largest word written in this run. Words only grow from
+  // frame to frame, so the largest one ever written is the largest of the last frame.
+  // Comparing {value, ~bin} gives a tie to the lower bin number.
   logic [63:0]   best;
   logic [AW-1:0] best_bin;
   logic          finished;
 
   always_ff @(posedge clk) begin
     finished <= v4 & end4 & last4;
-    if (v4 & last4 && {sum4, ~bin4} > {best, ~best_bin}) begin
+    if (v4 && {sum4, ~bin4} > {best, ~best_bin}) begin
       best     <= sum4;
       best_bin <= bin4;
     end

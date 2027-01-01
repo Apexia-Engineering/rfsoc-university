@@ -44,19 +44,20 @@ begin
 
     for i in 0 to 511 loop
 
-      v   := to_unsigned(i, 9);
-      a   <= std_logic_vector(v(8 downto 5));
-      b   <= std_logic_vector(v(4 downto 1));
-      cin <= v(0);
+      v    := to_unsigned(i, 9);
+      a    <= std_logic_vector(v(8 downto 5));
+      b    <= std_logic_vector(v(4 downto 1));
+      cin  <= v(0);
       wait for 1 ns;
       want := to_integer(v(8 downto 5)) + to_integer(v(4 downto 1)) + to_integer(v(0 downto 0));
       got  := to_integer(unsigned'(cout & unsigned(sum)));
+
       if got /= want then
         wrong := wrong + 1;
         if wrong = 1 or wrong = 2 or wrong = 20 or wrong = 50 or wrong = 120 then
           write(output, justify(to_string(to_integer(v(8 downto 5))), right, 2) & " + "
-            & justify(to_string(to_integer(v(4 downto 1))), right, 2) & " + " & to_string(v(0))
-            & justify(to_string(want), right, 11) & justify(to_string(got), right, 7) & LF);
+                & justify(to_string(to_integer(v(4 downto 1))), right, 2) & " + " & to_string(v(0))
+                & justify(to_string(want), right, 11) & justify(to_string(got), right, 7) & LF);
         end if;
         assert want - got = 4
           report "a different error: " & to_string(want - got)

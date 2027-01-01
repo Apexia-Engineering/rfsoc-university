@@ -35,11 +35,11 @@ begin
 
     for k in 0 to 9 loop
 
-      clk <= '1';
+      clk              <= '1';
       wait for 1 ns;
-      din <= '1' when k = 2 else '0';
+      din              <= '1' when k = 2 else '0';
       wait for 4 ns;
-      clk <= '0';
+      clk              <= '0';
       d_row(2 * k + 1) := to_string(din)(1);
       q_row(2 * k + 1) := to_string(dout)(1);
       wait for 5 ns;

@@ -1,0 +1,284 @@
+---
+title: "Cable matching and trigger alignment"
+sidebar_label: "2. Cables and triggers"
+sidebar_position: 2
+description: Turn cable length into picoseconds and degrees, decide which cables must match and which only need calibrating, and build a trigger that starts two boards on the same sample.
+tools: [cocotb, iverilog, ghdl]
+weight: core
+matters: A trigger that is right 99 times out of 100 is the most expensive kind of bug, and this is where it comes from.
+board_check: pending
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import starterSv from '!!raw-loader!./labs/sysref-trigger/rtl/sysref_trigger.sv';
+import starterVhd from '!!raw-loader!./labs/sysref-trigger/rtl/sysref_trigger.vhd';
+import solutionSv from '!!raw-loader!./labs/sysref-trigger/solution/sysref_trigger.sv';
+import solutionVhd from '!!raw-loader!./labs/sysref-trigger/solution/sysref_trigger.vhd';
+import startPuzzle from './exercises/sysref-start.wave.json';
+
+By the end of this module you can turn a length of cable into picoseconds and degrees, say which cables between two boards must match and which only need to stay the same, and write a trigger circuit that starts two boards on the same sample. You will also meet a failure that appears in less than one capture in a hundred, learn to predict how often it happens, and build the counter that catches it.
+
+**You need:** [module 1](./01-reference-and-sysref.mdx), and the free simulators from [S1](../s1-free-sim-tools). [F2](../f2-vhdl) or [F1](../f1-verilog) teaches the HDL.
+
+## What a cable does to you
+
+A signal travels through coax at a fraction of the speed of light, the <Term>velocity factor</Term>. For common cables it lies between 0.66 and 0.85. With $v = 0.7$:
+
+$$
+\text{delay per metre} = \frac{1}{0.7 \times 299{,}792{,}458} = 4.77 \text{ ns}
+$$
+
+So one millimetre is 4.8 ps, and at 1 GHz that is 1.7 degrees. **Remember "5 ns per metre, and not quite 2 degrees per millimetre per gigahertz".** The exact number depends on the cable, and its data sheet gives it.
+
+<NumericAnswer
+  id="c220-cable-phase"
+  title="Cut to the same length"
+  prompt="Two reference cables with a velocity factor of 0.70 were cut by hand, and one is 12 mm longer. How much phase does that make between two boards at 2400 MHz, in degrees?"
+  answer={49.4}
+  tolerance={0.5}
+  unit="degrees"
+  traps={[
+    {value: 34.6, why: "That uses the speed of light in a vacuum. The signal is slower in the cable, so the delay is longer."},
+    {value: 20.6, why: "That is the phase at 1000 MHz. Phase grows in proportion to frequency."},
+    {value: 0.206, why: "That is the phase of the 10 MHz itself. The board multiplies it up to 2400 MHz, and the time error stays the same, so the phase is 240 times larger."},
+  ]}
+  explain="12 mm / (0.7 × 299.79 mm/ns) = 57.2 ps, and 360 × 2400 MHz × 57.2 ps = 49.4 degrees. A time error in the reference moves every clock on the board by the same time."
+/>
+
+Nobody cuts cables to a picosecond. You do not have to, because most of these errors are constants. The question to ask of each cable is not "how long?" but "what happens if it is wrong, and does it stay the same?"
+
+| Cable | If it is too long | What you need |
+| --- | --- | --- |
+| Reference | Everything on that board is late by a constant | Any length, measured out by calibration. The **same type and route** for each board, so that they warm up together |
+| SYSREF, if you distribute it | Too late against the reference, and a later clock edge catches it: a whole-sample error | To match its own board's **reference cable** to a small part of a sample clock |
+| Trigger | The boards start on different samples, sometimes | The circuit below. Then a few nanoseconds do not matter |
+| Antenna or signal cables | That channel is late by a constant. MTS cannot see it | Calibration with a common signal, as in [course 210](../c210-coherence) |
+
+Look at the second row again. If *both* of board B's cables are a metre longer than board A's, board B is simply 4.8 ns late in everything, and that is a constant. If only its SYSREF cable is longer, SYSREF slides against the clock that must catch it. At 4 GSPS a sample clock lasts 250 ps, which is 52 mm of cable. Cross an edge and the board moves by a whole sample. This is another reason to like the zero-delay plan of module 1, in which each board makes its own SYSREF from the reference and there is no second cable to match.
+
+<GutCheck
+  id="c220-gut-eighty-degrees"
+  title="Matched cables, 86 degrees apart"
+  call="believe"
+  callWhy={{
+    check: "Checking is never wrong, but do the sum first. The number is what 5 cm of cable gives, and it does not move.",
+    wrong: "Equal within 5 cm is not equal at 1 GHz. 5 cm is 0.24 ns, a quarter of a cycle.",
+  }}
+  reasons={[
+    "5 cm of cable is 0.24 ns, which is 86 degrees at 1000 MHz, and the phase is steady",
+    {text: "The boards were calibrated, so any phase is acceptable", why: "Nobody has calibrated them yet. That is the next step."},
+    {text: "86 degrees is close to 90, so a divider started one count late", why: "It could be, and a second power cycle would show it. Here six power cycles gave the same number."},
+  ]}
+  reason={0}
+  tell="Turn the phase into a length: 86 degrees at 1 GHz is 0.24 ns, or about 5 cm of coax. If the length is one you could believe, and the number repeats, it is a cable. Write it down and calibrate it out."
+>
+
+```text
+Cables to both boards: same reel, cut "equal within 5 cm".
+Phase B minus A at 1000 MHz after six power cycles:
+  -86.1   -85.7   -86.4   -86.0   -85.9   -86.2   degrees
+```
+
+</GutCheck>
+
+## What temperature does to the cable
+
+A constant stays constant only while nothing changes. Coax with a solid PTFE core changes its electrical length by about 130 parts per million for each degree between 15 and 25 °C, because PTFE itself changes its structure near 19 °C. That is exactly the temperature of a laboratory. Ten metres of it is 47.7 ns long, so one degree moves it by 6.2 ps, or 2.2 degrees of phase at 1 GHz.
+
+Electronics does the same. These are published figures, turned into phase:
+
+| Part | Delay per °C | At 1 GHz |
+| --- | --- | --- |
+| LMX2594 synthesizer | 2.5 ps | 0.9° |
+| A typical isolation amplifier, from NIST | 5 ps | 1.8° |
+| 10 m of PTFE coax near room temperature | 6.2 ps | 2.2° |
+| A White Rabbit master module, measured by NIST | 29 ps | 10.4° |
+
+Now the good news: **only the difference between the boards counts.** If both cables run through the same tray and both boards sit in the same rack, they change together and most of it cancels. Tie the two reference cables together along their whole length. Never run one along the floor and the other past an air vent.
+
+<Limits id="c220-tempco" />
+
+<FieldNote>To find which part is moving, warm one thing at a time and watch the phase plot. A hand around a cable for a minute, or a hair dryer on its lowest setting at one amplifier, will name the culprit faster than a day of logging.</FieldNote>
+
+## The trigger that is right most of the time
+
+Both boards now run at the same rate with the same phase. They still have to start recording on the same sample. So you send a trigger pulse down two cables, and in each board you write the obvious thing: bring the pulse into the clock domain through two flip-flops, and start.
+
+It works. Then, in some captures, the boards are one clock apart.
+
+<Tabs groupId="hdl">
+<TabItem value="verilog" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/sysref-trigger/rtl/sysref_trigger.sv">{starterSv}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/sysref-trigger/rtl/sysref_trigger.vhd">{starterVhd}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Why? The trigger arrives at any moment, and each board acts on its next clock edge. Suppose the trigger reaches board B a little later than board A, measured against each board's own clock. Call that difference $\Delta$. Most of the time both boards see the trigger before the same edge. But if the edge falls *inside* $\Delta$, board A catches it and board B does not. With a clock period $T$, the chance of that is
+
+$$
+P = \frac{|\Delta|}{T}
+$$
+
+In the lab, $\Delta$ is 0.9 ns and the clock is 307.2 MHz, so $T = 3.26$ ns and $P = 28\%$. The test fires 40 random triggers at the starter design:
+
+```bash
+cd courses/c220-multi-board-sync/labs/sysref-trigger
+make show
+```
+
+```text
+differences seen: {-1: 9, 0: 31}
+AssertionError: boards started on different samples: [-1, 0]
+```
+
+The numbers are board A's start sample minus board B's. `make show` prints what the tests measured, for both languages. `make test` gives the full report.
+
+9 of 40 is 22%, which agrees with 28% for so small a sample. Better cables make $\Delta$ smaller and the fault rarer. They never make it zero, and a rare fault is worse than a common one.
+
+<NumericAnswer
+  id="c220-split-chance"
+  title="How often will it fail?"
+  prompt="You match the trigger and clock cables so well that Δ is only 50 ps. The fabric clock is 500 MHz. In what percentage of triggers do two boards start one clock apart?"
+  answer={2.5}
+  tolerance={0.05}
+  unit="%"
+  traps={[
+    {value: 0.025, why: "That is the fraction. As a percentage it is 2.5."},
+    {value: 0, why: "50 ps is small, but the trigger can fall anywhere in the 2 ns period, so sometimes an edge lands inside it."},
+    {value: 1.54, why: "That uses the 307.2 MHz clock of the lab. Here a period is 2 ns."},
+  ]}
+  explain="50 ps / 2000 ps = 2.5%. One capture in forty. In a demonstration of ten captures, there is a 78% chance that nobody sees it."
+/>
+
+## Wait for SYSREF
+
+The cure is to stop acting on the trigger. Let the trigger mean "start at the **next SYSREF edge**". SYSREF is slow and every board already agrees about it to a fraction of a sample, so as long as the trigger reaches every board somewhere between the same two SYSREF edges, they all start together. A tolerance of a fraction of a nanosecond has become a window of 130 ns.
+
+<WaveDraw puzzle={startPuzzle} />
+
+Make that change in `rtl/`, in the language you prefer. The module has one more output, `waited`, which counts the clocks from the trigger to the SYSREF edge. You will need it in a moment. Run `make test` until all three tests pass.
+
+<details>
+<summary>The reference answer</summary>
+
+<Tabs groupId="hdl">
+<TabItem value="verilog" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="solution/sysref_trigger.sv">{solutionSv}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="solution/sysref_trigger.vhd">{solutionVhd}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+</details>
+
+Run `make show SRC=solution` to see the same tests on that answer. The first one now reports `differences seen: {0: 40}`.
+
+### You have not removed the fault. You have moved it.
+
+Be honest about what you just did. The trigger can still arrive at the worst moment, right at a SYSREF edge. Then board A catches this edge, and board B catches the next one, **40 clocks later**. The chance is now $|\Delta| / T_\text{SYSREF}$, which is 0.9 ns in 130 ns, or 0.7%. The fault is 40 times rarer and 40 times bigger. On average nothing has improved.
+
+Two things *have* improved. The bad moment is now far from every other moment, so you can avoid it. And it can be seen, from inside one board, without comparing with the other. That is what `waited` is for. The third test aims triggers at a SYSREF edge on purpose:
+
+```text
+3 of 40 triggers split the boards: [(-40, 1, 40), (-40, 1, 40), (-40, 1, 40)]
+```
+
+In each of them one board waited 1 clock and the other waited 40. A trigger that arrives in the middle of a SYSREF period gives about 20 on both. So the rule is simple: **if `waited` is within a few clocks of 0 or of a full period, do not trust that start.** Throw the capture away, or move the trigger by half a SYSREF period and carry on.
+
+<Limits id="c220-waited" />
+
+If the trigger source runs from the same reference as the boards, its pulses always land at the same place in the SYSREF period. Then you set that place once, in the middle, and the fault is gone for good. This is the best arrangement, and it is why timing boxes generate the trigger and the reference together.
+
+<GutCheck
+  id="c220-gut-forty-samples"
+  title="99.3% of captures line up perfectly"
+  call="check"
+  callWhy={{
+    believe: "The 993 good ones look wonderful, and the seven others are all wrong by exactly the same amount. Random faults do not do that.",
+    wrong: "The circuit does what it was designed to do. The timing of the trigger is what needs to change.",
+  }}
+  reasons={[
+    "Every miss is exactly one SYSREF period, so those triggers arrived right at a SYSREF edge",
+    {text: "Seven in a thousand is normal measurement noise", why: "Noise gives a spread of sizes. These are all 40."},
+    {text: "The cross-correlation picked the wrong peak", why: "It would then be wrong by different amounts, and its peak would be weak."},
+  ]}
+  reason={0}
+  tell="40 clocks at 307.2 MHz is 130.2 ns, which is one period of 7.68 MHz. An error that is exactly one period of something in your design is never noise. Here 0.7% of 130 ns is 0.9 ns, so the log even tells you how badly the trigger cables match. Move the trigger to the middle of the SYSREF period."
+>
+
+```text
+1000 triggered captures, one noise source split to both boards
+start of board B minus board A, in clocks of 307.2 MHz
+    0      993 captures
+  +40        7 captures
+```
+
+</GutCheck>
+
+## Prove it
+
+You cannot see a sample offset in a spectrum. Use a signal that is different at every moment: noise from a source with a wide band, a short pulse, or a sharp code. Split it equally, feed both boards, and slide one capture along the other. Where the <Term>cross-correlation</Term> peaks, the two line up.
+
+Do it for hundreds of triggers, not for one. Plot a histogram, and look for anything that is not at zero. [Module 5](./05-two-boards-one-array.mdx) has the code.
+
+<Quiz
+  id="c220-test-signal"
+  title="Choose the test signal"
+  questions={[
+    {
+      prompt: "You want to prove that two boards start on the same sample. Which signal do you split between them?",
+      choices: [
+        {text: "A clean 1000 MHz tone, because its phase is easy to measure", why: "It repeats every nanosecond. Boards that start 100 ns apart give exactly the same picture. It cannot tell one cycle from the next."},
+        "Noise that fills a few hundred megahertz",
+        {text: "Nothing: terminate both inputs and compare the noise floors", why: "Each ADC then sees only its own noise, and there is nothing in common to compare."},
+      ],
+      answer: 1,
+      explain: "Wide noise never repeats, so there is only one position where the two captures agree. The wider the band, the sharper the peak: 200 MHz of noise gives a peak about 5 ns wide, and fitting it finds the centre to a small fraction of that.",
+    },
+  ]}
+/>
+
+<Ask id="c220-ask-trigger" />
+
+## Check your work
+
+- [ ] `make test` passes on your own design, and you can say what each of the three tests does.
+- [ ] You can turn 10 mm of coax into picoseconds and into degrees at 1 GHz without a calculator.
+- [ ] You can predict how often two boards will split from $\Delta$ and the clock period.
+- [ ] You know what `waited` should read, and what you would do if it read 1.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `a board never started` in the test | `pending` is never set, or `start` waits for a level that never comes | Look at `trig_edge` and the SYSREF edge in the waveform |
+| All differences are 0, but the second test says a start is not on a SYSREF edge | The design still starts on the trigger | Start from `sysref_edge`, and only while `pending` |
+| On hardware, `waited` is always 255 | SYSREF is stopped, or is not reaching the fabric | Turn on continuous SYSREF, or send a pulse after the trigger |
+| On hardware, `waited` is different on the two boards by more than a few clocks | The SYSREFs themselves are not aligned | Go back to module 1 and count the start-up states |
+
+## What to remember
+
+- 5 ns per metre. Just under 2 degrees per millimetre at 1 GHz.
+- A constant error is a calibration. Only a changing one is a problem, and only the difference between boards changes anything.
+- Two boards on a raw trigger split with probability $\Delta / T$. Better cables make it rarer, never zero.
+- Starting on the next SYSREF edge turns a picosecond problem into a nanosecond one, but only if you keep the trigger away from the edge.
+- An error of exactly one period of something is never noise.
+
+<Sources
+  from={{}}
+  note={<>AMD, <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269</a> (capture of the PL SYSREF) and <a href="https://docs.amd.com/r/en-US/xapp1349-rfdc-subsystems">XAPP1349</a> (trace mismatch outside the MTS loop). TI, <a href="https://www.ti.com/lit/ds/symlink/lmx2594.pdf">LMX2594 data sheet</a>, section 7.3.12 (delay against temperature). <a href="https://www.microwavejournal.com/articles/27954-minimizing-temperature-induced-phase-errors-in-coaxial-cables">Minimizing temperature-induced phase errors in coaxial cables</a>, Microwave Journal (PTFE near room temperature). J. Savory, J. Sherman and S. Romisch, <a href="https://tf.nist.gov/general/pdf/2979.pdf">White Rabbit-based time distribution at NIST</a> (temperature coefficients of timing modules and amplifiers).</>}
+/>

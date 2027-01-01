@@ -1,0 +1,318 @@
+---
+title: "Clone mlib_devel and write startsg.local"
+sidebar_label: "5. Clone and configure"
+sidebar_position: 5
+description: Get the CASPER library on the right branch, tell it where your tools are, and prove the whole setup in seconds with a doctor script and a dry run.
+tools: [casper, python]
+tool_check: pending
+weight: useful
+matters: Almost every failed first build is one wrong line in one settings file, and the worst of those lines only fail after an hour.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import doctor from '!!raw-loader!./labs/doctor/casper_doctor.py';
+
+By the end of this module the CASPER library is on your machine, its settings file points at your tools, and you have proved every path, version and package in it without waiting for a build.
+
+**You need:** the machine from modules 2 to 4, and this course's repository for the two labs. If you have no MATLAB and no Vivado, you can still do the clone, the Python environment and the dry run.
+
+## Get three things
+
+Everything CASPER goes into one folder. In your Ubuntu 20.04 system:
+
+```bash
+mkdir -p ~/casper && cd ~/casper
+
+# 1. the library, on the branch from module 1
+git clone -b m2022a --depth 1 https://github.com/casper-astro/mlib_devel
+git -C mlib_devel submodule update --init --depth 1
+
+# 2. AMD's device tree files, on the release of your Vivado
+git clone -b xlnx_rel_v2023.1 --depth 1 https://github.com/Xilinx/device-tree-xlnx
+
+# 3. a Python environment with what the library needs
+python3 -m venv casper_venv
+source casper_venv/bin/activate
+pip install --upgrade pip
+pip install -r mlib_devel/requirements.txt
+```
+
+`-b` picks the branch. Without it you get `master`, which today holds a library for a MATLAB from 2018. `--depth 1` leaves out the history. That still makes a folder of about 1.4 GB, because the library carries many megabytes of ready-made HDL.
+
+<Limits id="s5-clone-size" />
+
+The second clone surprises people. A design that uses the converters needs a <Term>device tree overlay</Term>: a small file that tells Linux on the board what hardware has appeared. AMD's `xsct` writes it with the help of these files, and they must match your Vivado. The CASPER tutorial for the RFSoC names one branch of them, for one release. For yours, take the branch with your own release in its name.
+
+The last line of `pip` should be `Successfully installed`, followed by eight names. `odict` and `xml2vhdl_ox` are the two to look for.
+
+<Quiz
+  id="s5-which-branch"
+  title="No branch given"
+  questions={[
+    {
+      prompt: "A colleague cloned both repositories without -b. Which files does she have?",
+      choices: [
+        {text: "The newest tested library and matching device tree files", why: "Neither repository points its default branch at the version you need."},
+        "A library for a much older MATLAB, and device tree files for some other Vivado release",
+        {text: "Every branch is checked out, so nothing is wrong", why: "Git fetches the other branches' names, but only one branch's files are in the folder."},
+      ],
+      answer: 1,
+      explain: "git -C mlib_devel branch shows where you are. Fix it with git fetch and git checkout, or clone again.",
+    },
+  ]}
+/>
+
+## Write startsg.local
+
+`startsg` is the script that starts everything. It is the same for everybody, so never edit it. What is yours goes into `startsg.local`, next to it:
+
+```bash
+cp ~/casper/mlib_devel/startsg.local.example ~/casper/mlib_devel/startsg.local
+```
+
+Open it, and make it say this, with your own home folder:
+
+```bash title="~/casper/mlib_devel/startsg.local"
+export MATLAB_PATH=/opt/MATLAB/R2022a
+export XILINX_PATH=/tools/Xilinx/Vivado/2023.1
+export COMPOSER_PATH=/tools/Xilinx/Model_Composer/2023.1
+export PLATFORM=lin64
+export JASPER_BACKEND=vitis
+export XLNX_DT_REPO_PATH=/home/you/casper/device-tree-xlnx
+export CASPER_PYTHON_VENV_ON_START=/home/you/casper/casper_venv
+```
+
+Two of these lines differ from the example file, and both matter for an RFSoC:
+
+- **`JASPER_BACKEND=vitis`**, where the example has `vivado`. With `vivado`, the build stops after the `.fpg` file and never writes the overlay. It does not complain. You find out when the converters do not answer.
+- **`XLNX_DT_REPO_PATH`** is not in the example at all.
+
+Now look at the word `export`. `startsg` exports most of these variables for you, so a missing `export` usually does no harm. It does not know about `XLNX_DT_REPO_PATH`. Leave out *that* `export`, and the value stays in the shell, and the programs the shell starts never see it.<FieldNote>A shell variable and an environment variable look the same when you echo them. To see what a child process gets, ask one: bash -c 'echo $XLNX_DT_REPO_PATH', or python -c 'import os; print(os.getenv("XLNX_DT_REPO_PATH"))'.</FieldNote>
+
+<Parsons
+  id="s5-startsg-local"
+  title="Settings for an RFSoC"
+  prompt="Choose the lines that an RFSoC 4x2 on branch m2022a needs, in the order of the example above. Two do not belong."
+  lines={[
+    "export XILINX_PATH=/tools/Xilinx/Vivado/2023.1",
+    "export COMPOSER_PATH=/tools/Xilinx/Model_Composer/2023.1",
+    "export JASPER_BACKEND=vitis",
+    "export XLNX_DT_REPO_PATH=~/casper/device-tree-xlnx",
+  ]}
+  distractors={[
+    {text: "export JASPER_BACKEND=vivado", why: "That is right for a plain FPGA board. An RFSoC build also needs the step that Vitis does."},
+    {text: "XLNX_DT_REPO_PATH=~/casper/device-tree-xlnx", why: "Without export, the build's Python never sees it, and startsg does not export this one for you."},
+  ]}
+/>
+
+## Start it
+
+```bash
+cd ~/casper/mlib_devel
+./startsg
+```
+
+`startsg` reads your file, checks that three folders exist, sets everything up, and starts Model Composer, which opens MATLAB. We ran the real script from branch `m2022a` with empty folders in place of the licensed tools. A healthy start looks like this:
+
+```text
+Reading local definitions from './startsg.local'
+Found python on start variable
+Using MATLAB_PATH=/opt/MATLAB/R2022a
+Using XILINX_PATH=/tools/Xilinx/Vivado/2023.1
+Using COMPOSER_PATH=/tools/Xilinx/Model_Composer/2023.1
+Using PLATFORM=lin64
+Using MLIB_DEVEL_PATH=/home/you/casper/mlib_devel
+Using JASPER_BACKEND=vitis
+Using XML2VHDL_PATH=
+Using LD_PRELOAD=
+Using DSP_HDL_DEVEL_PATH = 
+Using python: /home/you/casper/casper_venv/bin/python
+Changing to directory: /home/you/casper/mlib_devel
+Starting model_composer
+```
+
+The three empty lines are normal. You can also *source* the script, `source startsg startsg.local`. Then it sets up the variables in your terminal and does not start MATLAB. The dry run below needs that.
+
+<GutCheck
+  id="s5-gut-startsg-python"
+  title="It started"
+  ask="MATLAB opens after this. Is the setup good?"
+  call="wrong"
+  callWhy={{
+    believe: "MATLAB opens, yes. Read every line that startsg printed, above all the last three.",
+    check: "There is an error message on the screen, and the last line shows its effect. That is enough.",
+  }}
+  reasons={[
+    "The environment was not found, so the build will use the system's Python",
+    {text: "Three variables are empty", why: "They are optional, and empty on a healthy system too."},
+    {text: "startsg should have stopped if anything was wrong", why: "It should. Its test for this folder has a mistake in it and never fails, so it carries on."},
+  ]}
+  reason={0}
+  tell="Go straight to the line that says Using python. It is the one line that shows a result, where the others repeat what you typed. It must be the python inside your environment. Here one letter is missing in casper_venv, and the first build would stop at a missing module."
+>
+
+Real output of `startsg`, with the paths shortened. Lines that were all right are left out:
+
+```text
+Found python on start variable
+startsg: line 142: /home/you/casper/caspervenv/bin/activate: No such file or directory
+...
+Using python: /usr/bin/python
+Changing to directory: /home/you/casper/mlib_devel
+Starting model_composer
+```
+
+</GutCheck>
+
+## When does a mistake show?
+
+This is the most useful thing to know about a long build. *When* it fails tells you *what kind* of mistake you made, before you read a word of the log.
+
+```mermaid
+flowchart LR
+  S["<b>start</b><br/>seconds<br/>startsg, MATLAB"] --> E["<b>early</b><br/>first minutes<br/>blue blocks to HDL,<br/>CASPER's Python"]
+  E --> V["<b>Vivado</b><br/>10 minutes to hours"]
+  V --> L["<b>the end</b><br/>last seconds<br/>.fpg, then .dtbo"]
+```
+
+| It stops | It means | Typical lines |
+| --- | --- | --- |
+| At the start | A folder is wrong or a license is missing | `ERROR: COMPOSER_PATH is not defined in the current environment.` |
+| Early | The Python environment, the board's name, or the drawing | `ModuleNotFoundError: No module named 'odict'` or `Couldn't find platform configuration file` |
+| In Vivado | **Your design.** The setup is fine | `Vivado failed!`, and the reason is further up in `vivado.log` |
+| At the end | A tool or a variable that only the last step uses | ``The enviornment variable `XLNX_DT_REPO_PATH` is not on the path.`` |
+
+All of these are real messages from CASPER's scripts, spelling included.
+
+The last row is the cruel one. Nothing checks `XLNX_DT_REPO_PATH`, `xsct` or `dtc` before they are used, and they are used last. So a mistake that takes ten seconds to fix costs a whole build to find.
+
+<NumericAnswer
+  id="s5-late-mistakes"
+  title="One at a time"
+  prompt="Your setup has three mistakes that each show only at the end. A build takes 20 minutes, and you fix each mistake as soon as you see it. How many minutes of building until you hold a good result, including the build that works?"
+  answer={80}
+  tolerance={0.5}
+  unit="min"
+  traps={[
+    {value: 60, why: "Those are the three builds that failed. You still need the one that works."},
+    {value: 20, why: "Each build stops at the first mistake it meets, so you meet them one at a time."},
+  ]}
+  explain="Three failures and one success: 4 × 20 = 80 minutes. For a real spectrometer that builds for two hours, it is a whole working day. A script finds all three in a second."
+/>
+
+## Ask the doctor
+
+`labs/doctor` reads your `startsg.local` the way `startsg` does, and looks at everything the build will use, in one go:
+
+```bash
+cd ~/rfsoc-university/courses/s5-casper-setup/labs/doctor
+python3 casper_doctor.py ~/casper/mlib_devel/startsg.local
+```
+
+We gave it a real clone of the library, pretend tool folders, and a settings file with three mistakes:
+
+```text
+ok    mlib_devel      /home/you/casper/mlib_devel
+ok    branch          m2022a
+ok    writable        casper_library
+ok    MATLAB_PATH     /opt/MATLAB/R2022a
+ok    XILINX_PATH     /tools/Xilinx/Vivado/2023.1
+ok    COMPOSER_PATH   /tools/Xilinx/Model_Composer/2023.1
+ok    MATLAB          R2022a
+ok    Vivado          2023.1
+ok    same release    2023.1
+FAIL  JASPER_BACKEND  vivado. With vivado you get an .fpg and no .dtbo, and a design with converters needs both. Set it to vitis.  [you would meet this: the end]
+FAIL  device tree     master. Check out xlnx_rel_v2023.1, the release your Vivado belongs to.  [you would meet this: the end]
+ok    vivado          /tools/Xilinx/Model_Composer/2023.1/bin/vivado
+ok    xsct            /tools/Xilinx/Model_Composer/2023.1/bin/xsct
+ok    dtc             /usr/bin/dtc
+FAIL  Python          no environment at /home/you/casper/caspervenv. startsg carries on without one, and uses the system's Python.  [you would meet this: early]
+warn  system          ubuntu 24.04. CASPER tests this branch on Ubuntu 20.04
+
+3 problem(s), 1 warning(s)
+```
+
+It cannot tell whether your licenses are valid. Everything else that a setup file can get wrong is in there.
+
+## The dry run
+
+The doctor looks at the parts. The dry run makes some of them work. A CASPER build is part MATLAB, part Python, part Vivado, and the Python part needs neither of the others, if somebody hands it the file that MATLAB would write. `labs/dry-run` does that for a small RFSoC 4x2 design:
+
+```bash
+source ~/casper/mlib_devel/startsg ~/casper/mlib_devel/startsg.local
+cd ~/rfsoc-university/courses/s5-casper-setup/labs/dry-run
+python dryrun.py
+```
+
+Without the licensed tools, `startsg` refuses to go on. Then set the two things it would have set: activate `casper_venv`, and `export MLIB_DEVEL_PATH=~/casper/mlib_devel`.
+
+```text
+CASPER's Python ran in 8 s
+ok   ain             0xa0000000
+ok   bin             0xa0000004
+ok   counter_ctrl    0xa0000008
+ok   counter_value   0xa000000c
+ok   sum_a_b         0xa0000010
+ok   sys_board_id    0xa0000020
+ok   sys_rev         0xa0000024
+ok   sys_rev_rcs     0xa000002c
+ok   sys_scratchpad  0xa0000030
+ok   sys_clkcounter  0xa0000034
+ok   fabric clock    245.76 MHz, oscillator 983.04 MHz
+```
+
+That was CASPER's real code, and this is real output. The same run passes on branches `m2021a` and `m2025a`. What you see is the heart of the toolflow: you draw five registers, and Python gives each one an address, adds the five `sys` registers that every CASPER design has, and works out the clock settings. The addresses begin at `0xA0000000`, where the processor sees the FPGA logic.
+
+<NumericAnswer
+  id="s5-mmcm"
+  title="Where 983.04 comes from"
+  prompt="The board sends the logic a 122.88 MHz clock. The build chose to multiply it by 8 and then divide by 4. If the board sent 125 MHz to this same build, how fast would the design run, in MHz?"
+  answer={250}
+  tolerance={0.1}
+  unit="MHz"
+  traps={[
+    {value: 245.76, why: "The build fixes the ratio, not the result. A different clock in gives a different clock out."},
+    {value: 1000, why: "That is the oscillator inside the clock block. Divide it by 4."},
+  ]}
+  explain="125 × 8 / 4 = 250 MHz. The ratio 2 is built into the file. The input comes from a clock chip on the board that somebody programs separately. Module 9 shows how to notice when the two do not fit."
+/>
+
+<Ask id="s5-ask-fail-early" />
+
+## Check your work
+
+- [ ] `git -C ~/casper/mlib_devel branch` shows `m2022a`.
+- [ ] The doctor ends with `ready to build`, or you can explain each line that is not `ok`.
+- [ ] The dry run prints eleven `ok` lines.
+- [ ] `./startsg` opens MATLAB, and the line `Using python` names your environment.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `pip` fails at `xml2vhdl` | An old or a faulty version of pip. CASPER's page names 21.3.1 as one that fails | `pip install --upgrade pip` in the environment. 23.0.1 worked here |
+| `ERROR: Directory .../casper_library is not writable by you.` | You cloned with `sudo` | Delete the folder and clone as yourself |
+| `ERROR: XILINX_PATH '~/Xilinx/...' is not a readable directory.` | The `~` is inside quotes, and the shell only expands it outside them | Write the full path |
+| Blocks show as broken links in Simulink | You started `matlab` and not `./startsg` | Close MATLAB, run `./startsg` |
+| The doctor names your branch as unknown | You are on `master`, or on a commit without a branch | `git checkout m2022a` |
+
+<details>
+<summary>The lab: <code>labs/doctor/casper_doctor.py</code></summary>
+
+<CodeBlock language="python" title="labs/doctor/casper_doctor.py">{doctor}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Clone with the branch named, for the library and for AMD's device tree files.
+- For an RFSoC: `JASPER_BACKEND=vitis`, and `XLNX_DT_REPO_PATH` with `export`.
+- In the output of `startsg`, read the line `Using python` first.
+- Seconds: paths. Minutes: Python and the drawing. In Vivado: your design. At the very end: a tool or variable only the last step uses.
+- Anything a build needs at the end, check at the beginning.
+
+<Sources
+  from={{}}
+  note={<>CASPER, <a href="https://casper-toolflow.readthedocs.io/en/latest/src/Installing-the-Toolflow.html">Installing the toolflow</a>, <a href="https://casper-toolflow.readthedocs.io/en/latest/src/Configuring-the-Toolflow.html">Configuring the toolflow</a> and the tutorial <a href="https://casper-toolflow.readthedocs.io/projects/tutorials/en/latest/tutorials/rfsoc/tut_getting_started.html">Getting started with RFSoC</a>. The source of <code>startsg</code>, <code>exec_flow.py</code> and <code>toolflow.py</code> in <a href="https://github.com/casper-astro/mlib_devel">mlib_devel</a>, which was run here with Python 3.8 and stand-ins for MATLAB, Vivado and xsct. The matching device tree branch: the <a href="https://www.mail-archive.com/casper@lists.berkeley.edu/msg09097.html">CASPER mailing list</a>, November 2023. No step that needs MATLAB or Vivado has been run for this course yet.</>}
+/>

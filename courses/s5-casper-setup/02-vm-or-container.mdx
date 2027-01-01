@@ -1,0 +1,221 @@
+---
+title: "Why a VM or container: keep an old operating system away from your new one"
+sidebar_label: "2. VM or container"
+sidebar_position: 2
+description: Choose between a virtual machine, a container and a second disk for the CASPER toolchain, size it, and set it up so that licenses and files survive.
+tools: [casper]
+tool_check: pending
+weight: useful
+matters: Sooner or later every hardware engineer has to keep a toolchain alive that no longer runs on a current machine.
+engineer_review: pending
+---
+
+By the end of this module you have an Ubuntu 20.04 system for the CASPER tools, in a virtual machine or a container, with enough memory and disk, and with a place for your files that outlives it.
+
+**You need:** a 64-bit Intel or AMD computer. 32 GB of memory and 500 GB of free disk make this comfortable. Macs with Apple processors will not do, because MATLAB, Vivado and Model Composer for Linux are all built for x86-64.
+
+## The problem
+
+[Module 1](./01-version-matrix.mdx) ended with Ubuntu 20.04. Ubuntu stopped giving it free standard updates on 31 May 2025. Your laptop probably runs something newer, and it should.
+
+You could install Ubuntu 20.04 on the whole machine. Then you browse the web and read mail on a system that gets no security updates by default. You could also force the old tools onto a new Ubuntu. CASPER's documentation has a page of tips for 24.04: packages from an older release, libraries moved out of the way, a linker swapped for another. It also says what that is: untested, and at your own risk.
+
+The clean answer is to run the old system *inside* the new one. There are two ways, and they isolate different things.
+
+| | <Term>virtual machine</Term> | <Term>container</Term> |
+| --- | --- | --- |
+| What is inside | A whole computer: its own kernel, disk and desktop | Only files: another Ubuntu's programs on your own kernel |
+| Starts in | A minute | A second |
+| Memory and disk | Reserved for it | Shared with everything else |
+| MATLAB's windows | Work as on a desktop | Need your display passed in |
+| Host | Linux or Windows | Linux. On Windows or a Mac, Docker itself hides a virtual machine |
+| Going back | Snapshots | Throw it away and start the image again |
+
+**Use a virtual machine if this is your first time.** CASPER's own documentation mentions it, with one warning: builds take longer. MATLAB and Simulink are desktop programs, and a virtual machine gives them a real desktop. Use the container once the setup works, for builds on a server.
+
+A third way is an old computer or a second disk with nothing but Ubuntu 20.04 on it. It is the fastest and the least convenient. If a lab machine is free, take it.
+
+<Quiz
+  id="s5-vm-container-pick"
+  title="Pick one"
+  questions={[
+    {
+      prompt: "A group wants to build the same five models every night on a Linux server, with nobody logged in. Which fits best?",
+      choices: [
+        {text: "A virtual machine with a desktop, started by hand", why: "It works, but somebody has to keep it alive, and nobody needs the desktop at night."},
+        "A container, started for each build and deleted after it",
+        {text: "Ubuntu 20.04 on the server itself", why: "Then the whole server runs an old system because one tool needs it."},
+      ],
+      answer: 1,
+      explain: "Each build starts from exactly the same image. Nothing left over from yesterday can make today's build pass or fail.",
+    },
+  ]}
+/>
+
+<GutCheck
+  id="s5-gut-kernel"
+  title="Which Ubuntu is this?"
+  ask="Is the container set up correctly for CASPER?"
+  call="believe"
+  callWhy={{
+    check: "Look at what each line reports. One asks the files, the other asks the kernel, and a container only has its own files.",
+    wrong: "Nothing is mixed up. A container never has a kernel of its own.",
+  }}
+  reasons={[
+    "The files say 20.04, and the kernel line always shows the host's",
+    {text: "The kernel was upgraded inside the container", why: "There is no kernel inside the container to upgrade."},
+    {text: "The image was built on Ubuntu 24.04 by mistake", why: "Then the first command would say 24.04."},
+  ]}
+  reason={0}
+  tell="Programs care about the libraries they load, and those come from the container: 20.04. The kernel's interface hardly changes, so a newer one is normally harmless. In a virtual machine the two lines would agree."
+>
+
+An example of what you can see inside the container, on a laptop that runs Ubuntu 24.04:
+
+```text
+$ grep PRETTY /etc/os-release
+PRETTY_NAME="Ubuntu 20.04.6 LTS"
+$ uname -r
+6.8.0-51-generic
+```
+
+</GutCheck>
+
+That example also shows a 20.04.**6**, one point release past the end of AMD's list for the `m2022a` row. Do not lose sleep over it.<FieldNote>A point release is the same Ubuntu with its updates already rolled in. An updated 20.04.3 and a fresh 20.04.6 hold nearly the same packages. What does change with the point release is the default kernel of a desktop install. If you ever open a case with AMD, they will ask for a release that is on the list, so note which one you have.</FieldNote>
+
+## How big?
+
+**Memory.** What fills it is Vivado, and what sets Vivado's appetite is the chip. [S2](../s2-vivado-vitis) works through AMD's figures: plan on 17 GB at the peak for a chip this size. MATLAB stays open during the build, and MathWorks recommends 8 GB for it.
+
+<NumericAnswer
+  id="s5-vm-memory"
+  title="Memory for the virtual machine"
+  prompt="Vivado peaks at 17 GB, MATLAB is open with 8 GB, and the Ubuntu desktop takes 2 GB. How much memory must the virtual machine have at the worst moment, in GB?"
+  answer={27}
+  tolerance={0.5}
+  unit="GB"
+  traps={[
+    {value: 17, why: "The jasper command runs Vivado from inside MATLAB, so MATLAB is still there when Vivado peaks."},
+    {value: 19, why: "You left out MATLAB, which waits in memory until the build ends."},
+    {value: 16, why: "16 GB is a common size for a laptop, not the sum of these three."},
+  ]}
+  explain="17 + 8 + 2 = 27 GB, so give it 32. On a 32 GB laptop that leaves nothing for the host: start the build from a terminal instead (module 9), and close MATLAB first."
+/>
+
+**Disk.** CASPER's installation page warns that AMD's all-in-one installer for the `m2022a` row needs about 300 GB while it unpacks. Much of that comes back afterwards. Give the virtual disk 400 GB and let it grow as it fills, which is the default in most virtual machine programs.
+
+**Processors.** Vivado uses at most eight threads on one design. Give the machine up to eight, and leave your host at least two.
+
+## Way one: a virtual machine
+
+1. Install a virtual machine program: GNOME Boxes or virt-manager on Linux, VirtualBox or VMware on Windows.
+2. Download the Ubuntu 20.04 **desktop** image, `ubuntu-20.04.6-desktop-amd64.iso`, from Ubuntu's release server. Compare its SHA-256 sum with the one on the same page.
+3. Make a new machine: Linux, Ubuntu 64-bit, 32 GB, up to 8 processors, a 400 GB disk that grows.
+4. Before the first start, open its network settings and **write down the MAC address**. Set it as fixed if the program offers that. You will see why below.
+5. Install Ubuntu. Then, in a terminal:
+
+```bash
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y build-essential git python3-venv python3-pip device-tree-compiler libtinfo5 libncurses5
+```
+
+6. Shut it down and take a **snapshot** called `clean-ubuntu`.
+
+`device-tree-compiler` looks out of place in that list. It provides `dtc`, which runs in the very last step of an RFSoC build. Without it, a build fails after Vivado has done all its work.
+
+Take another snapshot after MATLAB (module 3), after Vivado (module 4), and after the first build that works (module 9). Each of these steps costs hours, and a snapshot costs a minute.
+
+To keep getting security updates, register the system with Ubuntu Pro. It is free for personal use on up to five machines and covers 20.04 until 2030.
+
+## Way two: the course's container
+
+The repository has a recipe for the `m2022a` row in `toolchains/containers/casper`. It holds Ubuntu 20.04, Python 3.8 and the CASPER library. It does not hold MATLAB or Vivado, which are licensed: you install those on the host and show them to the container.
+
+```bash
+docker build -t rfsocu-casper:m2022a toolchains/containers/casper
+
+docker run --rm -it \
+  -v /opt/MATLAB/R2022a:/opt/MATLAB/R2022a:ro \
+  -v /tools/Xilinx:/tools/Xilinx:ro \
+  -e XILINXD_LICENSE_FILE=2100@your-license-server \
+  -e DISPLAY -v /tmp/.X11-unix:/tmp/.X11-unix \
+  -v "$PWD":/work -w /work rfsocu-casper:m2022a
+```
+
+Each `-v` shows one folder from the host inside the container. `:ro` makes it read-only. Your own work lives in `/work`, which is the folder you started from.
+
+Two warnings. Everything written outside `/work` is gone when the container stops, because of `--rm`. And the settings file baked into the image is for plain FPGA boards. For an RFSoC you will write your own in [module 5](./05-clone-and-configure.mdx), keep it in `/work`, and name it when you start: `/opt/casper/mlib_devel/startsg /work/startsg.local`.
+
+<Parsons
+  id="s5-docker-run"
+  title="Build the command"
+  prompt="Put the command together so that your files survive, and the tools cannot be changed by accident. One line does not belong."
+  lines={[
+    "docker run --rm -it \\",
+    "  -v /opt/MATLAB/R2022a:/opt/MATLAB/R2022a:ro \\",
+    "  -v /tools/Xilinx:/tools/Xilinx:ro \\",
+    "  -v \"$PWD\":/work -w /work \\",
+    "  rfsocu-casper:m2022a",
+  ]}
+  distractors={[{text: "  -v \"$PWD\":/work:ro -w /work \\", why: "Read-only is right for the tools and wrong for your own folder: the build could not write its results."}]}
+  swappable={[[1, 2, 3]]}
+/>
+
+## Licenses see a different computer
+
+A <Term>node-locked license</Term> names one computer by its <Term>host ID</Term>, usually the MAC address of a network card. A virtual machine has its own network card, with an address that its program made up. So a license for your laptop does not work inside the virtual machine on that laptop.
+
+- Make the license for the virtual machine's address, the one you wrote down in step 4.
+- Never let that address change. Copying a virtual machine usually gives the copy a new one, and its licenses stop working.
+- With a <Term>floating license</Term>, none of this matters. The machine only has to reach the server.
+- In a container, set the address yourself with `--mac-address`, or use a floating license.
+
+MathWorks ties its licenses to a computer and a user in a similar way, and you activate MATLAB *inside* the virtual machine.
+
+<Quiz
+  id="s5-cloned-vm"
+  title="The copied machine"
+  questions={[
+    {
+      prompt: "You copy your working virtual machine for a colleague. On the copy, MATLAB opens, but Vivado says that it finds no license. The license file is in the same place. What happened?",
+      choices: [
+        {text: "The file was damaged in the copy", why: "Then the whole disk image would be suspect. Look for what is different by design."},
+        "The copy got a new MAC address, and the file names the old one",
+        {text: "Vivado needs to be installed again", why: "It starts and looks for a license, so the installation is fine."},
+      ],
+      answer: 1,
+      explain: "Run ip link on both machines and compare with HOSTID in the file. Also ask whether your license allows a second person to run it at all. A copied address makes the tool start. It does not make the use legal.",
+    },
+  ]}
+/>
+
+<Ask id="s5-ask-vm-container" />
+
+## Check your work
+
+- [ ] `grep VERSION_ID /etc/os-release` says `20.04` inside the machine or container.
+- [ ] `free -h` shows at least 27 GB in total, and `df -h ~` at least 300 GB free in a virtual machine.
+- [ ] `dtc --version` prints a version.
+- [ ] You have a snapshot, or you have proved that a file in `/work` survives a restart of the container.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| The virtual machine is very slow from the start | Hardware virtualization is off in the computer's firmware | Turn on VT-x (Intel) or SVM (AMD) in the firmware settings |
+| `cannot connect to X server` or no MATLAB window from the container | The container may not use your display | On the host: `xhost +local:`, then start the container again. Undo it later with `xhost -local:` |
+| `Permission denied` for files in `/work`, back on the host | The container wrote them as root | `sudo chown -R $USER .` in that folder |
+| A tool is missing that was there yesterday | You installed it in a container started with `--rm` | Add it to the recipe and build the image again |
+
+## What to remember
+
+- Tools from different years can share a computer if each has its own operating system.
+- A virtual machine brings its own kernel and desktop. A container brings only files.
+- Plan for the worst moment: 27 GB of memory with MATLAB open, and about 300 GB of disk during the installation.
+- A node-locked license sees the virtual machine as a different computer. Fix its MAC address on the first day.
+- Snapshots turn an afternoon of repair into a minute.
+
+<Sources
+  from={{}}
+  note={<>CASPER, <a href="https://casper-toolflow.readthedocs.io/en/latest/">A note on operating systems</a> (virtual machines, disk space, the tips for 24.04). Ubuntu, <a href="https://ubuntu.com/blog/20.04-end-of-standard-support">Ubuntu 20.04 end of standard support</a>. MathWorks, system requirements for R2022a on Linux (processor and memory). AMD UG973 and UG1483, 2023.1 editions (operating systems). Docker, <a href="https://docs.docker.com/reference/cli/docker/container/run/">docker run</a>. The course's own container recipe. Nobody has yet run MATLAB or Vivado in this virtual machine or container for this course.</>}
+/>

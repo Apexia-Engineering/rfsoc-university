@@ -59,7 +59,7 @@ Rounding happens once after the window and once in each FFT stage, always half t
 | `s_axis_tdata` | 32 | I in bits 15:0, Q in bits 31:16 |
 | `s_axis_tvalid` | 1 | |
 | `s_axis_tready` | 1 | Always 1. The ADC cannot wait, so the core never asks it to |
-| `overflow_in` | 1 | High for one clock when something in front of the core loses a sample, such as a FIFO. Tie to 0 if nothing can |
+| `overflow_in` | 1 | High for one clock, synchronous to `aclk`, when something in front of the core loses a sample, such as a FIFO. Tie to 0 if nothing can |
 | `s_axi_*` | | AXI4-Lite slave, 32-bit data, 16-bit address |
 | `irq` | 1 | The same as STATUS bit 1, done. High from the end of a run until the next start |
 
@@ -180,5 +180,7 @@ From C, `fwrite` the window to `tone.u64`, `two_tones.u64`, `floor_1.u64` and `f
 - 65536 frames of the largest possible power, in the averager alone.
 - Every register, byte strobes, write address and data in either order, and a slow master.
 - `make mutate` makes 32 separate changes to the RTL, one at a time. MUTATION_RESULT
+
+**Testing your own RTL.** The tests in `tests/tb_core.py` touch only the ports of `spectrum_core`, so they work on anything with the same ports. Point them at another folder of Verilog or SystemVerilog with `RTL=path/to/your/rtl python3 -m pytest tests/test_rtl.py -k test_core`.
 
 What no test here can tell you: whether it meets timing in Vivado, and what a real converter does to it.

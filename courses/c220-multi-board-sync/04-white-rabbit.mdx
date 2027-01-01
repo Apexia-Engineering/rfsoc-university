@@ -1,0 +1,281 @@
+---
+title: "White Rabbit timing"
+sidebar_label: "4. White Rabbit"
+sidebar_position: 4
+description: Work out a clock offset from four timestamps, see why two-way timing cannot see an uneven link, follow the three steps from PTP to White Rabbit, and decide whether your boards need it.
+tools: [python]
+weight: useful
+matters: When boards are too far apart for a clock cable, this is the method laboratories and observatories use, and its core idea appears in every networked instrument.
+board_check: pending
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import twoWay from '!!raw-loader!./labs/two-way/two_way.py';
+
+By the end of this module you can set one clock from another over a fibre with four timestamps and a subtraction. You can say what error that method can never see, and how <Term>White Rabbit</Term> removes it. You can also tell a precise result from an accurate one, which is the skill that matters here, and say how White Rabbit would reach an RFSoC board today.
+
+**You need:** [module 3](./03-pps-gps-timestamps.mdx), and Python 3 with NumPy.
+
+## When a cable is not enough
+
+Modules 1 to 3 assumed that the boards are close together. Coax for a reference works well over tens of metres. Over a kilometre its loss, its temperature and the ground currents between buildings defeat it. Fibre has none of those problems. What it has is delay: about 4.9 µs for every kilometre, which changes as the fibre warms up. So the boards must *measure* the delay while they run, and correct for it.
+
+## Four timestamps
+
+Board A has the right time. Board B does not, and wants to know by how much. They exchange two messages and write down four times, each on its own clock:
+
+```mermaid
+sequenceDiagram
+  participant A as Board A (right time)
+  participant B as Board B (ahead by θ)
+  Note over A: t1, sent
+  A->>B: Sync
+  Note over B: t2, received
+  Note over B: t3, sent
+  B->>A: Delay request
+  Note over A: t4, received
+```
+
+Let the message take $d_{AB}$ on the way out and $d_{BA}$ on the way back, and let board B's clock be ahead by $\theta$. Then
+
+$$
+t_2 - t_1 = d_{AB} + \theta, \qquad t_4 - t_3 = d_{BA} - \theta
+$$
+
+There are two equations and three unknowns. So we assume something: that the link takes **the same time in both directions**. With $d_{AB} = d_{BA} = d$, the sum and the difference give both answers:
+
+$$
+\theta = \frac{(t_2 - t_1) - (t_4 - t_3)}{2}, \qquad d = \frac{(t_2 - t_1) + (t_4 - t_3)}{2}
+$$
+
+This is the heart of <Term>PTP</Term>, the IEEE 1588 standard, and of network time in general.
+
+<NumericAnswer
+  id="c220-ptp-offset"
+  title="Set the clock"
+  prompt="The four timestamps are t1 = 1,000 ns, t2 = 51,350 ns, t3 = 53,350 ns and t4 = 103,000 ns. How far ahead is board B's clock, in nanoseconds?"
+  answer={350}
+  tolerance={0.5}
+  unit="ns"
+  traps={[
+    {value: 50000, why: "That is the delay of the link: the sum over two. The offset is the difference over two."},
+    {value: 700, why: "You have the difference, 50,350 − 49,650 = 700. The offset appears in it twice, so halve it."},
+    {value: -350, why: "The size is right. Board B's stamps are too late on the way out and too early on the way back, so it is ahead."},
+  ]}
+  explain="t2 − t1 = 50,350 and t4 − t3 = 49,650. Half the difference is 350 ns, and half the sum is the delay, 50,000 ns, which is about 10 km of fibre."
+/>
+
+### The error it cannot see
+
+Suppose the two directions differ by $a = d_{AB} - d_{BA}$. Put that into the equations, and the offset you compute is wrong by exactly
+
+$$
+\frac{a}{2}
+$$
+
+Nothing in the four timestamps shows it. You can average for a year and the answer will stay wrong by the same amount. This is called <Term>link asymmetry</Term>, and every two-way method has it. It comes from different cable lengths in each direction, different electronics for sending and receiving, network switches with a queue in one direction only, and the colour of the light.
+
+<NumericAnswer
+  id="c220-asymmetry"
+  title="One patch cord too many"
+  prompt="A link uses separate fibres for the two directions. Somebody adds a 5 m patch cord (4.9 ns per metre) to one of them. How far off is the clock now, in nanoseconds?"
+  answer={12.25}
+  tolerance={0.1}
+  unit="ns"
+  traps={[
+    {value: 24.5, why: "That is the asymmetry. Half of it goes into the offset and the other half into the delay."},
+    {value: 0, why: "PTP measures the total delay, not each direction. It has no way to know that only one of them grew."},
+  ]}
+  explain="5 m × 4.9 ns/m = 24.5 ns of asymmetry, so 12.25 ns of clock error. The servo would still report an offset of zero."
+/>
+
+## From microseconds to picoseconds
+
+White Rabbit takes PTP and removes its errors one at a time. The lab does the same to a simulated link:
+
+```bash
+cd courses/c220-multi-board-sync/labs/two-way
+python3 two_way.py --km 10
+```
+
+```text
+10 km of fibre, 1550 nm one way and 1310 nm the other, 400 exchanges
+method                         mean error      scatter
+software timestamps             230329 ps 6935430.5 ps
+hardware timestamps, 8 ns        13606 ps    2001.6 ps
+plus phase (2 ps)                13507 ps       2.0 ps
+plus link model                      0 ps       2.0 ps
+```
+
+Look at the two columns separately. They tell different stories.
+
+**Step 1: timestamps in hardware.** When software notes the time of a message, it is late by however long the operating system took to notice. The lab assumes an average of 10 µs for that. A timestamp made in the FPGA, as the message passes, is good to one clock: 8 ns for gigabit Ethernet.
+
+**Step 2: one frequency, and a measured phase.** In <Term>Synchronous Ethernet</Term> each device runs from the clock it recovers from the incoming signal, so board B has *exactly* board A's rate. Now nothing slides any more, and the remaining fraction of a clock is a fixed phase that can be measured. That takes a phase detector with picosecond resolution, which the next section builds out of flip-flops. The scatter falls by a factor of a thousand. **The mean does not move at all.**
+
+**Step 3: a model of the link.** White Rabbit uses one fibre for both directions, with 1310 nm light one way and 1550 nm the other. That makes both paths the same length. But glass slows the two colours differently: the group index of common fibre is 1.4676 at 1310 nm and 1.4682 at 1550 nm. Over 10 km that is 20 ns of asymmetry. Because its cause is known, it can be calculated. White Rabbit measures the round trip, takes off the fixed delays of the electronics, which are calibrated once for each device, and splits the rest in the known ratio. Now the mean goes to zero.
+
+<GutCheck
+  id="c220-gut-two-picoseconds"
+  title="Locked to two picoseconds"
+  call="check"
+  callWhy={{
+    believe: "The servo drives its own reading to zero. It reports what it can see, and it cannot see the asymmetry.",
+    wrong: "The link works well, and the scatter is real. What is missing is any evidence about accuracy.",
+  }}
+  reasons={[
+    "The servo only reports its own reading, and no calibration was entered, so a fixed error of nanoseconds would not show",
+    {text: "2 ps is better than any FPGA can do", why: "Published White Rabbit links reach a few picoseconds of scatter, with ordinary flip-flops."},
+    {text: "The mean should be larger than the scatter", why: "A servo forces its own mean to zero. That says nothing either way."},
+  ]}
+  reason={0}
+  tell="Scatter is precision. Nobody has measured accuracy yet. In the lab, this same state has a true error of 13.5 ns: 10 ns from the two colours of light and 3.5 ns from the electronics. Bring both boards to one bench, or carry a third clock between them, and compare their PPS outputs directly. Until then, write 2 ps of scatter, offset unknown."
+>
+
+A status page, in the style of the lab's output:
+
+```text
+link            10 km, 1310 / 1550 nm, up
+servo           tracking phase
+clock offset    mean 0 ps, scatter 2 ps over 400 exchanges
+calibration     none entered
+```
+
+The report says: "The remote board is synchronized to 2 ps."
+
+</GutCheck>
+
+<Limits id="c220-link-offset" />
+
+## Measure picoseconds with a flip-flop
+
+How does an FPGA see a picosecond, when its flip-flops run at 125 MHz and a clock lasts 8000 ps? It uses the same trick as a strobe light on a spinning wheel. Sample both clocks with a **third clock that is very slightly slower**. Each sample lands a little later in the cycle than the one before, so the sampled signal is a slow-motion copy of the clock.
+
+White Rabbit's helper clock runs at $125 \times \frac{16384}{16385}$ MHz. Each sample therefore creeps forward by $8\text{ ns}/16384 = 0.49$ ps, and the slow copy repeats at
+
+$$
+\frac{125\text{ MHz}}{16385} = 7.63 \text{ kHz}
+$$
+
+Do that to both clocks and count the helper clocks between their slow edges. Every count is half a picosecond. The name is <Term>DDMTD</Term>, for digital dual mixer time difference.
+
+<GutCheck
+  id="c220-gut-ddmtd"
+  title="Half a picosecond from an 8 ns clock"
+  call="believe"
+  callWhy={{
+    check: "Try a few other phases in the lab. It holds for all of them.",
+    wrong: "The flip-flop does not need to be fast. It only has to decide 0 or 1, thousands of times, at slightly different moments.",
+  }}
+  reasons={[
+    "Each sample is taken 0.49 ps later in the cycle than the last, so counting samples counts half picoseconds",
+    {text: "The FPGA's delay lines have that resolution", why: "No delay line is used here, and those in an UltraScale+ part have steps of a few picoseconds."},
+    {text: "Averaging over many clocks beats the noise down to any level", why: "Averaging helps with the jitter. The resolution itself comes from the small difference between the two frequencies."},
+  ]}
+  reason={0}
+  tell="Resolution in time does not need speed. It needs a small, known difference in rate, and patience: one answer takes 131 µs here. The 5 ps of jitter in the second line costs only about a picosecond, because the many changes around each slow edge average out."
+>
+
+```bash
+python3 two_way.py --ddmtd 1234
+```
+
+```text
+true 1234.0 ps, read 1234.4 ps with 0 ps of clock jitter; one count is 0.488 ps
+true 1234.0 ps, read 1235.4 ps with 5 ps of clock jitter; one count is 0.488 ps
+```
+
+</GutCheck>
+
+## What real links do
+
+These are measurements that other people published:
+
+| Who, and what | Accuracy | Precision |
+| --- | --- | --- |
+| CERN, 2011: one link of 5 km | 162 ps mean offset | 5.5 ps standard deviation |
+| CERN, 2011: three links in a row, 15 km | 135 ps | 6.1 ps |
+| NIST: a loop through two buildings | under 100 ps after careful calibration | under 20 ps at all averaging times |
+| NIST: the same link over 100 days | drifted by about 40 ps | |
+| NIST: a master module in a climate chamber | 29 ps for each °C | |
+
+Read them with an array in mind. At 1 GHz, 5.5 ps is 2 degrees: excellent. 162 ps is 58 degrees, but it is a constant, so calibrate it once with a common signal and forget it. The row to worry about is the last one. 29 ps per degree is 10 degrees of phase for each degree in the room. Put the timing equipment somewhere with a steady temperature.
+
+White Rabbit became part of the IEEE 1588 standard in 2019, as its **High Accuracy** profile. You will meet it under both names.
+
+## White Rabbit and your RFSoC
+
+There are two ways to connect them.
+
+**Next to the board.** Buy a White Rabbit node, a small box or card that ends the fibre and gives a clean 10 MHz and a PPS. Feed those to the board's reference input and to the PPS circuit of module 3. Your bitstream does not change. This is the sensible start.
+
+**Inside the board.** The White Rabbit core is open source, and it can run in an FPGA's own fabric with one of its fast serial transceivers. The boards it supports are in the `wr-cores` repository. At the time of writing, in December 2026, its UltraScale+ ports are for the ZCU102, the ZCU106 and the KR260, which use **GTH** transceivers. The fabric transceivers on the ZCU208 and ZCU216 are **GTY**, and there is no port for those. The clock it recovers would also have to reach the CLK104, as the reference for the converters. Treat it as a project of its own, not as an afternoon.
+
+And if your boards stand in one rack, you may not need any of this. The Berkeley design from module 1 distributes a 10 MHz reference over equal cables, which takes care of rate and phase. Then it runs the four-timestamp exchange over **plain copper wires between fabric pins**, only to find the offset between the boards' sample counters. Because the clocks are already locked, the offset comes out as a whole number of clocks, and it has to be found only once.
+
+<Quiz
+  id="c220-need-wr"
+  title="Which one do you need?"
+  questions={[
+    {
+      prompt: "Four ZCU216 boards sit in one rack and must sample as one array at 3 GHz. What is the best plan?",
+      choices: [
+        {text: "A White Rabbit link to each board", why: "It would work, and it adds boxes and temperature drift to a problem that four equal cables solve better."},
+        "One reference and one trigger source, equal cables, and a phase calibration",
+        {text: "A GPSDO for each board", why: "Each would wander by nanoseconds. At 3 GHz one nanosecond is three whole turns of phase."},
+        {text: "PTP over the boards' Ethernet ports", why: "Ordinary PTP gives nanoseconds at best, and no shared frequency."},
+      ],
+      answer: 1,
+      explain: "Over a few metres, a clock in a cable is the quietest and most stable link there is. Fibre methods earn their cost when distance takes the cable away.",
+    },
+    {
+      prompt: "The same four boards are now on four roofs, 2 km apart. What changes?",
+      choices: [
+        "A White Rabbit link to each roof, and a phase calibration on a signal that all four receive",
+        {text: "Nothing: use longer coax", why: "Loss, temperature and ground differences over kilometres make it worse than the fibre."},
+        {text: "GPSDOs are now good enough", why: "Distance does not change what an array needs. They are still nanoseconds apart."},
+      ],
+      answer: 0,
+      explain: "White Rabbit gives the shared rate and a phase that holds to some picoseconds. The common signal removes the constant that is left.",
+    },
+  ]}
+/>
+
+<Ask id="c220-ask-asymmetry" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/two-way`.
+- [ ] You can derive the offset and the delay from four timestamps on paper.
+- [ ] You can say how much clock error 10 ns of asymmetry makes, and why averaging does not help.
+- [ ] You can explain the two columns of the lab's table to somebody else.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| The offset reads zero, but the two PPS outputs are nanoseconds apart | Asymmetry. The servo cannot see it | Calibrate the fixed delays, and check the wavelengths and the fibre coefficient |
+| The offset changes by nanoseconds each time the link comes up | The transceiver's latency is different at every start | White Rabbit measures it at every link start. Plain PTP does not |
+| The offset follows the time of day | Temperature, in the modules more than in the fibre | Move the equipment, or log the temperature and correct for it |
+| Scatter of microseconds | Timestamps are made in software | Use hardware timestamps |
+
+## What to remember
+
+- Two-way timing gives the offset and the delay, if the link is the same in both directions.
+- Half of any asymmetry becomes clock error, and no amount of averaging shows it.
+- Scatter is precision. Only an outside comparison gives accuracy.
+- White Rabbit is PTP plus a shared frequency, a phase measurement and a calibrated link.
+- In one rack, use cables. Across a campus, use fibre.
+
+<details>
+<summary>The lab: <code>labs/two-way/two_way.py</code></summary>
+
+<CodeBlock language="python" title="labs/two-way/two_way.py">{twoWay}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>M. Lipiński, T. Włostowski, J. Serrano and P. Alvarez, <a href="https://white-rabbit.web.cern.ch/documents/White_Rabbit-a_PTP_application_for_robust_sub-nanosecond_synchronization.pdf">White Rabbit: a PTP application for robust sub-nanosecond synchronization</a>, ISPCS 2011 (link model, DDMTD settings, measured offsets). M. Lipiński, <a href="https://accelconf.web.cern.ch/icalepcs2021/papers/mopv011.pdf">The inclusion of White Rabbit into the global industry standard IEEE 1588</a>, ICALEPCS 2021. J. Savory, J. Sherman and S. Romisch, <a href="https://tf.nist.gov/general/pdf/2979.pdf">White Rabbit-based time distribution at NIST</a>. The <a href="https://gitlab.com/ohwr/project/wr-cores">wr-cores</a> repository, read in December 2026 (supported boards and transceivers). Corning, SMF-28e+ data sheet (group index). AMD, <a href="https://docs.amd.com/v/u/en-US/ug1410-zcu208-eval-bd">UG1410</a> (GTY transceivers on the ZCU208). Y. Xu et al., <a href="https://arxiv.org/abs/2506.09856">Multi-FPGA Synchronization and Data Communication for Quantum Control and Measurement</a>, 2025 (the exchange over copper).</>}
+/>

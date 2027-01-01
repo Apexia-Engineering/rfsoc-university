@@ -33,6 +33,12 @@ class Peripherals:
     def bit(self, name, p):
         return (int(getattr(self.dut, f"m_axil_{name}").value) >> p) & 1
 
+    def half(self, name, p):
+        """Port p's half of a bus. The other half may still be unknown."""
+        s = str(getattr(self.dut, f"m_axil_{name}").value)
+        n = len(s) // 2
+        return int(s[:n] if p else s[n:], 2)
+
     def drive(self):
         for n, v in self.out.items():
             getattr(self.dut, f"m_axil_{n}").value = v[0] | v[1] << 1
@@ -51,11 +57,11 @@ class Peripherals:
             wr, rd = self.bit("awvalid", p) and self.bit("wvalid", p), self.bit("arvalid", p)
             if not (wr or rd) or self.delay[p] is None or not int(d.aresetn.value):
                 continue
-            addr = (int(d.m_axil_addr.value) >> (16 * p)) & 0xFFF
+            addr = self.half("addr", p) & 0xFFF
             for _ in range(self.delay[p] - 1):
                 await FallingEdge(d.aclk)
             if wr:
-                self.mem[p][addr] = (int(d.m_axil_wdata.value) >> (32 * p)) & 0xFFFFFFFF
+                self.mem[p][addr] = self.half("wdata", p)
                 take, answer, ready = ("awready", "wready"), "bvalid", "bready"
             else:
                 self.rdata[p] = self.mem[p].get(addr, 0)

@@ -1,0 +1,120 @@
+# Interview questions for F2, one per module. STYLE.md, "Judging results", describes the fields.
+- id: f2-ask-sim-synth
+  level: new-grad
+  question: "What is the difference between simulating a VHDL design and synthesizing it?"
+  answer: "Simulation runs a model of the design on a computer and shows what every signal does over time. It tells me whether the logic is right. Synthesis turns the same code into LUTs, flip-flops and memories for one particular chip. Not all VHDL can be built: waiting for 10 ns or reading a file only makes sense in simulation. The two can also disagree, for example when a sensitivity list is incomplete, so a design that simulates is not finished. I still read the synthesis report, and I still check timing after place and route."
+  weak: "Saying that simulation is 'testing' and synthesis is 'compiling'. Name what each one produces, and give one way in which they can disagree."
+  follow: "A design passes simulation and fails on the board. What are the first three things you suspect?"
+  lesson: f2-vhdl/why-vhdl
+- id: f2-ask-first-error
+  level: new-grad
+  question: "You compile a file that worked yesterday and get 30 errors. What do you do?"
+  answer: "I fix the first one and compile again. One missing word or semicolon can confuse the parser about everything after it, so most of the 30 are probably not real. If the first message makes no sense on its own line, I look at the line above, because a parser notices a missing token only when it reaches the next one. And since it worked yesterday, I look at the diff: the mistake is in what changed."
+  weak: "Working through the list from top to bottom, or from the last message. The answer should show that you know why one mistake gives many messages."
+  follow: "The first error is on a line that says only `end process;`. What kind of mistake do you look for?"
+  lesson: f2-vhdl/invariants-and-style
+- id: f2-ask-std-logic-arith
+  level: engineer
+  question: "You inherit a file that uses `std_logic_arith` and `std_logic_unsigned`. What is wrong with that, and what do you do?"
+  answer: "They are not IEEE standards, although vendors put them in the ieee library. `std_logic_unsigned` makes arithmetic on a plain vector compile by assuming that it is unsigned, so the code does not say what the bits mean, and a signed signal gets treated as unsigned without a word. They also clash with `numeric_std`, because both define types called unsigned and signed. In new code I use `numeric_std` only. In a working old file I change it when I have a test that proves that the behaviour stays the same, not just for tidiness."
+  weak: "'They are old.' Say what can go wrong: the signedness is hidden. And show some judgement about when to touch code that works."
+  follow: "Two engineers convert the same file, and their results differ for negative inputs. How is that possible?"
+  lesson: f2-vhdl/design-units
+- id: f2-ask-multiple-drivers
+  level: new-grad
+  question: "In simulation, a signal is X for part of the time and correct for the rest. What does that suggest?"
+  answer: "Two drivers. When both put the same value on the wire it looks right, and when they disagree the result is X. So the X follows the data. I would search for every place that assigns the signal: two concurrent statements, or two processes. A signal that is U the whole time is different: nobody drives it. And an X that starts once and never goes away usually came in from somewhere else, so I would trace it back to the first signal that went X."
+  weak: "'It is uninitialized.' That gives U, not X, and it does not come and go. The pattern in time is the clue."
+  follow: "What would synthesis say about the same code?"
+  lesson: f2-vhdl/concurrency
+- id: f2-ask-sensitivity
+  level: new-grad
+  question: "What happens if you leave a signal out of the sensitivity list of a combinational process?"
+  answer: "In simulation, the process does not run when that signal changes, so its output keeps the old value until another signal in the list changes. Synthesis ignores the list and builds the right logic from the statements. So simulation and hardware disagree, and the simulation is the one that is wrong. Most simulators say nothing unless you ask for the warning. In VHDL-2008 I write `process (all)`, and the problem cannot happen."
+  weak: "'It infers a latch.' It does not. A latch comes from a path that assigns nothing. This mistake changes the simulation and leaves the hardware alone."
+  follow: "For a clocked process with a synchronous reset, what belongs in the list, and why not the reset?"
+  lesson: f2-vhdl/processes
+- id: f2-ask-signed-compare
+  level: new-grad
+  question: "A threshold detector fires whenever the input is negative. The comparison in the code is `if sample > limit`. What do you suspect?"
+  answer: "That the samples are signed and the comparison is not. In two's complement the top bit of a negative number is 1. Read as unsigned, minus 1 in 8 bits is 255, which is larger than any positive limit. If the ports are `std_logic_vector`, VHDL compares them in dictionary order, which has the same effect at equal widths. I would convert both sides to signed before comparing, and I would test with at least one negative value, with zero, and with the limit itself."
+  weak: "Fixing it without saying why negative numbers look large. Write out the bits of minus 1."
+  follow: "Would the bug show up with a sine wave at the input that never goes above the limit?"
+  lesson: f2-vhdl/operators
+- id: f2-ask-latch
+  level: new-grad
+  question: "What is an inferred latch, why is it a problem, and how do you prevent it?"
+  answer: "It is a memory that appears because a combinational process does not assign a signal on every path. The signal then has to keep its old value without a clock. Latches are open for as long as their enable is high, so a glitch on the enable can store the wrong value, and timing is hard to analyze. They also hide in simulation, because holding the old value often looks right. I prevent them by giving every output a default at the top of the process, and I check that the synthesis report says zero latches."
+  weak: "'You forgot an else.' True, but incomplete. A case with `when others => null`, or one output forgotten among five, does the same. Say how you would find it."
+  follow: "Does leaving out the else in a clocked process also infer a latch?"
+  lesson: f2-vhdl/storage-elements
+- id: f2-ask-signal-variable
+  level: new-grad
+  question: "What is the difference between a signal and a variable in a clocked process?"
+  answer: "A variable takes its new value at once, so the next line sees it. A signal takes its new value when the process suspends, so every line in that run sees the old one. In hardware, a signal assigned under `rising_edge` is always a register. A variable is only wiring if it is written before it is read in the same run. If it is read first, it has to remember the value from the last clock, so it becomes a register too. I use variables for intermediate results, and signals for everything that should be a register."
+  weak: "'Variables are for simulation', or 'variables are faster'. Neither is true. The interviewer wants to hear when a variable becomes a flip-flop."
+  follow: "Swap two lines in a process that uses a variable, and the latency changes by one clock. Explain why."
+  lesson: f2-vhdl/data-objects-and-types
+- id: f2-ask-fsm-stuck
+  level: engineer
+  question: "On the board, a state machine sometimes stops in a state and never leaves it. In simulation it never does. How do you approach it?"
+  answer: "First I want to see the state and its inputs, so I put a logic analyzer core on the state register and trigger on a long stay in that state. Then there are three usual causes. An input comes from another clock domain without a synchronizer, so two state bits saw different values of it. The reset is released at a random moment, so the bits start at different edges. Or the machine waits for an event that it can miss, like a one-cycle pulse that came early. If it is in a bit pattern that is no legal state, it is one of the first two. I fix the cause. I add safe-state recovery when the system needs it, and not to hide the bug."
+  weak: "'Add when others.' With an enumerated type, synthesis usually removes that branch, and it would only cover up the cause."
+  follow: "How could you tell from the captured state bits which of the three it is?"
+  lesson: f2-vhdl/state-machines
+- id: f2-ask-named-association
+  level: new-grad
+  question: "Why do most teams insist on named association in port maps?"
+  answer: "With named association each line says which port goes to which signal, so the order does not matter, and a reader can check it. With positional association, the meaning depends on the order of the ports in another file. If someone adds or moves a port of the same type, the code still compiles and connects the wrong wires. It is the kind of bug that a compiler cannot find, and naming the ports removes it for the price of some typing."
+  weak: "'It is more readable.' It is, but the real reason is the failure that stays silent. Describe it."
+  follow: "You see an adder whose results are right or exactly 4 too small. Where do you look?"
+  lesson: f2-vhdl/structural-design
+- id: f2-ask-pipeline
+  level: new-grad
+  question: "A path fails timing by 1 ns. What are your options?"
+  answer: "First I read the report: is the delay in the logic or in the routing? If it is logic, I put a register in the middle and account for the extra cycle everywhere downstream. I can also restructure the logic, for example a balanced tree instead of a chain of adders, or move work to the other side of a register. If most of the delay is routing, more registers can still help, and so can lower fan-out or better placement. Only if the requirement allows it do I lower the clock. And I check first that the path is real, because a path between unrelated clocks needs the right constraint and not a faster design."
+  weak: "'Add a pipeline stage' with nothing about the latency. Everything that travels next to the data, such as a valid bit, has to be delayed by the same amount."
+  follow: "The path is a feedback loop, such as an accumulator. Can you still pipeline it?"
+  lesson: f2-vhdl/thinking-in-rtl
+- id: f2-ask-for-loop
+  level: new-grad
+  question: "What does synthesis do with a for loop that runs 16 times?"
+  answer: "It writes out the body 16 times and builds all 16 copies. They all work in the same clock cycle, so the loop takes no time, but it takes area. If each pass uses the result of the one before, the copies form a chain, and that chain is one long path. So the bounds have to be constants. If I want one step per clock instead, I write a counter and a register, which reuses one piece of hardware over 16 cycles."
+  weak: "'It runs 16 times.' In hardware nothing runs. Talk about area and about the length of the path."
+  follow: "Your loop adds 64 numbers and fails timing. What do you change?"
+  lesson: f2-vhdl/loops-and-generate
+- id: f2-ask-testbench-good
+  level: engineer
+  question: "All tests pass. How do you know that the tests are any good?"
+  answer: "I break the design on purpose and see whether a test fails. If I change a plus to a minus and everything stays green, the tests are not looking. Doing that systematically is called mutation testing. Then I check that the tests really ran: how many comparisons were made, how much time was simulated, which states and corner cases were reached. And I check that the expected values come from somewhere other than the design, from the specification or a separate model."
+  weak: "'We have 100% code coverage.' Coverage says that a line ran. It does not say that anyone looked at the result."
+  follow: "Give me an example of a test that passes although nothing was simulated."
+  lesson: f2-vhdl/testbenches
+- id: f2-ask-slow-clock
+  level: new-grad
+  question: "You have a 100 MHz clock and need something to happen once per millisecond. How do you do it?"
+  answer: "With a counter that produces a one-cycle pulse every 100,000 clocks, used as a clock enable. I do not divide the clock with logic and use the result as a clock. That would create a second clock domain, with its own constraints, with crossings that need synchronizers, and with a clock that comes out of a flip-flop instead of a clock buffer. With an enable, the whole design stays on one clock and timing analysis covers all of it."
+  weak: "Describing the divided clock. Many beginners do. If you mention it, say why not."
+  follow: "Your 1 ms tick turns out to be 10 parts per million slow. Name two possible causes."
+  lesson: f2-vhdl/standard-circuits
+- id: f2-ask-rounding
+  level: engineer
+  question: "After a multiplication you have 30 fraction bits and you keep 15. What are your choices, and what does each one cost?"
+  answer: "Dropping the bits is free, but the result is always moved down, by half a step on average. In a long chain or an accumulator that becomes a DC offset. Rounding to nearest costs an adder. Plain round-half-up still has a small bias from exact halves. Rounding half to even removes that too, for a little more logic. I also have to decide about overflow: saturate anything that carries a signal, and wrap only where wrapping is the intention, as in a phase accumulator. And I check the result against a model that does exactly the same."
+  weak: "Talking about rounding and forgetting overflow, or not knowing that truncation has a bias. Say how large it is: half a step."
+  follow: "Where in a receiver would you see that half-step bias in a spectrum?"
+  lesson: f2-vhdl/modern-vhdl
+- id: f2-ask-random-test
+  level: engineer
+  question: "When do you use random stimulus, and what do you need around it to make it useful?"
+  answer: "When there are too many combinations to write by hand, such as reads and writes of a FIFO at arbitrary moments. It needs four things. A checker that works for any input, such as a scoreboard or a model, because I cannot write expected values for random data. A seed that is logged, so that a failure can be repeated. Limits on the random values, so that most of the time is spent in interesting cases. And a measure of what was reached, because a million random cycles may never fill the FIFO. I still write directed tests for the corner cases that I know."
+  weak: "'Random testing finds more bugs.' Only if something checks the result and you know what was covered."
+  follow: "Your random test has been green for a month. What could be wrong with it?"
+  lesson: f2-vhdl/verification-frameworks
+- id: f2-ask-uart-errors
+  level: new-grad
+  question: "You receive garbage from a serial port. How do you find out why?"
+  answer: "I send a known byte again and again and look at the line with a scope or a logic analyzer. The width of one bit tells me the real baud rate. If it is wrong, the clock frequency or the divider is wrong. If the speed is right, I compare bits: bytes that come back reversed mean the bit order is wrong, and everything inverted means a polarity problem. If short messages arrive and long ones break, I suspect an overrun with no FIFO, or a baud error near the limit. I choose a test byte that looks different when it is reversed or inverted, and never 0x00, 0xFF or 0xA5."
+  weak: "'Check the baud rate' and nothing more. Describe how you measure it, and what the wrong bytes themselves can tell you."
+  follow: "0x41 arrives as 0x82. What is wrong?"
+  lesson: f2-vhdl/capstone-uart

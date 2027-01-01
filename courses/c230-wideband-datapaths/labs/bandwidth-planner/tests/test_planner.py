@@ -1,0 +1,55 @@
+# SPDX-FileCopyrightText: 2026 Apexia LLC
+# SPDX-License-Identifier: MIT
+"""230: the numbers the lessons quote, worked out a second way."""
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import fifo  # noqa: E402
+import planner as p  # noqa: E402
+
+
+def test_one_full_band_stream():
+    need = p.sample_rate_gbps(4915.2, 16, False, 1)
+    assert need == pytest.approx(78.6432) == p.sample_rate_gbps(2457.6, 16, True, 1)
+    # 8192 sample bytes: exactly 1.2 million packets a second
+    assert need * 1e9 / 8 / 8192 == pytest.approx(1.2e6)
+
+
+def test_memory_rates():
+    assert p.ddr(p.BOARDS["rfsoc4x2"])["raw"] == pytest.approx(153.6)
+    z = p.ddr(p.BOARDS["zcu208"])
+    assert z["raw_each"] == pytest.approx(85.33, abs=0.01)
+    assert z["practical_each"] == pytest.approx(75.95, abs=0.01)
+    assert z["practical_each"] < p.sample_rate_gbps(4915.2, 16, False, 1) < z["raw_each"]
+
+
+def test_ethernet_slots():
+    e = p.ethernet(8192)
+    assert (e["frame"], e["wire"]) == (64 + 8192, 64 + 8192 + 24)
+    assert e["mtu"] == 8242
+    assert p.ethernet(1408)["max_gbps"] == pytest.approx(94.12, abs=0.01)
+
+
+@pytest.mark.parametrize("board,streams,bits,ddr_ok,eth_ok", [
+    ("rfsoc4x2", 1, 16, True, True),
+    ("rfsoc4x2", 2, 16, False, False),          # 157.3 Gb/s is over the raw 153.6
+    ("rfsoc4x2", 2, 12, True, False),
+    ("rfsoc4x2", 2, 8, True, True),
+    ("zcu208", 2, 16, False, False),            # under 170.7 raw, over 151.9 practical
+])
+def test_verdicts(board, streams, bits, ddr_ok, eth_ok):
+    text = "\n".join(p.report(p.BOARDS[board], 4915.2, bits, False, streams, 8192))
+    memory, net = text.split("Ethernet")
+    assert ("DOES NOT FIT" not in memory) == ddr_ok
+    assert ("DOES NOT FIT" not in net) == eth_ok
+
+
+def test_fifo_rides_through_a_refresh():
+    _, level = fifo.fill_levels(78.6432, 153.6)
+    # While the memory refreshes, the FIFO takes everything that arrives: 350 ns of 9.83 bytes/ns.
+    assert 3400 < level.max() < 4200
+    _, over = fifo.fill_levels(150.0, 153.6)
+    assert over[-1] > 5 * level.max()           # the average does not fit, so it never stops growing

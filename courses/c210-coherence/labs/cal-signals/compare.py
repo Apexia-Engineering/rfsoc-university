@@ -60,10 +60,11 @@ def errors(name, r, trials=20):
             y = r.capture(x)
             est = [c.noise_fit(y[0], y[i], rx.FS, 195.0) for i in range(1, r.n)]
         else:                                           # a pilot 30 dB under live traffic
-            pilot = white(N, -42, 1000 + t)
+            n = 32 * N if "longer" in name else N
+            pilot = white(n, -42, 1000 + t)
             # traffic comes from the antennas, so it reaches each channel with a phase of its own
             turn = np.exp(2j * np.pi * np.random.default_rng(t).random(r.n))
-            y = r.capture(pilot) + turn[:, None] * white(N, -12, 2000 + t)
+            y = r.capture(pilot) + turn[:, None] * white(n, -12, 2000 + t)
             a = np.array([c.pilot_gain(y[i], pilot) for i in range(r.n)])
             est = [(None, rx.phase(a[i] / a[0])) for i in range(1, r.n)]
         for i, (d, p) in enumerate(est, start=1):
@@ -76,10 +77,10 @@ def errors(name, r, trials=20):
 
 def table():
     print(f"{N} samples, total level -12 dBFS, 8 channels, 20 captures (simulated)")
-    print(f"{'':18s}{'delay error':>14s}{'phase error at 2000 MHz':>26s}")
-    for name in ("one tone", "comb of 9", "noise", "pilot at -30 dB"):
+    print(f"{'':24s}{'delay error':>14s}{'phase error at 2000 MHz':>26s}")
+    for name in ("one tone", "comb of 9", "noise", "pilot at -30 dB", "pilot, 32 times longer"):
         d, p = errors(name, rx.Receiver(8, seed=4))
-        print(f"{name:18s}{'cannot tell' if d is None else f'{d:.3f} ps':>14s}{p:22.3f} deg")
+        print(f"{name:24s}{'cannot tell' if d is None else f'{d:.3f} ps':>14s}{p:22.3f} deg")
 
 
 def swap():

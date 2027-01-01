@@ -1,0 +1,368 @@
+---
+title: "DDR memory and cache coherency"
+sidebar_label: "11. DDR and coherency"
+sidebar_position: 11
+description: Why DDR never gives you its peak rate, how much you can count on, which port to use from the PL, and why a perfect capture can show old data to the processor.
+tools: [python, ghdl, iverilog, cocotb, pytest]
+weight: core
+matters: Two sums and one habit from this page, the bandwidth budget, the reads in flight and the cache care, prevent the three most expensive surprises in an RFSoC data path.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import flightFig from './figures/reads-in-flight.json';
+import turnFig from './figures/ddr-turnaround.json';
+import staleFig from './figures/stale-capture.json';
+import socPy from '!!raw-loader!./labs/ddr-and-cache/soc.py';
+import driverPy from '!!raw-loader!./labs/ddr-and-cache/work/driver.py';
+import ddrPy from '!!raw-loader!./labs/ddr-and-cache/ddr_model.py';
+
+By the end of this lesson you can say how much of a DDR memory's rate a design may count on, keep a memory far away from your logic busy, choose the right port into it, and recognise stale cache data from across the room.
+
+**You need:** modules [8](./08-axi4-stream.mdx) to [10](./10-dma.mdx), and the virtual environment.
+
+## Two memories and their peaks
+
+An RFSoC board usually has two separate sets of <Term>DDR</Term> chips. One belongs to the processor system: Linux lives there, and the controller is a hard block. The other hangs on the PL, and its controller is IP that you put into the fabric. Both are sized with the same sum:
+
+$$
+\text{peak} = \text{transfers per second} \times \text{width in bytes}
+$$
+
+The processor's DDR4 runs at up to 2400 million transfers a second on these parts, and 64 bits are 8 bytes: **19,200 MB/s**. The PL side allows 2666 in a -2 part with single-rank components and 2400 in a -1. The RFSoC 4x2 base overlay sets its PL memory to 2400, so its peak is the same.
+
+Before you plan with a number like that, compare it with what a converter makes. One receiver channel of the base overlay produces 2457.6 million complex samples a second, 4 bytes each:
+
+<NumericAnswer
+  id="f7-channel-rate"
+  title="One channel against one memory"
+  prompt="What share of a 19,200 MB/s DDR peak does one channel of 2457.6 MSPS complex need, with 16 bits for I and 16 for Q? In percent."
+  answer={51.2}
+  tolerance={0.1}
+  unit="%"
+  traps={[
+    {value: 25.6, why: "That counts 2 bytes per sample. A complex sample has 16 bits of I and 16 bits of Q, 4 bytes."},
+    {value: 102.4, why: "That is for the converter's full 4915.2 MSPS. Decimation by 2 has halved the rate."},
+  ]}
+  explain="2457.6 x 4 = 9830.4 MB/s, and 9830.4 / 19,200 = 51.2 %. One of four channels takes half of everything the memory could do in theory."
+/>
+
+## Why you never get the peak
+
+A DRAM chip is not a big register file. It is a set of **banks**, and each bank is cut into thousands of strips. Such a <Term>DRAM row</Term> has to be opened before you can read or write it, which copies it into a buffer, and a different row in the same bank means closing the old one first. Three things eat into the peak:
+
+- **Opening rows.** From one opening to the next in the same bank takes about 45 ns with the 4x2's memory settings. In that time the bus could have moved 870 bytes.
+- **Turning the bus.** The same wires carry reads and writes. Each change of direction leaves a gap.
+- **<Term>Refresh</Term>.** DRAM forgets. Every 7.8 µs it stops for a few hundred nanoseconds to rewrite itself, and nobody gets any data.
+
+The controller fights back. It spreads neighbouring addresses over different banks, so that one bank works while another opens a row, and it reorders requests. It cannot do anything about refresh.
+
+`labs/ddr-and-cache/ddr_model.py` puts those rules into a short Python model and counts clocks. Next to it, the efficiency table AMD gives for its own PL controller:
+
+| Access pattern | The lab's model | PG150, 8-bit wide chips |
+| --- | --- | --- |
+| Read in order | 95.0 % | 94 % |
+| Write in order | 94.4 % | 89 % |
+| 64 reads, then 64 writes | 91.2 % | 90 % |
+| 4 reads, then 4 writes | 57.5 % | 51 % |
+| Random addresses, 2 reads, 2 writes | 23.3 % | 24 % |
+
+Two independent ways to the same picture. (The model knows nothing of the extra reads that the real controller slips into long writes to keep its timing calibrated, hence 94 against 89.) The pattern matters more than the memory: **the same chips give 18 GB/s or 4.5 GB/s, depending on how you ask.**
+
+<Plot data={turnFig} alt="Share of the DDR peak against the number of reads in a row before the bus turns to writes, on a logarithmic axis. It rises from 26 percent at one read to 57 percent at 4, 82 percent at 16, 91 percent at 64 and 94 percent at 256, and levels off below a line at 95.5 percent marked as all that refresh leaves." caption="Model: DDR4-2400, 64 bits, alternating runs of reads and writes of 64 bytes each, in rows that are already open." />
+
+<Limits id="f7-ddr-share" />
+
+<GutCheck
+  id="f7-gut-ddr-perfect"
+  title="A memory test with a perfect score"
+  ask="Would you write 19,200 MB/s into the design document as the rate this memory gives you?"
+  call="wrong"
+  callWhy={{
+    believe: "What does the DRAM do every 7.8 µs, whatever the access pattern? Then look at how long the test ran.",
+    check: "Put the length of the test next to the one thing no controller can avoid. That is enough to reject it as an average.",
+  }}
+  reasons={[
+    "The test ran for 5 µs and a refresh comes every 7.8 µs, so it measured a stretch without one",
+    {text: "Reads in order can reach at most 50 % of the peak", why: "With addresses spread over the banks they come close to 100 % between two refreshes."},
+    {text: "96,000 bytes are too much for one test", why: "They are far too few. A fair average needs many refresh intervals."},
+  ]}
+  reason={0}
+  tell="100 % of a DDR peak is a red flag, always. Ask what was left out: here it is the refresh, and the same pattern measured for longer gives 95 %. The other usual cause is a block small enough to fit into a cache, so that the DRAM was hardly used at all."
+>
+
+From the lab's model, reading in order:
+
+```text
+peak              19200 MB/s   (DDR4-2400, 64 bits)
+amount read       96,000 bytes
+time              5.0 µs
+rate              19200 MB/s   (100.0 % of the peak)
+```
+
+</GutCheck>
+
+<ThroughputExplorer />
+
+## Distance: bandwidth needs reads in flight
+
+Memory is also far away. From the clock in which your logic sends an address until the first data comes back, tens to hundreds of clocks pass, through the interconnect, the port, the controller and the chips. If you wait for each answer before you ask again, the bus is idle most of the time.
+
+The lab's `axi_mem` answers 32 clocks after it takes an address. Measured with bursts of 4, 16 and 64 beats, and with one to eight <Term>outstanding transactions</Term>:
+
+<Plot data={flightFig} alt="Share of the bus against reads in flight, for bursts of 4, 16 and 64 beats. With 64 beats the share is 65 percent for one read and 100 percent from two on. With 16 beats it is 32, 64, 96 and then 100 percent. With 4 beats it rises by about 10 percent per read and reaches 84 percent with eight." caption="Simulated: the axi-memory lab, with data arriving 32 clocks after the address." />
+
+With $K$ bursts of $L$ beats in flight, and $T$ clocks from sending an address to being able to send the next one:
+
+$$
+\text{share} = \min\left(1, \frac{K L}{T}\right)
+$$
+
+Here $T = L + 34$. The product $K L$ is the amount of data you have ordered ahead. To fill the bus you have to **order at least as many beats as the round trip has clocks.** This is the same law as a garden hose: a long hose delivers as much as a short one, but it has to be full first.
+
+<NumericAnswer
+  id="f7-in-flight"
+  title="How many reads?"
+  prompt="A read takes 150 clocks from sending the address to being able to send the next one. Your bursts have 16 beats. What is the smallest number of reads in flight that keeps the bus full?"
+  answer={10}
+  tolerance={0.1}
+  traps={[
+    {value: 9, why: "9 x 16 = 144 beats, and the round trip is 150 clocks. Six clocks in every 150 stay empty."},
+    {value: 150, why: "That would be right for bursts of one beat. Each of yours covers 16 clocks."},
+  ]}
+  explain="150 / 16 = 9.4, so 10. Or double the burst length to 32 beats, and 5 are enough."
+/>
+
+Writes suffer less, because the data travels with the address and only the response has to come back. That is why many read paths disappoint while the write path next to them is fine.<FieldNote>If a read path runs at a suspiciously exact fraction, a half, a third or a tenth, suspect a fixed number of reads in flight. Change the burst length and measure again. If the rate moves in proportion, you have found it.</FieldNote>
+
+## Ports into the processor's DDR
+
+The PL reaches the processor's memory through several ports, and they differ in two ways: how fast, and whether they look into the processor's caches.
+
+| Port | How many | Looks into the caches? | Use it for |
+| --- | --- | --- | --- |
+| **HP** | 4 | No | Samples. High rate, software takes care of the caches |
+| **HPC** | 2 | If you ask it to | Data the processor reads at once, when you would rather not manage caches |
+| **ACP** | 1 | Always | Small exchanges with the processor; only 16 or 64 bytes per transfer |
+| **ACE** | 1 | Both ways | Logic in the PL with a cache of its own. Rare |
+
+Facts about the HP ports that save time later:
+
+- They are up to 128 bits wide, and DS926 allows at most 333 MHz. In practice, 128 bits at 300 MHz is 4,800 MB/s in each direction.
+- Inside, they cut every burst to 16 beats. Asking for 256 beats does no harm, but it does not reach the memory as one burst.
+- **HP1 and HP2 share one input of the DDR controller.** If two streams have to run at full speed, HP1 and HP2 are the wrong pair.
+
+<Limits id="f7-hp-rate" />
+
+<GutCheck
+  id="f7-gut-hp-fast"
+  title="Almost all of a port"
+  ask="A colleague objects: nobody gets close to 100 % out of a memory, so this must be wrong. Would you believe the result?"
+  call="believe"
+  callWhy={{
+    wrong: "Which limit is this number close to: the port's, or the memory's?",
+    check: "A fair instinct after the last gut check. But work out what share of a 19,200 MB/s memory this is before you distrust it.",
+  }}
+  reasons={[
+    "The port is the bottleneck here, not the DRAM: 4.8 GB/s is only a quarter of what a 64-bit DDR4-2400 memory can do",
+    {text: "Large blocks do not suffer from refresh", why: "They do. The port's FIFO and the spare time of the memory absorb it."},
+    {text: "A 128-bit port at 300 MHz can carry much more than 4.8 GB/s, so there is room", why: "16 bytes times 300 MHz is 4.8 GB/s. There is no room at all, and that is fine."},
+  ]}
+  reason={0}
+  tell="Always ask: percent of what? Close to 100 % of an AXI port is healthy when the memory behind it has four times the capacity. Close to 100 % of the DRAM is impossible."
+>
+
+A published measurement on a Zynq UltraScale+, writing a stream to the processor's DDR (Min and others, 2019):
+
+```text
+port          non-coherent high-performance port, 128 bits at 300 MHz
+block sizes   4 KB to 32 MB
+result        close to 4.8 GB/s for every size
+```
+
+</GutCheck>
+
+Now go back to that receiver channel: 9,830 MB/s. In the base overlay, all receive channels share the one HP2 port, 128 bits at 310 MHz.
+
+<Quiz
+  id="f7-overlay-budget"
+  title="Does the budget close?"
+  questions={[
+    {
+      prompt: "One channel makes 9,830 MB/s. The port it goes through can carry at most 16 x 310 = 4,960 MB/s. What follows?",
+      choices: [
+        {text: "The overlay cannot work at all", why: "It works, because it never tries to stream without end. It takes short bursts."},
+        "It can only capture in short bursts, and FIFOs have to hold what the port cannot carry away at once",
+        {text: "The interconnect compresses the samples", why: "No AXI block changes your data. What goes in comes out."},
+      ],
+      answer: 1,
+      explain: "Data arrives twice as fast as it leaves, so about half of a burst has to wait somewhere. That sets a limit on how long a capture can be before something overflows. It is the first thing to work out in any capture design.",
+    },
+  ]}
+/>
+
+## When the processor sees the past
+
+The processor does not read DDR directly. It reads through caches, which hold copies of 64-byte pieces called <Term>cache lines</Term>. A DMA engine on an HP port writes to DDR behind the caches' back. If the processor still has an old copy of a line, it goes on reading that. The memory is right, the DMA is right, and your plot is wrong.
+
+Run the demonstration. A small model of a processor with a 32 KB cache reads a first capture (samples from `0x1000` up). Other work pushes some of it out of the cache, a second capture arrives (from `0x8000` up), and the processor reads again:
+
+```bash
+cd ~/rfsoc-university/courses/f7-building-blocks/labs/ddr-and-cache
+make demo
+```
+
+```text
+  16: 1010 1011 1012 1013 1014 1015 1016 1017
+  24: 1018 1019 101a 101b 101c 101d 101e 101f
+  32: 8020 8021 8022 8023 8024 8025 8026 8027
+  40: 8028 8029 802a 802b 802c 802d 802e 802f
+...
+1536 of 2048 bytes are old, in 6 runs
+run lengths in bytes: 64, 128, 192, 512, 384, 256
+after invalidate: all new
+```
+
+Old and new data, side by side, and the border falls exactly at a multiple of 64 bytes. That is the fingerprint. Hardware faults come in beats, in packets or at random. **Only a cache thinks in 64-byte lines.**
+
+<GutCheck
+  id="f7-gut-stale-tone"
+  title="A tone with steps in it"
+  ask="The team wants to debug the ADC's digital down-converter, because the phase jumps. Is that the right conclusion?"
+  call="wrong"
+  callWhy={{
+    believe: "Measure the length of the odd pieces before you accuse the converter.",
+    check: "Count the samples between two jumps. They are 16-bit samples, so turn the count into bytes.",
+  }}
+  reasons={[
+    "The wrong pieces start at samples 96, 256 and 352 and last 32, 32 and 64 samples. 32 samples are 64 bytes: the size of a cache line",
+    {text: "The steps are too large for a converter", why: "A dropped sample or a reset oscillator can make steps of any size. The size proves nothing, the position does."},
+    {text: "A tone has no steps, so the input was not a tone", why: "Inside each piece it is a clean sine. What changes is which capture the piece comes from."},
+  ]}
+  reason={0}
+  tell="Note where the jumps are, not how large they are. Every one falls on a multiple of 32 samples, and after a while the curve returns to where it would have been. A converter or a lost beat would shift everything that follows. Pieces that come back into line are pieces of an older buffer."
+>
+
+<Plot data={staleFig} alt="A sine wave of 512 samples in which the pieces from sample 96 to 127, 256 to 287, 352 to 415 belong to a sine with another phase. The curve jumps at each border and afterwards continues as if nothing had happened." caption="Simulated: the second of two captures of the same tone, as the processor sees it. 16-bit samples." />
+
+</GutCheck>
+
+### The cure, in both directions
+
+There are two operations, and mixing them up does harm:
+
+- **Flush** pushes what the processor has changed out to DDR.
+- **Invalidate** throws the processor's copy away, so that the next read comes from DDR.
+
+| Direction | Before the DMA starts | After the DMA is done |
+| --- | --- | --- |
+| Memory to stream (the PL reads) | Flush | Nothing |
+| Stream to memory (the PL writes) | Invalidate | Invalidate again |
+
+Why invalidate before the receive as well? Suppose software cleared the buffer first. Those zeros are in the cache, marked as changed. At any later moment the cache may need the space and write them out, **on top of the samples the DMA has just delivered**. That bug moves around with every change in your program.
+
+In PYNQ, a buffer from `pynq.allocate` is cached. The DMA driver flushes before a send and invalidates after a receive, so plain transfers just work. If you write to a receive buffer yourself before the transfer, call its `flush()` first. And any other IP that writes to memory, such as your own AXI master, needs `invalidate()` from you.
+
+<Quiz
+  id="f7-flush-invalidate"
+  title="Flush or invalidate?"
+  questions={[
+    {
+      prompt: "Software has filled a waveform buffer, and a DMA will send it to a DAC. What has to happen first?",
+      choices: [
+        "Flush the buffer",
+        {text: "Invalidate the buffer", why: "That throws the new waveform away before it has reached DDR, and the DMA sends whatever was there before."},
+        {text: "Nothing, because the DMA only reads", why: "It reads DDR, and the newest data may still be only in the cache."},
+      ],
+      answer: 0,
+      explain: "The processor is the one with the new data, so its copy has to go out.",
+    },
+    {
+      prompt: "A DMA has written a capture, and software wants to read it. Somebody calls `flush()` and not `invalidate()`. What is the worst that can happen?",
+      choices: [
+        {text: "It is slower, but correct", why: "Flush does not remove old clean lines, so the next read may still see the past."},
+        "Changed old lines are pushed out on top of the new samples, and even the DDR is wrong now",
+        {text: "The DMA engine hangs", why: "The DMA finished long ago and does not notice any of this."},
+      ],
+      answer: 1,
+      explain: "For received data, flush works in the wrong direction. After that, no invalidate can bring the samples back.",
+    },
+  ]}
+/>
+
+### Or let the hardware do it
+
+An HPC port can <Term>snoop</Term>: it asks the caches before it goes to memory. Then software needs no flush and no invalidate. But connecting the port is not enough. The DMA has to mark its transactions as cacheable, with a value other than zero in `AxCACHE[3:2]`, snooping has to be switched on in the coherent interconnect, and software must know that the buffer is coherent. If one of the three is missing, the port behaves like an HP port and you are back at the demonstration above.<FieldNote>A half-configured coherent port is worse than none, because everybody believes the problem is solved. Test it: fill a buffer from the processor, overwrite it by DMA without any cache calls, read it back, and do that ten thousand times with other work in between.</FieldNote>
+
+It also costs something: all traffic through HPC passes the same coherent interconnect as the processors, with more latency. For sample streams, HP ports and two cache calls are the usual choice.
+
+## Lab 1: repair a burst memory
+
+`axi_mem` is an AXI4 slave with memory behind it, like AMD's AXI BRAM Controller. The version in `rtl/` has three mistakes that people really make. Nothing in the code points to them. Start from the symptoms:
+
+```bash
+cd ~/rfsoc-university/courses/f7-building-blocks/labs/axi-memory
+make test
+make sweep          # the figure above, as a table, from the finished memory
+```
+
+```text
+AxiTimeout: burst write of 16 beats at 0x100, beat 15: wvalid was 1 for 600 clocks and wready never came
+AssertionError: rlast = 1 on beat 15 of a 16-beat read at 0x0
+```
+
+A burst of 16 that stops after 15: you have met the cause in module 8.
+
+## Lab 2: three missing lines
+
+Each function in `work/driver.py` is right except for one missing cache operation:
+
+<CodeBlock language="python" title="labs/ddr-and-cache/work/driver.py">{driverPy}</CodeBlock>
+
+```bash
+cd ~/rfsoc-university/courses/f7-building-blocks/labs/ddr-and-cache
+make test
+make ddr            # the efficiency table
+```
+
+<Ask id="f7-ask-stale" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/axi-memory` and `labs/ddr-and-cache`.
+- [ ] You can work out the peak of a DDR interface and name a share of it that you would plan with for your access pattern.
+- [ ] Shown a damaged buffer, you check first whether the damage comes in multiples of 64 bytes.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `the DMA sent old memory` | The processor's data is still in its cache | Flush before the DMA reads |
+| `capture 2 shows an older one` | The processor reads its old copy | Invalidate after the DMA has finished |
+| `dirty lines were written back on top of the new data` | The buffer had changed lines when the DMA started | Invalidate before the transfer as well |
+| `make sweep` shows far less than `100 %` at four reads in flight | The queue takes only one address at a time | Keep `s_axi_arready` high while there is room in the queue |
+
+<details>
+<summary>The models: <code>soc.py</code> and <code>ddr_model.py</code></summary>
+
+<CodeBlock language="python" title="labs/ddr-and-cache/soc.py">{socPy}</CodeBlock>
+<CodeBlock language="python" title="labs/ddr-and-cache/ddr_model.py">{ddrPy}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- DDR peak is transfers per second times bytes. Plan with 80 to 90 % for long ordered runs, and with a quarter for random access.
+- 100 % of a DDR peak is a wrong measurement. 98 % of an AXI port can be right.
+- To hide a latency of $T$ clocks, have at least $T$ beats on order.
+- Wrong data in multiples of 64 bytes is a cache problem. Flush before the PL reads, invalidate before and after it writes.
+- HP ports do not look into the caches. HPC ports do, if all three settings are right.
+
+Next: [module 12](./12-ps-pl-interfaces.mdx), the other wires between the processor and your logic.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1085 (PS-PL AXI interfaces, AXI FIFO interface, coherency, DDR controller), DS926 (PS-PL interface and memory rates) and PG150 (DDR4 controller: efficiency table, refresh, periodic reads). JEDEC JESD79-4, <i>DDR4 SDRAM</i> (timing values in the model). S. W. Min et al., "Analysis and Optimization of I/O cache coherency strategies for SoC-FPGA device", <a href="https://arxiv.org/abs/1908.01261">arXiv:1908.01261</a> (HP port measurements at 128 bits and 300 MHz). Buffer handling from <a href="https://github.com/Xilinx/PYNQ">PYNQ</a>; memory and port settings from the base overlay in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>.</>}
+/>

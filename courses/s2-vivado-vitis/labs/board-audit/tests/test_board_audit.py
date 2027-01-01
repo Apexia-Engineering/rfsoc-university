@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: 2026 Apexia LLC
 # SPDX-License-Identifier: MIT
 """Tests for board_audit.py on a tiny invented board."""
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
 HERE = Path(__file__).resolve().parent
+LAB = HERE.parent
 sys.path.insert(0, str(HERE.parent))
 import board_audit as ba  # noqa: E402
 
@@ -46,3 +48,16 @@ def test_same_part_has_nothing_to_say():
 def test_nonsense_is_refused():
     with pytest.raises(ValueError):
         ba.parse_silicon("RFSoC 4x2")
+
+
+def test_a_folder_works_as_well_as_the_file_in_it():
+    folder = subprocess.run([sys.executable, str(LAB / "board_audit.py"), str(LAB / "tests/example_board")],
+                            capture_output=True, text=True, check=False)
+    one_file = subprocess.run([sys.executable, str(LAB / "board_audit.py"), str(LAB / "tests/example_board/board.xml")],
+                              capture_output=True, text=True, check=False)
+    assert folder.returncode == 0 and folder.stdout == one_file.stdout
+
+
+def test_a_wrong_path_is_named(tmp_path):
+    r = subprocess.run([sys.executable, str(LAB / "board_audit.py"), str(tmp_path)], capture_output=True, text=True, check=False)
+    assert r.returncode == 1 and "no board.xml" in r.stdout

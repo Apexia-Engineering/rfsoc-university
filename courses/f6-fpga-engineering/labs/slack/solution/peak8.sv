@@ -18,7 +18,7 @@ module peak8 (
   logic [ 3:0] valid_sr;
 
   function automatic logic [15:0] larger(input logic [15:0] a, input logic [15:0] b);
-    return (a > b) ? a : b;
+    larger = (a > b) ? a : b;
   endfunction
 
   always_ff @(posedge clk) begin

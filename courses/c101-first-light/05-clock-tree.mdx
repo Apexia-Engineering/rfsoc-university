@@ -6,6 +6,9 @@ description: Follow the RFSoC 4x2's clocks from its reference through the LMK048
 image: /img/social/c101.png
 tools: [pynq]
 board_check: pending
+weight: core
+matters: "When an RF system misbehaves, the clocks are the first suspect, and being able to say how each one is made is what gets you to the cause. Jitter is a fair interview question at any level."
+engineer_review: pending
 ---
 
 import CodeBlock from '@theme/CodeBlock';
@@ -20,10 +23,10 @@ By the end of this module you can draw the RFSoC 4x2's clock tree from its 10 MH
 When `base.init_rf_clks()` runs, PYNQ writes two sets of register values, made with TI's TICS Pro tool, into the board's clock chips over SPI. Together with the board's fixed parts, they give this chain:
 
 1. **Si5395 synthesizer**, factory-programmed, running from a 48 MHz crystal. It makes a **10 MHz** reference.
-2. **LMK04828 jitter cleaner**, in two loops.
-   - **PLL1** locks a 160 MHz VCXO to the 10 MHz reference, with its phase detector at 80 kHz. The narrow loop keeps the reference's long-term accuracy and throws away its jitter.
+2. **LMK04828 <Term>jitter cleaner</Term>**, in two loops.
+   - **PLL1** locks a 160 MHz VCXO to the 10 MHz reference, with its <Term>phase detector</Term> at 80 kHz. The narrow loop keeps the reference's long-term accuracy and throws away its <Term>jitter</Term>.
    - **PLL2** multiplies the clean 160 MHz up to a **2457.6 MHz** VCO, with its phase detector at 6.4 MHz.
-   - Dividers on that VCO make every board clock at once: **245.76 MHz** for the RF synthesizers, **7.68 MHz SYSREF** for the converter tiles and the PL, and **122.88 MHz** for the PL.
+   - Dividers on that VCO make every board clock at once: **245.76 MHz** for the RF synthesizers, **7.68 MHz <Term>SYSREF</Term>** for the converter tiles and the PL, and **122.88 MHz** for the PL.
 3. **Two LMX2594 RF synthesizers.** Each divides the 245.76 MHz by 10 into a 24.576 MHz phase detector, runs its VCO at **7864.32 MHz**, and divides by 16 to give **491.52 MHz** on both outputs: the reference clocks for the ADC and DAC tiles.
 4. **Each tile's own PLL** ([module 3](./03-gen3-converters.mdx)) multiplies 491.52 MHz by 20 and divides by 2: **4915.2 MHz**, the sample clock.
 
@@ -44,7 +47,9 @@ Every frequency in the tree comes from the one 10 MHz reference, so every clock 
 
 ## Why SYSREF divides everything
 
-SYSREF is the slow clock that lines up the converter tiles with each other and with the PL, for multi-tile synchronization. It can only do that if it divides every clock it aligns by a whole number, so that its edges fall at the same place in each clock's cycle every time. In the 4x2 plan, 7.68 MHz goes 64 times into the 491.52 MHz tile reference, 640 times into the 4915.2 MHz sample clock, 40 times into the 307.2 MHz fabric clock and 16 times into the 122.88 MHz PL reference.
+SYSREF is the slow clock that lines up the converter tiles with each other and with the PL, for <Term>multi-tile synchronization</Term>. It can only do that if it divides every clock it aligns by a whole number, so that its edges fall at the same place in each clock's cycle every time. In the 4x2 plan, 7.68 MHz goes 64 times into the 491.52 MHz tile reference, 640 times into the 4915.2 MHz sample clock, 40 times into the 307.2 MHz fabric clock and 16 times into the 122.88 MHz PL reference.
+
+<Ask id="c101-ask-sysref" />
 
 ## Check a plan yourself
 
@@ -65,7 +70,7 @@ plan OK
 
 ## What jitter costs
 
-A sample clock that arrives a little early or late turns into noise, and more of it at higher input frequencies, because a fast signal changes more in the same time error. For RMS jitter $t_j$ and an input at $f_\text{in}$, the best signal-to-noise ratio you can get is
+A sample clock that arrives a little early or late turns into noise, and more of it at higher input frequencies, because a fast signal changes more in the same time error. For RMS jitter $t_j$<FieldNote>A jitter figure means nothing without the range it was counted over, often 12 kHz to 20 MHz from the carrier. Two parts can both say 50 fs and differ by a factor of two in your system. Ask for the limits.</FieldNote> and an input at $f_\text{in}$, the best signal-to-noise ratio you can get is
 
 $$
 \text{SNR} = -20 \log_{10}\left(2 \pi f_\text{in} t_j\right)
@@ -89,9 +94,32 @@ $$
 python3 clock_plan.py --jitter 100 --fin 2000
 ```
 
+<GutCheck
+  id="c101-gut-jitter-snr"
+  title="A very good receiver"
+  ask="A supplier's summary for an RF sampling receiver. Would you put these numbers in your design review?"
+  call="wrong"
+  callWhy={{believe: "Put the first two lines into the formula above. What is the best SNR they allow?", check: "There is no need to ask for more data. Two of these three lines cannot both be true."}}
+  reasons={[
+    "50 fs at 3 GHz limits the SNR to 60.5 dB, even with a converter that adds no noise of its own",
+    {text: "62 dB is too low for a 14-bit converter, which should give 86 dB", why: "86 dB is for an ideal converter at low frequency. At 3 GHz the clock and the converter's own noise matter far more than the number of bits."},
+    {text: "50 fs is not a believable jitter figure", why: "Good clock chips reach it. The trouble is what follows from it."},
+  ]}
+  reason={0}
+  tell="Work out the ceiling before you admire the result. Jitter alone gives −20 log10(2π x 3×10⁹ x 50×10⁻¹⁵) = 60.5 dB, and the converter's own noise lowers that again: the data sheet's density near 3.5 GHz allows about 56 dB over the first zone. Usually the noise was counted over a narrower band than the reader thinks. Ask which bandwidth, which level and which input frequency."
+>
+
+| | |
+| --- | --- |
+| Input frequency | 3 GHz |
+| Total clock jitter, rms | 50 fs |
+| SNR over the first Nyquist zone | 62.0 dB |
+
+</GutCheck>
+
 ## On the board
 
-Ask each tile whether its PLL is locked and where its clock comes from:
+Begin with your eyes. The board has lock LEDs for the LMK04828, labelled PLL1 and PLL2, and one for each LMX2594.<FieldNote>Four LEDs answer most clock questions faster than any program. If one of them is dark, nothing further down the tree is worth reading.</FieldNote> Then ask each tile whether its PLL is locked and where its clock comes from:
 
 ```python
 from pynq.overlays.base import BaseOverlay
@@ -108,7 +136,9 @@ for name, chans in [('ADC', base.radio.receiver.channel), ('DAC', base.radio.tra
         print(name, 'tile', 'PLL lock', tile.PLLLockStatus, ' clock source', tile.ClockSource)
 ```
 
-`PLLLockStatus` is **2** when the tile's PLL is locked and 1 when it is not. `ClockSource` is **1** (`xrfdc.CLK_SRC_PLL`) when the tile makes its sample clock with its own PLL, as every tile does in the base overlay. Expect 2 and 1 on every tile.
+`PLLLockStatus` is **2** when the tile's PLL is locked and 1 when it is not. `ClockSource` is **1** (`xrfdc.CLK_SRC_PLL`) when the tile makes its sample clock with its own PLL, as every tile does in the base overlay. Expect 2 and 1 on every tile. Read the two together.
+
+<Limits id="c101-pll-lock" />
 
 `init_rf_clks()` only knows the frequencies it has register files for. It programs the LMK04828 first and then the LMX2594s, so a bad LMX frequency is refused after the LMK04828 has already been written:
 
@@ -162,5 +192,5 @@ If you see that error, run `base.init_rf_clks()` again with the defaults before 
 
 <Sources
   from={{}}
-  note={<>Real Digital RFSoC 4x2 Reference Manual Rev A6 (clock chips and reference frequencies). The TICS Pro files PYNQ programs, <code>LMK04828_245.76.tcs</code> and <code>LMX2594_REF-245M76__491M52</code>, and the <code>xrfclk</code> driver, in the <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> and <a href="https://github.com/Xilinx/PYNQ">PYNQ</a> repositories. AMD PG269 v2.6 (tile PLL ranges) and the RF-DC driver header <code>xrfdc.h</code> in AMD's <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a> repository (lock status values). TI LMK04828 and LMX2594 data sheets (VCO ranges).</>}
+  note={<>Real Digital RFSoC 4x2 Reference Manual Rev A6 (clock chips, reference frequencies and lock LEDs). AMD DS926 (RF-ADC noise density). The TICS Pro files PYNQ programs, <code>LMK04828_245.76.tcs</code> and <code>LMX2594_REF-245M76__491M52</code>, and the <code>xrfclk</code> driver, in the <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> and <a href="https://github.com/Xilinx/PYNQ">PYNQ</a> repositories. AMD PG269 v2.6 (tile PLL ranges) and the RF-DC driver header <code>xrfdc.h</code> in AMD's <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a> repository (lock status values). TI LMK04828 and LMX2594 data sheets (VCO ranges).</>}
 />

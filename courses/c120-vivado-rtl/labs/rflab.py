@@ -7,7 +7,7 @@ depth()  synthesize with Yosys and measure the longest path between registers, i
 
 Both languages use the same file names, ports and parameters, so one test covers both.
 RFLAB_SRC picks the folder: rtl (your files) or solution (the reference answer). A file that is
-missing from solution/ is taken from rtl/.
+missing from solution/ is taken from rtl/, from hdl/, or from tb/ for wrappers only the tests need.
 """
 from __future__ import annotations
 
@@ -32,11 +32,11 @@ def languages() -> list[str]:
 
 
 def source(lab: Path, name: str, hdl: str) -> Path:
-    for folder in (os.environ.get("RFLAB_SRC", "rtl"), "rtl"):
+    for folder in (os.environ.get("RFLAB_SRC", "rtl"), "rtl", "hdl", "tb"):
         path = lab / folder / (name + EXT[hdl])
         if path.exists():
             return path
-    raise FileNotFoundError(f"{name}{EXT[hdl]} is in neither {os.environ.get('RFLAB_SRC', 'rtl')}/ nor rtl/")
+    raise FileNotFoundError(f"{name}{EXT[hdl]} is in neither {os.environ.get('RFLAB_SRC', 'rtl')}/ nor rtl/, hdl/ or tb/")
 
 
 def run(lab: Path, hdl: str, names: list[str], top: str, module: str, parameters: dict | None = None,

@@ -77,7 +77,7 @@ export function judgeAxis(cycles: Cycle[]): Call {
   const v = violations(cycles)[0];
   const n = axisNumbers(cycles);
   if (!cycles.length) return {verdict: 'right', why: 'Nothing has happened yet. Press the clock and watch for a cycle where valid and ready are both high.'};
-  if (v?.kind === 'data') return {verdict: 'wrong', why: `In cycle ${v.cycle} the data changed from ${hex(v.was)} to ${hex(v.now)} before ${hex(v.was)} was taken. A source that cannot wait needs a FIFO behind it, or a sink that never says no.`};
+  if (v?.kind === 'data') return {verdict: 'wrong', why: `In cycle ${v.cycle} the data changed from ${hex(v.was)} to ${hex(v.now)} before ${hex(v.was)} was taken. A source that cannot wait needs a FIFO after it, or a sink that never says no.`};
   if (v) return {verdict: 'wrong', why: `In cycle ${v.cycle} valid went low before ${hex(v.was)} was taken. Once raised, valid must stay high until ready is high too. Some sinks will lose or repeat that word.`};
   if (n.beats === 0 && cycles.length >= 6) return {verdict: 'suspicious', why: `${cycles.length} clocks and nothing has moved. Valid is high, so the source is fine. Ask why the sink holds ready low: reset, no clock, or a full buffer.`};
   const pct = num(n.throughput * 100, 0);

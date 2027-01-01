@@ -45,4 +45,8 @@ module iq_pack (
             end
         end
     end
+
+`ifdef FORMAL
+    `include "iq_pack_props.svh"          // module 6 keeps its properties in a file of their own
+`endif
 endmodule

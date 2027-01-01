@@ -15,7 +15,7 @@ architecture sim of tb_rx_bytes is
 
   constant CPB : positive := 16;
 
-  type bytes_t is array (natural range <>) of std_logic_vector(7 downto 0);
+  type bytes_t is array(natural range <>) of std_logic_vector(7 downto 0);
 
   constant BYTES : bytes_t := (x"00", x"FF", x"A5", x"5A", x"3C", x"81");
 
@@ -79,7 +79,7 @@ begin
 
     wait until rising_edge(clk) and (valid = '1' or frame_err = '1');
     write(output, "sent " & to_hstring(sent) & "   received " & to_hstring(data) & "   frame_err " & to_string(frame_err)
-      & LF);
+          & LF);
 
   end process receiver;
 

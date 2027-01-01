@@ -110,7 +110,10 @@ def versions() -> dict:
         pass
     if compiler():
         v["C, 64-bit sum, -O2"] = c_version(build_c(["-O2"], "o2"), "fir_i64")
-        fast = build_c(["-O3", "-march=native"], "o3")
+        try:
+            fast = build_c(["-O3", "-march=native"], "o3")
+        except subprocess.CalledProcessError:            # some compilers do not know "native"
+            fast = build_c(["-O3"], "o3")
         v["C, 64-bit sum, -O3 native"] = c_version(fast, "fir_i64")
         v["C, 32-bit sum, -O3 native"] = c_version(fast, "fir_i32")
     return v

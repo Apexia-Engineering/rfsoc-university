@@ -37,7 +37,7 @@ class Case:
     edits: list[tuple[str, str]] = field(default_factory=list)
     generics: list[list[str]] = field(default_factory=lambda: [[]])  # one run for each list
     synth: str = ""  # also synthesize this entity, and show the command
-    status: bool = False  # also show the exit status
+    status: bool = False  # also show the run command and its exit status
 
 
 PROBE = """
@@ -62,8 +62,10 @@ PROBE = """
 end architecture rtl;"""
 
 CASES: dict[str, Case] = {
-    # Module 2: one letter missing from "begin".
-    "one-letter": Case(["fix-the-errors/solution/parity_check.vhd"], edits=[("\nbegin\n", "\nbegn\n")]),
+    # Module 2: one letter missing from a name in a declaration.
+    "one-letter": Case(
+        ["fsm/solution/seq_detect.vhd"], edits=[("signal next_state : state_t;", "signal next_stat : state_t;")]
+    ),
     # Module 3: a majority voter that forgot one pair.
     "voter": Case(
         ["design-units/solution/majority3.vhd"], "tb_truth",
@@ -94,7 +96,7 @@ CASES: dict[str, Case] = {
         ["processes/solution/prio_enc8.vhd"], "tb_prio", [('    idx   <= "000";\n', "")], synth="prio_enc8"
     ),
     # Module 8: an integer that runs out of room.
-    "overflow": Case(["gut-checks/rtl/energy.vhd"], "tb_energy", status=True),
+    "overflow": Case(["gut-checks/rtl/energy.vhd"], "tb_energy"),
     # Module 9: one arrow of the state diagram points to the wrong state; then a lost fallback.
     "visits": Case(
         ["fsm/solution/seq_detect.vhd"], "tb_seq",
@@ -237,7 +239,7 @@ def run(name: str) -> str:
         code, said = call("-r", STD, case.tb, "--assert-level=error", *g)
         out += said
     if case.status:
-        out += f"exit status {code}\n"
+        out = f"$ ghdl -r {STD} {case.tb} --assert-level=error\n{out}$ echo $?\n{code}\n"
     if case.synth:
         args = ["synth", STD, names[0], "-e", case.synth]
         out += f"\n$ ghdl {' '.join(args)}\n" + call(*args)[1]

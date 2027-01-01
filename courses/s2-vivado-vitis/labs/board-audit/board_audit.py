@@ -96,7 +96,11 @@ def main() -> int:
     ap.add_argument("--silicon", help="the ordering code of the chip on your board")
     ap.add_argument("--pins", action="store_true", help="list the pins")
     args = ap.parse_args()
-    b = read_board(args.board_xml)
+    path = args.board_xml / "board.xml" if args.board_xml.is_dir() else args.board_xml
+    if not path.is_file():
+        print(f"PROBLEM: no board.xml at {path}")
+        return 1
+    b = read_board(path)
     print(f"board_part  {b.board_part}")
     print(f"part        {b.part}")
     print(f"interfaces  {', '.join(b.interfaces) or 'none'}")

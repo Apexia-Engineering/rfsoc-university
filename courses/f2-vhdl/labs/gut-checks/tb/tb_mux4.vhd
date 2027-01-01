@@ -37,10 +37,11 @@ begin
       if i = 4 then
         d <= "0010";
       end if;
+
       sel <= std_logic_vector(to_unsigned(i mod 4, 2));
       wait for 10 ns;
       write(output, justify(to_string(now - 10 ns, ns), right, 5) & "  " & to_string(d) & "  " & to_string(sel)
-        & "    " & to_string(y) & LF);
+            & "    " & to_string(y) & LF);
 
     end loop;
 

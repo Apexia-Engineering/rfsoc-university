@@ -49,7 +49,7 @@ begin
     for i in 1 to BITS loop
 
       uniform(seed1, seed2, r);
-      din <= '1' when r < 0.5 else '0';
+      din  <= '1' when r < 0.5 else '0';
       wait until falling_edge(clk);
       hits := hits + 1 when found = '1' else hits;
 

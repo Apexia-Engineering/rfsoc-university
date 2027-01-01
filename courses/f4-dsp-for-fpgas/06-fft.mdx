@@ -1,0 +1,526 @@
+---
+title: "FFTs in hardware, and the AMD FFT IP"
+sidebar_label: "6. FFTs and the AMD IP"
+sidebar_position: 6
+description: Build a streaming FFT, predict where its noise floor must sit, recognize overflow and lost bits in a spectrum, and configure the AMD FFT core.
+tools: [ghdl, iverilog, cocotb]
+weight: core
+matters: A spectrum is how you will judge almost everything you build on an RFSoC, and a fixed-point FFT can hide a signal while looking cleaner than it should.
+engineer_review: pending
+tool_check: pending
+rfsoc_book:
+  chapters: [5]
+  notebooks: [C3, C4, C5]
+  note: The chapter and notebooks introduce the DFT, windows and the FFT from the signal side. This page is about what happens to the numbers in hardware.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import fft12 from './figures/fft-12bit.json';
+import floorFig from './figures/fft-floor.json';
+import overflowFig from './figures/fft-overflow.json';
+import sdfPuzzle from './exercises/sdf-stage.wave.json';
+import stageVhd from '!!raw-loader!./labs/fft/rtl/sdf_stage.vhd';
+import stageSv from '!!raw-loader!./labs/fft/rtl/sdf_stage.sv';
+import fftModel from '!!raw-loader!./labs/fft/fft_model.py';
+import xfftPy from '!!raw-loader!./labs/xfft/xfft.py';
+import xfftTb from '!!raw-loader!./labs/xfft/tb/tb_xfft.sv';
+import xfftTcl from '!!raw-loader!./labs/xfft-vivado/build.tcl';
+
+By the end of this module you can build a small streaming <Term>FFT</Term> that takes a sample and gives a <Term>bin</Term> on every clock, say where its noise floor must be before you look, and name the fault when it is somewhere else. You can also set up the AMD FFT core: pack its configuration word, choose a scaling schedule, and read its output in the right order.
+
+**You need:** modules [1](./01-number-formats.mdx) and [2](./02-dsp48e2.mdx), and the idea of a window from [First light, module 6](../c101-first-light/06-first-capture.mdx). Work in `labs/fft` and `labs/xfft`. The part about the AMD core is written from its product guide (PG109). Only the last step needs Vivado.
+
+## Half the work, again and again
+
+The DFT of N samples is $X[k] = \sum_n x[n]\,W_N^{nk}$ with $W_N = e^{-j2\pi/N}$. Done directly, that is $N^2$ complex multiplications. Split the sum into the first and the second half of the samples and it becomes
+
+$$
+X[k] = \sum_{n=0}^{N/2-1} \left(x[n] + (-1)^k\, x[n + \tfrac N2]\right) W_N^{nk}
+$$
+
+because $W_N^{kN/2} = (-1)^k$. For even $k$ the bracket is a sum, for odd $k$ a difference. Both lead to a DFT of half the length:
+
+- even bins: the DFT of $x[n] + x[n+\tfrac N2]$
+- odd bins: the DFT of $(x[n] - x[n+\tfrac N2])\,W_N^{n}$
+
+The sum and difference are called a <Term>butterfly</Term>, and the rotation $W_N^n$ is a <Term>twiddle factor</Term>. Repeat until one sample is left. That is the whole algorithm, and in Python it is seven lines:
+
+```python
+def fft_dif(x):
+    n = len(x)
+    if n == 1:
+        return x
+    a, b = x[: n // 2], x[n // 2 :]
+    w = np.exp(-2j * np.pi * np.arange(n // 2) / n)
+    return np.concatenate([fft_dif(a + b), fft_dif((a - b) * w)])
+```
+
+There are $\log_2 N$ stages. For 4096 points that is 12 stages instead of 16.8 million multiplications.
+
+### The bins come out in a strange order
+
+The function returns all even bins first, then all odd ones, and inside each half the same happens again. So bin 1 is not the second output. Write the position in binary and read the bits backwards, and you have the bin: <Term>bit-reversed order</Term>. For N = 8 the outputs are bins 0, 4, 2, 6, 1, 5, 3, 7.
+
+<NumericAnswer
+  id="f4-fft-bitrev"
+  title="Which output is it?"
+  prompt="A 1024-point FFT gives its bins in bit-reversed order, counting positions from 0. At which position does bin 3 come out?"
+  answer={768}
+  tolerance={0.1}
+  traps={[
+    {value: 3, why: "Only a few bins keep their place, such as 0 and 1023. Write 3 with ten bits and reverse them."},
+    {value: 192, why: "That reverses 8 bits. 1024 points need 10."},
+    {value: 384, why: "Check the bits again: 3 is 0000000011, and reversed that is 1100000000."},
+  ]}
+  explain="3 is 0000000011 in ten bits. Backwards it is 1100000000, which is 512 + 256 = 768."
+/>
+
+<GutCheck
+  id="f4-gut-fft-bitrev"
+  title="A tone that jumps"
+  call="wrong"
+  callWhy={{
+    believe: "The input moves by 0.3 MHz at a time. Nothing physical answers with jumps of 150 MHz.",
+    check: "Write two of the bin numbers in binary, true and reported, and you will not need another measurement.",
+  }}
+  reasons={[
+    "Each reported bin is the true bin with its ten bits reversed: the output order was never sorted",
+    {text: "The tone aliases", why: "Aliasing folds, so small steps in stay small steps out. It never turns neighbours into bins that are hundreds apart."},
+    {text: "The FFT overflows", why: "Overflow adds lines and noise. Here there is one clean peak, at the right level, in the wrong place."},
+  ]}
+  reason={0}
+  tell="Sweep the tone by one bin at a time. In a healthy spectrum the peak walks. If it hops by half the band, by a quarter, by half again, that is bit reversal, because the last bit of the number became the first. A single tone at one frequency can fool you. A sweep of three steps cannot."
+>
+
+A generator steps through six frequencies, one FFT bin (0.3 MHz) apart. The design reports the strongest bin of each 1024-point spectrum (simulated):
+
+```text
+sent (MHz)       28.8    29.1    29.4    29.7    30.0    30.3
+reported bin       24     536     280     792     152     664
+reported (MHz)    7.2   160.8    84.0   237.6    45.6   199.2
+peak level       -6.0    -6.0    -6.0    -6.0    -6.0    -6.0  dBFS
+```
+
+</GutCheck>
+
+## A stage that never stops
+
+An ADC does not wait, so the FFT must take a sample on every clock for ever. The simplest structure that can is **single-path delay feedback**, or SDF. Each stage has one delay line, one butterfly and one twiddle multiplier.
+
+```mermaid
+flowchart LR
+  IN["x"] --> S1["stage 1, delay N/2"] --> S2["stage 2, delay N/4"] --> SD["..."] --> SN["last stage, delay 1"] --> OUT["bins, bit-reversed"]
+```
+
+A stage that handles blocks of 2D samples has a delay line of D. It works in two halves:
+
+1. **First half of the block.** The partner of each sample is still D clocks away. Store the sample. Meanwhile the delay line gives back what was stored D clocks ago: the *differences* of the block before. Send those on, through the twiddle multiplier.
+2. **Second half.** The delay line now gives back the samples from the first half, each together with its partner. Send on the *sum*, and store the *difference* in the slot that just became free.
+
+So the delay line is always full and always useful, and there is no gap between frames.
+
+<WaveDraw puzzle={sdfPuzzle} />
+
+All the delay lines together hold $N/2 + N/4 + \dots + 1 = N - 1$ samples. That is the smallest memory that can do the job, and it sets the latency: nothing can come out before the last sample of a frame is in, since bin 0 is the sum of all of them.
+
+<Limits id="f4-fft-latency-1024" />
+
+<NumericAnswer
+  id="f4-fft-multipliers"
+  title="Count the multipliers of a streaming FFT"
+  prompt="A streaming radix-2 FFT has 4096 points, 24-bit data and 18-bit twiddles. Each complex multiplication uses four real ones. How many DSP slices do the twiddles need? Leave out stages whose twiddles are only 1, −1, j or −j."
+  answer={40}
+  tolerance={0.1}
+  unit="slices"
+  traps={[
+    {value: 48, why: "That counts all 12 stages. The last one multiplies only by 1, and the one before it only by 1 and −j."},
+    {value: 44, why: "You left out the last stage. The one before it has the twiddles 1 and −j, which only swap and negate."},
+    {value: 30, why: "That is the version with three real multiplications per complex one, which needs wider operands. The question says four."},
+    {value: 80, why: "24 by 18 bits fits in one slice, so each real multiplication takes one, not two."},
+  ]}
+  explain="12 stages, less 2 with trivial twiddles, is 10 complex multipliers of 4 slices each: 40. Structures that treat stages in pairs (radix-2²) need only about half as many complex multipliers, so a smaller number in a report can be right."
+/>
+
+## Keeping the numbers in range
+
+Each butterfly can double a value. Twelve stages can turn a full-scale tone into something 4096 times larger. There are three ways to live with that:
+
+- **Grow.** Add a bit per stage, and one more for the twiddles. Nothing is lost, and the last stages get wide: 16 bits in, 29 bits out for 4096 points.
+- **Scale.** Divide by two after each butterfly. The result is $X[k]/N$, and the width stays the same. This is what the lab does.
+- **Block floating point.** Look at the largest value in the frame and scale only when needed. One number per frame tells you how much was scaled.
+
+Dividing by two at every stage looks safe, and for the sums it is. Two corners remain. The difference of the largest and the smallest value, halved and rounded, can be one step too large. And a sample with both I and Q near full scale has a length of 1.41 times full scale; turn it by 45° and one component no longer fits. Real captures rarely get there. Square test patterns do, every time.
+
+<GutCheck
+  id="f4-gut-fft-overflow"
+  title="A forest of lines"
+  call="wrong"
+  callWhy={{
+    believe: "Two tones went in. Count the lines, and compare the level of the strong tone with what was sent.",
+    check: "The input is known and simple, so you can decide now. Which single fault makes lines where there was nothing, and takes power from the tone at the same time?",
+  }}
+  reasons={[
+    "The tone lost 20 dB and its power reappeared as new lines, so values wrapped inside the FFT",
+    {text: "The input was clipped before the FFT", why: "Clipping makes odd harmonics at known places and barely changes the tone. Here the tone itself collapsed, and it was sent 6 dB below full scale."},
+    {text: "There is no window", why: "Both tones sit exactly on a bin, so there is no leakage to suppress. And the other spectrum has no window either."},
+  ]}
+  reason={0}
+  tell="Lower the input by 12 dB. Rounding noise stays, clipping gets better bit by bit, and overflow disappears at once. Then look at the overflow flag, which every FFT core has and hardly anybody connects."
+>
+
+Two tones go in: bin 100 at −6 dBFS and bin 333 at −41 dBFS, with a little noise. This is the output of the same FFT with two scaling settings. Judge the one without scaling in the first two stages.
+
+<Plot data={overflowFig} alt="Two spectra of the same two tones. With scaling at every stage there are two lines at minus 6 and minus 41 dB. Without scaling in the first two stages there are dozens of lines up to minus 19 dB, and the tone at bin 100 has dropped to minus 26 dB." caption="Scaled at every stage: two lines. No scaling in the first two stages: the strong tone wraps. Levels are corrected for the scaling. Bins drawn at −120 are exactly zero. Simulated, 16 bits inside." />
+
+</GutCheck>
+
+## Where the noise floor must be
+
+Before you judge a spectrum, work out its floor. You need three things:
+
+$$
+\text{floor per bin} = -\text{SNR} \;-\; 10\log_{10}(\text{bins}) \;+\; \text{window noise bandwidth}
+$$
+
+- **SNR** is the one from module 1, over the whole band, for a full-scale tone. For a real converter, use its effective bits.
+- **Bins** is N/2 for real samples and N for complex ones. The noise spreads over that many.
+- The **window** lets each bin collect a bit more noise: 0 dB with no window, 1.76 dB for Hann, 3.02 dB for Blackman-Harris.
+
+For ideal 12-bit real samples, 4096 points and a Hann window: $-74.0 - 33.1 + 1.8 = -105.4$ dBFS per bin.
+
+```bash
+cd courses/f4-dsp-for-fpgas/labs/fft
+python3 floor.py --expect 4096 --bits 12
+```
+
+```text
+real     N = 4096, 12 bits, Hann: -105.4 dBFS per bin
+complex  N = 4096, 12 bits, Hann: -108.4 dBFS per bin
+```
+
+<GutCheck
+  id="f4-gut-fft-below-snr"
+  title="Lower than 12 bits?"
+  call="believe"
+  callWhy={{
+    wrong: "74 dB is the SNR over the whole band. The plot shows the noise in one bin out of 2048.",
+    check: "Do the sum: 74 dB, plus 10 log10 of the number of bins, less the window. Then compare.",
+  }}
+  reasons={[
+    "The noise of 12 bits is spread over 2048 bins, so each one holds 33 dB less than the total",
+    {text: "Averaging lowered the floor", why: "This is one record. And averaging spectra never lowers the floor, it only makes it smoother."},
+    {text: "The Hann window suppresses noise", why: "It does the opposite: each bin collects 1.76 dB more noise than without a window."},
+  ]}
+  reason={0}
+  tell="Never compare a floor in a plot with an SNR in a data sheet before you convert one into the other. Ask for the FFT length first. The same converter shows a floor 6 dB lower with four times the points, and nothing about it has improved."
+>
+
+A colleague says: "An ideal 12-bit converter has an SNR of 74 dB, and this plot shows a floor near −105. It must be a 16-bit file."
+
+<Plot data={fft12} alt="Spectrum of an ideal 12-bit sine with 4096 points. The tone is at 0 dBFS and the noise floor averages minus 105 dBFS per bin." caption="A full-scale sine rounded to 12 bits, 4096 points, Hann window. The floor averages −105.3 dBFS per bin. Simulated." />
+
+</GutCheck>
+
+<Limits id="f4-fft-floor-4096" />
+
+Now use the explorer as a pocket calculator. Turn on **Check a floor you measured**, enter a number, and change one setting at a time.
+
+<FloorExplorer />
+
+<NumericAnswer
+  id="f4-fft-floor-enob"
+  title="From the floor back to the bits"
+  prompt="A real 16384-point capture with a Hann window shows a mean floor of −98.0 dBFS per bin, tones left out. How many effective bits of noise does the converter have?"
+  answer={9.78}
+  tolerance={0.05}
+  unit="bits"
+  hint="Undo the sum: SNR = −floor − 10 log10(N/2) + 1.76. Then bits = (SNR − 1.76) / 6.02."
+  traps={[
+    {value: 15.99, tolerance: 0.1, why: "That takes the floor as the SNR. Each bin holds only a small part of the noise: take off 10 log10(8192) = 39.1 dB."},
+    {value: 9.28, tolerance: 0.05, why: "The samples are real, so there are N/2 bins, not N."},
+    {value: 9.49, tolerance: 0.04, why: "You left out the window. Hann makes each bin 1.76 dB louder, so the true noise is lower."},
+  ]}
+  explain="SNR = 98.0 − 39.1 + 1.76 = 60.6 dB, and (60.6 − 1.76) / 6.02 = 9.78 bits. Fewer effective bits than the 14 in the word are normal for an RF-ADC."
+/>
+
+## When the FFT itself sets the floor
+
+Scaling by 1/N has a price that is easy to miss. A tone keeps its size, because all N samples add up in step. Noise does not add in step, so after the division it is smaller by $\sqrt N$. For 4096 points that is a factor of 64, or six bits. If the noise at the input is a few steps tall, it is a fraction of one step at the output. What does a fraction of a step look like in an integer?
+
+```bash
+python3 floor.py
+```
+
+```text
+noise floor, dBFS per bin       256    1024    4096   16384
+the input itself              -84.5   -90.5   -96.6  -102.6
+16 bits, rounds to even       -83.5   -92.4  -112.5    none
+16 bits, truncates            -81.5   -83.4   -84.3   -84.8
+20 bits, rounds to even       -84.5   -90.5   -96.5  -102.1
+24 bits, rounds to even       -84.5   -90.5   -96.6  -102.6
+
+the tone at -90 dBFS reads
+16 bits, rounds to even       -82.7   -85.0    none    none
+16 bits, truncates            -83.4   -87.6   -93.3   -89.1
+20 bits, rounds to even       -83.6   -87.0   -89.3   -89.9
+24 bits, rounds to even       -83.6   -86.9   -89.2   -89.6
+```
+
+The input is a strong tone, a weak one at −90 dBFS and noise of about 10 effective bits, in 16-bit words. Every row is the same FFT with a different treatment of the last bits. Two of them lie, in opposite ways:
+
+- **Truncating**, the floor stops falling. A small negative value shifted right becomes −1 and stays −1 for ever. Longer FFTs buy nothing.
+- **Rounding to even**, the floor falls too fast, and at 16384 points it is gone. So is the weak tone. Small values became exactly zero.
+
+<Plot data={floorFig} alt="Mean noise floor against FFT length. The input's own noise falls 3 dB per doubling. A 20-bit FFT follows it. A 16-bit FFT that truncates levels off at minus 84. A 16-bit FFT that rounds to even drops far below the line and disappears after 8192 points." caption="One input, three FFTs. Only the one with enough bits inside follows the noise of the input. Simulated, bit-true." />
+
+The second is the dangerous one, because it looks wonderful. **A floor that is lower than you computed is not good news. It means the FFT has thrown your small signals away.**
+
+The cure is width. The noise shrinks by $\sqrt N$, which is $\tfrac12 \log_2 N$ bits, so that many extra bits inside are always enough: 6 for 4096 points. That is why the course's spectrum analyzer carries 24 bits through its FFT although its input has 16.
+
+<Limits id="f4-fft-floor-error" />
+
+<Quiz
+  id="f4-fft-suspicious-floor"
+  title="Which floor do you trust?"
+  questions={[
+    {
+      prompt: "You compute a floor of −110 dBFS per bin for your capture. Three builds of the FFT measure −126, −109.6 and −92. The −126 build also shows that 94% of the bins are exactly 0. What do you conclude?",
+      choices: [
+        {text: "The first build is the best, because it has the lowest noise", why: "No processing can push the floor 16 dB below the noise that is in the samples. Something removed it, and everything as small with it."},
+        "Only the second build is right. The first one rounds small values to zero and the third adds noise or offset of its own",
+        {text: "The three agree within the accuracy of an FFT", why: "A floor averaged over hundreds of bins is good to a few tenths of a decibel. 16 dB is not scatter."},
+      ],
+      answer: 1,
+      explain: "Too low is as wrong as too high. Counting the bins that are exactly zero is the quickest test there is: in a healthy spectrum almost none are.",
+    },
+    {
+      prompt: "You average the power of 100 spectra. What happens to the mean floor?",
+      choices: [
+        {text: "It drops by 20 dB", why: "Averaging power does not remove power. It removes scatter."},
+        "It stays where it is, and its scatter becomes ten times smaller",
+        {text: "It drops by 10 dB", why: "Averaging power leaves the mean alone. Only a longer FFT puts less noise in each bin."},
+      ],
+      answer: 1,
+      explain: "Averaging smooths the floor by the square root of the count, so weak lines stand out better. The level itself depends on the bin width alone.",
+    },
+  ]}
+/>
+
+<Ask id="f4-ask-fft-floor" />
+
+### A word about windows
+
+A tone that does not fall on a bin leaks into all the others, and with no window the leakage falls off slowly. Always use a window on captures. The price is a wider peak, more noise per bin, and a reading that is low by up to 1.4 dB for Hann when the tone falls between two bins (<Term>scalloping</Term>). Put a weak tone next to a strong one and try to see it:
+
+<WindowExplorer />
+
+<FieldNote>No window is right in one case: when the test tone has a whole number of cycles in the record, as in most of the labs here. Then there is nothing to leak, and each tone is exactly one bin. With a signal generator that is not locked to your sample clock, you never have that case.</FieldNote>
+
+### A line at 0 Hz
+
+Sooner or later there is a line at 0 Hz, and everybody blames the ADC. Work through the causes in this order, because the tests are quick:
+
+| Cause | How you recognize it | Quick test |
+| --- | --- | --- |
+| Truncation somewhere in the logic | The level is about half a step of one of your word widths | Convert the level to steps (module 1). Add a rounding constant and look again |
+| Truncation inside an FFT core | The level is a few steps of the FFT's own output word, and it is not in the samples that went in | Switch the core to convergent rounding and look again |
+| Offset of the ADC | Present before any digital processing | Look at the mean of the raw samples |
+| A real signal at the centre of the band | Moves when you move the NCO | Shift the NCO by a few bins. A digital offset after the mixer stays at 0 Hz, a signal moves |
+
+On an RFSoC the third row has a twist. The ADC samples the band directly, and its offset is at 0 Hz *of the input*. After the mixer that is at minus the NCO frequency, usually far from the centre of your spectrum. So a line at the centre of a complex capture is almost never the ADC's offset. It was made after the mixer.
+
+## Lab: the butterfly
+
+`sdf_stage` has the counter, the delay line, the twiddles and the rounding. Write the two halves of the butterfly.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/fft/rtl/sdf_stage.vhd">{stageVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="verilog" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/fft/rtl/sdf_stage.sv">{stageSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+make test HDL=vhdl        # or HDL=verilog: 16 and 64 points, bit for bit
+```
+
+Do the tests in order. An **impulse** at sample 0 must give the same value in every bin. A **tone** on bin 3 must give one peak, at position `bit_reverse(3)`. Then random frames run back to back, from a few steps to full scale, against the Python model. `fft_sdf` chains the stages and is given. The same code makes any length; the test uses small ones because they are quick.
+
+<details>
+<summary>The model: <code>labs/fft/fft_model.py</code></summary>
+
+<CodeBlock language="python" title="labs/fft/fft_model.py">{fftModel}</CodeBlock>
+
+</details>
+
+## The AMD FFT core
+
+For real work you will mostly use AMD's FFT core. It is free with Vivado, does up to 65,536 points, and comes in several architectures. This part is written from PG109, and the steps in Vivado have not been run yet.
+
+**Architectures.** *Pipelined streaming* works like the lab: one sample per clock, no gaps. The *burst* versions load a frame, compute, and unload. They are smaller, and they cannot keep up with a continuous stream at one sample per clock. If a continuous signal shows gaps, check this first.
+
+**Interfaces.** Three AXI4-Stream channels matter: configuration in, data in, data out. Real and imaginary parts are packed in one word with the **real part at the bottom**, each padded to whole bytes.
+
+### The configuration word
+
+Each field is there only if your core needs it. From the least significant end:
+
+| Field | Width | Present when |
+| --- | --- | --- |
+| NFFT, log2 of the length | 5, padded to 8 | The length can change at run time |
+| CP_LEN, cyclic prefix | log2 of the largest length, padded to bytes | Cyclic prefix insertion is on |
+| FWD_INV, 1 for forward | 1 per channel | Always |
+| SCALE_SCH, the <Term>scaling schedule</Term> | 2 per pair of stages | Scaled arithmetic |
+
+The schedule is where people go wrong. In the streaming architecture each pair of radix-2 stages gets **one** two-bit number: how many bits to drop after that pair, 0 to 3. PG109 writes the list with the last pair on the left, and the first pair sits in the lowest bits. When the number of stages is odd, the last group has only one stage, and its value may only be 0 or 1.
+
+`labs/xfft/xfft.py` packs the word and refuses schedules that PG109 does not allow:
+
+```bash
+cd courses/f4-dsp-for-fpgas/labs/xfft
+python3 xfft.py --points 4096
+```
+
+```text
+safe     [2, 2, 2, 2, 2, 3]  shifts 13 bits  s_axis_config_tdata = 16'h1557  tone gain 0.5 (-6.0 dB)
+default  [2, 2, 2, 2, 2, 2]  shifts 12 bits  s_axis_config_tdata = 16'h1555  tone gain 1 (+0.0 dB)
+```
+
+The **default**, which the core uses if you never configure it, divides by exactly N. The **safe** one drops one more bit in the first pair, because of the samples whose length is more than full scale. PG109 calls it conservative: it cannot overflow with any input. It costs one bit, and every level reads 6 dB low. When it does overflow, the core **wraps**. It does not saturate.
+
+<NumericAnswer
+  id="f4-fft-schedule-gain"
+  title="What does the level read?"
+  prompt="A 1024-point streaming core runs with the schedule [1 2 2 2 2]. A complex tone at −10.0 dBFS falls exactly on a bin. What level do you read at the output, in dBFS of the output word?"
+  answer={-3.98}
+  tolerance={0.05}
+  unit="dBFS"
+  traps={[
+    {value: -10, tolerance: 0.05, why: "That is the default schedule, which drops 10 bits. This one drops 1 + 2 + 2 + 2 + 2 = 9."},
+    {value: -16.02, tolerance: 0.05, why: "That is one bit too many. Fewer shifts make the output larger, not smaller."},
+  ]}
+  explain="The shifts add up to 9 bits, a division by 512, for a tone that grows by 1024. The gain is 2, or +6.02 dB: −10 + 6.02 = −3.98 dBFS. A tone above −6 dBFS would overflow."
+/>
+
+<Quiz
+  id="f4-fft-config"
+  title="Before the first frame"
+  questions={[
+    {
+      prompt: "You want a 512-point streaming core that cannot overflow. Which schedule is valid and safe?",
+      choices: [
+        {text: "[2 2 2 2 2]", why: "512 points have nine stages, so the last group holds only one. Its value cannot be 2."},
+        "[1 2 2 2 3]",
+        {text: "[1 1 1 1 1 1 1 1 1]", why: "One number per stage is how the radix-2 burst version works. The streaming version takes one per pair, five in all."},
+      ],
+      answer: 1,
+      explain: "Nine stages make five groups: four pairs and one single stage at the end, on the left. The 3 on the right is the extra bit in the first pair.",
+    },
+    {
+      prompt: "You write the configuration in the same clock as the first data sample, and the first frame sometimes uses the old scaling. What is the rule?",
+      choices: [
+        {text: "Write the configuration twice", why: "That changes nothing about when the first write is taken."},
+        "The configuration must be accepted at least one clock before the first data beat, or the frame may start with the settings from before",
+        {text: "The core needs a reset between configurations", why: "No reset is needed. Between frames of a running stream you can send a new one each time `event_frame_started` goes high."},
+      ],
+      answer: 1,
+      explain: "PG109 asks for the write to complete at least one clock before the first data. The simplest way is to configure the core before you let the stream start.",
+    },
+  ]}
+/>
+
+### Order, latency and the flags
+
+- **Order.** The default output is bit-reversed. Natural order is a setting, and costs memory for another frame. Turn on `XK_INDEX` and the core sends the bin number with every bin, which ends all discussion.
+- **Latency.** It depends on the settings. The core's dialog in Vivado has a tab that shows it in clocks and microseconds. PG109 counts it from the first sample in to the *last* bin out, so take off N − 1 clocks before you compare it with the limits above.
+- **Rounding.** The default is truncation. You have seen what that does to a floor. Convergent rounding is a setting. Use it, and give the core enough bits.
+- **OVFLO.** Turn it on and connect it to something that somebody looks at: a sticky status bit will do.
+- **TLAST.** The core counts samples by itself and uses TLAST only to check you. `event_tlast_missing` and `event_tlast_unexpected` say that you and the core disagree about where a frame starts. Then every spectrum is a mixture of two frames.
+
+### Try it, first without Vivado
+
+`labs/xfft` has a testbench for the core and a stand-in for it: a slow DFT with the same ports, written from PG109, so that the testbench and the checks can be tested for free.
+
+```bash
+make test
+python3 vectors.py make build && cd build && iverilog -g2012 -o tb.vvp -s tb_xfft ../tb/*.sv && vvp -n tb.vvp && cd ..
+python3 vectors.py check build
+```
+
+```text
+tb_xfft: 1024 beats out, first output 257 clocks after the first input, tlast events 0
+frame 0: SNR against NumPy  95.6 dB
+frame 1: SNR against NumPy  61.9 dB
+frame 2: SNR against NumPy  50.6 dB
+frame 3: SNR against NumPy  71.0 dB
+xfft check: PASS
+```
+
+The latency of 257 clocks belongs to the stand-in. The real core has its own. Now ask for too little scaling, with `--schedule 0 1 1 1` in both Python commands:
+
+```text
+frame 0: SNR against NumPy   0.2 dB  OVERFLOW
+frame 1: SNR against NumPy  -0.2 dB  OVERFLOW
+frame 2: SNR against NumPy  86.7 dB
+frame 3: SNR against NumPy  -0.4 dB  OVERFLOW
+```
+
+Frame 2 is quiet, so it fits, and it is 36 dB *better* than before. Less scaling keeps more bits of a small signal. That is the whole trade: **a scaling schedule is a bet on how large your signal is.**
+
+`labs/xfft-vivado` then generates the real core and runs the same testbench and the same check on it: `make test`, in a shell where Vivado is on the path.
+
+<details>
+<summary>The configuration packer: <code>labs/xfft/xfft.py</code></summary>
+
+<CodeBlock language="python" title="labs/xfft/xfft.py">{xfftPy}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The testbench and the Vivado script</summary>
+
+<CodeBlock language="systemverilog" title="labs/xfft/tb/tb_xfft.sv">{xfftTb}</CodeBlock>
+
+<CodeBlock language="tcl" title="labs/xfft-vivado/build.tcl">{xfftTcl}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes in `labs/fft` and in `labs/xfft`.
+- [ ] You can compute the floor for any N, word length and window on paper, real or complex.
+- [ ] You can explain why the 16-bit FFT that rounds to even shows no floor at all at 16384 points.
+- [ ] You can write down the configuration word for a 1024-point streaming core without looking.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The impulse test gives one large value and zeros | The stage passes samples through: the butterfly is not connected | Write both halves, and check which of them `second` selects |
+| The impulse test gives the right size with mixed signs | The difference has the wrong sign: new minus old | It is old minus new, x[n] − x[n + N/2] |
+| Random frames fail only near full scale, by a large amount | A sum or difference wrapped in 16 bits before `halve` saw it | Extend both operands to 17 bits before you add or subtract |
+| SystemVerilog only: small negative values become large positive ones | An unsigned operand in the expression turned `>>>` into a shift that fills with zeros | Keep everything in the expression signed, constants included |
+| AMD core: spectra are smeared and change from frame to frame | You and the core disagree on the frame start | Look at the two TLAST events |
+| AMD core: every level is 6 dB low | The safe schedule drops one extra bit | Expected. Add it back in software |
+
+## What to remember
+
+- Floor per bin = −SNR − 10 log10(bins) + window. Compute it first, then look.
+- Too low is as wrong as too high. A floor below the computed one means small values were rounded to zero.
+- Scaling by 1/N shrinks the noise by √N. Carry ½ log2 N extra bits inside.
+- Bit-reversed output makes a slowly moving tone jump. Sweep to see it.
+- Overflow takes power from the tone and scatters it as new lines. Lower the input by 12 dB: if the lines vanish at once, that was it.
+- In the AMD core, the schedule has one number per pair of stages, the first pair lowest, and overflow wraps.
+
+<Sources
+  from={{}}
+  note={<>AMD PG109, <i>Fast Fourier Transform v9.1</i> (architectures, configuration word, scaling schedules, output order, rounding, events, parameter names). A. V. Oppenheim and R. W. Schafer, <i>Discrete-Time Signal Processing</i> (decimation in frequency, fixed-point FFT noise). S. He and M. Torkelson, "A new approach to pipeline FFT processor", Proc. IPPS, 1996 (single-path delay feedback, radix-2²). F. J. Harris, "On the use of windows for harmonic analysis with the discrete Fourier transform", Proc. IEEE 66(1), 1978. All numbers and plots come from <code>labs/fft</code>, <code>labs/xfft</code> and <code>figures/make_figures_a.py</code>.</>}
+/>

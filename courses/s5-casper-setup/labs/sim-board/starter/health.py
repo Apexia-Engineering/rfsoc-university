@@ -27,6 +27,6 @@ VERDICTS = {
 
 
 def classify(board_id: int, rev_rcs: int, scratch_ok: bool, clock_mhz: float, want_mhz: float) -> str:
-    # A hint on the numbers: a healthy estimate comes out between 0 and about 0.5 % HIGH, never low.
-    # A slow network can add up to a few per cent. It cannot take any away.
+    # A hint on the numbers: a healthy estimate comes out between 0 and about 1 % HIGH, never low.
+    # A slow network can add a few per cent more. It cannot take any away.
     return "ok"

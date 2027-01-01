@@ -28,7 +28,7 @@ export default function FloorExplorer({start}: {start?: Partial<FloorState>}): R
   const near = p.y.slice(from, from + 97).map((v) => v - f.floor);
   const [t, tUnit] = time(f.time);
   const lines: {y: number; label: string; lift?: number; below?: boolean}[] = [{y: f.floor, label: `expected ${num(f.floor, 1)}`, lift: 8}];
-  if (reading !== null) lines.push({y: reading, label: `your reading ${num(reading, 1)}`, below: reading < f.floor, lift: reading < f.floor ? 0 : 20});
+  if (reading !== null) lines.push({y: reading, label: `your reading ${num(reading, 1)}`, below: reading < f.floor, lift: reading < f.floor || reading > f.floor + 25 ? 0 : 20});
   return (
     <Explorer
       title="Where should the noise floor be?"

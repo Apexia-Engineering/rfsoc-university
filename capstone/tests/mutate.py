@@ -41,7 +41,7 @@ MUTATIONS = [
     ("average: bins in arrival order", "averager.sv", "reverse[i] = x[AW-1-i]", "reverse[i] = x[i]"),
     ("peak: a tie goes to the higher bin", "averager.sv", "{sum4, ~bin4} > {best, ~best_bin}",
      "{sum4, bin4} > {best, best_bin}"),
-    ("peak: searched in every frame", "averager.sv", "v4 & last4 && {", "v4 && {"),
+    ("peak: last run's peak kept", "averager.sv", "      best     <= '0;\n", ""),
     ("control: frame one sample short", "spectrum_ctrl.sv", "index == 16'(N - 1)", "index == 16'(N - 2)"),
     ("control: last frame never pushed out", "spectrum_ctrl.sv",
      "begin                                 // FLUSH\n        out_valid <= 1'b1;", "begin\n        out_valid <= valid_q;"),

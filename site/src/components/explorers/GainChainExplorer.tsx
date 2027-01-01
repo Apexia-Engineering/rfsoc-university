@@ -58,7 +58,7 @@ export default function GainChainExplorer({start}: {start?: Partial<ChainState>}
             {y: level, tone: 'main', style: 'dots'},
             {y: noise, tone: 'blue', style: 'dots'},
           ]}
-          lines={[{y: ADC_FS_DBM, label: `ADC full scale +${ADC_FS_DBM} dBm`}]}
+          lines={[{y: ADC_FS_DBM, label: `ADC full scale +${ADC_FS_DBM} dBm`, below: c.headroom < 0}]}
           flags={flags}
           alt={`Signal and noise level through ${n} stages. ${num(c.level, 1)} dBm arrives at the ADC, which is ${num(c.dbfs, 1)} dBFS.`}
         />

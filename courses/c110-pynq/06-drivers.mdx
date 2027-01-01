@@ -1,0 +1,315 @@
+---
+title: "Drivers: the defaults and writing your own"
+sidebar_label: "6. Drivers"
+sidebar_position: 6
+description: Know which driver PYNQ gives each block and why, write a driver for your own IP and one for the hierarchy around it, and test both on a laptop before the board sees them.
+tools: [pynq, pytest]
+weight: core
+matters: A bitstream without a driver is a demo for its author. A driver that checks, reports and recovers is what other people can build on.
+board_check: pending
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import toneLevel from '!!raw-loader!./labs/driver/tone_level.py';
+import captureStarter from '!!raw-loader!./labs/driver/starter/capture.py';
+
+By the end of this module you can say which driver PYNQ will give each block in an overlay, and why. You will have written a driver for one IP and another for the group of blocks around it, both tested on your laptop, and you will have a short list of what separates a driver from a pile of register writes.
+
+**You need:** modules [2](./02-overlays-and-mmio.mdx), [4](./04-buffers-and-dma.mdx) and [5](./05-bit-and-hwh.mdx). Everything except the last section runs on your laptop.
+
+## How PYNQ chooses
+
+When an overlay loads, PYNQ takes the type of each block, its <Term>VLNV</Term>, and looks for a class that claims it. A class claims types with `bindto`. These come with PYNQ and the RFSoC 4x2 image:
+
+| Type | Class | Gives you |
+| --- | --- | --- |
+| `xilinx.com:ip:axi_gpio:2.0` | `pynq.lib.AxiGPIO` | channels and slices |
+| `xilinx.com:ip:axi_dma:7.1` | `pynq.lib.DMA` | `sendchannel`, `recvchannel` |
+| `xilinx.com:ip:usp_rf_data_converter:2.6`, `2.4` and `2.3` | `xrfdc.RFdc` | tiles and blocks, in module 7 |
+| `xilinx.com:ip:packet_generator:1.0` | `rfsystem`'s `PacketGenerator` | `packetsize`, `transfer` |
+| anything else | `pynq.DefaultIP` | `read`, `write`, `register_map`, interrupts |
+
+`DefaultIP` is not a failure. For a block you touch twice a year it is all you need. It gives you addresses without typing them, and that is most of the value.
+
+To see what was chosen, ask the overlay. In a notebook, `ol?` lists every block with its class, and `type(ol.capture.axi_dma)` answers for one.
+
+The rules in detail, from PYNQ's source:
+
+- **The whole string has to match, with the version.** Upgrade your IP from 1.0 to 1.1 and the driver no longer binds. You get `DefaultIP` and a warning that ends `Use ignore_version=True to use this driver.` That is a question to you: did the registers change? If not, add the new version to `bindto`. `Overlay(..., ignore_version=True)` silences it for every block at once, which is more than you usually want.
+- **The choice is made when the overlay loads.** Define your class first, then load.
+- **The last class to claim a type gets it.** There is no warning when two do.
+
+<GutCheck
+  id="c110-gut-unbound"
+  title="The setting that took"
+  call="wrong"
+  callWhy={{
+    believe: "beats says 64 and the register says 16. The register is the hardware, and it did not move.",
+    check: "Both numbers are on the screen, and they disagree. The write never happened.",
+  }}
+  reasons={[
+    "The register still holds 16, so the assignment never reached the hardware",
+    {text: "64 is more than the packet generator takes", why: "It takes 2 to 4096 beats."},
+    {text: "The register counts samples and beats counts beats", why: "Then the register would read 512 after the write. It reads what it held before."},
+  ]}
+  reason={0}
+  tell="Python lets you set any attribute on any object. The overlay was loaded before the class existed, so pg is a DefaultIP, which has no property called beats, and the assignment made a new Python variable. It reads back beautifully. Look at type(pg) first. If it is not your class, load the overlay again."
+>
+
+You have just written a driver class with a `beats` property, and you try it on the overlay you have open. This output is from PYNQ's own classes on the fake hardware:
+
+```text
+In [8]: pg = ol.capture.packet_generator
+In [9]: pg.beats = 64
+In [10]: pg.beats, pg.read(0x0)
+Out[10]: (64, 16)
+```
+
+</GutCheck>
+
+<Quiz
+  id="c110-binding"
+  title="Who gets the block?"
+  questions={[
+    {
+      prompt: "You run `from pynq.overlays.base import BaseOverlay`, then define your own class with `bindto = ['xilinx.com:ip:packet_generator:1.0']`, then load the base overlay. What happens to `base.radio.receiver.channel[3].transfer(4096)`?",
+      choices: [
+        {text: "It works: PYNQ keeps its own driver for its own overlay", why: "PYNQ has one table for all overlays. It does not know whose block it is."},
+        "It hangs, because the receive channel now gets your class, and no packet is ever requested",
+        {text: "PYNQ refuses to load with two drivers for one type", why: "It does not notice. The later class simply replaces the earlier one in the table."},
+      ],
+      answer: 1,
+      explain: "Importing the base overlay registered its class, and yours came later and replaced it. The receive channel then sets `packetsize` and `transfer` on your class, where they are only new Python attributes. Nothing reaches the block, and the DMA waits for ever. To try your driver without that, leave bindto out and call it directly: `MyDriver(base.ip_dict['radio/receiver/channel_21/packet_generator'])`. Once a class has registered itself, restart the kernel to get a clean table.",
+    },
+    {
+      prompt: "You changed the RTL of your block and raised its version from 1.0 to 1.1. The new registers start at other offsets. What should happen to the driver's `bindto`?",
+      choices: [
+        {text: "Add 1.1 to the list", why: "Then a driver with the old offsets runs on the new block, and every access goes to the wrong register without a warning."},
+        {text: "Use ignore_version=True", why: "The same problem, and it hides the warning for all other blocks too."},
+        "Leave it at 1.0, and write a class for 1.1 with the new offsets",
+      ],
+      answer: 2,
+      explain: "The version is there for exactly this. A new version number with the same registers goes into the list. New registers need a new class, or one that reads the version and adapts.",
+    },
+  ]}
+/>
+
+## A driver for one block
+
+Here is a small one in full. The base overlay's amplitude controller has two registers: an enable, and an amplitude with I in the low half and Q in the high half. PYNQ's image already has a driver for it, with a `gain` from 0 to 1. This one speaks dBFS and never leaves a transmitter on.
+
+<CodeBlock language="python" title="labs/driver/tone_level.py">{toneLevel}</CodeBlock>
+
+Go through it with these questions. They apply to every driver:
+
+- **Does it speak the user's language?** The caller thinks in dBFS, not in codes. The conversion is in one place, and so is its rounding.
+- **Does it check before it writes?** A refused level changes nothing in the hardware. Checking after the first of two writes would leave half a setting behind.
+- **Is the order right?** The amplitude is written first and the enable second. The other way round, the old amplitude would go out for a moment.
+- **Does reading ask the hardware?** `dbfs` computes its answer from the registers. If another program changed them, you see it.
+- **What happens when something fails?** The `with` block turns the tone off on every way out, and an exception is one of them.
+
+```python
+with ToneLevel(base.ip_dict['radio/transmitter/channel_20/amplitude_controller']) as tone:
+    tone.dbfs = -12
+    x = capture()          # whatever happens in here, the tone goes off afterwards
+```
+
+<FieldNote>The level here is that of I and of Q, which this block always sets to the same value. The complex number I + jQ is then √2 larger, 3 dB more. Say in the docstring which of the two you mean. A 3 dB argument between two people who are both right is one of the most common conversations in a lab.</FieldNote>
+
+<NumericAnswer
+  id="c110-level-code"
+  title="From dBFS to a code"
+  prompt="Full scale is 32767. What code does the driver write for I when you ask for −20 dBFS?"
+  answer={3277}
+  tolerance={1}
+  traps={[
+    {value: 328, why: "That uses 10^(level/10), which is for power. A code is an amplitude: divide by 20."},
+    {value: 16384, why: "That is −6 dB, half of full scale."},
+    {value: 29490, why: "That takes 10 % off. −20 dB leaves a tenth."},
+  ]}
+  explain="10^(−20/20) = 0.1, and 0.1 × 32767 = 3276.7, which rounds to 3277."
+/>
+
+<Parsons
+  id="c110-driver-skeleton"
+  title="A property that checks first"
+  prompt="Put the lines of this driver in order. It must refuse a bad value before the hardware sees it. Two lines do not belong."
+  lines={[
+    "class PacketGenerator(DefaultIP):",
+    "    bindto = ['xilinx.com:ip:packet_generator:1.0']",
+    "    @property",
+    "    def beats(self):",
+    "        return self.read(0x00)",
+    "    @beats.setter",
+    "    def beats(self, n):",
+    "        if not 2 <= n <= 4096:",
+    "            raise ValueError(n)",
+    "        self.write(0x00, int(n))",
+  ]}
+  distractors={[
+    {text: "        return self._beats", why: "That answers from Python's memory. Here the register can be read, so read it."},
+    {text: "        self.write(0x00, min(n, 4096))", why: "A value that is quietly cut gives the caller something they did not ask for, and no sign of it."},
+  ]}
+/>
+
+## A driver for a group
+
+One block is rarely what a user wants. They want a capture, and that takes a packet generator, a DMA and a buffer, in the right order. In the block design those sit together in a <Term>hierarchy</Term>, and PYNQ lets you write a driver for that too:
+
+```python
+class Capture(DefaultHierarchy):
+    @staticmethod
+    def checkhierarchy(description):
+        return 'axi_dma' in description['ip'] and 'packet_generator' in description['ip']
+```
+
+There is no VLNV for a hierarchy, so PYNQ asks each class: is this one yours? It calls `checkhierarchy` with a description of what is inside, and the first class that says yes gets it. The newest class is asked first.
+
+Decide by content, not by name. The base overlay's receive channels are called `channel_00` to `channel_21`, and one class serves all four because it looks for the DMAs inside. And be strict. A check that says yes too easily will take hierarchies that are not yours.
+
+Inside, the blocks are attributes, each with its own driver. So `self.axi_dma` is PYNQ's `DMA`, and `self.packet_generator` is your class:
+
+```mermaid
+flowchart TD
+  U["user: ol.capture.transfer(4096)"] --> C["Capture, a hierarchy driver<br/>order of steps, units, checks"]
+  C --> P["PacketGenerator, an IP driver<br/>registers, ranges"]
+  C --> D["pynq.lib.DMA<br/>address, length, status"]
+  P --> H["the fabric"]
+  D --> H
+```
+
+Each layer knows one thing. The top one knows the order of a capture and the meaning of a sample. The lower ones know registers. When the DMA is replaced one day, one box changes.
+
+### Units at the border
+
+The user asks for samples. The packet generator counts beats of eight samples. The DMA counts bytes. That makes three units in one call, and mixing them up is the most common bug in capture code. Convert in one place, and round up:
+
+$$
+\text{beats} = \left\lceil \frac{n}{8} \right\rceil, \qquad \text{bytes} = 16 \times \text{beats}
+$$
+
+<NumericAnswer
+  id="c110-beats-bytes"
+  title="Samples, beats, bytes"
+  prompt="A user asks for 1001 samples of 16 bits. The stream carries 8 samples in each beat. How many bytes should the DMA report at the end?"
+  answer={2016}
+  tolerance={0.5}
+  unit="bytes"
+  traps={[
+    {value: 2002, why: "That is 1001 × 2. The stream moves whole beats, so the last beat comes complete."},
+    {value: 2000, why: "That rounds down to 125 beats and loses a sample. Round up."},
+    {value: 126, why: "That is the number of beats. Each one is 16 bytes."},
+    {value: 1008, why: "That is the number of samples in 126 beats. Each one is 2 bytes."},
+  ]}
+  explain="1001 / 8 = 125.1, so 126 beats. 126 × 16 = 2016 bytes, which is 1008 samples. The driver returns the first 1001."
+/>
+
+<GutCheck
+  id="c110-gut-padding"
+  title="Fourteen bytes too many"
+  call="believe"
+  callWhy={{
+    check: "A good question to ask once. Work out the size of a beat, and it answers itself.",
+    wrong: "1001 samples cannot end exactly on a beat of 8. The numbers have to differ, and they differ by less than one beat.",
+  }}
+  reasons={[
+    "2016 is the next multiple of 16 after 2002, so the DMA moved whole beats and the driver cut off the padding",
+    {text: "The DMA read 14 bytes of somebody else's data", why: "They are the next seven samples of the same stream. The packet simply runs to the end of its beat."},
+    {text: "16-bit samples are stored as 2.014 bytes", why: "Each one is 2 bytes. The extra bytes are extra samples."},
+  ]}
+  reason={0}
+  tell="A difference smaller than one beat is rounding. A difference of a whole beat or more is a bug. Learn the beat size of every stream you work on: here it is 16 bytes, and every byte count you see should be a multiple of it. One that is not would be the real alarm."
+>
+
+```text
+In [4]: x = ol.capture.transfer(1001)
+In [5]: len(x), 2 * len(x), ol.capture.axi_dma.recvchannel.transferred
+Out[5]: (1001, 2002, 2016)
+```
+
+</GutCheck>
+
+<Limits id="c110-capture-length" />
+
+### What a capture must check
+
+[Module 4](./04-buffers-and-dma.mdx) showed that PYNQ's DMA driver reports a short packet as a success. Your hierarchy driver knows how many bytes it asked for, so it is the right place to compare. And when they differ, it should raise an error, with both numbers in the message. Returning the shorter array passes the problem to somebody who cannot see where it came from. Returning the full-length one, with old data at the end, is worse.
+
+The base overlay's own `transfer()` does not compare them. That is why module 4's board experiment reads `transferred` by hand.
+
+## Lab: both drivers
+
+`labs/driver/starter/capture.py` has the two classes to finish. The overlay in the tests is built from module 5's `example.hwh`, so the addresses and types come from the file, as on the board.
+
+```bash
+cd courses/c110-pynq/labs/driver
+make test
+```
+
+The fake source is as rude as the real one. It ignores a DMA that is not ready, so if you send before you arm, the samples are gone and the test hangs on the access budget. Another test drops eight beats in the middle of a packet and expects an error that names 2048 and 1920 bytes.
+
+<details>
+<summary>The starter: <code>labs/driver/starter/capture.py</code></summary>
+
+<CodeBlock language="python" title="labs/driver/starter/capture.py">{captureStarter}</CodeBlock>
+
+</details>
+
+Nothing in the file knows about the fake hardware, except for one import that falls back to it when PYNQ is not installed. The reference solution was run a second time with PYNQ 4.0.0's real `Overlay`, `DefaultIP`, `DefaultHierarchy` and `DMA` classes on the same fake blocks, and both classes bound and worked unchanged.
+
+<Ask id="c110-ask-driver-design" />
+
+## Exploring before you write
+
+For a block you do not know yet, start with `DefaultIP` in a notebook: read every register once, change one, look at the effect. When the same five lines have been pasted into a third cell, they have become a driver. Move them into a class in a `.py` file, give the magic numbers names, add the checks, and write the test that would have caught your last mistake.
+
+Keep these out of a driver: plotting, FFTs, file formats and sleeps that are there "because it works then". A sleep hides a condition that you have not found yet. Look for the status bit it is standing in for.
+
+## On the board
+
+Try your `PacketGenerator` on the base overlay without taking the block away from it. Call the class directly, with the block's description:
+
+```python
+import sys
+sys.path.insert(0, '/home/xilinx/jupyter_notebooks/rfsoc-university/courses/c110-pynq/labs/driver/starter')
+from pynq.overlays.base import BaseOverlay
+base = BaseOverlay('base.bit', download=False)
+
+from capture import PacketGenerator
+pg = PacketGenerator(base.ip_dict['radio/receiver/channel_21/packet_generator'])
+pg.beats                      # what the last capture used
+pg.beats = 1                  # your ValueError, and the register is unchanged
+```
+
+Importing `capture` has registered your class all the same. So restart the kernel before you load the base overlay again in this notebook, or its receive channels will get your driver. The `Capture` class waits for an overlay that has both blocks under the names it looks for, which you build later in this course.
+
+## Check your work
+
+- [ ] `make test` passes in `labs/driver` with your own classes.
+- [ ] You can name the class PYNQ gives to each block of `example.hwh` before you look.
+- [ ] On the board, `pg.beats = 1` raises your error and `pg.beats` still shows the old value.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `type(ol.my_ip)` is `DefaultIP`, and there was a warning | The version in `bindto` is not the version in the `.hwh` | Check the registers, then add the version |
+| `type(ol.my_ip)` is `DefaultIP`, and no warning | The class was defined after the load, or the name is misspelled | Define it, then load. Copy the VLNV from `ip_dict` |
+| A property reads back and the register does not change | You set an attribute on a `DefaultIP` | The same two causes |
+| The base overlay's own capture hangs since you defined a driver | Your class replaced its driver, so no packet is requested | Restart the kernel |
+| `UserWarning: Configuration if IP ... not supported` | A driver refused this build of the block, and PYNQ fell back to `DefaultIP` | The text says what is not supported. Rebuild the block with other options |
+| `ValueError: Data type must be int or bytes.` in your setter | A NumPy integer came in | `int(value)` |
+
+## What to remember
+
+- The VLNV chooses the driver, version and all. Load after you define. The last class wins.
+- Check `type()` before you debug a driver. It may not be running.
+- Check before you write, speak the user's units, and ask the hardware when you read.
+- A hierarchy driver owns the order of steps and compares what it got with what it asked for.
+- Know your beat size. Every byte count should be a multiple of it.
+
+<Sources
+  from={{}}
+  note={<>PYNQ 4.0.0 source: <code>overlay.py</code> (binding rules, warnings, <code>DefaultIP</code>, <code>DefaultHierarchy</code>), <code>lib/</code> and the <code>xrfdc</code> package (<code>bindto</code> lists). PYNQ documentation: <a href="https://pynq.readthedocs.io/en/latest/overlay_design_methodology/python_overlay_api.html">Python overlay API</a>. The base overlay's <code>rfsystem</code> drivers and the VHDL of its packet generator and amplitude controller in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>.</>}
+/>

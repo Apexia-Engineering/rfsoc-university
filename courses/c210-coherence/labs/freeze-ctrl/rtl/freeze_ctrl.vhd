@@ -36,7 +36,7 @@ architecture rtl of freeze_ctrl is
   signal meta  : std_logic_vector(N_CH - 1 downto 0) := (others => '0');
   signal level : std_logic_vector(N_CH - 1 downto 0) := (others => '0');
   signal ready : std_logic;
-  signal frz   : std_logic := '1';
+  signal frz   : std_logic                           := '1';
 
 begin
 

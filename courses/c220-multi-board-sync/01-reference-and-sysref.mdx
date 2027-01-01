@@ -1,0 +1,325 @@
+---
+title: "Distributing reference and SYSREF"
+sidebar_label: "1. Reference and SYSREF"
+sidebar_position: 1
+description: Work out what two RFSoC boards must share to sample as one, turn a frequency error into nanoseconds and degrees, count the ways a clock plan can start up, and give every board the same answer each time.
+tools: [vivado]
+weight: core
+matters: Most multi-board systems fail here, with a shared 10 MHz cable that everyone believed was enough.
+board_check: pending
+tool_check: pending
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import refPlan from '!!raw-loader!./labs/ref-plan/ref_plan.py';
+import shapes from './figures/phase-shapes.json';
+import powerUps from './figures/power-ups.json';
+
+By the end of this module you can say what two RFSoC boards have to share before their samples can be added together, turn a clock error into nanoseconds and degrees in your head, and check whether a clock plan brings both boards up the same way every time. You can also look at a plot of phase against time and say "not locked", "warming up" or "a divider slipped" before you touch anything.
+
+**You need:** Python 3 with NumPy on your laptop. [Course 201](../c201-multi-tile-sync) explains MTS on one board, [course 210](../c210-coherence) explains coherence between channels, and [S7 module 5](../s7-zcu208-216-bringup/05-clock-module.mdx) shows how to lock a CLK104 to an external 10 MHz. This module joins the three.
+
+## Four kinds of "the same"
+
+People say "synchronized" and mean four different things:
+
+| Level | What the boards share | What they can do together |
+| --- | --- | --- |
+| Same **frequency** | a reference clock | measure the same carrier frequency, and keep a constant phase |
+| Same **phase, every time** | the above, and dividers that start alike | keep one phase calibration for ever |
+| Same **sample** | the above, a <Term>SYSREF</Term> and a trigger | add or correlate their captures |
+| Same **time of day** | a labelled second, from GPS for example | compare captures with other sites, hours later |
+
+The first three build on each other. The fourth is about labels, and you can have it without the others. A telescope that adds the signals of many dishes needs all four. A network of spectrum monitors across a city can often live with the fourth alone. A test set that plays several transmitters at once needs the first three and no time of day at all. Decide which you need before you buy anything.
+
+## What one part per billion does
+
+Start with the error, so that you know why the cable matters. A clock that is off by a fraction $y$ gains time at a steady rate: after $t$ seconds it is ahead by
+
+$$
+x = y\,t
+$$
+
+At one part per billion (1 <Term>ppb</Term>), $y = 10^{-9}$, so the clock gains 1 ns every second. At an RF of $f$, that time error turns the phase by $360 f x$ degrees. The lab does the sums:
+
+```bash
+cd courses/c220-multi-board-sync/labs/clocks
+python3 clocks.py --ppb 1
+```
+
+```text
+1 ppb, 1000 MHz, 4915.2 MSPS
+             1  ns gained per second
+          86.4  us gained per day
+             1  Hz of error at the RF
+           360  degrees of phase per second at the RF
+         4.915  samples gained per second
+        0.2035  seconds until one sample is gained
+```
+
+Learn three of those by heart: **1 ppb is 1 ns per second, 86 µs per day, and one full turn of phase per second at 1 GHz.** Everything else scales from them.
+
+<NumericAnswer
+  id="c220-ppb-day"
+  title="A good oscillator, left alone"
+  prompt="Two boards each have an oven oscillator. They differ by 2 ppb. Both are set to the right time at midnight. How far apart are their clocks, in microseconds, at midnight the next day?"
+  answer={172.8}
+  tolerance={0.5}
+  unit="µs"
+  traps={[
+    {value: 2, why: "That is the gain in nanoseconds after one second. A day has 86,400 of them."},
+    {value: 0.1728, why: "86,400 s × 2 ns = 172,800 ns. That is 172.8 µs, not 172.8 ns."},
+    {value: 86.4, why: "That is the answer for 1 ppb."},
+  ]}
+  explain="2 × 10⁻⁹ × 86,400 s = 172.8 µs. At 4915.2 MSPS that is about 849,000 samples. Even very good oscillators need something in common if you want to add their samples."
+/>
+
+Now compare with a board's own <Term>TCXO</Term>, which is good to about 1 ppm. That is a thousand times worse: 360,000 degrees per second at 1 GHz. Two boards on their own oscillators have no phase relationship that you could measure, let alone use.
+
+## Same frequency: one reference for all
+
+Feed both boards from one source and the drift stops. On a ZCU208 or ZCU216 that is a 10 MHz cable into J11 of each <Term>CLK104</Term>, and a change of one clock register, as S7 module 5 shows. On an RFSoC 4x2 it is the CLK IN connector, and the same register.
+
+Use a star, not a chain. A distribution amplifier with one output per board gives each board the same path: one amplifier, one cable. A chain from board to board puts each board's noise, and each board's temperature, on top of the one before.
+
+```mermaid
+flowchart LR
+  R["Reference source"] --> D["Distribution amplifier"]
+  D -- "equal cables" --> A["Board A, clock input"]
+  D -- "equal cables" --> B["Board B, clock input"]
+  S["SYSREF or trigger source, clocked by the same reference"] -- "equal cables" --> A2["Board A, sync input"]
+  S -- "equal cables" --> B2["Board B, sync input"]
+```
+
+With a shared reference, the phase between the boards is **constant**. It is not zero. Nobody promised zero: the cables differ, the PLLs differ, and the phase could be anything. Constant is what you need, because you can measure a constant once and take it out.
+
+<FieldNote>When someone reports that two boards are "180 degrees out", ask whether the number moves. A large fixed phase is a calibration constant. A small moving one is a fault.</FieldNote>
+
+### Read the shape before the number
+
+The picture to ask for first is phase against time: send one tone to both boards, capture both at the same moment every few seconds, and plot the difference. The shape tells you what kind of trouble you have.
+
+<Plot data={shapes} alt="Four phase records over ten minutes: one flat, one rising in a straight line, one that waves slowly up and down, and one that is flat with a single downward step of 45 degrees" caption="Simulated: four pairs of boards, one 1000 MHz tone." />
+
+- **Pair A is flat.** It is locked, and it is healthy. The scatter of half a degree is the noise of the measurement.
+- **Pair B is a straight line.** The boards run at different frequencies, so they are **not locked to the same thing**. Here the slope is 0.25 degrees per second, which is 0.7 parts per trillion. Only two very good separate clocks are ever that close. With a board's own TCXO the line would be so steep that you would see random dots.
+- **Pair C wanders and comes back.** It is locked. A frequency error can never come back by itself, so this is delay that changes, and what changes delay is temperature.
+- **Pair D jumps and stays.** Something digital moved by a whole count: a divider restarted, or a PLL lost lock and found it again one cycle away. 45 degrees at 1000 MHz is 125 ps, which is one period of an 8 GHz oscillator. Remember that number.
+
+`clocks.py --judge phase.csv` gives the same four names to a file of your own.
+
+<GutCheck
+  id="c220-gut-straight-line"
+  title="Two excellent clocks"
+  call="wrong"
+  callWhy={{
+    believe: "The change is small, but its shape is the message. A locked pair has no steady slope at all, however long you wait.",
+    check: "A longer record would only show a longer line. The slope is already many times larger than the scatter.",
+  }}
+  reasons={[
+    "The phase grows by the same amount every time, so the two boards run at different frequencies",
+    {text: "60 degrees is too much phase error for two boards", why: "A fixed 60 degrees would be fine. You would calibrate it out. The trouble is that it is not fixed."},
+    {text: "The boards are still warming up", why: "Warming up gives a curve that flattens out. These steps are equal from first to last."},
+  ]}
+  reason={0}
+  tell="Subtract neighbours: 11.9, 12.1, 11.8, 12.1, 11.9. Equal steps mean a frequency difference. 1.2 degrees per second at 1000 MHz is 3.3 parts per trillion, which is superb for two clocks and hopeless for an array: the phase goes all the way round every five minutes. Two boards on one reference differ by zero."
+>
+
+Each board has its own GPS-disciplined 10 MHz reference, the best the lab owns. The report says: "Phase between boards moved by only 60 degrees in 50 seconds. The boards are coherent."
+
+```text
+second     0      10     20     30     40     50
+phase    41.2   53.1   65.2   77.0   89.1  101.0   degrees at 1000 MHz
+```
+
+</GutCheck>
+
+<Limits id="c220-phase-rate" />
+
+## Same phase, every time: count the ways it can start
+
+Here is the trap that costs people weeks. Lock two boards to one 10 MHz reference, calibrate the phase between them, and it holds all day. Switch both off and on again, and the phase is different. Nothing is broken. The dividers started on different edges.
+
+A divide-by-$D$ circuit counts input edges, and it starts counting wherever it happens to be when power arrives. So its output can have $D$ different positions against the input. A clock chip contains a dozen dividers, and a PLL's **reference divider** is one of them.
+
+<Term>Zero-delay mode</Term> removes most of this. The PLL takes its feedback from the final divided output instead of from its own oscillator, so the loop itself pulls that output into line with the reference. But it lines up with the *divided* reference, and that divider is still free to start anywhere. What is left is this rule, which TI gives in its application note on the subject:
+
+$$
+\text{alignments} = \frac{f_\text{ref}}{\gcd(f_\text{ref},\ f_\text{out})}
+$$
+
+where $\gcd$ is the greatest common divisor. **You want the answer to be 1, and it is 1 only when the reference frequency divides the output frequency.**
+
+Why? The reference and the output line up at the rate of their greatest common divisor. Take a 10 MHz reference and a 7.68 MHz SYSREF. They share an edge only 80,000 times a second, once every 125 reference edges. The PLL locks to *one* of those 125 edges. Which one is chance.
+
+<NumericAnswer
+  id="c220-alignments"
+  title="How many ways?"
+  prompt="A zero-delay PLL takes a 10 MHz reference and feeds back a 2.5 MHz SYSREF. In how many positions can SYSREF come up against the reference?"
+  answer={4}
+  tolerance={0}
+  traps={[
+    {value: 1, why: "2.5 MHz divides 10 MHz, but the rule goes the other way: the reference must divide the output. Dividing down always leaves a choice of edges."},
+    {value: 0.25, why: "You divided the output by the reference. Count reference edges for each shared edge: 10 / 2.5."},
+  ]}
+  explain="gcd(10, 2.5) = 2.5, and 10 / 2.5 = 4. SYSREF has one edge for every four reference edges, and nothing says which of the four. Send 2.5 MHz to both boards instead, and the answer is 1."
+/>
+
+### Two real clock files
+
+The lab applies this to the clock files that PYNQ installs for these boards. It starts every divider at a random count and works out where the edges land:
+
+```bash
+cd courses/c220-multi-board-sync/labs/ref-plan
+python3 ref_plan.py
+```
+
+```text
+plan                                                SYSREF  positions  sample clock
+PYNQ base overlay, 10 MHz reference               7.68 MHz       8000           200
+MTS example, 10 MHz reference                     5.00 MHz          2             2
+MTS example, 5 MHz reference, LMX phase sync on   5.00 MHz          1             1
+```
+
+- **The base overlay's file** (`LMK04828_245.76.txt`) does not use zero-delay mode at all: register `0x13F` is `0x02`, which leaves the feedback multiplexer off. SYSREF can come up in 8000 places. The frequency is shared and the phase is a lottery. For one board that is fine.
+- **The MTS example's file** (`LMK04828_500.0.txt`) is much better. `0x13F` is `0x0D`: zero delay, with SYSREF in the feedback. But SYSREF is 5 MHz and the reference is 10 MHz, so there are two positions, 100 ns apart. On one board nobody would ever notice. With two boards, you have an even chance of being a whole reference cycle out.
+- **The last row** is the same plan with two changes. Distribute 5 MHz instead of 10, and turn on the phase sync mode of the second clock chip. Now there is one way to start.
+
+That second clock chip, the LMX2594, has an output divider of its own. In the MTS files it divides an 8 GHz oscillator, so it can start on either of two edges that are 125 ps apart within one 4 GHz sample clock. Its data sheet has a flow chart that says how to fix this. For a plain multiple like 500 MHz to 4000 MHz, setting the register bit `VCO_PHASE_SYNC` is enough when the divider is 1, 2, 4 or 6. With larger dividers it also needs a pulse, on its SYNC pin or from software. All the LMX2594 files that PYNQ installs leave the bit off.
+
+Let two boards start twelve times with the example's file:
+
+```bash
+python3 ref_plan.py --boot mts
+```
+
+```text
+MTS example, 10 MHz reference: board B against board A, 1000 MHz
+  power-up  1   SYSREF      0.0 ns   phase     0.0 deg
+  power-up  2   SYSREF   -100.0 ns   phase     0.0 deg
+  power-up  3   SYSREF   -100.0 ns   phase   -45.0 deg
+  power-up  4   SYSREF   -100.0 ns   phase   -45.0 deg
+  power-up  5   SYSREF      0.0 ns   phase   -45.0 deg
+  ...
+```
+
+Look at power-ups 1 and 2. SYSREF moved by 100 ns, which is 400 samples at 4 GSPS, and the phase at 1000 MHz **did not change at all**, because 100 ns is exactly 100 cycles of 1000 MHz. A tone on a round frequency cannot see a slip of a round time. [Module 5](./05-two-boards-one-array.mdx) comes back to this, because it is how people prove to themselves that a broken system works.
+
+<GutCheck
+  id="c220-gut-clusters"
+  title="45 degrees of phase noise?"
+  call="check"
+  callWhy={{
+    believe: "The average and the spread describe a cloud, and this is not a cloud. There are three tight groups and nothing between them.",
+    wrong: "The measurement is fine. Each group repeats to within a degree or two, so the boards really do come up in one of a few fixed states.",
+  }}
+  reasons={[
+    "The values fall in three narrow groups, 45 degrees apart, so a divider is starting in one of a few states",
+    {text: "The reference is too noisy", why: "Noise would spread the points evenly. It would not leave empty gaps of 40 degrees."},
+    {text: "The temperature was different each time", why: "Temperature moves phase smoothly. It cannot produce three values and nothing between."},
+  ]}
+  reason={0}
+  tell="Never average first. Plot every point. Steps of 45 degrees at 1000 MHz are 125 ps, and 125 ps is one cycle of an 8 GHz oscillator, so look for the chip with an oscillator at that frequency. The spacing of the groups names the divider."
+>
+
+<Plot data={powerUps} alt="Phase after each of 24 power cycles: every point lies close to 67, 112 or 157 degrees" caption="Simulated: both boards switched off and on 24 times." />
+
+The report says: "Phase between boards is not repeatable after a power cycle: mean 108 degrees, standard deviation 40 degrees. Suspect reference phase noise."
+
+</GutCheck>
+
+<Limits id="c220-start-states" />
+
+### Three ways to get down to one
+
+1. **Distribute the lowest frequency you need aligned.** If SYSREF is 5 MHz, send 5 MHz. The chip's first loop is only a few tens of hertz wide on the CLK104, so a slow reference costs almost no noise: the 160 MHz oscillator sets that. This is the simplest fix, and the one that TI's note suggests first.
+2. **Synchronize the reference dividers.** Some chips can restart their reference dividers on an external pulse. TI names the LMK04832 and the LMX2594. The LMK04828 on these boards is not on that list.
+3. **Distribute SYSREF itself.** The LMK04828 can take a SYSREF on its CLKin0 input or its SYNC pin, line it up with its own clock and pass it on. One source then decides, and every board repeats it. On the CLK104 that input is the J11 connector, which the reference normally uses. The RFSoC 4x2 has a separate SYNC IN connector for the purpose.
+
+A group at Lawrence Berkeley National Laboratory published a design for several ZCU216 boards that follows the first route: reference and feedback at the greatest common divisor, SYSREF in the feedback, equal cables, and a divider reset once the loops have locked. With a 10 MHz clock outside, their boards kept a counter offset of zero for 16 hours.
+
+<Quiz
+  id="c220-which-reference"
+  title="Choose the reference"
+  questions={[
+    {
+      prompt: "Your design samples at 4915.2 MSPS with a 7.68 MHz SYSREF. Which reference lets a zero-delay clock chip bring every board up in the same state?",
+      choices: [
+        {text: "10 MHz, because every instrument accepts it", why: "gcd(10, 7.68) is 0.08 MHz, which leaves 125 possible states. It is the most popular choice and the worst one here."},
+        {text: "245.76 MHz, because it is a multiple of 7.68 MHz", why: "The rule goes the other way. SYSREF would have one edge for every 32 of the reference, which leaves 32 states."},
+        "7.68 MHz, the same as SYSREF",
+        {text: "Any of them, as long as all boards share it", why: "Sharing a reference gives the same frequency. The number of states depends on which frequency it is."},
+      ],
+      answer: 2,
+      explain: "gcd(7.68, 7.68) = 7.68, so there is one state. 3.84 or 2.56 MHz would work too, because each divides 7.68. Many labs keep a 10 MHz house reference and make the 7.68 MHz from it once, in one box, for all boards.",
+    },
+  ]}
+/>
+
+## SYSREF at every converter
+
+Inside one RFSoC, <Term>MTS</Term> uses SYSREF to line up the tiles. AMD's documents say that the method is the same for tiles in several chips: each chip aligns itself to its own SYSREF, so if every board's SYSREF is the same signal, every board comes out the same. What changes is how careful you must be:
+
+- **Give every board the same `Target_Latency`.** With the value −1, each board picks its own latency. Two boards may pick differently, and PG269 says the target is required for alignment across devices. Run MTS once on each board with −1, take the largest latency that any board reports, add the margin that PG269 gives, and use that number everywhere.
+- **Keep the analog SYSREF continuous while MTS runs.** Then stop it. A 7.68 MHz square wave next to your converters makes spurs.
+- **Use a <Term>gated SYSREF</Term> to reset the mixers' NCOs.** All boards must act on the same edge. That means: stop SYSREF, tell every board to get ready, check that every board has answered, and then send the pulse. PG269 asks for a DC-coupled SYSREF from a source that can send single pulses, and for two pulses when the receiver has just been enabled. On Gen 3 parts you can also leave SYSREF running and use the `sysref_gate` inputs in the fabric.
+
+<Parsons
+  id="c220-nco-order"
+  title="Reset the NCOs on every board at once"
+  prompt="Put the steps in order. Two do not belong."
+  lines={[
+    "Run MTS on every board with the same target latency",
+    "Stop SYSREF at the source",
+    "Enable the SYSREF receiver on every board",
+    "Arm the mixer settings and the NCO phase reset on every board",
+    "Wait until every board reports that it is armed",
+    "Send two SYSREF pulses to all boards",
+  ]}
+  distractors={[
+    {text: "Arm each board while SYSREF keeps running", why: "The first board would act on the next edge, long before the last board is armed. They would reset at different times."},
+    {text: "Call XRFdc_MTS_Sysref_Config on each board to release the edge", why: "That call takes effect whenever software gets to it. PG269 says it does not line up across devices. Only the source can release one edge for all."},
+  ]}
+  explain="The order matters because software is slow and uneven, and SYSREF is fast. Get everybody ready in silence, then make one sound."
+/>
+
+The limits of SYSREF itself come from DS926 and PG269: 0.4 to 10 MHz, no more than 1 ps of RMS jitter at the chip's pins, and a frequency that divides every fabric clock that samples it and every sample clock divided by 16.
+
+<Ask id="c220-ask-same-frequency" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/ref-plan` and in `labs/clocks`.
+- [ ] You can say what 1 ppb is in ns per second, µs per day and degrees per second at 1 GHz, without looking.
+- [ ] `ref_plan.py --ref 10 --sysref 7.68` prints 125, and you can explain why.
+- [ ] You can name the four shapes of a phase record and the first thing to check for each.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| The phase between boards is random in every capture | One board is still on its own oscillator | Read which clock input is selected on each board, not the lock light (S7 module 5) |
+| The phase is steady all day and different after every power cycle | More than one start-up state | Count them with `ref_plan.py`, then change the reference or turn zero delay on |
+| Some power cycles give a second value, always the same | One divider is loose | Turn the spacing into picoseconds and look for a clock with that period |
+| A tone agrees but wideband captures are hundreds of samples apart | SYSREF is a whole reference cycle out | Compare the SYSREF of the two boards on an oscilloscope |
+
+## What to remember
+
+- 1 ppb is 1 ns per second, 86 µs per day, one turn per second at 1 GHz.
+- A shared reference gives a constant phase. It does not give zero, and it does not give the same constant tomorrow.
+- A zero-delay PLL has $f_\text{ref} / \gcd(f_\text{ref}, f_\text{out})$ start-up states. Choose a reference that divides your SYSREF.
+- Straight line: not locked. Slow wave: temperature. Step: a divider.
+- Get every board ready in silence, then send one edge.
+
+<details>
+<summary>The lab: <code>labs/ref-plan/ref_plan.py</code></summary>
+
+<CodeBlock language="python" title="labs/ref-plan/ref_plan.py">{refPlan}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>TI, <a href="https://www.ti.com/lit/an/snaa294/snaa294.pdf">SNAA294, Multi-Clock Synchronization</a> (divider and PLL phase uncertainty, the rule for zero-delay mode, R divider sync), <a href="https://www.ti.com/lit/ds/symlink/lmk04828.pdf">LMK04828 data sheet</a> (zero-delay modes, register 0x13F, SYSREF modes) and <a href="https://www.ti.com/lit/ds/symlink/lmx2594.pdf">LMX2594 data sheet</a> (phase synchronization categories). AMD, <a href="https://docs.amd.com/r/en-US/ug1437-clk104">UG1437</a> (CLK104 inputs, loop bandwidths), <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269</a> (SYSREF requirements, MTS sequence for several devices, target latency), <a href="https://docs.amd.com/r/en-US/xapp1349-rfdc-subsystems">XAPP1349</a> (synchronizing several RF data converter subsystems) and <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a> (SYSREF frequency and jitter). The clock files in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>. Y. Xu et al., <a href="https://arxiv.org/abs/2506.09856">Multi-FPGA Synchronization and Data Communication for Quantum Control and Measurement</a>, 2025 (the ZCU216 design and its 16-hour test).</>}
+/>

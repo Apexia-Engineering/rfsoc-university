@@ -55,6 +55,7 @@ begin
 
         wait until falling_edge(clk);
         high := high + 1 when pwm = '1' else high;
+
         if period = 3 and cycle = 100 then
           duty <= std_logic_vector(to_unsigned(DUTY_B, 8));
         end if;
@@ -62,8 +63,8 @@ begin
       end loop;
 
       write(output, justify(to_string(period), right, 4)
-        & justify(to_string(to_integer(unsigned(duty))), right, 13)
-        & justify(to_string(high), right, 6) & justify(to_string(256 - high), right, 5) & LF);
+            & justify(to_string(to_integer(unsigned(duty))), right, 13)
+            & justify(to_string(high), right, 6) & justify(to_string(256 - high), right, 5) & LF);
 
     end loop;
 

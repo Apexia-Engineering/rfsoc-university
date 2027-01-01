@@ -54,11 +54,14 @@ def carry_length() -> None:
     widths = list(range(8, 385, 8))
     one = [r(carry.fmax(carry.adder_path(w))) for w in widths]
     save("carry-length", {
-        "settings": "-1 SPEED GRADE · 0.3 NS ASSUMED PER WIRE · 0.1 NS FOR UNCERTAINTY AND SKEW",
+        "settings": "-2 SPEED GRADE · 0.3 NS ASSUMED PER WIRE · 0.1 NS FOR UNCERTAINTY AND SKEW",
         "x": {"label": "Adder width, bits", "min": 0, "max": 384},
-        "y": {"label": "Estimated limit, MHz", "min": 200, "max": 1100},
-        "series": [{"name": "one registered adder", "x": widths, "y": one}],
-        "lines": [{"y": 667, "label": "clock buffers stop here, 667 MHz"}, {"y": 307.2, "label": "a 307.2 MHz fabric clock"}],
+        "y": {"label": "Estimated limit, MHz", "min": 200, "max": 1300},
+        "series": [
+            {"name": "one registered adder", "x": widths, "y": one},
+            {"name": "the same on a -1 part", "x": widths, "y": [r(carry.fmax(carry.adder_path(w, 1))) for w in widths], "dash": True},
+        ],
+        "lines": [{"y": 775, "label": "clock buffers stop here, 775 MHz"}, {"y": 307.2, "label": "a 307.2 MHz fabric clock"}],
         "marks": [{"x": 48, "y": r(carry.fmax(carry.adder_path(48))), "label": "48 bits"}],
     })
 

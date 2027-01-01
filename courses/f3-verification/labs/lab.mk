@@ -36,7 +36,7 @@ check:
 	@$(GRADE) --tests solution --hdl sv
 	@$(GRADE) --tests solution --hdl vhdl --good
 	@mkdir -p build
-	@if $(GRADE) --hdl sv > build/starter.log 2>&1; then \
+	@if $(GRADE) --hdl sv --first > build/starter.log 2>&1; then \
 	  echo "check: the starter test passes the grade, so the exercise proves nothing"; exit 1; \
 	elif ! grep -q "good design  *passes" build/starter.log; then \
 	  cat build/starter.log; echo "check: the starter test does not even pass the good design"; exit 1; \

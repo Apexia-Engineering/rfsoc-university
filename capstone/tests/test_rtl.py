@@ -33,7 +33,8 @@ def simulate(top: str, module: str, n: int, tests: str, tables: bool = False) ->
 
 @pytest.mark.parametrize("n,tests", [
     (64, "any_|small_"),                       # everything
-    (256, "any_"),                             # an even number of stages, and a block RAM stage
+    (16, "any_one|any_back|any_run"),          # the smallest length the core allows
+    (256, "any_"),
     (4096, "full_"),                           # the real size, one frame of noise and a tone
 ])
 def test_core(n, tests):

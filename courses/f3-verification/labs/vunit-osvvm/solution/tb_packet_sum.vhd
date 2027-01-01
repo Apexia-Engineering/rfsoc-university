@@ -9,9 +9,9 @@ use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 
 library vunit_lib;
-context vunit_lib.vunit_context;
-context vunit_lib.com_context;
-context vunit_lib.data_types_context;
+  context vunit_lib.vunit_context;
+  context vunit_lib.com_context;
+  context vunit_lib.data_types_context;
 use vunit_lib.axi_stream_pkg.all;
 
 library osvvm;
@@ -21,8 +21,8 @@ use osvvm.coveragepkg.all;
 entity tb_packet_sum is
   generic (
     RUNNER_CFG    : string;
-    GAP_PERCENT   : natural := 0;              -- how often the source pauses
-    STALL_PERCENT : natural := 0               -- how often the sink stalls
+    GAP_PERCENT   : natural := 0; -- how often the source pauses
+    STALL_PERCENT : natural := 0  -- how often the sink stalls
   );
 end entity tb_packet_sum;
 
@@ -31,13 +31,13 @@ architecture sim of tb_packet_sum is
   constant PERIOD : time := 10 ns;
 
   constant SOURCE : axi_stream_master_t := new_axi_stream_master(
-    data_length  => 16,
-    stall_config => new_stall_config(real(GAP_PERCENT) / 100.0, 1, 3)
-  );
+                                                                 data_length  => 16,
+                                                                 stall_config => new_stall_config(real(GAP_PERCENT) / 100.0, 1, 3)
+                                                               );
   constant SINK   : axi_stream_slave_t  := new_axi_stream_slave(
-    data_length  => 24,
-    stall_config => new_stall_config(real(STALL_PERCENT) / 100.0, 1, 8)
-  );
+                                                                data_length  => 24,
+                                                                stall_config => new_stall_config(real(STALL_PERCENT) / 100.0, 1, 8)
+                                                              );
 
   signal clk     : std_logic := '0';
   signal rst     : std_logic := '1';
@@ -184,24 +184,29 @@ begin
 
         while not IsCovered(cov) loop
 
-          point  := GetRandPoint(cov);           -- a random choice among the bins that still need hits
+          point  := GetRandPoint(cov);                                                                  -- a random choice among the bins that still need hits
           length := point(1);
 
           case point(2) is
 
-            when 0 =>                            -- every sample at the bottom
+            when 0 =>                                                                                   -- every sample at the bottom
+
               send(length, -32768, -32768);
 
-            when 1 =>                            -- every sample at the top
+            when 1 =>                                                                                   -- every sample at the top
+
               send(length, 32767, 32767);
 
-            when 2 =>                            -- small
+            when 2 =>                                                                                   -- small
+
               send(length, -3, 3);
 
-            when 3 =>                            -- silence
+            when 3 =>                                                                                   -- silence
+
               send(length, 0, 0);
 
-            when others =>                       -- anything
+            when others =>                                                                              -- anything
+
               send(length, -32768, 32767);
 
           end case;

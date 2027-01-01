@@ -1,0 +1,305 @@
+---
+title: "PS-PL interfaces, interrupts and resets"
+sidebar_label: "12. PS-PL interfaces"
+sidebar_position: 12
+description: Everything that crosses between the processor system and the PL besides data, which are clocks, resets and interrupts, and how to design an interrupt that software cannot miss.
+tools: [ghdl, iverilog, cocotb, pytest]
+weight: core
+matters: Clocks, resets and interrupts are a few wires each, and they cause the failures that come once an hour and that nobody can reproduce.
+tool_check: pending
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import irqPuzzle from './exercises/irq-pending.wave.json';
+import irqSv from '!!raw-loader!./labs/irq-reset/rtl/irq_ctrl.sv';
+import irqVhd from '!!raw-loader!./labs/irq-reset/rtl/irq_ctrl.vhd';
+import rstSv from '!!raw-loader!./labs/irq-reset/rtl/reset_sync.sv';
+import rstVhd from '!!raw-loader!./labs/irq-reset/rtl/reset_sync.vhd';
+
+By the end of this lesson you can list what crosses between the processor and the PL, turn an event in your logic into an interrupt that software cannot miss, number that interrupt correctly, and bring a reset into a clock domain so that every register leaves it on the same edge.
+
+**You need:** modules [8](./08-axi4-stream.mdx) to [11](./11-ddr-and-coherency.mdx), and [module 6](./06-clocking-resources.mdx) for clocks.
+
+## What crosses the border
+
+The <Term>PS</Term> and the <Term>PL</Term> are two machines on one chip. These are the connections you can use:
+
+| What | Direction | How many | Notes |
+| --- | --- | --- | --- |
+| AXI, processor is the master | PS to PL | 3 | `HPM0_FPD`, `HPM1_FPD`, `HPM0_LPD`: register access, [module 9](./09-interconnect.mdx) |
+| AXI, your logic is the master | PL to PS | 9 | 4 HP, 2 HPC, ACP, ACE and one to the low-power side: [module 11](./11-ddr-and-coherency.mdx) |
+| Clocks | PS to PL | 4 | `pl_clk0` to `pl_clk3` |
+| Resets | PS to PL | up to 4 | `pl_resetn0` to `pl_resetn3`, active low |
+| Interrupts | PL to PS | 16 | Two groups of 8 |
+| <Term>EMIO</Term> | Both | many | The processor's own GPIO, SPI, I2C, UART and others, routed through your logic |
+
+```mermaid
+flowchart LR
+  subgraph PS[Processor system]
+    A53[Cortex-A53 cores]
+    GIC[Interrupt controller]
+    CLK[Clock generators]
+    DDR[(DDR)]
+  end
+  subgraph PL[Your logic]
+    REG[Registers]
+    DMA[DMA]
+    IRQ[Interrupt register]
+  end
+  A53 -- HPM --> REG
+  DMA -- HP --> DDR
+  CLK -- pl_clk, pl_resetn --> REG
+  IRQ -- pl_ps_irq --> GIC --> A53
+```
+
+## Clocks from the processor
+
+The processor system can make four clocks for the PL. The base overlay uses two: 100 MHz for registers and 300 MHz for data. They are convenient, because they run as soon as the processor has booted, before any clock chip on the board has been set up.
+
+Two properties matter. First, **they are not related to each other.** UG1085 calls them asynchronous, even if both come from the same PLL and one is exactly three times the other. A signal that goes from one to the other needs a proper crossing ([F6](../f6-fpga-engineering) has the whole story). Second, **they are not the converter's clock.** Samples arrive on a clock that is derived from the sample clock. A PS clock of nominally the same frequency will drift against it, and sooner or later a FIFO overflows or runs dry.
+
+<GutCheck
+  id="f7-gut-odd-frequency"
+  title="299.999939 MHz"
+  ask="A colleague wants to stop the build and find out why the clock is wrong. Would you accept this clock as it is?"
+  call="believe"
+  callWhy={{
+    wrong: "Work out how wrong: the difference from 300 MHz in parts per million. Then compare it with an ordinary crystal.",
+    check: "One division settles it. How many parts per million is 61 Hz in 300 MHz?",
+  }}
+  reasons={[
+    "61 Hz in 300 MHz is 0.2 parts per million, far less than the tolerance of the crystal behind it",
+    {text: "Vivado always rounds down", why: "It prints what the dividers really give. Here the input is 33.33333 MHz, which is not exactly a third of 100."},
+    {text: "The PS clocks are never exact, so their frequency does not matter", why: "It matters a lot, for timing and for data rates. This deviation is just too small to matter for either."},
+  ]}
+  reason={0}
+  tell="Turn a frequency error into parts per million before you react. Crystals are specified to some tens of ppm, so 0.2 ppm is nothing. An error of 1,000 ppm or more means the wrong divider or the wrong reference, and is worth stopping for."
+>
+
+From the script of the RFSoC 4x2 base overlay:
+
+```text
+PL1_REF_CTRL  requested  300 MHz
+PL1_REF_CTRL  actual     299.999939 MHz
+PL0_REF_CTRL  requested  100 MHz
+PL0_REF_CTRL  actual     99.999985 MHz
+```
+
+</GutCheck>
+
+## Interrupts: do not pulse, hold
+
+Your DMA has finished, or a FIFO is nearly full. The processor should know without asking all the time. That is what an <Term>interrupt</Term> is for: a wire from the PL to the processor's interrupt controller, the <Term>GIC</Term>.
+
+The obvious design is a pulse of one clock. At 300 MHz that is 3.3 ns. It fails in two ways:
+
+1. **The controller misses it.** It runs on its own clock. UG1085 says that a pulse for an edge-sensitive interrupt has to be wide enough to be caught, and a single fast PL clock is not.
+2. **Software misses it.** Suppose the controller did catch it, and the next pulse comes while the handler still works on the first. Nothing remembers that there were two.
+
+The design that works has three parts, and you find it inside nearly every IP block: **latch the event in a status bit, drive the wire from that bit, and let software clear the bit.** The wire is then a <Term>level-sensitive interrupt</Term>: it stays high for as long as there is something to do. Software acknowledges with <Term>write 1 to clear</Term>.
+
+What if a new event arrives in the very clock in which software clears the old one? One of them has to win. If the clear wins, an event is gone for ever. If the event wins, software runs its handler once more and maybe finds nothing to do. That is the cheap mistake, so the event wins:
+
+<WaveDraw puzzle={irqPuzzle} />
+
+### The order in the handler
+
+Hardware cannot save software that clears at the wrong moment. Compare two handlers:
+
+```python
+# A: work, then clear                     # B: clear, then work
+while work_left(): do_work()              clear(pending)
+clear(pending)                            while work_left(): do_work()
+```
+
+In A, an event that arrives after the last look at `work_left()` and before the clear is wiped out, and its work stays undone until the next event. In B, such an event either sets the bit again or its work is picked up by the loop. **Clear first, then work, until nothing is left.**
+
+<Quiz
+  id="f7-handler-order"
+  title="Handlers"
+  questions={[
+    {
+      prompt: "A system with handler A works all day, except that now and then one buffer is delivered a second late, together with the next one. Why?",
+      choices: [
+        "An event arrived between the last look for work and the clear, and the clear removed it",
+        {text: "The interrupt line is too slow", why: "Even a slow interrupt takes microseconds, not a second."},
+        {text: "The event and the clear came in the same clock, and the clear won", why: "Possible in a badly designed register, but that window is one clock wide. The window in handler A is a thousand times wider."},
+      ],
+      answer: 0,
+      explain: "The work waits, unannounced, until the next event raises the line. Rare, harmless to look at, and impossible to find by staring at the hardware.",
+    },
+    {
+      prompt: "A level-sensitive interrupt has a handler that forgets to clear the status bit. What do you see?",
+      choices: [
+        {text: "The interrupt comes once and never again", why: "That is what an edge-sensitive one would do: the line stays high, so there is no new edge."},
+        "The handler runs again and again without end, and the processor has time for nothing else",
+        {text: "Nothing unusual", why: "The line is still high when the handler returns, so the controller calls it again at once."},
+      ],
+      answer: 1,
+      explain: "An interrupt storm. With an edge-sensitive setting the same bug looks like the opposite: one interrupt, and then silence.",
+    },
+  ]}
+/>
+
+<GutCheck
+  id="f7-gut-fewer-interrupts"
+  title="Where are the other interrupts?"
+  ask="More than half of the interrupts are missing. Is that acceptable?"
+  call="believe"
+  callWhy={{
+    wrong: "What exactly was lost: interrupts, or work?",
+    check: "Look at the last line before you look for missing interrupts.",
+  }}
+  reasons={[
+    "All 400 items were processed. Several events that arrive during one run of the handler share the next run",
+    {text: "183 is close enough to 200", why: "There is no reason to expect 200. The number depends on how long the handler takes."},
+    {text: "The simulator drops events when it is busy", why: "Simulated time does not run on while Python thinks. Every event is there."},
+  ]}
+  reason={0}
+  tell="Count the work, not the interrupts. A level-sensitive interrupt means 'there is something to do', not 'one thing has happened'. If software must know how many, give it a counter or a FIFO level to read. This merging is even useful: under load, the system takes fewer interrupts per item."
+>
+
+Simulated, from this lesson's lab, with a handler that clears first and then works:
+
+```text
+events raised        400
+handler runs         183
+items processed      400
+```
+
+</GutCheck>
+
+### One wire, two numbers
+
+The 16 lines arrive at the interrupt controller with fixed IDs: `pl_ps_irq0[0]` to `[7]` are **121 to 128**, `pl_ps_irq1[0]` to `[7]` are **136 to 143**. But Linux device trees and many tools count shared interrupts from 0, and the first shared one has ID 32. So the same wire is also number 89. UG1085 itself lists 121 in its interrupt chapter and 89 in its chapter on the PL interfaces.
+
+<NumericAnswer
+  id="f7-irq-number"
+  title="The number for the device tree"
+  prompt="Your block drives `pl_ps_irq1[2]`. Its ID at the interrupt controller is 138. Which number goes into a Linux device tree, which counts shared interrupts from 0?"
+  answer={106}
+  tolerance={0.1}
+  traps={[
+    {value: 138, why: "That is the ID in the hardware manual. The device tree counts from the first shared interrupt, which has ID 32."},
+    {value: 91, why: "That is `pl_ps_irq0[2]`, in the first group: 123 - 32."},
+    {value: 122, why: "You subtracted 16. The IDs below 32 are 16 software and 16 private interrupts."},
+  ]}
+  explain="138 - 32 = 106. If an interrupt never arrives although the line is high, a difference of exactly 32 is the first thing to look for."
+/>
+
+Sixteen lines are often too few, or your software cannot set each of them up. Then one line carries an **AXI Interrupt Controller**, a PL block that collects many sources behind one wire. PYNQ relies on exactly that: it looks for interrupts behind such a controller on the first line.
+
+### How often?
+
+An interrupt costs the processor some microseconds, with Linux more. So do the sum before you wire one to every packet:
+
+<NumericAnswer
+  id="f7-irq-rate"
+  title="Interrupts per second"
+  prompt="A design raises an interrupt after every 4,096 complex samples of a 2457.6 MSPS stream. How many interrupts per second is that, in thousands?"
+  answer={600}
+  tolerance={1}
+  unit="thousand per second"
+  traps={[
+    {value: 1200, why: "That uses the converter's 4915.2 MSPS. The stream runs at 2457.6 MSPS."},
+    {value: 150, why: "That divides by 16,384 bytes as if they were samples. 4,096 samples are one packet."},
+  ]}
+  explain="2457.6 million / 4,096 = 600,000 per second, one every 1.67 µs. No Linux handler keeps up with that. Raise an interrupt per large buffer, or per group of packets: the interrupt threshold of AXI DMA's scatter-gather mode exists for this."
+/>
+
+## Resets: down at once, up on an edge
+
+A <Term>reset</Term> usually comes from somewhere else: the processor, a pin, an MMCM that has lost its lock. Its release then falls at a random moment within your clock period. If that moment is too close to an edge, some flip-flops leave reset on this edge and others on the next one. A state machine whose bits start on different edges is in a state you never wrote.
+
+The cure is a small circuit that **asserts without a clock and releases on one**:
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="SystemVerilog" default>
+<CodeBlock language="verilog" title="labs/irq-reset/rtl/reset_sync.sv">{rstSv}</CodeBlock>
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+<CodeBlock language="vhdl" title="labs/irq-reset/rtl/reset_sync.vhd">{rstVhd}</CodeBlock>
+</TabItem>
+</Tabs>
+
+When `arst_n` falls, all stages clear at once, with or without a running clock. When it rises, a 1 walks through the chain, and the last stage releases everybody after a clock edge. The stages before it take the risk of a badly timed release, the same way a <Term>synchronizer</Term> does.
+
+Rules that follow:
+
+- **One synchronizer for each clock domain**, never one shared by two.
+- **Hold AXI blocks in reset for at least 16 clocks of the slowest clock**, as [module 9](./09-interconnect.mdx) said.
+- **Release a domain only when its clock is good.** Combine the reset with the MMCM's `locked`.
+
+In block designs, the **Processor System Reset** IP does all three. It is meant to be used once for each clock, which is why generated designs are full of them.<FieldNote>If you find a design where one reset block drives logic on two clocks, you have found a bug that shows up at some power-ups and not at others. Count the clocks, count the reset blocks, and compare.</FieldNote>
+
+<NumericAnswer
+  id="f7-reset-length"
+  title="How long is 16 clocks?"
+  prompt="A design has AXI blocks on 100 MHz and on 300 MHz. Your reset counter runs on the 300 MHz clock. How many of its clocks must the reset last to cover 16 clocks of the slowest clock?"
+  answer={48}
+  tolerance={0.1}
+  unit="clocks"
+  traps={[
+    {value: 16, why: "16 clocks at 300 MHz are only 53 ns, or 5 clocks at 100 MHz."},
+    {value: 6, why: "You went the wrong way. The 100 MHz clock is slower, so you need more of the fast clocks."},
+  ]}
+  explain="16 clocks at 100 MHz are 160 ns, and that is 48 clocks at 300 MHz."
+/>
+
+The reset from the processor, `pl_resetn0`, is a GPIO bit in disguise: EMIO GPIO number 95. Software can pull it at any time. Your registers then return to their defaults while Python still believes in the old values.
+
+## Lab: an interrupt nobody can miss
+
+`irq_ctrl` collects four events behind one line. The starter sends a pulse and forgets. Three lines turn it into the design above:
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="SystemVerilog" default>
+<CodeBlock language="verilog" title="labs/irq-reset/rtl/irq_ctrl.sv (the starter)">{irqSv}</CodeBlock>
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+<CodeBlock language="vhdl" title="labs/irq-reset/rtl/irq_ctrl.vhd (the starter)">{irqVhd}</CodeBlock>
+</TabItem>
+</Tabs>
+
+```bash
+cd ~/rfsoc-university/courses/f7-building-blocks/labs/irq-reset
+make test
+```
+
+One of the tests moves an event across a clear, one clock at a time, and checks the single clock in which both meet. You cannot find that bug by trying things out. You have to aim at it.
+
+<Ask id="f7-ask-lost-interrupt" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/irq-reset`.
+- [ ] You can explain why the event wins over the clear, and why the handler clears before it works.
+- [ ] For a given PL interrupt line, you can name both of its numbers.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `irq is low again` | The line follows the event instead of the status bit | Drive `irq` from `pending` and `enable` |
+| `an event in the same clock as the clear was lost` | The clear is applied after the event is added | Clear first, then OR in the new event |
+| `writing 1 to bit 0 must clear bit 0 and leave bit 1` | The write replaces the register | Use the written ones as a mask of bits to clear |
+| On a board: one interrupt, then none | Set up as edge-sensitive, and the line never goes low again | Clear the status bit in the block, or change the setting to level |
+| On a board: no interrupt at all, and the line is high | The number is off by 32, or the block's enable bit is 0 | Compare with the two lists above, then read the block's enable register |
+
+## What to remember
+
+- The PS clocks are asynchronous to each other and to the converters.
+- Latch an event, hold the line, let software write 1 to clear, and let the event win a tie.
+- In the handler, clear first and then work until nothing is left. Count work, not interrupts.
+- PL interrupt IDs are 121 to 128 and 136 to 143. Linux subtracts 32.
+- A reset falls at once and rises on a clock edge, with one synchronizer per clock domain.
+
+Next: [module 13](./13-debug-cores.mdx), looking inside the chip while it runs.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1085 (PS-PL interfaces, PL clock generators, system interrupts, interrupt sensitivity, GPIO reset outputs), PG021 (interrupt threshold, reset length) and PG247 (reset domains). Interrupt handling in <a href="https://github.com/Xilinx/PYNQ">PYNQ</a>; clock settings from the base overlay in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>.</>}
+/>

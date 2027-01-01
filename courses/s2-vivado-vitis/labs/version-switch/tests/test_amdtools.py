@@ -48,3 +48,15 @@ def test_refuses_to_stack_two_versions(root):
 def test_missing_version_says_so(root):
     r = bash(root, "amdtools vivado 2021.1")
     assert r.returncode == 1 and "no Vivado 2021.1" in r.stderr
+
+
+def test_what_goes_wrong_without_it(root):
+    """Source two releases by hand and the shell has half of each. Module 9 shows this output."""
+    vitis = root / "2026.1" / "Vitis" / "bin"
+    (vitis / "v++").write_text("#!/bin/sh\n", encoding="utf-8")
+    (vitis / "v++").chmod(0o755)
+    with (root / "2026.1" / "Vivado" / "settings64.sh").open("a", encoding="utf-8") as f:
+        f.write(f'export PATH="$PATH:{vitis}"\n')  # one settings file that brings in both products
+    r = bash(root, 'source "$AMD_ROOTS/2026.1/Vivado/settings64.sh"; source "$AMD_ROOTS/Vivado/2023.1/settings64.sh"; '
+                   "command -v vivado; command -v v++")
+    assert r.stdout.splitlines() == [f"{root}/Vivado/2023.1/bin/vivado", f"{root}/2026.1/Vitis/bin/v++"]

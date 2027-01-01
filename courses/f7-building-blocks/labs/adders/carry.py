@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 """How long is an adder's path, and how fast could it run? An estimate to make before synthesis.
 
-    python3 carry.py --width 64                     one adder on a -1 part
-    python3 carry.py --width 64 --grade 2 --net 0.5 a -2 part, with a longer wire into the adder
+    python3 carry.py --width 64                     one adder on a -2 part
+    python3 carry.py --width 64 --grade 1 --net 0.5 a -1 part, with a longer wire into the adder
     python3 carry.py --levels 4                     plain logic: four LUTs in a row
 
 The cell delays are slow-corner values for UltraScale+ from the timing data of RapidWright, AMD
@@ -26,7 +26,7 @@ CELLS = {
 CLOCK_TREE_MAX = {1: 667, 2: 775}
 
 
-def adder_path(width: int, grade: int = 1, net: float = 0.3) -> list[tuple[str, float]]:
+def adder_path(width: int, grade: int = 2, net: float = 0.3) -> list[tuple[str, float]]:
     """The pieces of the longest path of a registered WIDTH-bit adder, in ns."""
     c = CELLS[grade]
     blocks = -(-width // 8)
@@ -42,7 +42,7 @@ def adder_path(width: int, grade: int = 1, net: float = 0.3) -> list[tuple[str, 
     return path + [("sum to the flip-flop, and its setup", c["to_ff"] + c["setup"])]
 
 
-def logic_path(levels: int, grade: int = 1, net: float = 0.3) -> list[tuple[str, float]]:
+def logic_path(levels: int, grade: int = 2, net: float = 0.3) -> list[tuple[str, float]]:
     """A path through `levels` LUTs, each with a wire in front of it."""
     c = CELLS[grade]
     return [("flip-flop, clock to Q", c["clk_to_q"]), (f"{levels} wires (assumed)", levels * net),
@@ -58,7 +58,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--width", type=int, default=64, help="adder width in bits")
     ap.add_argument("--levels", type=int, help="LUT levels of plain logic, instead of an adder")
-    ap.add_argument("--grade", type=int, choices=[1, 2], default=1, help="speed grade, 1 is the RFSoC 4x2")
+    ap.add_argument("--grade", type=int, choices=[1, 2], default=2, help="speed grade; 1 is the slower one")
     ap.add_argument("--net", type=float, default=0.3, help="assumed delay of each routed wire, ns")
     args = ap.parse_args()
     path = logic_path(args.levels, args.grade, args.net) if args.levels else adder_path(args.width, args.grade, args.net)

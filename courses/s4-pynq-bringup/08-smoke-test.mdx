@@ -6,6 +6,13 @@ description: Loop each RF-DAC into an RF-ADC with the kit cables, send a tone, a
 tools: [pynq]
 board_check: pending
 image: /img/social/s4.png
+weight: core
+matters: "A loopback is usually the first RF test of a converter board. Knowing what its numbers should be, and what it cannot see, is the start of measuring anything."
+engineer_review: pending
+rfsoc_book:
+  chapters: [5]
+  notebooks: [C1]
+  note: "Notebook C1 looks at real radio signals with this board and a receive antenna."
 ---
 
 import Tabs from '@theme/Tabs';
@@ -13,7 +20,7 @@ import TabItem from '@theme/TabItem';
 import CodeBlock from '@theme/CodeBlock';
 import smokeTest from '!!raw-loader!./labs/smoke-test/smoke_test.py';
 
-This lab proves that everything from modules 1 to 5 works together: the image, the RF clocks, both RF-DACs, the RF-ADCs and your cables. One script sends a tone from each DAC in turn, captures every ADC, and checks four things in the spectra. If it ends with `PASS`, your board is ready for [101 First light](../c101-first-light).
+This lab is a <Term>loopback</Term>: it proves that everything from modules 1 to 5 works together: the image, the RF clocks, both RF-DACs, the RF-ADCs and your cables. One script sends a tone from each DAC in turn, captures every ADC, and checks four things in the spectra. If it ends with `PASS`, your board is ready for [101 First light](../c101-first-light).
 
 **You need:** your board running PYNQ 4.0.0 ([module 2](./02-flash-the-image.mdx)), JupyterLab open ([module 3](./03-network-and-jupyter.mdx)), and the loopback cables below. No signal generator, no attenuator: the board tests itself.
 
@@ -37,7 +44,7 @@ Use AMD's configuration one from the ZCU208 base overlay notebook, through the X
 - DAC tile 230 to ADC tile 224
 - DAC tile 231 to ADC tile 225
 
-Each path goes through the Carlisle cables, a male-to-male SMA adapter and a **DC block**, as AMD's notebook shows. Do not leave the DC block out.
+Each path goes through the Carlisle cables, a female-to-female SMA adapter and a **<Term>DC block</Term>**. Every channel is a pair of leads, so connect both, P to P and N to N, each with its own adapter and DC block.<FieldNote>AMD's notebook calls the part a male-to-male adapter. Both leads in your hand are male, so what joins them has two female ends.</FieldNote> Do not leave the DC blocks out: without them the ADC sees the DAC's steady voltage, switches its input off and sends zeros. [S7 module 4](../s7-zcu208-216-bringup/04-pynq-zcu208.mdx) has the connections pad by pad.
 
 </TabItem>
 </Tabs>
@@ -73,7 +80,7 @@ Here is what it does:
 
 ## Read the report
 
-This is the report from a **simulated** run (below), so you know its shape. On your board the levels, the noise floor and the SNR will differ: the real path has cable and balun losses, and the DAC's output falls with frequency. The checks have tens of dB of margin for that.
+This is the report from a **simulated** run (below), so you know its shape. On your board the levels, the <Term>noise floor</Term> and the <Term>SNR</Term> will differ: the real path has cable and balun losses, and the DAC's output falls with frequency. The checks have tens of dB of margin for that.
 
 ```text
 SIMULATED CAPTURES: no board was used. This checks the analysis, not your hardware.
@@ -93,9 +100,40 @@ DAC channel 1: 1500.0 MHz
 PASS: loopback pairs DAC 0 -> ADC 2, DAC 1 -> ADC 3
 ```
 
-- **dBFS** here means relative to a complex tone of amplitude 1.0 in the samples `transfer()` returns.
-- **SNR** is the tone's bin above the median of all the other bins in the same capture.
+- **<Term>dBFS</Term>** here means relative to a complex tone of amplitude 1.0 in the samples `transfer()` returns.
+- **SNR** is the tone's <Term>bin</Term> above the median of all the other bins in the same capture.
 - The **pairs** line says which receiver channel heard which transmitter. With the 4x2 cabled as above, PYNQ's own spectrum notebook finds transmitter channel 0 on receiver channel 2 and transmitter channel 1 on receiver channel 3, which is the mapping in this report. Any one-to-one mapping passes; the line tells you what your cables actually do.
+
+The script's own pass limits are wide, so that no healthy board fails. Yours should be tighter.<FieldNote>Save the first good report. From then on, a change of 3 dB from it is news, even though the script still says PASS. A worn connector or a tired cable shows up as a slow change long before it shows up as a failure.</FieldNote>
+
+<Limits id="s4-smoke-level" />
+
+<Limits id="s4-smoke-snr" />
+
+<GutCheck
+  id="s4-gut-noise-peak"
+  title="7.9 dB where there should be nothing"
+  ask="DAC 1's cable goes to ADC channel 3. ADC channel 2 has no part in this, yet it shows an SNR of 7.9 dB. Do you accept that channel 2 hears only noise?"
+  call="believe"
+  callWhy={{check: "The report has enough to decide. Compare the frequency with the tone's, and look at what the other unused channels read.", wrong: "A leak would sit exactly on the tone's frequency. Where is this one?"}}
+  reasons={[
+    "The script reports the largest of five bins, so pure noise gives a few decibels, and this peak is not at 1500 MHz",
+    {text: "7.9 dB is below the script's limit of 30 dB", why: "That makes it pass. It does not tell you what it is. A leak at 7.9 dB would pass as well."},
+    {text: "ADC channel 2 is switched off in this test", why: "Every ADC is captured each time. This one is working, and you are looking at its noise."},
+  ]}
+  reason={0}
+  tell="Noise is never flat in one capture. The largest of five random bins stands more than 7.9 dB above the median about once in fifteen tries, and this report has six unused readings. A real leak is different in two ways: it sits on the tone's own frequency every time, and it stays when you repeat the capture. Run the test again. A noise peak moves."
+>
+
+```text
+DAC channel 1: 1500.0 MHz
+  ADC channel 0    -95.4 dBFS at  1498.800 MHz  SNR  -0.8 dB
+  ADC channel 1    -89.4 dBFS at  1501.200 MHz  SNR   5.2 dB
+  ADC channel 2    -86.8 dBFS at  1498.800 MHz  SNR   7.9 dB
+  ADC channel 3    -15.0 dBFS at  1500.000 MHz  SNR  79.6 dB  <- cabled
+```
+
+</GutCheck>
 
 Why does a 1000 MHz tone show up at 1000.200 MHz?
 
@@ -127,6 +165,8 @@ Why does a 1000 MHz tone show up at 1000.200 MHz?
   explain="20 × log10(0.25 / 0.5) = −6.02 dB. A clipping ADC drops less than that, because the top of the tone was already cut off."
 />
 
+<Limits id="s4-half-step" />
+
 ## Run it without a board
 
 On your laptop, from the repository with the virtual environment from [S1](../s1-free-sim-tools/04-python-and-cocotb.mdx) active:
@@ -141,7 +181,7 @@ make test
 
 ## Make it fail on purpose
 
-On the board, unscrew the cable from **ADC B** and run the test again. The second DAC goes unheard:
+On the board, unscrew the cable from **ADC A** and run the test again. The second DAC, which is DAC A, goes unheard:
 
 ```text
 DAC channel 1: 1500.0 MHz
@@ -152,6 +192,36 @@ FAIL: loopback pairs DAC 0 -> ADC 2
 ```
 
 Reconnect it and the test passes again. A test you have never seen fail proves nothing.
+
+A failure is easy to read. A PASS can need more care:
+
+<GutCheck
+  id="s4-gut-dead-channels"
+  title="Isolation: 225 dB"
+  ask="The script says PASS, with better isolation than anyone could hope for. Is this board healthy?"
+  call="wrong"
+  callWhy={{believe: "Look at the channels without a cable. What level does a working converter show with nothing connected?", check: "A second run would give the same lines. Which number here could not come from a real converter?"}}
+  reasons={[
+    "The uncabled channels read −240 dBFS, which is how the script prints exact zeros: those ADCs are not running",
+    {text: "The cabled channel is too weak at −15.4 dBFS", why: "That level is about right for this loopback, and its half-gain step is perfect."},
+    {text: "The isolation is high because the cables are well shielded", why: "Shielding can lower a leak to the noise floor and no further. −240 dBFS is far below any noise floor."},
+  ]}
+  reason={0}
+  tell="Too good is a fault report. Isolation here is the tone minus whatever the other channels read, so it cannot be much larger than the SNR, near 80 dB. 225 dB means that the other channels returned nothing at all. The script was asked whether the tone arrives and whether it arrives only once. Nobody asked it whether the other converters were alive. (We made this report by feeding the script zeros on the uncabled channels.)"
+>
+
+```text
+DAC channel 0: 1000.0 MHz
+  ADC channel 0   -240.0 dBFS at   999.000 MHz  SNR   0.0 dB
+  ADC channel 1   -240.0 dBFS at   999.000 MHz  SNR   0.0 dB
+  ADC channel 2    -15.4 dBFS at  1000.200 MHz  SNR  79.6 dB  <- cabled
+  ADC channel 3   -240.0 dBFS at   999.000 MHz  SNR   0.0 dB
+  isolation 224.6 dB  half-gain step -6.02 dB
+...
+PASS: loopback pairs DAC 0 -> ADC 2, DAC 1 -> ADC 3
+```
+
+</GutCheck>
 
 <Quiz
   id="s4-read-failures"
@@ -206,7 +276,9 @@ plt.ylabel('dBFS')
 plt.show()
 ```
 
-Then move the tone to 300 MHz and to 2100 MHz, near the two edges of the captured band, and compare their levels with the 1000 MHz tone. The receive path's decimation filter and the DAC's own frequency response both shape them; [101 First light](../c101-first-light) takes each apart.
+Then move the tone to 300 MHz and to 2100 MHz, near the two edges of the captured band, and compare their levels with the 1000 MHz tone. The DAC's own frequency response shapes them, and so does its image, which lands on top of the tone in a loopback; [101 First light](../c101-first-light) takes both apart.
+
+<Ask id="s4-ask-first-rf-test" />
 
 ## If it does not pass
 

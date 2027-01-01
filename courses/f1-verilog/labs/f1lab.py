@@ -50,6 +50,18 @@ def source(lab: Path, name: str) -> Path:
     raise FileNotFoundError(f"{name} is in neither {which}/ nor rtl/")
 
 
+def needs(lab: Path, top: str) -> list[Path]:
+    """The file of module `top`, then the file of every module of this lab that it uses."""
+    known = {p.stem for d in (os.environ.get("F1_SRC", "rtl"), "rtl") for p in (lab / d).glob("*.sv")}
+    todo, found = [top], {}
+    while todo:
+        name = todo.pop(0)
+        found[name] = source(lab, f"{name}.sv")
+        words = set(re.findall(r"\w+", found[name].read_text(encoding="utf-8")))
+        todo += sorted(w for w in words & known if w not in found and w not in todo)
+    return list(found.values())
+
+
 def rel(path: Path) -> str:
     """A path the way you would type it from the lab folder."""
     try:
@@ -212,8 +224,9 @@ def _yosys(script: str, what: str) -> dict | None:
         tool = str(beside)
     if not tool:
         return None
-    with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix=".yosys-") as tmp:
-        report = Path(tmp).relative_to(Path.cwd()) / "stat.json"
+    Path("build").mkdir(exist_ok=True)  # Yosys from PyPI runs in a sandbox that sees only the current folder
+    with tempfile.TemporaryDirectory(dir="build", prefix="yosys-") as tmp:
+        report = Path(os.path.relpath(tmp)) / "stat.json"
         r = subprocess.run([tool, "-q", "-p", script.replace("STAT", report.as_posix())], capture_output=True, text=True)
         if r.returncode != 0:
             said = [line for line in (r.stdout + r.stderr).splitlines() if line.strip() and "Warning" not in line]
@@ -314,7 +327,7 @@ def main() -> int:
             bad += bool(said)
         else:
             try:
-                c = cost(every, top)
+                c = cost(list(dict.fromkeys([*pkgs, *needs(lab, top)])), top)
             except RuntimeError as e:
                 print(f"cost: {e}")
                 bad += 1

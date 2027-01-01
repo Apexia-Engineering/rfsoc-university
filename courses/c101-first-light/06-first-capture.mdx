@@ -6,10 +6,18 @@ description: Turn the samples transfer() returns into a spectrum with a true fre
 image: /img/social/c101.png
 tools: [pynq]
 board_check: pending
+weight: core
+matters: "Turning samples into a spectrum you can defend, with the right frequency on every bin and a level that means something, is the skill every later measurement rests on."
+engineer_review: pending
+rfsoc_book:
+  chapters: [5]
+  notebooks: [C4, C5]
+  note: "Notebook C4 covers leakage, windows, scalloping loss and zero padding step by step."
 ---
 
 import CodeBlock from '@theme/CodeBlock';
 import capture from '!!raw-loader!./labs/first-capture/first_capture.py';
+import zeroPadding from './figures/zero-padding.json';
 
 By the end of this module you can take a capture from the RF-ADC, put the right RF frequency on every FFT bin, read levels in dBFS, say how the record length sets the bin width and the noise floor, and move the ADC's NCO to centre the capture wherever you want inside the band. Every later measurement in this course starts from this.
 
@@ -17,7 +25,7 @@ By the end of this module you can take a capture from the RF-ADC, put the right 
 
 ## What `transfer()` gives you
 
-`rx.transfer(n)` returns `n` complex samples, I + jQ, between 16 and 32768 of them. Each comes from a 16-bit word that the driver scales by $2^{-15}$, so every value lies between −1 and +1. The samples run at **2457.6 MSPS**: the ADC samples at 4915.2 MSPS, and its mixer and decimate-by-2 filter turn that into a complex stream centred on the NCO, 1228.8 MHz in the base overlay ([module 3](./03-gen3-converters.mdx)).
+`rx.transfer(n)` returns `n` <Term>complex samples</Term>, I + jQ, between 16 and 32768 of them. Each comes from a 16-bit word that the driver scales by $2^{-15}$, so every value lies between −1 and +1. The samples run at **2457.6 MSPS**: the ADC samples at 4915.2 MSPS, and its mixer and decimate-by-2 filter turn that into a complex stream centred on the NCO, 1228.8 MHz in the base overlay ([module 3](./03-gen3-converters.mdx)).
 
 Each call is a separate burst. Two captures are not back to back in time, so you cannot join them into one longer record.
 
@@ -37,7 +45,7 @@ Each call is a separate burst. Two captures are not back to back in time, so you
 
 ## Put a frequency on every bin
 
-An $n$-point FFT of samples at $f_s$ has bins $f_s/n$ apart. After `fftshift` they run from $-f_s/2$ to just under $+f_s/2$, and because the mixer moved the NCO frequency to zero, the RF frequency of each bin is
+An $n$-point <Term>FFT</Term> of samples at $f_s$ has <Term>bins</Term> $f_s/n$ apart. After `fftshift` they run from $-f_s/2$ to just under $+f_s/2$, and because the mixer moved the NCO frequency to zero, the RF frequency of each bin is
 
 $$
 f = f_\text{NCO} + k \frac{f_s}{n}, \qquad k = -\frac{n}{2}, \dots, \frac{n}{2} - 1
@@ -61,12 +69,12 @@ With $n$ = 4096 the bins are 600 kHz apart and the axis runs from 0 to 2457.0 MH
 
 ## Read levels in dBFS
 
-`labs/first-capture/first_capture.py` multiplies the capture by a **Blackman-Harris window** before the FFT and divides by the sum of the window. Two things follow:
+`labs/first-capture/first_capture.py` multiplies the capture by a **Blackman-Harris <Term>window</Term>** before the FFT and divides by the sum of the window. Two things follow:
 
 - **0 dBFS is a complex tone of amplitude 1.0** in the samples `transfer()` returns, when it sits exactly on a bin. A tone of amplitude 0.25 reads −12.0 dBFS. How many dBm that is at the SMA is what module 8 measures.
 - **Strong tones stay in their own bins.** Without a window, a tone that falls between bins smears across the spectrum: ten bins away it is still only 30 dB down, enough to hide a weaker signal there. The window's price is a wider peak, 8 bins between its first nulls, and a reading up to 0.83 dB low when the tone falls halfway between two bins.
 
-The noise floor the lab reports is the average power per bin away from the peak. Here is a simulated 1000 MHz tone at amplitude 0.25, with noise 60 dB below full scale:
+The <Term>noise floor</Term> the lab reports is the average power per bin away from the peak.<FieldNote>It is a plain average, so a second strong line pulls it up. One other line at −27 dBFS lifts this figure from −99 to −60 in a 4096-sample capture. When a floor surprises you, look at the plot, or take the median instead.</FieldNote> Here is a simulated 1000 MHz tone at amplitude 0.25, with noise 60 dB below full scale:
 
 ```bash
 cd courses/c101-first-light/labs/first-capture
@@ -96,7 +104,7 @@ python3 first_capture.py --simulate
 
 ### What a longer capture buys
 
-The tone's level does not change with $n$, but the noise in each bin does: each bin is narrower, so it collects less of the noise. Every doubling of $n$ lowers the floor by 3 dB. Try it:
+The tone's level does not change with $n$, but the noise in each bin does: each bin is narrower, so it collects less of the noise. Every doubling of $n$ lowers the floor by 3 dB. This is called <Term>processing gain</Term>.<FieldNote>So a noise floor quoted alone means nothing. Say how many samples and which window, or give it per hertz. Two people with the same board and different FFT lengths will otherwise argue about a difference that is not there.</FieldNote> Try it:
 
 ```bash
 python3 first_capture.py --simulate --n 32768
@@ -120,6 +128,50 @@ python3 first_capture.py --simulate --n 32768
   explain="10 log10(32768 / 4096) = 9.03 dB, which is what the two runs show (−93.3 and −102.2). The total noise has not changed; it is spread over more, narrower bins. This is why a weak tone that is invisible in 4096 samples can stand out in 32768."
 />
 
+<GutCheck
+  id="c101-gut-zero-padding"
+  title="Finer bins, for free"
+  ask="Curve A is a 4096-sample capture. A colleague adds 28672 zeros to it, runs a 32768-point FFT and gets curve B, with bins 75 kHz apart. Does B show detail as fine as 75 kHz?"
+  call="wrong"
+  callWhy={{believe: "Compare B with C, which was made from 32768 real samples. Which of them has a narrow peak?", check: "You have everything on the plot. Did the peak get narrower when the zeros were added, and did the floor go down?"}}
+  reasons={[
+    "B has the same width and the same floor as A. Only C, made from eight times as many real samples, has both lower",
+    {text: "B's peak is at 1000.0 MHz instead of 1000.2, so it must be better", why: "It reads the peak's position more finely, and that is useful. It still cannot separate two tones that A cannot separate."},
+    {text: "Zeros are not allowed in an FFT", why: "They are allowed, and often helpful. They add points to the curve, not information."},
+  ]}
+  reason={0}
+  tell="Look at the floor. Bins that are really eight times narrower collect eight times less noise, so the floor has to fall by 9 dB. B's is still at −93.3 dBFS. Resolution comes from how long you listened, 1.67 µs for A and B and 13.3 µs for C, and nothing you do afterwards can add to that."
+>
+
+<Plot data={zeroPadding} alt="Three spectra of one tone at 1000 MHz. A is a few points on a wide hump. B is a smooth curve through the same wide hump, about 4 MHz across near its foot, with a floor near minus 93 dBFS. C is a narrow spike, about half a megahertz across, with a floor near minus 102 dBFS" caption="Simulated with the lab's own functions. A: 4096 samples. B: the same 4096 samples and 28672 zeros. C: 32768 samples." />
+
+</GutCheck>
+
+<GutCheck
+  id="c101-gut-below-one-step"
+  title="Smaller than one step"
+  ask="The lab's second run reports a noise floor of −102.2 dBFS per bin. The samples are 16-bit words, and one step of a 16-bit word is −90.3 dBFS. Can the floor be lower than one step?"
+  call="believe"
+  callWhy={{check: "The two numbers describe different things. One is a single sample. How many samples does one bin add up?", wrong: "That would be true of a single sample. What does an FFT do with 32768 of them?"}}
+  reasons={[
+    "Each bin adds up 32768 samples, so it can measure something far smaller than one step of a single sample",
+    {text: "The floor is the average of positive and negative noise, which cancels", why: "It is an average of power, and power is never negative. Nothing cancels."},
+    {text: "The window lowers the noise", why: "The window makes the floor about 3 dB higher, because its bins are wider. The gain comes from the length."},
+  ]}
+  reason={0}
+  tell="One step is the limit for one sample, not for a spectrum. The noise of the whole capture is −60 dBFS, a thousand times the power of one step. The FFT divides it among 32768 bins and leaves −102 in each. This is how a receiver finds signals far below its converter's last bit, and why noise in the samples is helpful: without some, small signals would stick between two steps and vanish."
+>
+
+```text
+32768 samples, 75.0 kHz bins, centred on 1228.8 MHz: peak at 1000.0 MHz, -12.4 dBFS; floor -102.2 dBFS per bin
+
+one step of a 16-bit word: 20 log10(2^-15) = -90.3 dBFS
+```
+
+</GutCheck>
+
+<Ask id="c101-ask-longer-fft" />
+
 ## Capture on the board
 
 Loop DAC_A (transmitter channel 1) to ADC_A, as in [module 2](./02-rf-safety.mdx). On the board, in a JupyterLab terminal:
@@ -128,10 +180,10 @@ Loop DAC_A (transmitter channel 1) to ADC_A, as in [module 2](./02-rf-safety.mdx
 cd /home/xilinx/jupyter_notebooks/rfsoc-university
 git pull
 cd courses/c101-first-light/labs/first-capture
-python3 first_capture.py --board --tx 1 --rx 2 --rf 1000
+python3 first_capture.py --board --tx 1 --rx 3 --rf 1000
 ```
 
-Use the receiver channel your module 1 map gives for ADC_A in place of `--rx 2` if it differs. To see the spectrum, run this in a notebook in that folder:
+ADC_A is receiver channel 3, as you confirmed in module 1. To see the spectrum, run this in a notebook in that folder:
 
 ```python
 import matplotlib.pyplot as plt
@@ -141,7 +193,7 @@ from pynq.overlays.base import BaseOverlay
 base = BaseOverlay('base.bit')
 base.init_rf_clks()
 tx = base.radio.transmitter.channel[1]          # DAC_A
-rx = base.radio.receiver.channel[2]             # ADC_A on your map
+rx = base.radio.receiver.channel[3]             # ADC_A
 
 tx.dac_block.MixerSettings['Freq'] = 1000
 tx.control.gain = 0.5
@@ -155,7 +207,13 @@ plt.show()
 print(fc.peak(x))
 ```
 
-The peak should sit at 1000.2 MHz. Expect more than one line on a real board: the DAC's images and harmonics of the tone, some of them folded back into the band ([module 4](./04-nyquist-and-calibration.mdx) shows how to predict where), and small spurs from the converters themselves. Module 8 is about telling them apart.
+The peak should sit at 1000.2 MHz. Expect more than one line on a real board: <Term>harmonics</Term> of the tone, most of them folded back into the band ([module 4](./04-nyquist-and-calibration.mdx) shows how to predict where), and small <Term>spurs</Term> from the converters themselves. The DAC's images are there as well, but in this loopback they land on the tone. Module 8 is about telling the lines apart.
+
+The floor will not be the simulation's −93 dBFS, because the model's noise is a round number and not your converter's. Judge yours by this, at each length:
+
+<Limits id="c101-floor-4096" />
+
+<Limits id="c101-floor-32768" />
 
 ## Move the NCO
 
@@ -170,7 +228,7 @@ print(fc.peak(x, nco=1600))
 
 `set_adc_nco` does two things. It writes the frequency as a negative number, because the base overlay mixes the ADC's input down by the NCO frequency. And it calls `UpdateEvent`, because the base overlay sets the ADC mixers to take new settings only on a tile event: until that event, a new `Freq` sits in the driver and the mixer keeps running at the old one. The DAC mixers are set to apply a change immediately, which is why `tx.dac_block.MixerSettings['Freq'] = 1000` works on its own.
 
-Keep the NCO and the axis together: pass the same `nco` to `freq_axis` and `peak` that you set on the block, or every frequency you read is off by the difference.
+Keep the NCO and the axis together: pass the same `nco` to `freq_axis` and `peak` that you set on the block, or every frequency you read is off by the difference.<FieldNote>After you move an NCO, look at one signal whose frequency you already know. If that one reads right, the axis is right for everything else.</FieldNote>
 
 <NumericAnswer
   id="c101-nco-offset"
@@ -185,6 +243,10 @@ Keep the NCO and the axis together: pass the same `nco` to `freq_axis` and `peak
   ]}
   explain="1500 − 1600 = −100 MHz, so the tone sits 100 MHz below the centre, about 167 bins below the centre (−100 / 0.6). The lab's --simulate --rf 1500 --nco 1600 run shows it at 1499.8 MHz."
 />
+
+When a reading is off, the size of the error names the mistake:
+
+<Limits id="c101-nco-error" />
 
 Set the NCO back when you are done, so the next module starts from the base overlay's setting:
 
@@ -217,5 +279,5 @@ tx.control.enable = False
 
 <Sources
   from={{}}
-  note={<>The base overlay's radio driver, <code>rfsystem/hierarchies.py</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (sample scaling, packet limits, mixer frequencies and event sources). The <code>xrfdc</code> driver in <a href="https://github.com/Xilinx/PYNQ">PYNQ</a> (<code>UpdateEvent</code>, <code>EVENT_MIXER</code>). AMD PG269 v2.6 (mixer and decimation filter). F. J. Harris, "On the use of windows for harmonic analysis with the discrete Fourier transform", Proc. IEEE 66(1), 1978 (Blackman-Harris window, scalloping loss and noise bandwidth).</>}
+  note={<>The base overlay's radio driver, <code>rfsystem/hierarchies.py</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (sample scaling, packet limits, mixer frequencies and event sources). The <code>xrfdc</code> driver in <a href="https://github.com/Xilinx/PYNQ">PYNQ</a> (<code>UpdateEvent</code>, <code>EVENT_MIXER</code>). AMD PG269 v2.6 (mixer and decimation filter). AMD DS926 (RF-ADC noise density). F. J. Harris, "On the use of windows for harmonic analysis with the discrete Fourier transform", Proc. IEEE 66(1), 1978 (Blackman-Harris window, scalloping loss and noise bandwidth).</>}
 />

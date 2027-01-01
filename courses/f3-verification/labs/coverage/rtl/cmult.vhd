@@ -48,9 +48,9 @@ architecture rtl of cmult is
 
   begin
 
-    v := resize(sum, 34) + 16384;              -- plus half an output step
+    v := resize(sum, 34) + 16384; -- plus half an output step
 
-    if v > 1073741823 then                     -- 32768 x 32768 - 1
+    if v > 1073741823 then -- 32768 x 32768 - 1
       return to_signed(32767, 16);
     elsif v < -1073741824 then
       return to_signed(-32768, 16);

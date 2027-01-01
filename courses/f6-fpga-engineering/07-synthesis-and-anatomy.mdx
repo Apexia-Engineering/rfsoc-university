@@ -1,0 +1,337 @@
+---
+title: "Synthesis and FPGA anatomy: did it build what you meant?"
+sidebar_label: "7. Synthesis and anatomy"
+sidebar_position: 7
+description: Predict what your code costs before you look, compare it with the netlist, read a real utilization report, and know how full a chip can be before routing starts to hurt.
+tools: [vivado, ghdl, iverilog, cocotb]
+weight: core
+matters: A register budget written before the report catches latches, lost logic and wrong widths in a minute, and it is the habit that separates people who use synthesis from people who hope.
+engineer_review: pending
+tool_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import gainVhd from '!!raw-loader!./labs/synth-audit/rtl/gain_stage.vhd';
+import gainSv from '!!raw-loader!./labs/synth-audit/rtl/gain_stage.sv';
+import budgetYaml from '!!raw-loader!./labs/synth-audit/rtl/budget.yaml';
+
+By the end of this module you can predict what a piece of HDL will cost, compare your prediction with what synthesis built, and explain every difference. You will also be able to read a utilization report and say whether a design has room to grow or is heading for trouble.
+
+**You need:** modules [1](./01-tool-flow.mdx) and [4](./04-rtl-paradigm.mdx), and the lab `labs/synth-audit`. [F7](../f7-building-blocks) explains each building block in depth. This module is about the step that chooses them for you.
+
+## What is in the box
+
+The fabric of an FPGA is a few kinds of parts, repeated thousands of times. These are the counts for the XCZU48DR, the chip on the RFSoC 4x2 and the ZCU208:
+
+| Part | How many | What it does | Code that makes one |
+| --- | --- | --- | --- |
+| <Term>LUT</Term> | 425,280 | Any function of 6 inputs | `y = a & b \| c` |
+| <Term>Flip-flop</Term> | 850,560 | One bit of memory, on a clock | `q <= d` in a clocked block |
+| Carry chain | One per 8 LUTs | Fast addition and comparison | `a + b`, `a > b` |
+| <Term>Block RAM</Term> | 1,080 of 36 Kb | Memory with a registered read | An array, read in a clocked block |
+| <Term>UltraRAM</Term> | 80 of 288 Kb | Larger memory, fewer options | The same, with an attribute |
+| <Term>DSP slice</Term> | 4,272 | Multiply 27 × 18, then add | `p <= a * b` |
+
+Everything you write becomes some mixture of these. Synthesis picks the mixture, and it does three things on the way that surprise beginners.
+
+**It removes what has no effect.** If no output depends on a register, the register goes, and then whatever fed it goes too. This is right most of the time. It is also how a whole block can disappear because of one unconnected wire.
+
+**It merges what is the same.** Two registers that always hold the same value become one.
+
+**It recognizes patterns.** An array becomes a block RAM *if* it is read in a clocked block. A multiplication becomes a DSP slice. A chain of registers becomes a shift register in LUTs *if* it has no reset. Write the pattern slightly differently, and you get thousands of flip-flops instead. F7 shows the exact patterns.
+
+Each of these leaves a trace in the log. The messages below are worth knowing by number:
+
+| Message | In plain words | Worry? |
+| --- | --- | --- |
+| `[Synth 8-327] inferring latch for variable ...` | A combinational block does not assign its output in every case | **Always** |
+| `[Synth 8-3848] Net ... does not have driver` | Something reads a wire that nothing drives | **Always** |
+| `[Synth 8-3332] Sequential element ... is unused and will be removed` | A register had no effect on any output | If you wrote it, yes |
+| `[Synth 8-3331] design ... has unconnected port ...` | A port of a block is not used inside it | In your own code, read once. In IP, it is noise |
+| `[Synth 8-3886] merging instance ... to ...` | Two registers were the same | Rarely. It explains a count that is lower than yours |
+| `[Synth 8-5546] ROM ... won't be mapped to RAM because it is too sparse` | A table was cheaper in LUTs | No |
+
+The first is from AMD's synthesis guide. The others are from the published Vivado logs you met in module 1.
+
+## Budget first
+
+Here is the habit that this module wants to give you. **Before** you run synthesis, go through the code and write down the width of every register. It takes two minutes. Then compare.
+
+The lab's design is a gain stage. It multiplies a sample by 1, 2, 4 or 8, clips the result to 16 bits, and counts how many samples were clipped:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/synth-audit/rtl/gain_stage.vhd">{gainVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/synth-audit/rtl/gain_stage.sv">{gainSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Two mistakes are hidden in it. Do not look for them yet. Write the budget first, from what the design is **supposed** to do: the count output is 24 bits wide, so its counter should be too.
+
+<NumericAnswer
+  id="f6-gain-regs"
+  title="The budget"
+  prompt="Count the registers gain_stage should have: a 16-bit input register, a 2-bit gain, a valid bit, a 16-bit output with its valid bit, and the counter behind the 24-bit sat_count. What is the total?"
+  answer={60}
+  tolerance={0.1}
+  unit="flip-flops"
+  traps={[
+    {value: 44, why: "That counts an 8-bit counter. The port sat_count promises 24 bits."},
+    {value: 58, why: "There are two valid bits and a 2-bit gain register."},
+    {value: 79, why: "The 19-bit wide value is combinational. It needs wires, not registers."},
+  ]}
+  explain="16 + 2 + 1 + 16 + 1 + 24 = 60. The 19-bit intermediate value and the clip logic have no clock, so they cost LUTs and no registers."
+/>
+
+Fill the same numbers into `rtl/budget.yaml`, and run the audit:
+
+```bash
+cd ~/rfsoc-university/courses/f6-fpga-engineering/labs/synth-audit
+make audit           # add HDL=sv for SystemVerilog
+```
+
+```text
+Audit of gain_stage
+
+  Cells        Budget   Built
+  registers        60      44   LOOK
+  latches           0      18   LOOK
+  dsp               0       0   ok
+  bram              0       0   ok
+
+  What the tool kept, by name
+    wide (latch)               18
+    y                          16
+    x_q                        16
+    events                      8
+    gain_q                      2
+    valid_q                     1
+    y_valid                     1
+```
+
+Two numbers are wrong, and both point straight at a line of code.
+
+<Quiz
+  id="f6-audit-read"
+  title="Read the audit"
+  questions={[
+    {
+      prompt: "Registers: budget 60, built 44. Which explanation fits best?",
+      choices: [
+        {text: "Synthesis optimized the design, which is good", why: "It never saves 16 registers for free in a design where every register matters. Look at the list by name."},
+        "The counter was declared 8 bits wide, so 16 bits of the promised 24 do not exist",
+        {text: "The output register was merged with the input register", why: "They hold different values, and both are in the list with 16 bits."},
+      ],
+      answer: 1,
+      explain: "The list shows events with 8 bits. The top 16 bits of sat_count are always zero. A short test would never notice: the count is right up to 255.",
+    },
+    {
+      prompt: "Latches: budget 0, built 18, all named wide. What is the cause?",
+      choices: [
+        {text: "The reset is missing on wide", why: "A combinational value does not need a reset. The problem is a case without an assignment."},
+        {text: "The clock is too slow", why: "Latches are decided by the code, before any timing exists."},
+        "For one value of the gain, the case statement does not say what wide should be, so the hardware has to remember the old one",
+      ],
+      answer: 2,
+      explain: "Gain 3 is not covered. 'Nothing said' means 'keep the old value', and keeping without a clock is a latch. (Why 18 and not 19? In the three covered cases the top two bits are equal, so the tool merged them.)",
+    },
+  ]}
+/>
+
+Fix both and run `make test`. It simulates 2,000 samples, more than 300 of them clipped, and then repeats the audit. The budget has to match to the last flip-flop.
+
+Notice which check was faster. The simulation finds the short counter only if somebody thought of clipping more than 255 samples. The budget finds it always.
+
+<GutCheck
+  id="f6-gut-vanished"
+  title="A clean build"
+  ask="You put peak_meter, with its 54 registers, into a top level with a heartbeat LED. Synthesis gives no errors. Here is the result. Good?"
+  call="wrong"
+  callWhy={{
+    believe: "Work out the budget: 54 for the meter and 27 for the heartbeat counter make 81. Here are 27.",
+    check: "The budget already tells you the answer. Exactly the heartbeat is left.",
+  }}
+  reasonPrompt="What happened to the meter?"
+  reasons={[
+    {text: "It was mapped to DSP slices", why: "The DSP count is 0, and a comparison has no reason to go there."},
+    "Its outputs are not connected to any pin, so nothing it does can be seen, and synthesis removed all of it",
+    {text: "It is in a separate file and was not read", why: "Then synthesis would have stopped, because the module would be unknown."},
+  ]}
+  reason={1}
+  tell="When a count matches a part of your budget exactly, the rest was removed on purpose. Follow the missing block's outputs: somewhere on the way to a pin, a wire is not connected. This is also why a test build of one block needs its outputs on pins, or has to be synthesized out of context."
+>
+
+```text
+  Resource                    Used  Of an XCZU48DR
+  CLB LUTs                       1    0.000 %
+  CLB registers                 27    0.003 %
+  Latches                        0
+  Carry cells                    7
+  DSP slices                     0    0.000 %
+```
+
+`peak_meter` inside a top level whose only output is the LED, built with the course's tools.
+
+</GutCheck>
+
+Vivado has a faster way to catch both of the lab's mistakes before a full synthesis, its **RTL linter**:
+
+```tcl
+synth_design -top gain_stage -part $part -lint
+```
+
+It reads the code, builds nothing, and reports by rule number. `INFER-1` is an unintended latch. The `ASSIGN` rules are about widths, bits nobody sets and bits nobody reads. Run it on every block you finish. On free tools, `verilator --lint-only -Wall` does the same for SystemVerilog, and it flags the missing case in this starter.
+
+## Reading a real utilization report
+
+This is the first table of a real Vivado report for an UltraScale+ chip, a 16-lane receiver for a fast ADC, again from CASPER's repository:
+
+```text
++-------------------------+------+-------+-----------+-------+
+|        Site Type        | Used | Fixed | Available | Util% |
++-------------------------+------+-------+-----------+-------+
+| CLB LUTs*               | 1430 |     0 |   1303680 |  0.11 |
+|   LUT as Logic          | 1430 |     0 |   1303680 |  0.11 |
+|   LUT as Memory         |    0 |     0 |    600960 |  0.00 |
+| CLB Registers           | 1490 |     0 |   2607360 |  0.06 |
+|   Register as Flip Flop | 1490 |     0 |   2607360 |  0.06 |
+|   Register as Latch     |    0 |     0 |   2607360 |  0.00 |
+| CARRY8                  |   24 |     0 |    162960 |  0.01 |
+| F7 Muxes                |    0 |     0 |    651840 |  0.00 |
++-------------------------+------+-------+-----------+-------+
+```
+
+Read it in this order:
+
+1. **The header above the table**, not shown here: which design, which part, and *Design State : Synthesized*. Counts change until after `opt_design`, so compare reports from the same stage only.
+2. **Register as Latch.** It must be 0. If it is not, stop here.
+3. **Registers, against your budget.**
+4. **LUT as Memory.** Small memories and shift registers. A large number that you did not plan is often a memory that missed block RAM.
+5. **The ratio.** About as many registers as LUTs is healthy for a pipelined design. Ten LUTs for each register suggests long chains of logic, and trouble with timing.
+6. Further down in the same report: block RAM, DSP slices and clock buffers, against what you expected.
+
+<GutCheck
+  id="f6-gut-real-report"
+  title="Would you sign it?"
+  ask="Judge the table above. The block deserializes 16 lanes into FIFOs. The report also lists 32 block RAM FIFOs, 0 DSP slices and 0 MMCMs. Anything wrong?"
+  call="believe"
+  callWhy={{
+    wrong: "Go down the list: no latches, registers and LUTs about equal, a small carry count, and two FIFOs for each lane. Everything has a reason.",
+    check: "You may want to compare with a register budget if the code is yours. In the table itself there is nothing that needs an answer.",
+  }}
+  reasons={[
+    "No latches, a register for every LUT, and the memory count fits the job",
+    {text: "Utilization is under 1 %, so nothing can be wrong", why: "A design with half its logic removed would also be under 1 %. Small percentages prove nothing."},
+    {text: "0 DSP slices means that the multiplications were removed", why: "A receiver that only moves bits has nothing to multiply."},
+  ]}
+  reason={0}
+  tell="Ask what each number should be for this job, before you judge it. Sixteen lanes and 32 FIFOs is two per lane: that fits. No arithmetic, so no DSP: that fits. A report that makes sense line by line is a report you can believe."
+>
+
+| Line of the report | Value |
+| --- | --- |
+| CLB LUTs | 1430 |
+| CLB Registers | 1490 |
+| Register as Latch | 0 |
+| CARRY8 | 24 |
+| FIFO36E2 | 32 |
+| DSPs | 0 |
+
+`gty_wrapper_0_utilization_synth.rpt`, as published.
+
+</GutCheck>
+
+## How full is too full?
+
+An FPGA at 100 % of its LUTs does not work in practice. The placer needs free space to put connected things next to each other, and the router needs free wires to go around obstacles. As the chip fills, wires get longer first, so **timing suffers long before routing fails**.
+
+AMD's guides give these marks:
+
+- Above roughly **70 to 80 %** overall, they advise you to reduce the design or spread it out.
+- When several kinds of resource are above **75 %** on average, placement gets difficult, especially at high clock rates.
+- Avoid LUTs **and** DSP or memory blocks above **80 % at the same time**. If the DSPs must be that full, keep the LUTs below **60 %**.
+
+These are not cliffs. A slow design can live at 85 %. A design at 491.52 MHz may struggle at 60. And what counts is the worst *region* as much as the average: one crowded corner can ruin the timing of a half-empty chip.
+
+<Limits id="f6-lut-utilization" />
+
+There is one more kind of fullness, and it does not show in the percentages. Registers in one CLB have to share a clock, and they share enables and resets in groups. A set of registers with the same clock, enable and reset is called a **<Term>control set</Term>**. If you have thousands of tiny ones, registers cannot be packed together, and the chip is "full" while half of it is empty. AMD counts one possible control set for each 8 registers and recommends staying below 7.5 % of that.
+
+<NumericAnswer
+  id="f6-control-set-limit"
+  title="How many control sets?"
+  prompt="An XCZU48DR has 850,560 registers. By AMD's rule, how many control sets can a design have before it passes 7.5 %?"
+  answer={7974}
+  tolerance={5}
+  unit="control sets"
+  traps={[
+    {value: 63792, why: "That is 7.5 % of the registers. First divide by 8: one possible control set for each 8 registers."},
+    {value: 106320, why: "That is the total. Now take 7.5 % of it."},
+  ]}
+  explain="850,560 / 8 = 106,320 possible control sets, and 7.5 % of that is 7,974. It sounds like a lot. A design with a separate enable for each 4-bit register gets there with 32,000 registers, under 4 % of the chip."
+/>
+
+To keep control sets few: use resets only where a known start value matters, which is valid bits, counters and state machines, and rarely data. Use the same polarity everywhere.
+
+## Steering synthesis
+
+Sometimes you need to tell the tool what you want. **Attributes** in the code do that:
+
+| Attribute | What it does | Use it for |
+| --- | --- | --- |
+| `ram_style = "block"` | Puts an array in block RAM, UltraRAM, LUTs or registers | A memory that went to the wrong place |
+| `use_dsp = "yes"` or `"no"` | DSP slice or LUTs for an operation | A small multiplier you would rather keep out of the DSPs |
+| `max_fanout = 50` | Copies a register when it drives too many loads | An enable that drives thousands of registers |
+| `dont_touch = "true"` | Forbids optimizing this signal or block | Almost nothing |
+
+Be careful with the last one. `dont_touch` stops every later step from improving that logic, and AMD's own quality report lists it as something to review. People add it during debugging and forget it. First find out why the tool removed something. Usually it had a reason.
+
+And when the attribute fights the code, fix the code. An array with a reset on its contents does not become block RAM because you ask nicely: the hardware has no such reset.
+
+<FieldNote>Free tools and Vivado give different counts for the same code. In this course's labs, Yosys builds adders from an older 4-bit carry cell, where Vivado uses CARRY8. Compare designs with one tool, and compare tools with one design. Never compare one tool's result for design A with another's for design B.</FieldNote>
+
+<Ask id="f6-ask-utilization" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/synth-audit`, with a budget that you wrote before you looked.
+- [ ] You can name the two messages in a synthesis log that always need action.
+- [ ] You can say what 65 % of the LUTs and 85 % of the DSP slices mean together.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `your budget adds up to ... registers` | A register was missed, or combinational logic was counted | Only signals assigned in a clocked block count. List them one by one |
+| Latches remain after the fix | Another path through the block still leaves the output unassigned | Assign a default at the top of the combinational block, then override it |
+| The register count is right and the simulation fails | The value is right in width and wrong in meaning | Look at the first failing sample: gain, input and expected value are in the message |
+| Vivado: thousands of registers where you expected a memory | The array is reset, or read without a clock | See [F7](../f7-building-blocks) for the block RAM pattern |
+
+<details>
+<summary>The empty budget</summary>
+
+<CodeBlock language="yaml" title="labs/synth-audit/rtl/budget.yaml">{budgetYaml}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Write the register budget before you read the report. Every difference has a reason, and some reasons are bugs.
+- Logic that cannot reach a pin is removed. A count that equals part of your budget means a block is gone.
+- Zero latches. Zero nets without a driver. No exceptions.
+- Judge a small block by absolute counts, and a whole chip by percentages.
+- From about 70 % full, timing gets harder. LUTs and hard blocks above 80 % together is asking for trouble.
+- Fix the code before you reach for an attribute.
+
+<Sources
+  from={{}}
+  note={<>AMD UG901, <i>Synthesis</i> (latch inference, register reporting, attributes); UG949, <i>UltraFast Design Methodology Guide</i> (utilization, control set guidelines); UG1292, <i>Timing Closure Quick Reference Guide</i> (70 to 80 %, and 60 % with full hard blocks); UG906 (<code>DONT_TOUCH</code> in the quality report); DS889 (XCZU48DR resources). Published logs and reports: <a href="https://github.com/casper-astro/mlib_devel">casper-astro/mlib_devel</a>, <code>jasper_library/hdl_sources/adc4x16g</code>.</>}
+/>

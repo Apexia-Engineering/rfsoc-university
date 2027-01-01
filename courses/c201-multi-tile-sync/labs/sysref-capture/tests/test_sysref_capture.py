@@ -8,7 +8,6 @@ is still caught. The bench moves every SYSREF edge by that much and lets the ide
 """
 from __future__ import annotations
 
-import os
 import random
 from collections import Counter
 
@@ -96,10 +95,6 @@ async def jitter_makes_it_flicker_within_one_power_up(dut):
 @pytest.mark.parametrize("hdl", c201lab.hdls())
 @pytest.mark.parametrize("stages", [2, 4])
 def test_sysref_capture(hdl, stages):
-    """With 4 stages the answers are the same two clocks apart: more registers do not add certainty."""
+    """4 stages give two answers as well, one clock apart: more registers do not add certainty."""
     c201lab.run(__file__, hdl, ["sysref_capture"], "sysref_capture", "test_sysref_capture",
-                parameters={"FAB_STAGES": stages}, tag=f"stages{stages}", extra_env={"STAGES": str(stages)})
-
-
-if os.environ.get("STAGES"):
-    cocotb.log.info("FAB_STAGES = %s", os.environ["STAGES"])
+                parameters={"FAB_STAGES": stages}, tag=f"stages{stages}")
