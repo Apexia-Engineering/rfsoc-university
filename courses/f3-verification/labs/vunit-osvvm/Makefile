@@ -29,4 +29,4 @@ check: solution
 	else echo "check: the starter testbench passes the good design and misses a bug, as it should"; fi
 
 clean:
-	@rm -rf build vunit_out __pycache__
+	@rm -rf build vunit_out __pycache__ */__pycache__ ../__pycache__

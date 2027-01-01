@@ -155,7 +155,7 @@ export default function AxisExplorer({start}: {start?: Partial<Settings>}): Reac
       how={
         <>
           <p>
-            A word moves at the rising edge that ends a cycle in which <code>tvalid</code> and <code>tready</code> are both high. Once the source raises <code>tvalid</code>, it must hold <code>tvalid</code> and <code>tdata</code> until that happens. The sink may change <code>tready</code> at any time. The source must not wait for <code>tready</code> before it raises <code>tvalid</code>, or both can wait for ever.
+            A word moves at the rising edge that ends a cycle in which <code>tvalid</code> and <code>tready</code> are both high. Once the source raises <code>tvalid</code>, it must hold <code>tvalid</code> and <code>tdata</code> until that happens. The sink may change <code>tready</code> at any time. The source must not wait for <code>tready</code> before it raises <code>tvalid</code>, or both can wait for ever. An RF-ADC is a source that cannot wait: the converter IP has a <code>tready</code> input and does not use it (PG269).
           </p>
           <p>
             The data is a counter, in hexadecimal. That is also the best test pattern on a real board: a missing or repeated word is easy to see. Cycle k runs from rising edge k to the next. <code>tlast</code> and <code>tkeep</code> follow the same rule as the data and are not drawn.

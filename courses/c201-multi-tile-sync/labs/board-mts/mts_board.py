@@ -180,7 +180,8 @@ def measure(board, freqs) -> dict:
     z = np.array([skew.tones(c, freqs, fs) for c in x])  # channels x tones
     amp = np.abs(z).mean(axis=1)
     live = [i for i in range(len(names)) if amp[i] > 0.1 * amp.max()]
-    out = {"reference": names[live[0]], "channels": {}}
+    peak = 20 * np.log10(np.abs(x[live]).max(axis=1) / 2**15)
+    out = {"reference": names[live[0]], "peaks": [round(float(peak.min()), 1), round(float(peak.max()), 1)], "channels": {}}
     for i in live[1:]:
         s = skew.phase_slope(freqs, skew.wrap(np.degrees(np.angle(z[i] * np.conj(z[live[0]])))), MAX_SKEW_PS)
         out["channels"][names[i]] = dict(ps=round(s.skew_ps, 3), intercept=round(s.intercept_deg, 2), residual=round(s.residual_deg, 3))
@@ -194,6 +195,8 @@ def show(title: str, m: dict, fs: float) -> None:
         k = round(c["ps"] / t1)
         note = "  inverted" if abs(abs(c["intercept"]) - 180) < 20 else "" if abs(c["intercept"]) < 20 else "  not a pure delay"
         print(f"  {name:>3}  {c['ps']:+10.2f} ps = {k:+3d} samples {c['ps'] - k * t1:+7.2f} ps   at 0 Hz {c['intercept']:+7.1f} deg{note}")
+    lo, hi = m["peaks"]
+    print(f"  peaks {lo:.1f} to {hi:.1f} dBFS" + ("   CLIPPING" if hi > -0.5 else "   weak: expect more than 1 ps of noise" if lo < -30 else ""))
 
 
 def report(rows: list[dict], fs: float, words: int) -> dict:
@@ -215,6 +218,10 @@ def report(rows: list[dict], fs: float, words: int) -> dict:
     bad = [i + 1 for i, r in enumerate(rows) if any(k["status"] for k in r.get("sync", {}).values())]
     print(f"  jumps on {len(jumped)} of {runs} runs" + (f", {len(words_off)} of them by whole fabric words of {words}" if jumped else ""))
     print(f"  reported ADC latency: {lat} T1" + ("" if len(lat) == 1 else "   not deterministic: set a target"))
+    on = [t for t in range(4) if BOARDS[rows[0]["board"]]["tiles"] >> t & 1]
+    raw = [r["sync"]["ADC"]["latency"][t] - r["sync"]["ADC"]["offset"][t] for r in rows if "sync" in r for t in on]
+    if raw:  # no decimation in this overlay, so one step of delay is one T1
+        print(f"  before correction: {min(raw)} to {max(raw)} T1, so a target from {max(raw)} to {min(raw) + 31} suits every start seen")
     if bad:
         print(f"  driver status not 0 on runs {bad}")
     bound = skew.jump_bound(runs, len(jumped))

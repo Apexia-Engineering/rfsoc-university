@@ -1,0 +1,333 @@
+---
+title: "Pulse programs in the qick API"
+sidebar_label: "4. Pulse programs"
+sidebar_position: 4
+description: Write a QICK program for tProc v2 from scratch, place pulses on a time line, sweep a setting in hardware, and see a clipped pulse and a wandering phase for what they are.
+tools: [python]
+weight: core
+matters: A pulse program is a schedule. Once you can read one as a time line, every experiment in the field is ten lines away.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import programs from '!!raw-loader!./labs/pulse-programs/programs.py';
+import clipped from './figures/clipped.json';
+import phaseRuns from './figures/phase-runs.json';
+
+By the end of this module you can write a QICK program that plays pulses at the times you choose, records them, and sweeps a setting without a Python loop. You test your programs on a simulated cable first. They then run on a board without a changed line.
+
+**You need:** [module 2](./02-firmware-architecture.mdx) for the blocks and the clocks, and the laptop part of [module 3](./03-installing-qick.mdx).
+
+## The smallest program
+
+Every program is a class with two functions. `_initialize` declares channels and defines pulses, once. `_body` is one <Term>shot</Term>: what happens, and when.
+
+<CodeBlock language="python" title="labs/pulse-programs/programs.py (the first class is complete, the other two are yours)">{programs}</CodeBlock>
+
+Read `Loopback` from top to bottom:
+
+- **`declare_gen` and `declare_readout`** reserve the two channels. `nqz=1` says that the tone is in the DAC's first <Term>Nyquist zone</Term>, so the board can choose the right output mode. The window length belongs to the readout.
+- **`add_readoutconfig` and `send_readoutconfig`** set the frequency that the readout tunes to. In this firmware that is a command like any other, so a program can change it.
+- **`add_pulse`** gives a name to a complete description of a pulse: style, frequency, phase, gain, length. It plays nothing.
+- **`trigger`** opens the window of a readout. **`pulse`** starts a pulse. Each takes a time in microseconds.
+
+To run it:
+
+```python
+prog = Loopback(soc, reps=1, final_delay=2.0, cfg=cfg)
+iq = prog.acquire_decimated(soc, rounds=20)[0]      # every sample: shape (samples, 2)
+```
+
+The constructor compiles the program. `reps` is how many shots the board plays in one run. `final_delay` is the rest after each shot. And there are two ways to collect:
+
+| Call | You get | Use it for |
+| --- | --- | --- |
+| `acquire_decimated` | the trace of the window, averaged over rounds | finding the pulse, and checking its shape |
+| `acquire` | one I and one Q per trigger, averaged over reps and divided by the window length | every experiment |
+
+## Time is a line, and you hold a pencil
+
+All times in `_body` count from a **reference time**, which is zero when the shot begins. `pulse(t=0)` means "at the reference". It does *not* mean "now", or "after the line above". Two pulses with `t=0` on two generators start together, whatever their order in the program.
+
+To place something later, you have two choices. Give it a larger `t`, or move the reference:
+
+| Call | What it does |
+| --- | --- |
+| `delay(t)` | moves the reference by `t` |
+| `delay_auto(t)` | moves the reference to the end of everything scheduled so far, plus `t` |
+| `wait(t)`, `wait_auto(t)` | stops the *processor* until that time. The reference stays where it is |
+
+`delay` is for the schedule. `wait` is for the program itself, for instance when it must not read a result before the window has closed. Most programs never call `wait`, because QICK adds one at the end of each shot for you.
+
+There is one trap in `delay_auto`, and the second exercise of the lab is built around it. "Everything scheduled so far" includes **open readout windows**. You can switch that off with `ros=False`.
+
+<NumericAnswer
+  id="e1-auto-delay"
+  title="Where does the second pulse start?"
+  prompt={"A window of 1.0 µs opens at t = 0.3. A pulse of 0.3 µs starts at t = 0. Then comes delay_auto(0.2), with no other arguments, and a second pulse at t = 0. How many µs after the first pulse began does the second one start?"}
+  answer={1.5}
+  tolerance={0.01}
+  unit="µs"
+  traps={[
+    {value: 0.5, why: "That is the end of the pulse plus 0.2. But delay_auto also waits for the readout window, which closes at 1.3."},
+    {value: 0.2, why: "delay(0.2) would do that, and the two pulses would overlap. The auto version looks at what is still going on."},
+    {value: 1.3, why: "That is when the window closes. Add the 0.2 you asked for."},
+  ]}
+  explain="The last thing to end is the window, at 0.3 + 1.0 = 1.3 µs. Plus 0.2 makes 1.5. The second pulse is then outside the window, and your trace shows one pulse where you expected two. Write delay_auto(0.2, ros=False) to count from the end of the pulse."
+/>
+
+<Quiz
+  id="e1-time-line"
+  title="Who is first?"
+  questions={[
+    {
+      prompt: "self.pulse(ch=0, name='long', t=0)      # 1 µs\nself.pulse(ch=0, name='short', t=0.5)\n\nBoth are on the same generator. What happens?",
+      choices: [
+        {text: "The short pulse cuts off the long one at 0.5 µs", why: "A generator finishes what it has started."},
+        {text: "Both play together, and their amplitudes add", why: "One generator plays one pulse at a time. To add signals, use two generators and a combiner, or a multi-tone generator."},
+        "The short pulse starts at 1 µs, and QICK prints a warning when it compiles the program",
+      ],
+      answer: 2,
+      explain: "The warning says that the pulse time appears to conflict with the previous pulse. Take it seriously: everything after this point is no longer where your program says it is.",
+    },
+    {
+      prompt: "self.pulse(ch=1, name='drive', t=0)\nself.pulse(ch=0, name='read', t=0)\n\nTwo different generators. Which pulse starts first?",
+      choices: [
+        {text: "'drive', because its line comes first", why: "The order of the lines is only the order in which the commands enter their queues."},
+        "Neither: they start together",
+        {text: "'read', because generator 0 has priority", why: "Every generator has its own queue and its own release. There is no priority."},
+      ],
+      answer: 1,
+      explain: "Both carry the same time stamp. To read after driving, move the reference in between: self.delay_auto(0.01, ros=False).",
+    },
+  ]}
+/>
+
+## Sweep without Python
+
+A Python loop over 50 gain values builds, loads and starts 50 programs. Each start costs milliseconds, and a slow drift of the temperature gets mixed into your curve. Let the board do it:
+
+```python
+self.add_loop("gain", 50)
+self.add_pulse(..., gain=QickSweep1D("gain", 0, 1))
+```
+
+The board then plays all 50 values one after the other, repeats the whole list `reps` times, and `acquire` returns an array with one more axis. Any number may be swept this way: gain, frequency, phase, length, or a time. The repetitions are the **outer** loop, so a drift hits all points alike instead of bending the curve.
+
+After the run, ask the program for the values that it really used:
+
+```python
+gains = prog.get_pulse_param("shaped", "gain", as_array=True)
+```
+
+<GutCheck
+  id="e1-gut-rounded-sweep"
+  title="I asked for a quarter"
+  call="believe"
+  callWhy={{
+    check: "The check takes a second: 0.24998474 × 32766 = 8191.0, a whole number.",
+    wrong: "The board can only play gains that are a whole number of 1/32766. These are the nearest ones that form an even staircase.",
+  }}
+  reasons={[
+    "The gain is a 15-bit number in hardware, and QICK reports the value after rounding",
+    {text: "Floating-point errors in Python", why: "Those are ten million million times smaller. This is 6 parts in 100,000."},
+    {text: "The DAC is not perfectly linear", why: "QICK does not measure anything here. These numbers come from the compiler."},
+  ]}
+  reason={0}
+  tell="Small differences between what you asked for and what you got are the hardware's steps, and it is good that the library admits them. Plot against the returned values, never against your own linspace. For gain it hardly matters. For time it can: one tick is 1.6 ns, and a wait of 10 ns is 9.8."
+>
+
+A sweep from 0 to 1 in five steps:
+
+```text
+[0.         0.24998474 0.49996948 0.74995422 0.99993896]
+```
+
+</GutCheck>
+
+There is a similar surprise with times. If you give a `tag` to a `delay_auto` and ask for its value with `get_time_param`, you get the whole step of the reference, which is the end of the last pulse **plus** your wait. For a T1 curve that is harmless. For a Ramsey fringe it is a phase error.
+
+## The phase only means something if the frequencies match
+
+This argument looks like decoration, and it is not:
+
+```python
+self.add_pulse(..., freq=500, ro_ch=0)            # round to a step that the readout has too
+self.add_readoutconfig(..., freq=500, gen_ch=0)   # and the other way round
+```
+
+In module 2 you found that generator and readout have different frequency steps. Without `ro_ch`, the pulse is rounded to the generator's own step, a few hertz from where the readout listens. A few hertz is nothing, you might say. But the phase turns by 360 degrees per second for each of them.
+
+<Plot data={phaseRuns} alt="Phase of 20 runs of the same loopback program. With matched frequencies all 20 points lie at 0 degrees. With a difference of 9.2 hertz they are spread over the full circle" caption="Simulated. The same program, 20 times in a row." />
+
+<GutCheck
+  id="e1-gut-phase-random"
+  title="Good amplitude, bad cable?"
+  call="wrong"
+  callWhy={{
+    believe: "A cable on a bench moves the phase by a degree or two. It cannot send it once around the circle.",
+    check: "There is no need to shake the cable. An amplitude that is steady to 0.1 % clears the cable and its connectors.",
+  }}
+  reasons={[
+    "Steady amplitude and random phase together mean that pulse and readout are at slightly different frequencies",
+    {text: "A connector is loose", why: "A loose connector changes the amplitude first, and it jumps. This is smooth in amplitude and random in phase."},
+    {text: "The clock has too much jitter", why: "Jitter spreads the phase by a fraction of a degree within a run. It cannot choose a new angle for each run."},
+  ]}
+  reason={0}
+  tell="Look at both halves of the complex number. Phase wrong and amplitude right is always a frequency or a timing question. Then ask how the phase behaves inside one run: if it is steady there, the difference is small, a few hertz. Look for a missing ro_ch or gen_ch."
+>
+
+```text
+run     1       2       3       4       5
+ampl    614.1   614.3   613.9   614.2   614.0
+phase  -131°    42°     97°    -8°      169°
+```
+
+"The phase is all over the place. I have ordered a better cable."
+
+</GutCheck>
+
+<Limits id="e1-phase-runs" />
+
+## When the top is flat
+
+The library protects the DAC from you. A gain above 1 does not compile:
+
+```text
+RuntimeError: gen 0 has a pulse with gain in the range [1.200000, 1.200000], but gain must be in [-1, 1] (a fraction of full scale, not DAC units)
+```
+
+If you bring a v1 habit and write `gain=10000`, you get the same message, and its last words tell you why.
+
+**Nothing protects the ADC.** If more comes back than it can take, it clips, and QICK reports nothing. And this readout hides the damage: it tunes to one narrow band, so the harmonics that clipping makes are filtered away. What remains is a nice smooth pulse that is a little too flat.
+
+<Plot data={clipped} alt="A Gaussian pulse through a simulated cable with 6 dB of loss, 6 dB of gain and 14 dB of gain. The first two are bell-shaped, 2050 and 8170 high. The third rises steeply, flattens and reaches 10150" caption="Simulated. The same Gaussian pulse at full gain. This ADC clips at 8192." />
+
+Notice that the top curve goes **above** 8192. That is no mistake. A clipped sine becomes a square wave, and the fundamental of a square wave is $4/\pi$ times its height. So the reading can climb 2.1 dB past full scale, and there it stops.
+
+<Limits id="e1-adc-level" />
+
+<GutCheck
+  id="e1-gut-clipped"
+  title="A new amplifier"
+  call="wrong"
+  callWhy={{
+    believe: "Twice the gain should give twice the reading. From 0.6 to 1.0 the reading should grow by 1.67, and it grows by 1.33.",
+    check: "The table has already done the check: divide each reading by its gain.",
+  }}
+  reasons={[
+    "Reading divided by gain is 1948 up to a gain of 0.5, and falls from there: the ADC clips",
+    {text: "The DAC is less accurate at high gain", why: "A DAC is at its best near full scale. And the same program was straight before the amplifier came."},
+    {text: "The Gaussian is too short for the readout", why: "That would lower every row by the same factor."},
+  ]}
+  reason={0}
+  tell="Divide output by input, row by row, and look for the point where the ratio stops being constant. You can do it in your head: does double give double? An averaged window makes the bend softer than it is at the peak, so a sag of 3 % in the average may be a badly clipped top. Then put 10 dB of attenuation before the ADC and run it again."
+>
+
+A Gaussian pulse, mean of the window, after someone put an amplifier into the loop:
+
+```text
+   gain   mean of the window
+  0.000       0.0
+  0.100     194.8
+  0.200     389.5
+  0.300     584.2
+  0.400     779.1
+  0.500     973.9
+  0.600    1142.4
+  0.700    1269.8
+  0.800    1370.8
+  0.900    1452.8
+  1.000    1520.9
+```
+
+"More signal, as promised. The curve is a bit round at the end, but that is the Gaussian."
+
+</GutCheck>
+
+<FieldNote>In the lab you can play with `--loss`. On a real 4x2 with a bare cable you will usually not clip. It happens when you add the amplifier that the experiment needs, and test the chain at room temperature without the 60 dB of attenuation that the refrigerator will have.</FieldNote>
+
+## The lab: write two programs
+
+`Pair` plays the same pulse twice, with a gap that stays the same when the pulse length changes. `GainSweep` sweeps a shaped pulse in hardware. Fill in the missing lines, and then:
+
+```bash
+cd courses/e1-quantum-qick/labs/pulse-programs
+make test
+python3 play.py
+```
+
+With both programs finished, `play.py` prints this, followed by the gain sweep as a straight line:
+
+```text
+Loopback: edges at 0.351, 0.651 us, height 2053
+Pair: edges at 0.351, 0.651, 0.850, 1.150 us, height 2053
+```
+
+Check it against your own expectation before you go on. The simulated cable has a delay of 0.35 µs. So the first edge belongs at 0.35, and the second 0.3 µs later. The gap is 0.2 µs, plus or minus a sample of 1.8 ns.
+
+Then look at what the compiler made of `Loopback`:
+
+```bash
+python3 play.py --asm
+```
+
+Near the end you find the tProcessor's own instructions:
+
+```text
+	reps:
+	     TRIG p0 set @184
+	     TRIG p4 set @184
+	     TRIG p0 clr @194
+	     TRIG p4 clr @194
+	     WPORT_WR p0 wmem [&1] @0
+```
+
+`@184` is the time stamp: 0.3 µs times 614.4 MHz. `p0` is the readout's trigger and `p4` is the pin that you can look at with a scope. `WPORT_WR` sends waveform number 1 from the waveform memory to generator 0, at time 0. You will rarely write this language, but you can now read it, and it is the last word on what your program does.
+
+## Reading older code
+
+Most published examples use the v1 API. Here is the same pulse in both:
+
+| v2 | v1 |
+| --- | --- |
+| `gain=0.5` | `gain=16383` |
+| `length=0.3` | `length=self.us2cycles(0.3, gen_ch=0)` |
+| `trigger(ros=[0], t=0.3)` | `trigger(adcs=[0], adc_trig_offset=self.us2cycles(0.3))` |
+| `delay_auto(0.2)` | `sync_all(self.us2cycles(0.2))` |
+| `_initialize`, `_body` | `initialize`, `body`, and `update` for a sweep |
+
+<FieldNote>At the time of writing, the unit page of QICK's documentation shows `us2cycles(1e-6)` with the comment that this is one microsecond. The argument is already in microseconds. We ran it: it returns 0, without a complaint. A pulse of length 0 is the kindest thing that can come from that line.</FieldNote>
+
+<Ask id="e1-ask-phase" />
+
+## Check your work
+
+- [ ] All tests in `labs/pulse-programs` pass with your `programs.py`.
+- [ ] You can draw the time line of `Pair` on paper, with the window in it.
+- [ ] You can say what `ros=False` changes.
+- [ ] You ran `python3 play.py --loss -12` and can point to the first row that is not on the line.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `expected two pulses, so four edges. Found edges at [0.351 0.651]` | The second pulse is missing, or it is outside the window | Move the reference with `delay_auto(gap, ros=False)` |
+| `KeyError` with the name of a loop | The sweep names a loop that you never added, or spelled it differently | `add_loop` first, with the same name |
+| `Pulse length of 122880 cycles exceeds the max of 2**16` | A square pulse longer than 106.7 µs | Use several pulses, or a periodic one |
+| `gain 1e-06, which rounds to 0` | A gain below one step of the hardware | Attenuate outside the board instead |
+| The trace is flat noise | The window opens after the pulse has gone, or the channels are wrong | Open a long window at `t=0` and look for the pulse |
+| `nothing ran: this lab needs qick` | The package is not in this Python environment | `pip install qick` |
+
+## What to remember
+
+- Two functions: declare once, play every shot.
+- Times count from a reference. `delay` moves it, `wait` does not.
+- `delay_auto` also waits for readout windows, unless you say `ros=False`.
+- Match both ways, `ro_ch` and `gen_ch`, or the phase is a random number.
+- The DAC refuses too much gain. The ADC clips silently, and up to 2.1 dB above its full scale.
+
+<Sources
+  from={{}}
+  note={<>QICK documentation: <a href="https://docs.qick.dev/latest/topics/freq_matching.html">frequency matching</a>, <a href="https://docs.qick.dev/latest/topics/units.html">units</a>, <a href="https://docs.qick.dev/latest/topics/tprocv2_migration.html">migrating from tProc v1</a>, and the tProc v2 tutorials in the <a href="https://github.com/openquantumhardware/qick">repository</a> (MIT license). Error messages, warnings and assembly on this page were produced by the library on a laptop. Traces and tables come from the simulated cable. The ADC scale of 8192 is our own estimate from the widths of the multipliers in the readout's source; measure yours.</>}
+/>

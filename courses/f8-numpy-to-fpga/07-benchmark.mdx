@@ -1,0 +1,291 @@
+---
+title: "Benchmark it honestly"
+sidebar_label: "7. Benchmark it honestly"
+sidebar_position: 7
+description: Time one filter in Python, NumPy and C on your own machine, compute what the FPGA version does, count the trip there and back, and learn to take apart a speed-up claim.
+tools: [python, pytest]
+weight: useful
+matters: Sooner or later someone asks "how much faster is it?" and money follows your answer. An honest number survives the meeting after that one.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import benchRates from './figures/bench-rates.json';
+import breakEven from './figures/break-even.json';
+import trapC from '!!raw-loader!./labs/benchmark/trap.c';
+
+By the end of this module you have timed the 31-tap filter in Python, NumPy, SciPy and C on your own computer, compared that with what the FPGA version does, and written down a speed-up you could defend. You can also hear a claim like "2,500 times faster" and know which three questions to ask.
+
+**You need:** [module 6](./06-parallelize.mdx) for the FPGA's clocks per sample. Python, and a C compiler for the C versions. Your numbers will differ from the ones on this page. That is the point of running it.
+
+## What are you measuring?
+
+"Faster" can mean three things, and they have different winners:
+
+| Question | Measure | Who tends to win |
+| --- | --- | --- |
+| How many samples per second, for hours? | Rate | The FPGA, by adding lanes |
+| How long after a sample arrives is its answer ready? | Latency | The FPGA, by a wide margin |
+| How long until this file is done? | Time for the whole job, transfers included | Often the processor |
+
+The FPGA filter from module 6 gives its answer 8 clocks after the sample: 27 ns at 300 MHz, every time. A program cannot even start until it has a block to work on. At 10 MSPS, a block of 4096 samples takes 410 µs just to fill. If you need to react to a signal, that row alone decides it.
+
+The rest of this page is about the first row and the third, because those are the ones people get wrong.
+
+## Right first, then fast
+
+The benchmark script refuses to time anything that does not match the golden vectors from module 2. That sounds fussy. Here is what it caught.
+
+The C version keeps its sum in 64 bits, because the worst case needs 34. Change that to 32 bits and the compiler can work on twice as many values at once. On this page's machine the filter goes from 124 to 278 MSPS. That is 2.2 times faster from one word, and it fails the vectors: 133 of 1954 outputs are wrong, all of them loud. In a benchmark table with no "correct" column it would have been the winner. <FieldNote>There is a legitimate way to get that speed back: shift the products right by 2 before adding them, and accept a little more noise. That is a different filter with a different golden model. It is also exactly the kind of decision module 3 is about. What you may not do is take the speed and keep quiet about the change.</FieldNote>
+
+## Run it
+
+```bash
+cd ~/rfsoc-university/courses/f8-numpy-to-fpga/labs/benchmark
+make sweep
+```
+
+This is what it printed on the workspace where this course was written, one core of a 2.6 GHz server processor:
+
+```text
+Intel(R) Xeon(R) Processor @ 2.60GHz, 2 cores, NumPy 2.5.5, load average 22.0
+million samples per second          64       256      1024      4096     16384     65536
+Python loop                      0.515     0.501     0.466     0.468     0.486     0.486
+np.convolve, int64                6.75      18.5      33.8      43.6      46.7      41.7
+np.convolve, float64              6.45      18.3      35.5      47.5      51.8      46.7
+scipy lfilter, float64            2.13      7.38        20      37.3      47.8      43.6
+C, 64-bit sum, -O2                  10      24.9      39.2      46.2      48.3      47.8
+C, 64-bit sum, -O3 native         11.5      36.3      77.4       111       124       126
+C, 32-bit sum, -O3 native        wrong     wrong     wrong     wrong     wrong     wrong
+FPGA, 1 per clock                  300       300       300       300       300       300   computed, at 300 MHz
+FPGA, 4 per clock              1.2e+03   1.2e+03   1.2e+03   1.2e+03   1.2e+03   1.2e+03   computed, at 300 MHz
+```
+
+Three things to read before you look at the FPGA lines:
+
+- **NumPy is a hundred times faster than the Python loop.** NumPy's inner loop is compiled code. Comparing hardware with a Python loop compares it with the interpreter.
+- **NumPy is as fast as plain C.** Porting to C and compiling with `-O2` bought almost nothing here. The gain came from the compiler flags that let it use the processor's vector instructions.
+- **Short blocks are slow for everyone.** Each call has a fixed cost, and with 64 samples that cost is nearly all there is.
+
+<Plot data={benchRates} alt="Rate against block length on log axes. The Python loop is flat at 0.5 MSPS. NumPy and C climb with block length and level off near 50 and 126 MSPS. The two FPGA lines are flat at 300 and 1200." caption="Processor lines measured, FPGA lines computed. The block length on the horizontal axis is the number of samples per call." />
+
+<NumericAnswer
+  id="f8-call-overhead"
+  title="What does a call cost?"
+  prompt="The fastest C version handles 65,536 samples at 126 MSPS, and 64 samples at 11.5 MSPS. Assume that each call costs a fixed time plus a time per sample. How long is the fixed part, in microseconds?"
+  answer={5.06}
+  tolerance={0.15}
+  unit="µs"
+  traps={[
+    {value: 5.57, why: "That is the whole time for 64 samples. Take away the 0.51 µs that the samples themselves need."},
+    {value: 0.51, why: "That is the time for the work in a 64-sample block. The question is what is left over."},
+    {value: 520, why: "That is the time for the long block."},
+  ]}
+  explain="64 samples at 11.5 MSPS take 5.57 µs. At the long-block speed of 7.94 ns per sample they would take 0.51 µs. The other 5.06 µs is the cost of the call: Python, copying the block, and the C call. Two measurements give you both numbers. The same trick works on a DMA transfer."
+/>
+
+### Why the best run and not the average?
+
+Look at the load average in that output: 22 programs wanted the processor, which has two cores. It should be a terrible machine to measure on. Yet three runs of the C version gave 124, 124 and 124. The script repeats each measurement many times, keeps every run to a millisecond or two at most, and reports the **fastest**. Other programs can only ever make your code slower. So the fastest run is the closest to what the code can do, and a short run has a good chance of being left alone.
+
+An average would have measured the neighbours. <FieldNote>The same script with a longer block for the Python loop, 2,000 samples and not 500, gave 0.13, 0.14 and 0.47 MSPS in three tries. Each run took several milliseconds and was interrupted nearly every time. When repeated measurements disagree by a factor of three, shorten the run before you lengthen the list of excuses.</FieldNote>
+
+<GutCheck
+  id="f8-gut-dead-code"
+  title="A very fast loop"
+  ask="A colleague times a 31-tap filter in C with full optimization and posts this line. Would you use it as the baseline?"
+  call="wrong"
+  callWhy={{
+    believe: "Turn it into clocks. How many clock cycles does a 2.6 GHz processor have in 0.022 µs?",
+    check: "You can settle it in your head from the two numbers in the line and the clock of the processor.",
+  }}
+  reasons={[
+    "16,384 samples in 57 clock cycles is 287 samples per clock, so the filter was not run at all",
+    {text: "The time is too short for the clock to measure", why: "The clock can see 22 ns well enough. It measured correctly how long it takes to do nothing."},
+    {text: "The sink is 0, so the filter gave wrong results", why: "The sink is a real clue: nobody added up the output. The sum is 0 because there was nothing to sum, not because the filter was wrong."},
+  ]}
+  reason={0}
+  tell="Divide by the clock. A processor core does a handful of multiplies per cycle, and this claims 8,900. When a number is too good by a factor of a thousand, the work did not happen. Here nothing ever used the output, so the compiler was allowed to delete the filter, and it did. Use the result, add it up and print the sum, and the same loop takes 139 µs: 118 MSPS."
+>
+
+```text
+16384 samples in 0.022 us: 7.447e+05 MSPS (sink 0)
+```
+
+</GutCheck>
+
+Try it yourself with `make trap`. It compiles the same file twice, once with the output thrown away and once with it used.
+
+<details>
+<summary>The benchmark that measures nothing: <code>trap.c</code></summary>
+
+<CodeBlock language="c" title="labs/benchmark/trap.c">{trapC}</CodeBlock>
+
+</details>
+
+The check in that gut check works for any processor benchmark, and it is worth doing every time: multiply the rate by the taps, and divide by the processor's clock.
+
+<Limits id="f8-macs-per-clock" />
+
+## The FPGA's number
+
+You have not built anything yet, so there is nothing to time. What you have is a simulation that counted clocks and a clock speed that you are assuming:
+
+$$
+\text{rate} = f_\text{clk} \times \text{samples per clock} = 300\ \text{MHz} \times 4 = 1200\ \text{MSPS}
+$$
+
+Say it that way. "1200 MSPS, computed, from clocks counted in simulation and an assumed 300 MHz" is a strong statement, because every part of it can be checked. "We measured 1200 MSPS" is not true until a board has done it.
+
+Now the sentence everybody wants. Here are three, from the table above, all of them true:
+
+- 2,500 times faster than the Python loop.
+- 26 times faster than NumPy.
+- 9.5 times faster than optimized C on one core.
+
+<GutCheck
+  id="f8-gut-speedup-claim"
+  title="2,500 times faster"
+  ask="This line is on a slide, and its arithmetic is right: 1200 divided by 0.486 is 2,469. What do you do with it?"
+  call="check"
+  callWhy={{
+    believe: "The division is right. Ask what was on the other side of it.",
+    wrong: "Nothing on the slide is false. It is what the slide leaves out that makes the difference.",
+  }}
+  reasons={[
+    "The baseline is an interpreted loop. Ask for the best software version, on the same problem, with the transfers counted",
+    {text: "No hardware is ever 2,500 times faster than software", why: "Against an interpreter it can be. The number is real. The comparison is what is weak."},
+    {text: "The FPGA figure is computed and not measured", why: "True, and the slide should say so. But the clocks come from a bit-true simulation, and that is not where a factor of 2,500 comes from."},
+  ]}
+  reason={0}
+  tell="Ask what the slow side was. A factor of 2,500 usually has three parts: about 100 for leaving Python, about 2.5 for using the vector unit properly, and about 10 for the hardware. Only the last one is an argument for an FPGA. And a ratio of 10 to one core is a ratio of 2.5 to four cores. The best question in the room is: what happens if we spend a day on the C?"
+>
+
+```text
+FPGA filter:    1200 MSPS
+Before:         0.486 MSPS (Python)
+Speed-up:       2,500x
+```
+
+</GutCheck>
+
+<Limits id="f8-speed-up" />
+
+Is a factor of ten worth an FPGA, then? Often, and for reasons that the ratio does not show. The FPGA's rate does not depend on what else is running. Its latency is 27 ns and never varies. If the samples come straight from a converter on the same chip, they never visit a processor at all. And the next filter does not slow down the first one: it takes another 31 multipliers and runs beside it. **If those are your reasons, say those, and leave the ratio out.**
+
+## The trip there and back
+
+If the samples start in a processor's memory, they have to travel. Setting up a <Term>DMA</Term> transfer takes a while, whatever its length, and then the link has a rate of its own. In a streaming design the transfer and the filter run at the same time, so the slower of the two sets the pace:
+
+$$
+t_\text{offload} = t_\text{setup} + \frac{n}{\min(\text{filter rate}, \text{link rate})}
+\qquad
+t_\text{processor} = \frac{n}{\text{processor rate}}
+$$
+
+Set them equal and you get the block length where it starts to pay:
+
+$$
+n = \frac{t_\text{setup}}{1/r_\text{processor} - 1/r_\text{offload}}
+$$
+
+<Plot data={breakEven} alt="Time per block against block length. The processor's line is straight. The two offload curves are flat for short blocks and cross the processor's line at about 2,100 and 42,000 samples." caption="Computed from the measured 124 MSPS. The two setup times are examples, not measurements: you will measure your own in the PYNQ course." />
+
+<NumericAnswer
+  id="f8-break-even"
+  title="When does it pay?"
+  prompt="A processor filters at 100 MSPS. The FPGA and its link manage 400 MSPS, and starting a transfer takes 60 µs. From how many samples per block on is the FPGA faster?"
+  answer={8000}
+  tolerance={20}
+  unit="samples"
+  traps={[
+    {value: 6000, why: "That is what the processor does in 60 µs. The FPGA needs time for the samples too, so the break-even is later."},
+    {value: 24000, why: "That is what the FPGA could do in 60 µs. The comparison is with the processor's rate."},
+    {value: 18000, why: "You subtracted the rates. Times add up, rates do not: subtract 1/400 from 1/100."},
+  ]}
+  explain="1/100 MSPS is 10 ns per sample and 1/400 is 2.5 ns. The FPGA gains 7.5 ns on every sample, and 60 µs / 7.5 ns = 8000 samples. Below that, the work is done before the transfer has started."
+/>
+
+The lesson of that plot is not "FPGAs are slow to start". It is that **an accelerator for short jobs is the wrong shape**. Keep the samples on the chip, do everything there, and send the small result to the processor. That is how RFSoC designs are built.
+
+<Quiz
+  id="f8-fair-comparison"
+  title="What is missing?"
+  questions={[
+    {
+      prompt: "You report: \"FPGA filter 1200 MSPS, C version 126 MSPS, 9.5 times faster.\" What does a careful reader ask first?",
+      choices: [
+        {text: "What language the RTL was written in", why: "It makes no difference to the rate."},
+        "Whether the C version used one core or all of them, and whether the transfers are counted",
+        {text: "How long the simulation took", why: "Simulation time says nothing about the hardware."},
+      ],
+      answer: 1,
+      explain: "One core here. Filtering splits well across cores, so four cores would bring the ratio down to about 2.5. Say which you measured, and the reader can do the rest.",
+    },
+    {
+      prompt: "Which pair is a fair comparison?",
+      choices: [
+        {text: "16-bit RTL against double-precision NumPy, both on the same input", why: "It is what most papers do. The two do not compute the same thing, so say so, or check that the outputs agree to the precision you need."},
+        "Two versions that both match the golden model bit for bit",
+        {text: "The RTL at its peak rate against C on a 64-sample block", why: "At 64 samples the C version spends nine tenths of its time starting up. That is a comparison with a function call."},
+      ],
+      answer: 1,
+      explain: "Same bits means same work. In this lab NumPy's float64 version passes the vectors too, because a double holds integers of up to 53 bits exactly. That makes it a fair opponent.",
+    },
+  ]}
+/>
+
+## Write it down
+
+A benchmark that someone else cannot repeat is a story. This is enough, and it fits in six lines:
+
+```text
+Filter:     31 taps, 16-bit in and out, bit-true to vectors 86dc4cceca4b
+Software:   C, -O3 -march=native, one core of a 2.6 GHz Xeon, 65,536 samples per block: 126 MSPS
+Hardware:   4 samples per clock, latency 8 clocks, counted in simulation
+Clock:      300 MHz, assumed. No place and route yet
+Rate:       1200 MSPS, computed. 9.5 x one core
+Not counted: transfers. The samples come from the converter on the same chip
+```
+
+## Lab: the arithmetic of a fair comparison
+
+`work/speedup.py` has four small functions. The first is right. The other three are what a slide would say: no latency, no transfer, no setup. Fix them from their descriptions.
+
+```bash
+make test
+make bench        # then your own numbers
+```
+
+`make test` also checks that every software version matches the golden vectors, and that the 32-bit one does not.
+
+<Ask id="f8-ask-how-much-faster" />
+
+## Check your work
+
+- [ ] `make test` ends with all tests passed: 12 with SciPy and a C compiler installed.
+- [ ] You ran `make bench` twice, and the two tables agree to within a few per cent.
+- [ ] You worked out the multiplies per clock for each line of your own table, and none of them is impossible.
+- [ ] You have six lines, like the ones above, for your own machine.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Two runs differ by more than 10 % | The machine is busy, or its clock changes with load | Use `--block 4096` for shorter runs, and plug the laptop in |
+| No C lines in the table | No C compiler was found | `sudo apt install gcc`, or Xcode's command line tools on macOS |
+| `wrong` where you expected a number | That version failed the golden vectors | It is meant for the 32-bit sum. For any other line, run `make test` |
+| The NumPy lines are far faster than the C ones | Your NumPy uses several cores, or the C was built without optimization | Check the flags, and compare like with like |
+
+## What to remember
+
+- Make it right before you time it. The fastest version in this lab is wrong.
+- Take the best of many short runs, and use the output, or the compiler will remove the work.
+- Divide by the clock. A core does a few multiplies per cycle, not a few thousand.
+- Compare with the best software, not with the first. Say which machine, how many cores and which block length.
+- Count the trip. Below the break-even block, the processor wins.
+
+<Sources
+  from={{}}
+  note={<>G. M. Amdahl, "Validity of the single processor approach to achieving large scale computing capabilities", AFIPS Spring Joint Computer Conference, 1967 (why the part you did not speed up decides). Intel, <a href="https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html"><i>Intrinsics Guide</i></a> (the 16-bit multiply-add instructions behind the upper limit). All processor figures were measured with <code>labs/benchmark/bench.py</code> and <code>trap.c</code> on the workspace named in the output. All FPGA figures are computed from clocks counted in <code>labs/parallel</code> and an assumed 300 MHz.</>}
+/>

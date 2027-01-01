@@ -1,0 +1,294 @@
+---
+title: "Fixed point, found from your data"
+sidebar_label: "3. Fixed point from data"
+sidebar_position: 3
+description: Find how many bits each signal needs by measuring your own data and working out the worst case, then learn to look at an error and say whether it is rounding, truncation, overflow or something else.
+tools: [python, pytest]
+weight: core
+matters: Too few bits at the top destroys the signal on the one day it is loud. Too few at the bottom buries it in noise. Reviewers ask where every width came from.
+engineer_review: pending
+rfsoc_book:
+  chapters: [4]
+  notebooks: [B2]
+  note: The notebook lets you hear and see quantization at different word lengths, which pairs well with the sweep on this page.
+---
+
+import snrBits from './figures/snr-vs-tap-bits.json';
+import snrLevel from './figures/snr-vs-level.json';
+import errRound from './figures/error-rounding.json';
+import errWrap from './figures/error-wrapped.json';
+
+By the end of this module you can give every signal in a filter a width and defend it with a number, and you can look at the difference between two outputs and name its cause. The second skill is the one that saves weeks. Rounding, truncation, overflow and a slipped sample each leave a different mark.
+
+**You need:** [module 2](./02-golden-model.mdx). If "16 bits with 15 after the point" means nothing to you yet, read the number formats module of [F4](../f4-dsp-for-fpgas) first.
+
+## Two ends, two failures
+
+A <Term>fixed-point</Term> number has a top bit and a bottom bit, and each end fails in its own way:
+
+- **The top decides the largest value.** One bit short, and the value wraps. The damage is enormous, and it happens only when the signal is large.
+- **The bottom decides the smallest step.** One bit short, and every value carries 6 dB more noise. The damage is small, and it happens all the time.
+
+So they are found in different ways. The top comes from a worst case you can prove. The bottom comes from how much error you can live with.
+
+## The top: measure, then prove
+
+Start by looking at real numbers. The lab has three scenes that stand in for recordings: a quiet one, a normal one at −20 dBFS rms, and a loud one whose peaks hit full scale.
+
+```bash
+cd ~/rfsoc-university/courses/f8-numpy-to-fpga/labs/word-lengths
+python3 fixed.py ranges
+```
+
+```text
+                          smallest       largest  bits seen
+quiet  input                  -424           380         10
+quiet  sum of products     -51528296      44985985         27
+normal input                -13264         11883         15
+normal sum of products   -1609777715    1405804638         32
+loud   input                -32768         32767         16
+loud   sum of products   -5106273014    5150792665         34
+worst case for the sum: 5954404352, which needs 34 bits
+```
+
+Suppose the normal scene is the only recording you have. Then the data says 32 bits, and 32 bits is also what `int32_t` gives you. Everything agrees, and it is wrong by two bits.
+
+**Data tells you what happened. Only arithmetic tells you what can happen.** The worst input for a filter is the one that lines up with the signs of its taps, so that every product is as positive as it can be. Its sum is
+
+$$
+\text{worst} = 2^{B-1} \sum_k |h[k]|, \qquad \text{bits} = \lceil \log_2(\text{worst}) \rceil + 1
+$$
+
+for a $B$-bit input and integer taps. The extra 1 is the sign. Here the taps add up to 181,714 in size, so worst = 32768 × 181,714 = 5,954,404,352. Its $\log_2$ is 32.47, which rounds up to 33, and the sign makes 34.
+
+<NumericAnswer
+  id="f8-sum-bits"
+  title="Size the sum"
+  prompt="Another filter has 16-bit input, and its integer taps add up to 90,000 in absolute value. How many signed bits does its sum of products need?"
+  answer={33}
+  tolerance={0.1}
+  unit="bits"
+  traps={[
+    {value: 32, why: "You rounded log2 up to 32 and stopped. That holds the size. The sign needs one more bit."},
+    {value: 31, why: "log2 of the worst case is 31.46. Round up, never down, and then add the sign."},
+    {value: 37, why: "16 + 16 + log2(31) assumes that every tap is as large as it can be. Use the taps you have: adding up their sizes gives a tighter answer."},
+  ]}
+  explain="90,000 × 32768 = 2,949,120,000. log2 is 31.46, so 32 bits for the size and one for the sign: 33. This is why int32_t is a habit to question in DSP code."
+/>
+
+The sum itself may wrap on the way, as long as the final value fits. Two's complement arithmetic is like a clock face: go past twelve and come back, and you end on the right hour. <FieldNote>This is a real saving in a long accumulator. You size it for the final result and not for every partial sum. But it holds only if nothing looks at the sum before the end. Round it, clamp it or compare it halfway, and the wrapped value is taken as real.</FieldNote>
+
+## The bottom: how noisy may it be?
+
+Rounding to the nearest step leaves an error anywhere between −½ and +½ of that step, with every value about equally likely. The step is one <Term>LSB</Term>. The mean square of a uniform error that wide is
+
+$$
+\int_{-1/2}^{1/2} e^2\, de = \frac{1}{12} \quad\Rightarrow\quad \text{rms error} = \frac{1}{\sqrt{12}} = 0.289 \text{ LSB}
+$$
+
+That single number predicts a lot. The normal scene leaves the filter at −20.5 dBFS rms. A 16-bit output has an LSB of $2^{-15}$, so the error sits at $0.289 \times 2^{-15}$, or −101.1 dBFS. The distance between them is 80.6 dB. Measure it:
+
+```bash
+python3 fixed.py sweep
+```
+
+```text
+taps  SNR (dB)  highest stopband (dB)      output  SNR (dB)
+   8      50.6                  -40.2           8      32.4
+  10      66.5                  -51.2          10      44.5
+  12      77.2                  -51.1          12      56.6
+  14      89.9                  -51.2          14      68.6
+  16      98.0                  -51.4          16      80.6
+  18     110.5                  -51.3          18      92.6
+  20     120.7                  -51.3          20     104.7
+```
+
+The right half says 80.6 dB at 16 bits, and 12 dB more for every two bits. That is the 6.02 dB per bit you will see quoted everywhere: one more bit halves the step, and $20\log_{10} 2 = 6.02$.
+
+<Limits id="f8-db-per-bit" />
+
+### Give the taps every bit they can use
+
+A tap's width matters less than where you put its point. The largest tap of this filter is 0.24. Store it with 15 fractional bits and the top two bits of a 16-bit word are only copies of the sign. Move the point, use 17 fractional bits, and the same 16 bits carry four times finer taps. On this filter, that takes the error from the taps alone down by 8 dB, for free.
+
+<NumericAnswer
+  id="f8-tap-frac"
+  title="Move the point"
+  prompt="The largest tap of a filter is 0.06. How many fractional bits can 16-bit signed taps have?"
+  answer={19}
+  tolerance={0.1}
+  unit="bits"
+  traps={[
+    {value: 20, why: "0.06 × 2^20 = 62,915, which is more than 32,767."},
+    {value: 15, why: "That always fits, and here it wastes four bits: the largest integer would be 1966 out of 32,767."},
+    {value: 18, why: "It fits, with one bit to spare: 0.06 × 2^18 = 15,729. You can go one further."},
+  ]}
+  explain="You need 0.06 × 2^f ≤ 32,767. 2^19 gives 31,457 and fits. 2^20 does not. The binary point can sit outside the word: nobody says that 16 bits can have at most 15 after it."
+/>
+
+### Stop when it stops paying
+
+Every noise source adds up, and the largest one wins. Once the output rounding is the largest, finer taps buy nothing:
+
+<GutCheck
+  id="f8-gut-flat-curve"
+  title="Two more bits, no change"
+  ask="You widen the taps from 16 to 18 bits and the 16-bit output's SNR goes from 80.6 dB to 80.6 dB. A colleague suspects the new taps never made it into the run. Would you believe the result?"
+  call="believe"
+  callWhy={{
+    wrong: "Work out what 16 output bits alone can give at this level. The answer is on this page.",
+    check: "It is a fair instinct, but the other curve on the same plot already shows that the taps are in use.",
+  }}
+  reasons={[
+    "The output rounding alone gives 80.6 dB, so nothing in front of it can do better",
+    {text: "Wider taps always give the same SNR", why: "The upper curve says otherwise: with a 24-bit output, the same change is worth 12 dB."},
+    {text: "The specification is 80 dB, and 80.6 meets it", why: "That is a reason to stop. It is not a reason to believe the number."},
+  ]}
+  reason={0}
+  tell="A curve that goes flat has met a different limit. Name the limit and compute it: −20.5 dBFS minus −101.1 dBFS is 80.6 dB, and the plot is flat at exactly that. So the result is right, and it says that the output width is now the only thing worth changing. If it had gone flat at 74 dB, the same sum would have told you something else was wrong."
+>
+
+<Plot data={snrBits} alt="Output to error ratio against tap width. With a 24-bit output the curve keeps rising to about 129 dB. With a 16-bit output it goes flat at 80.6 dB from 14 bits on." caption="Simulated with labs/word-lengths. Each point is the whole filter on the normal scene." />
+
+</GutCheck>
+
+## Loud input finds the missing top bit
+
+Now put the two ends together. Take three versions of the filter and change nothing but the input level:
+
+<Plot data={snrLevel} alt="Output to error ratio against input level for three filters. All rise by one dB per dB. The 32-bit sum falls to almost nothing above minus 18 dBFS. The other two fall above minus 12 dBFS and meet near 30 dB." caption="Simulated. The 34-bit and the 32-bit curves lie on top of each other until the 32-bit sum starts to wrap." />
+
+Read it from left to right. The error of a fixed-point filter does not depend on the signal, so each dB of signal is a dB of SNR, and every line climbs at the same slope. Above −12 dBFS the good filter bends over: its output reaches full scale on the peaks and clamps. Those peaks are flattened, and every other output is still right. The filter with the 32-bit sum does something else.
+
+<GutCheck
+  id="f8-gut-level-sweep"
+  title="Passed at every level we tried"
+  ask="Your test ran at four levels, from −42 to −24 dBFS, and this filter was as good as the reference at every one. Ship it?"
+  call="check"
+  callWhy={{
+    believe: "It was tested where nothing can go wrong. The top bits of a number matter only when the number is large.",
+    wrong: "Nothing in this table is wrong. All four results are right, and the filter may be fine. What is missing?",
+  }}
+  reasons={[
+    "All four levels are quiet, so the top bits of every register were never used",
+    {text: "Four levels are too few to fit a line", why: "These four fit a line perfectly. More points in the same range would fit it too."},
+    {text: "58.6 dB is too low for a 16-bit filter", why: "At −42 dBFS it is exactly right: 80.6 dB at −20 dBFS, and about 22 dB less signal."},
+  ]}
+  reason={0}
+  tell="Ask for the loudest input, and for what the widest sum reached. This is the filter with the 32-bit sum. At −18 dBFS it still gives 82.5 dB. At −12 it gives 2.1 dB. Nothing between quiet and loud warns you, because an overflow has no gentle beginning. A level sweep that stops before full scale has left out its only interesting part."
+>
+
+```text
+input rms (dBFS)     reference    new filter
+             -42          58.6          58.6
+             -36          64.6          64.6
+             -30          70.6          70.6
+             -24          76.5          76.5
+```
+
+</GutCheck>
+
+## Read the error, not the SNR
+
+A single SNR number tells you that something is wrong. The shape of the error tells you what. Subtract the two outputs, in LSBs, and look at three things: the mean, the rms and the largest value.
+
+```bash
+python3 fixed.py errors
+```
+
+```text
+errors on the normal scene, in output LSBs (one LSB is 2^-15)
+                         mean        rms   largest  over 1 LSB
+rounded                -0.001      0.290       0.6       0.00%
+truncated              -0.498      0.577       1.1       1.60%
+12-bit output           0.017      4.606       8.1      87.33%
+32-bit sum             -0.001      0.290       0.6       0.00%
+output wraps           -0.001      0.290       0.6       0.00%
+```
+
+- **Rounded** is 0.290 rms, which is the 0.289 you derived, plus a little from the taps.
+- **Truncated** has a mean of −½. Dropping the low bits always rounds down, so the error runs from −1 to 0. Its rms is $\sqrt{1/12 + 1/4} = 0.577$, which is 6 dB worse. You lose a whole bit, and gain a DC offset.
+- **12-bit output** is 4.6 rms. That is 16 × 0.289, because four bits fewer makes the step 16 times larger.
+- The last two are **perfect**, and they are the two that fail on loud input.
+
+<Plot data={errRound} alt="Error against sample number for two versions. The rounded one scatters evenly between minus a half and plus a half LSB. The other scatters between minus one and zero." caption="Simulated. The same filter, with and without the added half." />
+
+Now the loud scene, with a sum that is one bit short:
+
+<GutCheck
+  id="f8-gut-rounding-or-overflow"
+  title="Mostly quiet"
+  ask="Most of these errors are smaller than 1.2 LSB. A few are not. Someone suggests two more fractional bits to clean it up. Would that work?"
+  call="wrong"
+  callWhy={{
+    believe: "More fractional bits make small errors smaller. Read the size of the large ones off the axis first.",
+    check: "You can settle it from the plot. What number are the large errors equal to?",
+  }}
+  reasons={[
+    "The large errors are all 65,536, a power of two, so the top of a number was lost, not the bottom",
+    {text: "The errors come in bursts, so the signal is too fast", why: "They come in bursts because loud passages last for a few samples. The speed of the signal is not the cause."},
+    {text: "42 bad values in 600 is too many for rounding", why: "The count is a hint. The size is the proof: rounding can never be wrong by more than half a step."},
+  ]}
+  reason={0}
+  tell="Rounding errors are many and small. Overflow errors are few, huge and all the same size. 65,536 LSB is 2³³ in the sum, moved down by the shift of 17, so the sum wraps at 33 bits and needs one more. You can often read the missing bit straight off the size of the error. Fractional bits would change the small errors and leave the 42 large ones exactly where they are."
+>
+
+<Plot data={errWrap} alt="Error against sample number. Almost all points lie on zero. 42 of 600 lie at plus or minus 65536." caption="Simulated, loud scene. 558 of the 600 errors are below 1.2 LSB." />
+
+</GutCheck>
+
+Here is the whole table, worth keeping next to your screen. All errors are in output LSBs:
+
+| What you see in the error | What it is |
+| --- | --- |
+| Even scatter within ±½, mean 0, rms 0.29 | Rounding. Nothing to fix |
+| Scatter from −1 to 0, mean −½, rms 0.58 | Truncation: the half was not added |
+| Zero nearly everywhere, then jumps of exactly 2^k | Overflow: a value wrapped. The size says where |
+| Zero until the output reaches full scale, then grows | Saturation: the signal is too loud for the format |
+| Large everywhere, and shaped like the signal | Not the arithmetic at all. The two are a sample apart, or the taps differ |
+
+<Limits id="f8-error-rms-lsb" />
+
+The last row catches people out. Shift a sine by one sample and subtract it from itself, and you get another sine. It looks like noise of some kind, and no number of bits will improve it. Module 5 has a tool for it. <FieldNote>Plot the error against the signal as well as against time. Rounding gives a flat band. Saturation gives a band that bends at the ends. A gain error gives a tilted line, and its slope is the gain you got wrong. It takes one line of code and answers most questions before you open the source.</FieldNote>
+
+## Lab: choose the widths, name the errors
+
+`work/choose.py` starts with what a first C port often has: 12-bit taps, a 32-bit sum, no rounding and no clamp. The specification is in the file. Change the formats until they meet it, using the tables from this page and not trial and error.
+
+Then write `diagnose(got, want)`. It gets two outputs in LSBs and returns `"rounding"`, `"truncation"`, `"saturation"`, `"overflow"` or `"timing"`. The tests feed it six real cases from this filter.
+
+```bash
+make test
+```
+
+The checks pull in both directions, as they do in real life. 20-bit taps fail because they no longer fit one <Term>DSP slice</Term>, whose multiplier is 27 by 18 bits. A 48-bit sum fails because this adder tree is built from logic, where every bit costs.
+
+<Ask id="f8-ask-word-length" />
+
+## Check your work
+
+- [ ] `make test` ends with `10 passed`.
+- [ ] You can say where each of the numbers in your `FORMATS` came from without using the word "enough".
+- [ ] You can name all five causes from a mean, an rms and a largest value.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `output to error is 74.6 dB` | The low bits are dropped, not rounded | `rounding="nearest"`. It is worth 6 dB |
+| `the largest tap uses only 0.24 of its range` | Two tap bits are wasted | Raise `h_frac` by 2 |
+| `ValueError: the largest tap ... does not fit` | Too many fractional bits | Lower `h_frac` until the tap fits below $2^{B-1}$ |
+| `these errors come from overflow, not timing` | `diagnose` does not test for a power of two | Divide the large errors by the nearest power of two and see if you get whole numbers |
+
+## What to remember
+
+- The top end comes from a proof: the sum of the tap sizes times the largest input, plus a sign bit. Data alone will fool you.
+- The bottom end comes from a noise budget: 0.289 LSB rms for rounding, and 6.02 dB for every bit.
+- Use all the bits of a tap. The point may sit outside the word.
+- Test at full scale. Overflow gives no warning below it.
+- Small and everywhere is rounding. Huge, rare and a power of two is overflow. Shaped like the signal is timing.
+
+<Sources
+  from={{}}
+  note={<>W. R. Bennett, "Spectra of quantized signals", <i>Bell System Technical Journal</i> 27(3), 1948 (the uniform error model and the 1/12). AMD, <a href="https://docs.amd.com/v/u/en-US/ug579-ultrascale-dsp">UG579, UltraScale Architecture DSP Slice</a> (the 27 by 18 multiplier). Every table and figure comes from <code>labs/word-lengths</code>; the scenes are synthetic.</>}
+/>

@@ -11,8 +11,8 @@ void *metal_allocate_memory(unsigned int size) { return calloc(1, size); }
 
 void metal_io_init(struct metal_io_region *io, void *virt, const metal_phys_addr_t *physmap, size_t size,
                    unsigned page_shift, unsigned int mem_flags, const void *ops) {
-    (void)physmap; (void)size; (void)page_shift; (void)mem_flags; (void)ops;
-    io->base = (uintptr_t)virt;   // bare metal: a virtual address is the physical one
+    (void)mem_flags; (void)ops;
+    *io = (struct metal_io_region){.virt = virt, .physmap = physmap, .size = size, .page_shift = page_shift};
 }
 
 int metal_register_generic_device(struct metal_device *device) { known = device; return 0; }

@@ -1,0 +1,102 @@
+# Left and right limits for 130 modules 1 to 6. STYLE.md, "Judging results".
+- id: c130-clock-actual
+  quantity: A processor clock that came out, divided by the one that was asked for
+  context: Read from the hardware export, for the clocks that your design uses
+  unit: ""
+  zones:
+    - {upto: 0.99, verdict: check, says: "Another source, or a divider that could not get closer. 0.333 on the timer of the 4x2 is the crystal straight through, and software is told the true number. Make sure nobody typed the other one."}
+    - {upto: 1.001, verdict: normal, says: "The PLL is as close as it gets. A few parts per million off is how 33.33333 MHz crystals are written down."}
+    - {upto: 1.02, verdict: check, says: "Fine for a processor. For a clock that leaves the chip, such as Ethernet's 125 MHz, it is already too much."}
+    - {verdict: wrong, says: "Faster than asked for. Vivado avoids this, so suspect a value for the crystal that does not match the board."}
+  basis: arithmetic
+  why: A PLL and two small dividers make each clock from one crystal. They usually land within parts per million. Where they cannot, the tool takes another source, and then the ratio is a simple fraction.
+  lesson: c130-vitis-linux/setup
+- id: c130-baud-ratio
+  quantity: The speed at which the terminal is readable, divided by the speed the software set
+  context: PS serial port, 8 data bits, no parity, one stop bit
+  unit: ""
+  zones:
+    - {upto: 0.97, verdict: wrong, says: "The chip's clocks are slow by this factor. 0.667 is a 33.333 MHz crystal in a design that was told 50 MHz. 0.5 is a divider that is twice as large as the software thinks."}
+    - {upto: 1.03, verdict: normal, says: "Readable. The dividers are whole numbers, so some hundredths of a percent are always left."}
+    - {upto: 1.06, verdict: check, says: "On the edge: some characters are right, others are not, and it changes with temperature. Work out the error of both ends and add them."}
+    - {verdict: wrong, says: "The chip's clocks are fast by this factor. 1.5 is a 50 MHz crystal in a design that was told 33.333 MHz, and then the DDR runs too fast as well."}
+  basis: arithmetic
+  why: The receiver starts its timing at the falling edge of the start bit and samples the stop bit 9.5 bits later. Half a bit of error in 9.5 is 5 %, for both ends together, and a real receiver samples on a grid of its own. So 3 % is a sensible place to stop trusting it.
+  lesson: c130-vitis-linux/hello-on-the-a53
+- id: c130-second-clock
+  quantity: One second by the program, counted by another clock
+  context: Bare metal on the A53, sleep(1), measured with a counter in the PL or with your watch
+  unit: ms
+  zones:
+    - {upto: 400, verdict: wrong, says: "A factor. The program believes its timer is slower than it is. Divide, and look for a typed-in frequency."}
+    - {upto: 995, verdict: check, says: "990 is usleep(1000000) on the 4x2: 33 counts per microsecond instead of 33.33. On an R5F the same call gives 896. sleep(1) itself should not be short."}
+    - {upto: 1002, verdict: normal, says: "The timer runs at the speed the software believes."}
+    - {upto: 2500, verdict: check, says: "Longer than asked. Interrupts that take time during the wait make it longer, and so does a print inside the measured part."}
+    - {verdict: wrong, says: "3000 is a program that believes in 100 MHz on a timer that runs at 33.33 MHz. 18000 would be half of a 1200 MHz processor clock, a rule from an older chip."}
+  basis: arithmetic
+  why: A wait is a number of counts divided by a frequency. If the number is rounded the wait is off by a percent or so, and if the frequency is wrong it is off by a plain factor. There is hardly anything in between.
+  lesson: c130-vitis-linux/platforms-bsps-drivers
+- id: c130-stale-share
+  quantity: Wrong 32-bit words in a receive buffer, when the DMA reports success
+  context: A53, 64-byte cache lines, a counter as test data
+  unit: words
+  zones:
+    - {upto: 0, verdict: normal, says: "Right. Now fill the buffer with 0xDEADBEEF, receive again and count once more. One right block proves little, because the first one is often right by luck."}
+    - {upto: 15, verdict: check, says: "Fewer than one cache line. Look at where they are. At the end of the buffer: a packet that was one beat short. In the middle: lost samples, and not the cache."}
+    - {upto: 16, verdict: check, says: "Exactly one line in total. If the wrong words sit at the very start and the very end, the buffer does not begin on a line, and it shares two lines with its neighbours."}
+    - {upto: 255, verdict: check, says: "Count in lines of 16 words. Whole lines scattered over the buffer are stale copies that were still in the cache."}
+    - {verdict: wrong, says: "Large parts or all of it: the invalidate after the transfer is missing, or the processor looked at the buffer while the DMA was writing."}
+  basis: arithmetic
+  why: A cache works in whole lines, so its mistakes come in whole lines of 64 bytes, or 32 bytes on an R5F. A mistake that is not a multiple of a line has another cause.
+  lesson: c130-vitis-linux/memory-map-caches-dma
+- id: c130-tick-ratio
+  quantity: Ticks counted in a time, divided by the ticks expected
+  context: One periodic interrupt on a processor that has little else to do
+  unit: ""
+  zones:
+    - {upto: 0, verdict: wrong, says: "None. Timer off, clock off, interrupt not enabled in one of three places (device, interrupt controller, processor), or the wrong interrupt number."}
+    - {upto: 0.9, verdict: wrong, says: "A plain fraction such as 0.333 is a wrong clock. A number that changes from run to run is lost ticks: something blocks interrupts for longer than one period."}
+    - {upto: 1.02, verdict: normal, says: "One tick more or less is the question of when you started to look."}
+    - {verdict: wrong, says: "More ticks than the timer made. The handler is entered without a reason: the status is not read, or it is not checked."}
+  basis: arithmetic
+  why: The timer divides one clock by one number. There is no source of small errors except where the count begins and ends. So everything beyond one tick has a cause that you can name.
+  lesson: c130-vitis-linux/interrupts-timers-r5f
+- id: c130-irq-load
+  quantity: Share of the processor that interrupts take
+  context: One core, rate times time per interrupt
+  unit: "%"
+  zones:
+    - {upto: 5, verdict: normal, says: "You will not notice it."}
+    - {upto: 30, verdict: check, says: "It works, and it has become part of every timing in the main program. Ask whether larger blocks or a deeper FIFO would do."}
+    - {upto: 70, verdict: check, says: "A burst or a second source pushes this over the edge. Measure at the worst moment, not on average."}
+    - {verdict: wrong, says: "No design, an accident that waits. At 100 % the main program stops, and every further event is lost without a trace."}
+  basis: rule-of-thumb
+  why: Load is rate times cost, and it has to leave room for the main program and for two events that come close together. The numbers 5, 30 and 70 are our choice. The wall at 100 % is arithmetic.
+  lesson: c130-vitis-linux/interrupts-timers-r5f
+- id: c130-nco-readback
+  quantity: Difference between the mixer frequency you asked for and the one you read back
+  context: RFdc fine mixer, 48-bit frequency word, 4915.2 MSPS
+  unit: Hz
+  zones:
+    - {upto: 0.00002, verdict: normal, says: "One step of the frequency word is 17.5 microhertz. This is its rounding, and it is perfect."}
+    - {upto: 200, verdict: wrong, says: "Somebody keeps megahertz in a 32-bit float. At 1234 MHz that is good to about 60 Hz, which is the 9th digit."}
+    - {upto: 1000000, verdict: wrong, says: "A print with too few digits, or a frequency in another unit on the way."}
+    - {verdict: wrong, says: "Another frequency. Look for the sample rate: a difference of one fs is an alias, and a changed sign is a Nyquist zone that was set after the mixer."}
+  basis: arithmetic
+  why: The word has 48 bits, so a step is the sample rate divided by 2 to the 48. The driver cuts off what is below one step, and nothing else in the chain rounds. Every larger difference is made by software.
+  lesson: c130-vitis-linux/rfdc-driver-libmetal
+- id: c130-tile-state
+  quantity: The state number a tile shows after you have started it
+  context: XRFdc_GetIPStatus, field TileState, Gen 3 converters
+  unit: ""
+  zones:
+    - {upto: 2, verdict: wrong, says: "It waits for its supplies, or it has been shut down. Was the start-up called?"}
+    - {upto: 5, verdict: wrong, says: "Its analog supplies do not settle. This is a power question."}
+    - {upto: 10, verdict: wrong, says: "No sample clock, or the PLL does not lock. Is the clock chip programmed, and at the frequency the IP was built for?"}
+    - {upto: 13, verdict: check, says: "An ADC in calibration. That takes some tens of milliseconds, so look again. If it stays, the clock is not clean."}
+    - {upto: 14, verdict: wrong, says: "Everything is ready, and the AXI4-Stream side is still in reset. Release the reset, or start the clock it waits for."}
+    - {verdict: normal, says: "15: running. Only now do the mixer settings mean anything."}
+  basis: datasheet
+  source: "AMD PG269, power-on sequence"
+  why: The tile goes through its steps in order and stops at the first one that does not succeed, so the number names the part of your system that has not done its job.
+  lesson: c130-vitis-linux/rfdc-driver-libmetal

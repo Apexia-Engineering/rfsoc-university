@@ -15,6 +15,17 @@ END Demo_src_Mult;
 
 ARCHITECTURE rtl OF Demo_src_Mult IS
 
+  COMPONENT Demo_src_Reg
+    PORT( clk                             :   IN    std_logic;
+          enb                             :   IN    std_logic;
+          d                               :   IN    std_logic_vector(33 DOWNTO 0);  -- sfix34_En29
+          q                               :   OUT   std_logic_vector(33 DOWNTO 0)  -- sfix34_En29
+          );
+  END COMPONENT;
+
+  FOR ALL : Demo_src_Reg
+    USE ENTITY work.Demo_src_Reg(rtl);
+
   SIGNAL a_signed                         : signed(15 DOWNTO 0);  -- sfix16_En15
   SIGNAL coeff                            : signed(17 DOWNTO 0) := to_signed(1234, 18);  -- sfix18_En14
   SIGNAL prod                             : signed(33 DOWNTO 0);  -- sfix34_En29
@@ -31,6 +42,7 @@ BEGIN
     END IF;
   END PROCESS mult_process;
 
-  p <= std_logic_vector(prod);
+  u_Reg : Demo_src_Reg
+    PORT MAP( clk => clk, enb => enb, d => std_logic_vector(prod), q => p );
 
 END rtl;

@@ -40,7 +40,9 @@ def cells(files: list[Path], top: str, parameters: dict | None = None) -> Counte
     if tool is None:
         return None
     sets = " ".join(f"-set {k} {v}" for k, v in (parameters or {}).items())
-    with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix=".yosys-") as tmp:
+    scratch = Path.cwd() / "build"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="yosys-") as tmp:
         report = Path(tmp).relative_to(Path.cwd()) / "stat.json"
         script = (
             f"read_verilog -sv {' '.join(os.path.relpath(f) for f in files)}; "

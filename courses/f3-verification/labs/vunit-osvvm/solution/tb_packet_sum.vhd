@@ -30,14 +30,12 @@ architecture sim of tb_packet_sum is
 
   constant PERIOD : time := 10 ns;
 
-  constant SOURCE : axi_stream_master_t := new_axi_stream_master(
-                                                                 data_length  => 16,
-                                                                 stall_config => new_stall_config(real(GAP_PERCENT) / 100.0, 1, 3)
-                                                               );
-  constant SINK   : axi_stream_slave_t  := new_axi_stream_slave(
-                                                                data_length  => 24,
-                                                                stall_config => new_stall_config(real(STALL_PERCENT) / 100.0, 1, 8)
-                                                              );
+  -- How often each side pauses, and for how many clocks at least and at most.
+  constant GAPS   : stall_config_t := new_stall_config(real(GAP_PERCENT) / 100.0, 1, 3);
+  constant STALLS : stall_config_t := new_stall_config(real(STALL_PERCENT) / 100.0, 1, 8);
+
+  constant SOURCE : axi_stream_master_t := new_axi_stream_master(data_length => 16, stall_config => GAPS);
+  constant SINK   : axi_stream_slave_t  := new_axi_stream_slave(data_length => 24, stall_config => STALLS);
 
   signal clk     : std_logic := '0';
   signal rst     : std_logic := '1';
@@ -177,6 +175,7 @@ begin
         check_all;
       elsif run("covered_random") then
         -- The plan: five lengths, each with five kinds of sample. 25 bins, each at least twice.
+        -- The kinds: 0 all at the bottom, 1 all at the top, 2 small, 3 silence, 4 anything.
         cov := NewID("length x samples");
         AddCross(cov, 2,
                  GenBin(1) & GenBin(2, 15, 1) & GenBin(16, 127, 1) & GenBin(128, 255, 1) & GenBin(256),
@@ -184,28 +183,29 @@ begin
 
         while not IsCovered(cov) loop
 
-          point  := GetRandPoint(cov);                                                                  -- a random choice among the bins that still need hits
+          -- a random choice among the bins that still need hits
+          point  := GetRandPoint(cov);
           length := point(1);
 
           case point(2) is
 
-            when 0 =>                                                                                   -- every sample at the bottom
+            when 0 =>
 
               send(length, -32768, -32768);
 
-            when 1 =>                                                                                   -- every sample at the top
+            when 1 =>
 
               send(length, 32767, 32767);
 
-            when 2 =>                                                                                   -- small
+            when 2 =>
 
               send(length, -3, 3);
 
-            when 3 =>                                                                                   -- silence
+            when 3 =>
 
               send(length, 0, 0);
 
-            when others =>                                                                              -- anything
+            when others =>
 
               send(length, -32768, 32767);
 

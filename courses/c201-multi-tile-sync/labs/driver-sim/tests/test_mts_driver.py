@@ -106,3 +106,11 @@ def test_reusing_a_config_can_pick_the_wrong_window():
     assert status == 0
     moved = first[0] - cfg.DTC_Set_T1.DTC_Code[0]
     assert 35 < moved < 48  # about 250 ps / 6 ps per code
+
+
+def test_a_later_sysref_moves_every_code_to_the_next_window_together():
+    """150 ps later is 25 codes less, to 32. The window above, at 74, is nearer to 64, so all tiles take it."""
+    plan, old = mm.PLANS["open"], mm.Board()
+    later = mm.Board(sysref_skew=tuple(s + 150 for s in old.sysref_skew))
+    codes = [list(md.healthy(plan, 1002, b).sync(ref=2, log="error")[1].DTC_Set_T1.DTC_Code) for b in (old, later)]
+    assert codes == [[62, 59, 57, 54], [79, 76, 74, 71]]

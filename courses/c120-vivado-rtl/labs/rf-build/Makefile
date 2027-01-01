@@ -5,7 +5,7 @@
 #   make test               block design, synthesis, implementation, reports, rf.bit, rf.hwh, rf.xsa
 #   make test SRC=rtl       the same with your own axis_capture and dac_player
 #   make design             stop at the block design and open it
-#   make board IP=...       copy the bitstream and the Python driver to a board that runs PYNQ
+#   make board IP=...       copy the bitstream and its .hwh to a board that runs PYNQ
 #   make clean
 # Needs Vivado on the PATH with a license that covers the XCZU48DR, and the board files (S2).
 

@@ -154,7 +154,7 @@ export default function GainChainExplorer({start}: {start?: Partial<ChainState>}
       how={
         <>
           <p>
-            Noise: Friis, <code>F = F1 + (F2 − 1)/G1 + (F3 − 1)/(G1·G2) + …</code>, in linear units. Linearity: <code>1/IIP3 = 1/I1 + G1/I2 + G1·G2/I3 + …</code>, in milliwatts. A passive part has a noise figure equal to its loss. Thermal noise is −174 dBm/Hz at 290 K.
+            Noise: Friis, <code>F = F1 + (F2 − 1)/G1 + (F3 − 1)/(G1·G2) + …</code>, in linear units. Linearity: <code>1/IIP3 = 1/I1 + G1/I2 + G1·G2/I3 + …</code>, in milliwatts. A passive part at room temperature has a noise figure equal to its loss, so change both together. Thermal noise is −174 dBm/Hz at 290 K.
           </p>
           <p>
             The ADC counts as the last stage. Its full scale is +1 dBm with the internal attenuator at 0 dB (DS926), so {num(s.adcNsd, 1)} dBFS/Hz is a noise figure of {num(adcNoiseFigure(s.adcNsd), 1)} dB. Two equal tones, each P below the IIP3, make products 2P below them. Compression usually starts about 10 dB below the IIP3. Mismatch, filters' shapes and the noise folded in from other Nyquist zones are left out.

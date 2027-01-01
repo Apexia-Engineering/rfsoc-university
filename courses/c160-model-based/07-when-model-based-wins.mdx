@@ -1,0 +1,228 @@
+---
+title: "When model-based design wins, and when it does not"
+sidebar_label: "7. When model-based wins"
+sidebar_position: 7
+description: Weigh a model-based flow against hand-written RTL with evidence about resources, debugging, cost and teams, and make a decision you can defend.
+tools: [python, matlab, vivado]
+weight: core
+matters: You will be asked for this opinion in interviews and in your first design review, and most people only have half of it.
+engineer_review: pending
+rfsoc_book:
+  chapters: [13]
+---
+
+By the end of this module you can argue for a model-based flow, and against it, for a given project, with reasons that are not taste. You know who really uses these tools, what the generated code is like to live with, what it costs, and what it does to a team.
+
+**You need:** the earlier modules. No tools.
+
+## Who uses it
+
+Start with facts about use, because both camps exaggerate.
+
+| Who | What they built | Tool | Where the information comes from |
+| --- | --- | --- | --- |
+| CASPER, radio astronomy | Correlators and spectrometers in over 45 instruments, by the collaboration's count in 2016 | Simulink with AMD's blocks | Their own paper, published by the users |
+| University of Strathclyde | The open spectrum analyzer and OFDM radio for RFSoC boards | HDL Coder and System Generator | Their repositories, with the models |
+| University of Strathclyde, 2025 | A 5G transmitter chain on a ZCU216, at 245.76 MHz, with 24 DSP slices | HDL Coder | A conference paper. MathWorks supported it, and its staff are co-authors |
+| MIT thesis, 2018 | An equalizer, rebuilt with HDL Coder to compare with hand-written code | HDL Coder | An independent evaluation |
+
+Notice the pattern. These are groups where people who think in signals have to produce hardware. Notice the gap as well: our list is from universities and observatories, because they publish. Companies use these tools too, and what you can read about it is mostly in the vendors' own success stories. We have not counted those as evidence.
+
+Read the last column first, always. A paper by the vendor's customer with the vendor as co-author can be completely correct. It still will not tell you about the project that gave up.
+
+## Is the generated hardware worse?
+
+Less often than people think, and sometimes it is better. The evidence of this course:
+
+| | Generated | Hand-written |
+| --- | --- | --- |
+| 4096-point FFT, multipliers | **20** | 40, the capstone's |
+| Largest error against NumPy | 96 dB below the peak | bit-exact to its own model |
+| Source you maintain | One FFT block and its settings | About 400 lines of SystemVerilog |
+| HDL you have to debug | 20,128 lines in 49 files | The same 400, in 5 files |
+
+The generated FFT needs half the multipliers because its library uses a better algorithm, radix 2², than the plain one that the capstone uses for the sake of teaching. An expert would write that by hand as well. Most of us would not, on a Tuesday.
+
+The MIT thesis reached a cooler verdict on a design that had been tuned by hand: the generated hardware was **slower** than the hand-optimized version, and good enough for practical use, with more freedom to change the structure. That fits what you have seen. The generator writes ordinary registers and multipliers. Where a human has squeezed a path for a week, the human wins.
+
+<Limits id="c160-hand-vs-generated" />
+
+<GutCheck
+  id="c160-gut-benchmark"
+  title="A slide from a tool comparison"
+  ask="The speaker concludes that generated code costs eight times the hardware. Do you accept the conclusion?"
+  call="check"
+  callWhy={{
+    believe: "The numbers may be true. Are the two designs the same design?",
+    wrong: "You cannot call it wrong either. Ask the one question that decides it.",
+  }}
+  reasons={[
+    "64 DSPs for 16 taps means 32-bit types in the generated filter: the comparison is between types, not between tools",
+    {text: "HDL Coder always uses more DSPs", why: "With 16-bit types and symmetry it uses 8, like the hand-written one. See module 1."},
+    {text: "The hand-written filter must be a serial one", why: "8 DSPs for 16 symmetric taps is a normal parallel filter. Nothing suggests sharing."},
+  ]}
+  reason={0}
+  tell="Divide by the taps. Half a DSP per tap is a symmetric filter in 16 bits. Four per tap is 32 by 32. So somebody left the types at a default on one side and chose them on the other. Before you compare two flows, compare the word lengths, the rate, and what happens on overflow. Half of the published comparisons would not survive that."
+>
+
+```text
+16-tap FIR, 16-bit ADC data, UltraScale+
+
+                     hand-written VHDL     generated
+DSP slices                   8                64
+Lines written              170                 6
+Time to first result     3 days             2 hours
+```
+
+The DSP counts are real results from module 1's lab. The slide around them is made up, and so are the other two lines.
+
+</GutCheck>
+
+## What it is like to debug
+
+When the board gives a wrong number, you are in the generated HDL or in the ILA, with names like `SpectrumAnalyser_src_RADIX22FFT_SDF1_3_block3`. Three things help, and one does not:
+
+- **Traceability.** With reports switched on, HDL Coder links each piece of HDL to its block and back. Model Composer lights up the block behind a slow path. Use both before you read code.
+- **The type comments.** `-- sfix19_En15` behind every signal tells you where you are in the model.
+- **The <Term>generated model</Term>.** It shows the registers that the tool added. When simulation and hardware differ by a few clocks, the answer is there.
+- **Editing the HDL does not help.** The next run overwrites it. So every experiment goes through the model and takes the whole path again. That is right for a product, and slow at ten in the evening.
+
+<FieldNote>Plan the observation points in the model. Bring two or three internal signals out as extra outputs, at places where you know the right values, and keep them in the design. In hand-written RTL you can mark any net for the logic analyzer an hour before you need it. In a generated design the net may have been renamed, merged or retimed away by then.</FieldNote>
+
+<Quiz
+  id="c160-who-reads-it"
+  title="A failure at the customer's"
+  questions={[
+    {
+      prompt: "A product has a generated filter chain. A customer reports wrong values. The engineer who drew the model has left. Which of these would have helped most, and cost least, if it had been done on the day of the release?",
+      choices: [
+        {text: "A printed copy of the model", why: "You cannot run paper, and the types are not on it."},
+        "The generated HDL, the test vectors with their expected answers, and both tool versions, in the repository",
+        {text: "A second license", why: "You would also need to know which release, and what the right answers are."},
+      ],
+      answer: 1,
+      explain: "With these three anyone can simulate the chain with free tools, see whether it is at fault, and rebuild the product without opening the model. It is an hour of work on the right day.",
+    },
+  ]}
+/>
+
+## What it costs
+
+You saw the prices in [S6 module 1](../s6-matlab-setup/01-licenses-and-toolboxes.mdx). HDL Coder's required products alone are about \$15,000 on the United States price list for one permanent commercial seat, before HDL Coder itself. Against that stands an engineer's time. So work out the break-even, and be honest about the hours.
+
+<NumericAnswer
+  id="c160-break-even"
+  title="Break-even"
+  prompt="A seat costs 30,000 dollars in total. An engineer's hour costs the company 120 dollars. The flow saves 25 hours per signal-processing block, compared with RTL by hand. How many blocks until the seat has paid for itself?"
+  answer={10}
+  tolerance={0.1}
+  unit="blocks"
+  traps={[
+    {value: 250, why: "That is the number of hours. Divide by the 25 hours that each block saves."},
+    {value: 1200, why: "You divided 30,000 by 25. That leaves out what an hour costs."},
+  ]}
+  explain="30,000 / 120 = 250 hours, and 250 / 25 = 10 blocks. Now test the assumptions. If only one of five people can use the tool, or the first three blocks cost time instead of saving it, the answer moves a lot. The formula is easy. The 25 is the number to argue about."
+/>
+
+Three costs that are missing from most of these calculations:
+
+- **The build server.** If the model is the source, then the machine that builds the product needs a seat too. Or you keep the generated HDL in the repository and rebuild from that. Then a seat is only needed when the model changes.
+- **The version lock.** A model-based flow pins MATLAB *and* Vivado. [S6 module 2](../s6-matlab-setup/02-version-pairs.mdx) showed a table in which no pair fits both tools. Somebody has to keep the old pair alive for as long as the product lives.
+- **The exit.** If you stop paying, you keep the generated HDL and lose the ability to change the model. Decide on the first day whether that is acceptable.
+
+## What it does to a team
+
+CASPER has lived with a Simulink flow for longer than almost anyone, and its paper is honest about both sides. What it praises: new users get a working instrument quickly, students without FPGA experience can contribute, and interfaces and constraints appear by themselves. What it regrets: the licenses are a real cost for its members. The environment is sensitive to version changes, which makes it hard to share designs. The library files are hard to manage with version control. And experienced users had been asking for a way to work in text.
+
+The version control point deserves a closer look, because it decides how a team works every day. A Simulink file is a zip archive full of XML. The Strathclyde model in this course has 91 files inside. To Git it is one binary blob:
+
+- A reviewer cannot read a change in a pull request.
+- Two people who edit the same model get a conflict that Git cannot solve. MathWorks has a three-way merge tool for it, and it needs MATLAB and a decision for each block.
+- So teams split models into small files, one owner for each. That works, and it has to be planned.
+
+MATLAB *functions* are text. They review, compare and merge like any code. If your team lives in pull requests, that alone is a reason to prefer `codegen` from MATLAB code to drawings, where both would do.
+
+<Quiz
+  id="c160-team-choice"
+  title="Four engineers, one repository"
+  questions={[
+    {
+      prompt: "Four people review every change in pull requests, and the build runs on a server. Two of them know MATLAB. They need a chain of filters that will change often. What fits best?",
+      choices: [
+        {text: "One large Simulink model for the whole chip", why: "Nobody can review it, two people cannot edit it at once, and half the team cannot open it."},
+        "Filters as MATLAB functions, generated HDL and vectors committed next to them, and everything else in RTL",
+        {text: "Everything in RTL, because mixed flows are confusing", why: "It is a fair choice for stable filters. These will change often, and half the team thinks in MATLAB."},
+        {text: "A Simulink model that only one of them may touch", why: "Then the project stops when she is on holiday."},
+      ],
+      answer: 1,
+      explain: "Text that can be reviewed, a build without a license, and the model where it helps. Keep the seam narrow: one stream in, one stream out, and a test at that line.",
+    },
+  ]}
+/>
+
+## The decision
+
+Here is the whole module as a list of questions. Count the answers, and do not let one of them overrule the rest without saying why.
+
+| Question | Points to a model | Points to RTL |
+| --- | --- | --- |
+| What is the block? | Filters, FFTs, modems, feedback loops with mathematics in them | State machines, memory controllers, bus logic, clock crossings |
+| How often will it change? | The algorithm is still moving | It is finished and will be tuned |
+| Where is the reference? | In MATLAB already | In a specification, or in Python |
+| Who will maintain it? | People who know signals | People who know FPGAs |
+| Is the last nanosecond needed? | No | Yes |
+| How long must it build? | Two years | Ten years |
+| Who has the licenses? | We do, and so does the server | Nobody, or one person |
+| Which board? | On the tool's list, or you place IP cores yourself | Any |
+
+Most answers will be mixed, and so are most good designs. The capstone of this course is one: a generated chain of three blocks in a hand-written shell, with the golden model in Python as the judge over both.
+
+<Parsons
+  id="c160-fair-trial"
+  prompt="You have four weeks to find out whether a model-based flow suits your team. Put the steps of a fair trial in order. One does not belong."
+  lines={[
+    "Choose a block that you have already built by hand and measured",
+    "Agree on the word lengths, the rate and the limits of accuracy",
+    "Write down what you expect: hours, DSPs, clock",
+    "Build it with the tool, with someone who will really use it",
+    "Compare resources and timing at equal types",
+    "Change one requirement, and time the change in both flows",
+    "Decide, and write down what would change your mind",
+  ]}
+  distractors={[{text: "Start with the most difficult block of the next product", why: "Then you learn the tool and the problem at the same time, with a deadline, and nothing to compare with."}]}
+/>
+
+The sixth step is the one that people skip. The first version is where a model-based flow saves the least. Its strength is the second version, when the filter needs 20 more taps and the word length changes.
+
+### And the other tools?
+
+| If you want | Look at |
+| --- | --- |
+| Algorithms in C++, with text and version control | [140 HLS](../c140-hls) |
+| Full control, and the last nanosecond | [120 RTL](../c120-vivado-rtl) |
+| A complete Simulink flow for radio astronomy, on the RFSoC 4x2 | [150 CASPER](../c150-casper) |
+| Python on top of a finished design | [110 PYNQ](../c110-pynq) |
+| Rates and converter settings on one page | [Module 5](./05-apexia-fabric.mdx) |
+
+They all build the same spectrum analyzer and pass the same tests, so you can compare them with your own hands. That is worth more than any table, this one included.
+
+<Ask id="c160-ask-when-model-based" />
+
+## Check your work
+
+- [ ] You can name two blocks of your own project, one for each side, and say why in one sentence each.
+- [ ] You can say what a fair comparison has to hold equal.
+- [ ] You can answer the interview question above in two minutes, with one argument against your own preference.
+
+## What to remember
+
+- Generated hardware is as good as its types and its library. Ask about word lengths before you believe a comparison.
+- You maintain little and debug a lot: one block in a drawing stood behind 20,128 lines of HDL.
+- Count the seats, the build server, the version lock and the exit, not only the price.
+- Drawings do not merge. MATLAB functions do.
+- Mix on purpose. Generate the mathematics, write the shell, and keep the generated HDL and its vectors in the repository.
+
+<Sources
+  from={{}}
+  note={<>J. Hickish et al., <a href="https://arxiv.org/abs/1611.01826">A Decade of Developing Radio-Astronomy Instrumentation using CASPER Open-Source Technology</a>, 2016. V. Y. Sarge, <a href="https://dspace.mit.edu/handle/1721.1/119717">Evaluating Simulink HDL Coder as a Framework for Flexible and Modular Hardware Description</a>, M.Eng. thesis, MIT, 2018 (we read its abstract). Craig et al., <a href="https://strathprints.strath.ac.uk/92771/">CP-OFDM PUSCH model-based design for 5G new radio transmitter on ZCU216 RFSoC</a>, IEEE ISCC 2025, supported by MathWorks. University of Strathclyde, <a href="https://github.com/strath-sdr/rfsoc_sam">rfsoc_sam</a>. MathWorks, <a href="https://www.mathworks.com/help/simulink/ug/merge-and-resolve-conflicts-using-three-way-merge.html">three-way model merge</a>. Counts of files, lines and multipliers come from <code>labs/generated-hdl</code> and <code>capstone/</code>.</>}
+/>

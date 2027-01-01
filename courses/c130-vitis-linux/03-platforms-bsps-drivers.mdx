@@ -1,0 +1,298 @@
+---
+title: "Platforms, BSPs and drivers"
+sidebar_label: "3. Platforms, BSPs, drivers"
+sidebar_position: 3
+description: Find out where a driver gets its addresses from, call AMD's drivers so that a mistake is reported instead of ignored, and build a small layer of your own on top.
+tools: [vitis, python, pytest]
+weight: core
+matters: A driver call that fails quietly at the start of a program shows up as a mystery at the end of it, and the first access to the PL is where most new designs stop dead.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import ledsH from '!!raw-loader!./labs/gpio-driver/app/leds.h';
+import ledsC from '!!raw-loader!./labs/gpio-driver/app/leds.c';
+import mainC from '!!raw-loader!./labs/gpio-driver/app/main.c';
+
+By the end of this module you can follow an address from Vivado into your program, start a driver and check that it started, put a layer of your own between the driver and the rest of your code, and tell apart the three ways in which a first access to the <Term>PL</Term> goes wrong.
+
+**You need:** [module 2](./02-hello-on-the-a53.mdx), and the GPIO design of [120 module 2](../c120-vivado-rtl/02-blinky-and-axi-gpio.mdx), which this program drives.
+
+## Where a driver gets its address
+
+A driver for AXI GPIO is the same C code for every design in the world. What differs is the address, the width, and whether there is a second channel. Somebody has to tell the driver, and it is not you:
+
+```mermaid
+flowchart LR
+  X["design.xsa"] --> S["system device tree<br/>(text: every block, address, interrupt)"]
+  S --> P["xparameters.h<br/>XPAR_XGPIO_0_BASEADDR"]
+  S --> G["xgpio_g.c<br/>XGpio_ConfigTable[]"]
+  P --> U["your program"]
+  G --> L["the driver in the BSP library"]
+  L --> U
+```
+
+When you build a platform, Vitis reads the <Term>system device tree</Term> and looks at the name of each block, such as `xlnx,axi-gpio-2.0`. It picks the driver that lists this name in its description file, and it writes two generated files. `xparameters.h` has the addresses as constants for your program. The <Term>configuration table</Term> has one entry for each block of this kind, for the driver. Both are in the platform, under the BSP's folder. Do not edit them, they are written again at the next build. Do read them: they are the only place where you can see what the software believes about the hardware.
+
+Every AMD driver is then used in the same three steps:
+
+| Step | For AXI GPIO | What it does to the hardware |
+| --- | --- | --- |
+| Look up | `XGpio_LookupConfig(address)` | Nothing. It searches the table |
+| Initialize | `XGpio_CfgInitialize(&gpio, config, address)` | For some drivers nothing at all, for others a reset |
+| Use | `XGpio_DiscreteWrite(&gpio, 1, value)` | The first access |
+
+`XGpio_Initialize(&gpio, address)` does the first two together. The variable `gpio`, which is called the **instance**, remembers the address and a mark that says "ready". It must live as long as you use the driver. An instance inside a function that has returned is a pointer to garbage.
+
+Look at the last column once more. For this driver, a successful initialization has **not touched the hardware**. It proves that the table has an entry. It does not prove that there is a GPIO in the PL, or a PL.
+
+<Quiz
+  id="c130-device-id"
+  title="An old example, in the new flow"
+  questions={[
+    {
+      prompt: "Code from an old tutorial calls XGpio_Initialize(&leds, 0) and XGpio_Initialize(&buttons, 1), with device numbers. In the new flow the second argument is an address. What happens when you build and run it?",
+      choices: [
+        {text: "It does not compile", why: "Both old and new arguments are whole numbers, so the compiler has nothing to complain about."},
+        {text: "Both calls fail with an error code", why: "Look into the driver: an address of 0 is treated in a special way."},
+        "The first call works by luck, and the second one returns an error that the tutorial does not check",
+      ],
+      answer: 2,
+      explain: "XGpio_LookupConfig takes the first entry of the table when the address is 0. So device 0 works, and device 1 is an address that nobody has. A program that half works is harder to find than one that does not build.",
+    },
+  ]}
+/>
+
+## Check the answer, every time
+
+This is the whole difference between a mystery and a message:
+
+```c
+XGpio_Initialize(&gpio, LEDS);                       // and if it failed?
+
+int status = XGpio_Initialize(&gpio, LEDS);
+if (status != XST_SUCCESS) {
+    xil_printf("no AXI GPIO at 0x%08x: status %d\n", LEDS, status);
+    return 1;
+}
+```
+
+If the first version fails, the instance is not ready. The next driver call checks that with an assertion, and [module 2](./02-hello-on-the-a53.mdx) showed what a failed assertion does on this chip: it loops for ever and prints nothing. The lab has a program that is careless in this way:
+
+```text
+$ careless 0xA0020000
+assert: xgpio.c line 213. On the board the program would now loop forever
+```
+
+The line that stopped is not the line that was wrong. `XST_SUCCESS` is 0, and the other codes are in `xstatus.h`. Two are worth knowing by heart: 2 means that the table has no such device, and 5 that it is already running.
+
+## A layer of your own
+
+The driver knows about channels and 32-bit values. Your program wants to know which switch is on. Between them belongs a small file with names from your own world, and only this file knows which bit is which. In the GPIO design of course 120:
+
+<CodeBlock language="c" title="labs/gpio-driver/app/leds.h">{ledsH}</CodeBlock>
+
+There are three levels at which you could write this, and they differ in what they check for you:
+
+| Level | Example | Checks | Use it for |
+| --- | --- | --- | --- |
+| Raw access | `Xil_Out32(0xA0000000, 0xFF0E)` | Nothing | The first test of a new block, and blocks of your own |
+| Driver | `XGpio_DiscreteWrite(&gpio, 1, 0xFF0E)` | That the instance is ready and the channel exists | AMD's blocks |
+| Your layer | `leds_show(&gpio, 0xE, 255)` | That your fields fit and do not spill into each other | Everything else in your program |
+
+### Lab: leds.c
+
+The starter works on a good day. Three of its functions are wrong in ways that this kind of code usually is:
+
+<CodeBlock language="c" title="labs/gpio-driver/app/leds.c (the starter)">{ledsC}</CodeBlock>
+
+```bash
+cd courses/c130-vitis-linux/labs/gpio-driver
+make test
+python3 show.py          # what each call does, with the reference answer
+```
+
+Your code runs against AMD's real driver, and the driver runs against a model of the design. One of the tests gives `leds_show` a brightness of 256. Without a mask that is a 1 in bit 16, and bit 16 makes LED 0 beat.
+
+<NumericAnswer
+  id="c130-ms-wrap"
+  title="When does it start again?"
+  prompt="The design counts milliseconds since reset in 24 bits. After how many hours does the counter go back to 0?"
+  answer={4.66}
+  tolerance={0.05}
+  unit="h"
+  traps={[
+    {value: 1193, why: "That is 2^32 milliseconds: 49.7 days. This counter has 24 bits."},
+    {value: 0.0047, why: "2^24 is 16.8 million. In milliseconds that is 16,777 seconds, not 16.8."},
+    {value: 279.6, why: "That is in minutes."},
+  ]}
+  explain="2^24 ms = 16,777 s = 4.66 h. A difference of two readings is right across the wrap if you cut it to 24 bits, which is the third thing to repair. Without that, a test that runs over lunch passes and one that runs over night fails."
+/>
+
+<FieldNote>When somebody reports that a system "sometimes hangs after a few hours", ask for the time to the minute, and compare it with the wrap of every counter you have: 4.66 hours for 24 bits of milliseconds, 71.6 minutes for 32 bits of microseconds, 43 seconds for 32 bits at 100 MHz. A match is worth a day of logging.</FieldNote>
+
+## A second clock to check the first
+
+A program cannot check its own clock against itself. But the PL counts milliseconds with a divider of its own, so the program can wait "one second" in three ways and ask the PL how long that was:
+
+<CodeBlock language="c" title="labs/gpio-driver/app/main.c">{mainC}</CodeBlock>
+
+Here it runs against the model, with AMD's own code for the three waits:
+
+```text
+130 module 3: LEDs and a second clock
+the PL is configured. If this is the last line, the block has no clock or is held in reset
+switches 5, 0 ms since reset
+sleep(1)       : the PL counted 1000 ms
+msleep(1000)   : the PL counted 999 ms
+usleep(1000000): the PL counted 990 ms
+done
+```
+
+<GutCheck
+  id="c130-gut-990-ms"
+  title="Ten milliseconds are missing"
+  ask="Three waits of one second each: 1000, 999 and 990 ms. Someone wants to throw this print-out away. The counter in the PL is unreliable, they say, it cannot even measure the same second twice. Do you believe the PL?"
+  call="believe"
+  callWhy={{
+    wrong: "The same counter measured all three. If it were off by 1%, would the first line say 1000?",
+    check: "You could run it again, and it would say the same. What differs between the three lines is not the counter.",
+  }}
+  reasons={[
+    "The counter is right on the first line, so it is right on the third: the wait with usleep really is 1% short",
+    {text: "One percent is the normal difference between two crystals", why: "Crystals differ by parts per million. One percent is five hundred times more. And both clocks here come from the same crystal."},
+    {text: "The program loses 10 ms while it prints", why: "It reads the counter before it prints. And a slow program would make the time longer, not shorter."},
+  ]}
+  reason={0}
+  tell="Same ruler, three readings, one of them short: I blame the thing I measured. The timer runs at 33.33 counts per microsecond, and AMD's usleep works out a whole number of counts per microsecond first. That is 33, and the third that is lost is 1%. Nobody made a mistake here, it is integer arithmetic. But if my protocol needs at least a full second, I call sleep."
+>
+
+```text
+sleep(1)       : the PL counted 1000 ms
+msleep(1000)   : the PL counted 999 ms
+usleep(1000000): the PL counted 990 ms
+```
+
+Simulated: AMD's source for the waits, a model for the clocks.
+
+</GutCheck>
+
+<Limits id="c130-second-clock" />
+
+Notice what this test does not show. The PL's clock and the processor's timer both come from the one crystal on the board. If the crystal itself were wrong, both would be wrong together and agree perfectly. Your watch is still the only independent clock in the room.
+
+## The first access
+
+Now the line that deserves the most respect in the whole program. It is the first one that reads from the PL:
+
+```c
+xil_printf("switches %x\n", leds_switches(&gpio));
+```
+
+Three different things can be wrong, and each looks different:
+
+| | Nothing is in the PL | The block has no clock, or is held in reset | There is no block at this address |
+| --- | --- | --- | --- |
+| What you see | The program stops here, without a word | The same | An abort: the program ends in an exception handler |
+| Why | The path to the PL has no end | The bus passed the request on and waits | The bus itself answers with an error ([120 module 6](../c120-vivado-rtl/06-smartconnect-and-address-map.mdx)) |
+| The debugger | Cannot stop the core | Cannot stop the core | Shows the handler, and [module 4](./04-memory-map-caches-dma.mdx) reads the address |
+| First check | DONE: bit 3 of `0xFFCA3010` | Did the FSBL run? It switches the PL clocks on. Which clock does the block use? | XSA and platform: same build? |
+
+The first case can be asked about **before** the access, in two lines. The program above does it, because the status register belongs to the processor side and always answers:
+
+```c
+if (!(Xil_In32(0xFFCA3010) >> 3 & 1)) { xil_printf("the PL is empty\n"); return 1; }
+```
+
+For the second case there is no such register in general. What helps is a print before the access, and a design in which the first register you read runs on a clock that is always there. And remember that a processor waiting on the bus is not running any code. It cannot time out, and it will not take an interrupt. Only hardware can end it. The chip has a timeout block for these ports, and it is switched off after a reset.
+
+<GutCheck
+  id="c130-gut-last-line"
+  title="The last line on the terminal"
+  ask="A program for a new converter design prints this and nothing more. The debugger cannot stop the processor. The author starts to look for an endless loop in the code after this print. Is that the right place?"
+  call="wrong"
+  callWhy={{
+    believe: "An endless loop is code that runs. What can a debugger do with a processor that runs, and what happened here?",
+    check: "Both facts you need are on the page: the last line, and what the debugger says.",
+  }}
+  reasons={[
+    "A loop can be stopped by the debugger. A core that cannot be stopped is waiting for the bus, and the next line reads a block without a clock",
+    {text: "The PL has lost its configuration", why: "The program has just checked that, and printed the answer."},
+    {text: "The print is not finished, because the serial port is slow", why: "xil_printf returns when the last character is in the port's buffer, and the line is complete."},
+  ]}
+  reason={0}
+  tell="Cannot halt the core: that is the sentence I listen for. Code can always be stopped. A core in the middle of a read that nobody answers cannot. DONE is set, so it is this block's clock or its reset. In a converter design I would bet on a clock that comes from a tile, because it does not exist until somebody has programmed the clock chips."
+>
+
+```text
+130 module 3: LEDs and a second clock
+the PL is configured. If this is the last line, the block has no clock or is held in reset
+```
+
+Printed by the lab's program, with the clock of the block switched off in the model. The debugger's answer is part of the exercise.
+
+</GutCheck>
+
+<Parsons
+  id="c130-first-access-order"
+  title="Towards the first access"
+  prompt="Put the lines of a careful start in order. One line does not belong."
+  lines={[
+    "xil_printf(\"start\\n\");",
+    "if (!(Xil_In32(0xFFCA3010) >> 3 & 1)) return 1;",
+    "int status = XGpio_Initialize(&gpio, LEDS);",
+    "if (status != XST_SUCCESS) return 1;",
+    "xil_printf(\"first access\\n\");",
+    "u32 v = XGpio_DiscreteRead(&gpio, 2);",
+  ]}
+  distractors={[{text: "usleep(1000000);   // give the PL time to start", why: "A block without a clock will not have one after a second either. A wait hides the question instead of answering it."}]}
+  explain="Each line can fail in exactly one way, and each failure is visible: no start, an empty PL, no such device, or a silent end directly after the words first access."
+/>
+
+## Change the BSP, not the library
+
+The BSP is a library with settings. The ones you will meet:
+
+| Setting | Why you would change it |
+| --- | --- |
+| `standalone_stdout`, `standalone_stdin` | The console of this board is UART1 |
+| Libraries | `libmetal` for the RFdc driver ([module 6](./06-rfdc-driver-libmetal.mdx)), a file system for the SD card, `lwip` for a network |
+| Extra compiler flags | `-DDEBUG` for the exception handlers that print ([module 4](./04-memory-map-caches-dma.mdx)) |
+| Which timer `sleep` uses | The processor's own one, or a <Term>triple-timer counter</Term> |
+
+Change them in the platform's settings or in the build script, never in the generated files. If you ever need to repair a driver, copy it into a software repository of your own, which Vitis supports, and say so in your README. An edit inside the platform lasts until the next build, and then the bug is back and nobody knows why.
+
+<Ask id="c130-ask-driver-init" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/gpio-driver`.
+- [ ] You have found `xparameters.h` in a platform, and the entry for your block in it.
+- [ ] You can say why a successful `XGpio_Initialize` does not prove that the PL is there.
+- [ ] With a board: the three waits print 1000, 999 or 1000, and 990 or 991 ms.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `XPAR_XGPIO_0_BASEADDR` undeclared | The XSA in the platform has no AXI GPIO, or the code is from the old flow, where the name was different | Read `xparameters.h`. Use the name that is there |
+| `XST_DEVICE_NOT_FOUND` (2) | The address is not in the table: an old platform, or a device number in place of an address | Rebuild the platform from the new XSA |
+| Silence after a driver call, and the debugger shows `Xil_Assert` | A channel that does not exist, or an instance that was never initialized | Check every status |
+| The program stops at the first PL access and cannot be halted | No clock, no reset release, or no bitstream | The table above |
+| The program works after `run.py` and not from the debugger's own start button | The launch configuration does not run the FSBL | Switch "initialize with FSBL" on |
+| LED 0 blinks by itself | A value spilled into bit 16 | Mask each field |
+
+## What to remember
+
+- Addresses travel: Vivado, XSA, system device tree, table and `xparameters.h`, program.
+- Initialize succeeds without touching the hardware. The first read is the real test.
+- Check every status. An ignored error becomes a silent endless loop somewhere else.
+- A core that the debugger cannot stop is waiting for a bus, and the cause is a clock, a reset or an empty PL.
+- To check a clock, use another clock, and ask whether both come from the same crystal.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1400 (platforms, domains, BSP settings, software repositories). AMD UG1085, <i>Zynq UltraScale+ Device TRM</i> (the timeout blocks on the AXI ports) and UG1087, <i>Register Reference</i> (<code>CSU.pcap_status</code>). AMD PG144, <i>AXI GPIO</i>. The drivers' behaviour is from their source, which the lab compiles: <code>drivers/gpio</code> and <code>lib/sw_services/xiltimer</code> in <a href="https://github.com/Xilinx/embeddedsw">Xilinx/embeddedsw</a>.</>}
+/>

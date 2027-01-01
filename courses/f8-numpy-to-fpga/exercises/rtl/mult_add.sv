@@ -24,7 +24,7 @@ module mult_add (
     end else begin
       p  <= a * b;
       c1 <= c;
-      y  <= p + c1;
+      y  <= p + 8'(c1);
     end
   end
 

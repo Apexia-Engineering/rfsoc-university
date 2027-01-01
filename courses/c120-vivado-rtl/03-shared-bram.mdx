@@ -1,0 +1,403 @@
+---
+title: "A block RAM shared by the processor and your logic"
+sidebar_label: "3. A shared block RAM"
+sidebar_position: 3
+description: Give software and logic one memory to hand samples to each other, keep them out of each other's way, and recognize a shifted, swapped or aliased readback from its pattern.
+tools: [vivado, pynq, ghdl, iverilog, cocotb]
+weight: core
+matters: Almost every signal chain ends in "put the result where software can read it". The mistakes in that last step produce data that looks right in a plot.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import workerVhd from '!!raw-loader!./labs/bram-share/rtl/conj_worker.vhd';
+import workerSv from '!!raw-loader!./labs/bram-share/rtl/conj_worker.sv';
+import doneVhd from '!!raw-loader!./labs/bram-share/solution/conj_worker.vhd';
+import doneSv from '!!raw-loader!./labs/bram-share/solution/conj_worker.sv';
+import ramVhd from '!!raw-loader!./labs/bram-share/rtl/shared_ram.vhd';
+import ramSv from '!!raw-loader!./labs/bram-share/rtl/shared_ram.sv';
+import systemTcl from '!!raw-loader!./labs/bram-share-vivado/system.tcl';
+import memtestPy from '!!raw-loader!./labs/bram-share/memtest.py';
+import boardPy from '!!raw-loader!./labs/bram-share-vivado/sw/bram_share.py';
+import boardC from '!!raw-loader!./labs/bram-share-vivado/sw/bram_share.c';
+import alignPuzzle from './exercises/align.wave.json';
+
+By the end of this module a Python array goes into a memory on the chip, your logic works through it at one sample per clock, and the result comes back as a Python array. And when it comes back wrong, you can tell from the pattern which wire or which register is to blame.
+
+**You need:** [module 2](./02-blinky-and-axi-gpio.mdx), and how a block RAM behaves from [F7, module 3](../f7-building-blocks/03-block-ram-and-ultraram.mdx).
+
+## Two buffers, and one writer for each
+
+A GPIO carries one word at a time. For 1,024 samples you want a memory that both sides can reach. A block RAM has two ports, so this is easy to build:
+
+```mermaid
+flowchart LR
+  PS[Processor] --> SC[SmartConnect]
+  SC --> GP[AXI GPIO]
+  SC --> BC[AXI BRAM<br/>controller]
+  subgraph OWN[bram_share, your HDL]
+    IN[(IN<br/>1,024 words)] --> W[conj_worker]
+    W --> OUT[(OUT<br/>1,024 words)]
+  end
+  BC -- write --> IN
+  OUT -- read --> BC
+  GP -- start --> W
+  W -- done, clocks --> GP
+```
+
+The worker takes each complex sample and conjugates it, which means that Q changes its sign. That is a tiny job on purpose. The work in this module is in getting samples in and out **without a mistake**.
+
+An <Term>AXI BRAM controller</Term> makes the memory look like ordinary memory to software. What it cannot do is keep order between the two sides. AMD's guide for it says that the block does not detect collisions: if both ports touch the same word in the same clock, nobody tells you. So the design has two rules:
+
+1. **Each buffer has one writer.** Software writes IN. The worker writes OUT. In our memory the other direction does not even exist: a write by software to OUT has no effect.
+2. **A handshake passes the buffers back and forth.** Software fills IN, and sets `start` as the last step. From then on both buffers belong to the worker, until it sets `done`.
+
+```text
+software:  write IN ──── start=1 ──┐                          ┌── read OUT
+worker:                            └── busy ── 1,027 clocks ── done
+```
+
+Without rule 2 you get the worst kind of bug: a result in which most samples are new and some are from last time. It looks like noise, comes and goes, and disappears when you add a `print`.
+
+## Where the memory lives
+
+AMD's usual drawing puts the block RAM into the block design, next to its controller. We take the five wires out of the drawing instead, and write the memory in HDL:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/bram-share/rtl/shared_ram.vhd">{ramVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/bram-share/rtl/shared_ram.sv">{ramSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Now a test can play the processor's part, and the whole data path runs in a free simulator. In the block design the five wires are plain ports:
+
+<CodeBlock language="tcl" title="labs/bram-share-vivado/system.tcl">{systemTcl}</CodeBlock>
+
+Three details in these two files cause most of the trouble in practice.
+
+**The controller counts bytes, and the memory counts words.** Address bits 1 and 0 pick a byte inside the word, and bits 11 to 2 pick one of 1,024 words. Connect bits 9 to 0 to the memory instead, and a short test still passes: the first 256 words read back correctly. You will see below what happens to the others.
+
+**The size comes from the address map.** `c120::address` gives the controller 8 KB, which is two buffers of 4 KB. That makes its address 13 bits wide, and bit 12 chooses the buffer.
+
+**The controller has to know how late the memory answers.** With its *Read Latency* at 1, it expects the word one clock after the address. So the processor's side of our memory has no output register. On the worker's side nobody prescribes anything, and we add the output register, because that makes a fast clock easier. One memory, two latencies, and each reader has to know its own.
+
+<NumericAnswer
+  id="c120-out-offset"
+  title="Find sample 300"
+  prompt="Software wants result number 300 (the first is number 0). How many bytes after the start of the BRAM range at 0xA0010000 does it read?"
+  answer={5296}
+  tolerance={0}
+  unit="bytes"
+  traps={[
+    {value: 300, why: "That is the word number. Every word takes 4 bytes, and the results are in the second buffer."},
+    {value: 1200, why: "That is sample 300 of IN. OUT starts 4,096 bytes later."},
+    {value: 1324, why: "You added 1,024 words and 300 words. In bytes, both are four times as much."},
+    {value: 4396, why: "The 4,096 is right, and the 300 still has to be multiplied by 4."},
+  ]}
+  explain="OUT starts at 1,024 × 4 = 4,096. Sample 300 is 300 × 4 = 1,200 bytes further: 5,296, or 0x14B0. In Python, `mmio.array` counts words for you, and the same sample is `array[1024 + 300]`."
+/>
+
+## The lab: line up the address
+
+The worker sends out a new address on every clock and never waits for the answer. That is why it is fast, and it has a price: when the word from address 4 arrives, the address counter already says 7. So the address has to **wait** as long as the data is on its way.
+
+First on paper:
+
+<WaveDraw puzzle={alignPuzzle} />
+
+Then in HDL. The worker you get waits for the wrong number of clocks:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/bram-share/rtl/conj_worker.vhd">{workerVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/bram-share/rtl/conj_worker.sv">{workerSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/bram-share
+make test                 # VHDL. Use HDL=sv for SystemVerilog
+```
+
+The test fills IN with random samples, starts a run, and compares all 1,024 results. This is what it says about the starter:
+
+```text
+AssertionError: OUT[1] is 7C2EF947, expected C08BA07F. Every result sits 2 words too late.
+```
+
+Every value is right, and every place is wrong. That is the signature of a latency mistake, and the distance tells you by how many clocks. The fix is two lines long. Think about which number belongs in them before you try: how many clocks does the memory need, and what comes after it?
+
+<NumericAnswer
+  id="c120-run-time"
+  title="How long does a run take?"
+  prompt="The worker starts one read per clock, and the last result is written three clocks after its address went out. At 100 MHz, how long does a run of 1,024 samples take, in microseconds?"
+  answer={10.27}
+  tolerance={0.011}
+  unit="µs"
+  traps={[
+    {value: 40.96, why: "That would be four clocks for each sample. The worker does not wait for one sample before it starts the next."},
+    {value: 30.72, why: "You paid the three clocks for every sample. They are paid once, at the end."},
+    {value: 1027, why: "That is the number of clocks. One clock is 10 ns."},
+  ]}
+  explain="1,024 + 3 = 1,027 clocks of 10 ns: 10.27 µs. The register `status` reports this number after each run, and the test checks it. Latency is paid once for a whole buffer, and throughput for every sample. That sentence explains most of what makes logic fast."
+/>
+
+<Limits id="c120-run-clocks" />
+
+## A memory test that names the fault
+
+Before you put samples through a new memory path, test the path alone. The usual test writes random numbers, reads them back, and says "937 errors". That is true and not very helpful.
+
+There is a better pattern: **write into every word its own address.** When something is wrong, each value tells you where it came from.
+
+<CodeBlock language="python" title="labs/bram-share/memtest.py">{memtestPy}</CodeBlock>
+
+`make faults` runs it on a model of the memory with one fault at a time:
+
+```text
+offset           0        4        8        C       10       20      FFC
+read      00000000 00000004 00000008 0000000C 00000010 00000020 00000FFC   ok
+read      00000000 00000000 00000004 00000008 0000000C 0000001C 00000FF8   every read returns the word before: one clock of read latency too many
+read      00000C00 00000C04 00000C08 00000C0C 00000C10 00000C20 00000FFC   only 256 different words: 4 addresses share each one
+read      00000000 04000000 08000000 0C000000 10000000 20000000 FC0F0000   bytes are reversed in every word
+read      00000000 00040000 00080000 000C0000 00100000 00200000 0FFC0000   the two 16-bit halves are swapped
+read      00000000 00000000 00000000 00000000 00000000 00000000 00000000   every word reads 0x00000000: nothing is being written, or nothing answers
+read      00000000 00000004 00000008 0000000C 00000010 00000000 00000FDC   data bit 5 never changes
+```
+
+The third line is the byte address on a word memory. Offsets 0, 0x400, 0x800 and 0xC00 all reach the same word, and the last write wins. This is called <Term>address aliasing</Term>. A test that only looks at the first hundred words does not find it, because those read back correctly.
+
+<GutCheck
+  id="c120-gut-shifted-readback"
+  title="Off by one"
+  ask="You changed the memory, and now every word comes back one place late. A colleague says: the data is all there, just read from offset 4 onwards and the problem is solved. Do you agree?"
+  call="wrong"
+  callWhy={{
+    believe: "It would hide the symptom for this loop. What would a single read of one address return?",
+    check: "One more experiment would show it: read the same address twice. But the table already says what you would find.",
+  }}
+  reasons={[
+    {text: "The first word is lost, so the buffer should start one word earlier", why: "No word is lost in the memory. Each one comes out with the next read."},
+    "The memory answers one clock later than the controller expects, so each read returns what the read before it asked for",
+    {text: "The address counter in the worker starts at 1", why: "The worker is not involved. This is software writing and reading the same buffer."},
+  ]}
+  reason={1}
+  tell="'Shift it back in software' is how this bug gets into a product. The offset is not in the address, it is in time: a read returns whatever was read before, from any address and by any program. Read one address twice. If the second answer differs from the first, it is latency. The cure is one parameter: make the memory answer in the number of clocks that the controller was told."
+>
+
+```text
+offset           0        4        8        C       10       20      FFC
+read      00000000 00000000 00000004 00000008 0000000C 0000001C 00000FF8
+```
+
+From `make faults`. The model has an output register that moves only when the controller reads, and that the controller does not know about. A register that moves on every clock can give another pattern.
+
+</GutCheck>
+
+<Quiz
+  id="c120-fault-signatures"
+  title="Name the fault"
+  questions={[
+    {
+      prompt: "You write 0x01020304 to a word and read back 0x04030201. What is the likely cause?",
+      choices: [
+        {text: "The processor is big-endian", why: "The Arm cores of this chip run little-endian under PYNQ and bare metal. And both the write and the read go through the same processor."},
+        "Somewhere in your HDL the four bytes are numbered from the other end",
+        {text: "Read latency", why: "Latency gives you a whole word from another address. It never mixes the bytes inside one."},
+      ],
+      answer: 1,
+      explain: "In AXI, byte 0 is bits 7 to 0, and it belongs to the lowest address. An array declared as `(0 to 3)` of bytes and filled from the left does exactly this. Use a test word whose four bytes differ. 0xDEADBEEF works as well, and 0x00000000 or 0xFFFFFFFF will never show it.",
+    },
+    {
+      prompt: "A test of the first 256 words of a 1,024-word buffer passes. Then you write one value to word 300, and it also appears in word 44. What is wrong?",
+      choices: [
+        "Two address bits do not reach the memory",
+        {text: "The write enable comes one clock late", why: "That would move data by one word, and not by 256."},
+        {text: "The buffer is full", why: "A memory has no state such as full. That is a FIFO."},
+      ],
+      answer: 0,
+      explain: "300 − 44 = 256. Words that are 256 apart share a place, so only 8 of the 10 address bits count. With a distance that is a power of two, always look at the address wires first.",
+    },
+  ]}
+/>
+
+## Words in, samples out
+
+One 32-bit word holds one complex sample: I in bits 15 to 0, Q in bits 31 to 16, both signed. NumPy can look at the same bytes in two ways, and that saves every loop:
+
+```python
+iq = np.stack([x.real, x.imag], axis=1)              # I first: it goes to the lower address
+words = np.clip(np.round(iq * 32768), -32768, 32767).astype("<i2").reshape(-1).view("<u4")
+
+iq = np.array(buf_out, dtype="<u4").view("<i2").reshape(-1, 2) / 32768
+y = iq[:, 0] + 1j * iq[:, 1]
+```
+
+`"<i2"` is a signed 16-bit number with the low byte first, and `"<u4"` a 32-bit word with the low byte first. Say it in the code, even though it is the default on this processor. The next reader then knows that you thought about it.
+
+Now a question that sounds harmless. How do you know that the result is right? Many people look at the spectrum:
+
+<GutCheck
+  id="c120-gut-peak-is-there"
+  title="The peak is where it should be"
+  ask="You send a tone in bin 100. Its conjugate must appear in bin 1,024 − 100 = 924, at the same level. It does, to a hundredth of a dB. Is the design right?"
+  call="check"
+  callWhy={{
+    believe: "Which mistakes would change this plot? Think about a delay of two samples.",
+    wrong: "Nothing in this result is wrong. The question is how much it proves.",
+  }}
+  reasons={[
+    {text: "The level should be −3 dBFS for an amplitude of 0.5", why: "20·log10(0.5) = −6.02 dB. Amplitude counts with 20, so the level is right."},
+    {text: "A conjugate belongs in bin 100", why: "Conjugation turns the rotation around, so bin k becomes bin N − k."},
+    "A magnitude spectrum cannot see a delay or a sign. Compare the samples themselves",
+  ]}
+  reason={2}
+  tell="The magnitude of an FFT throws away exactly the information that a shifted buffer changes. It is a fine test for frequency and level, and no test at all for order, delay and sign. When you know what the answer should be, subtract it, sample by sample."
+>
+
+```text
+peak bin      924
+level       -6.02 dBFS
+```
+
+</GutCheck>
+
+`make spectrum` shows the same output for three broken versions, with the one column that tells them apart:
+
+```text
+                               peak bin   level    largest sample error
+right                               924    -6.02 dBFS    0.000
+two words late                      924    -6.02 dBFS    0.576
+I and Q swapped in software         924    -6.02 dBFS    1.000
+not conjugated at all               100    -6.02 dBFS    1.000
+```
+
+The comparison can also be too strict:
+
+<GutCheck
+  id="c120-gut-one-lsb"
+  title="One sample is off by one"
+  ask="You compare 1,024 random samples with a model that computes −Q. One of them differs, by the smallest possible step. Is this acceptable?"
+  call="believe"
+  callWhy={{
+    wrong: "What would be the right answer in 16 bits? Try to write down +32768.",
+    check: "You could run more random data. But look at the input of the one that differs: it is not a random value.",
+  }}
+  reasons={[
+    {text: "One error in 1,024 is good enough", why: "Never argue like that. One unexplained error in a digital design means that there is a bug. This one is acceptable because it is explained."},
+    "−32768 has no positive twin in 16 bits, so the worker gives the nearest value, 32767",
+    {text: "It is rounding", why: "Changing a sign needs no rounding. Every other value is exact."},
+  ]}
+  reason={1}
+  tell="The most negative number is the corner that every sign change, absolute value and multiplication has to deal with. Saturating to 32767 costs one step. Ignoring it gives −(−32768) = −32768: full scale with the wrong sign, a spike of twice full scale. In a comparison, teach your model the same rule. Then you can go back to demanding zero differences."
+>
+
+```text
+sample 611:  Q in = -32768   Q out = 32767   model = 32768
+all other samples equal
+```
+
+Made up for this exercise. The rule is the one in `conj_worker`.
+
+</GutCheck>
+
+## On the board
+
+The driver for the board does what the handshake says: write, start, wait, read. Note the order, and the timeout. **A loop that waits for hardware without a timeout is a program that hangs.**
+
+<Tabs groupId="sw">
+<TabItem value="pynq" label="PYNQ">
+
+<CodeBlock language="python" title="labs/bram-share-vivado/sw/bram_share.py">{boardPy}</CodeBlock>
+
+</TabItem>
+<TabItem value="c" label="Bare metal">
+
+<CodeBlock language="c" title="labs/bram-share-vivado/sw/bram_share.c">{boardC}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/bram-share-vivado
+make test                                    # build, then the gate
+make board IP=192.168.3.1                    # copy it
+ssh xilinx@192.168.3.1                       # then, as in module 1, run bram_share.py with sudo -E
+```
+
+Both programs are tested against a model of the logic, and the logic itself in simulation, so the numbers to expect are known: 1,027 clocks, and no sample off by more than one step.
+
+Predict the block RAMs too. Each buffer is 1,024 × 32 bits, which fits into one 36 Kb block, so 2 is the count by hand. Yosys uses 3 for the same code. `expect.json` therefore accepts 2 or 3. What it does not accept is 0. Then the memory has become tens of thousands of flip-flops, or it is gone.
+
+How far does this method carry you? A few thousand samples, now and then. Every word passes through the processor, one bus transaction after another. For a steady stream you want a DMA engine and DDR memory, and that is [module 7](./07-dma-bram-and-stream-fifos.mdx).
+
+<FieldNote>When two people build the two sides of a shared memory, write one page together first: which word holds what, who may write it, and when. Put it into the header of the HDL file, where both will look. Most integration weeks are spent finding out that there were two such pages.</FieldNote>
+
+<Ask id="c120-ask-shared-ram" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/bram-share` with your own `conj_worker`.
+- [ ] You can point at the line in `make faults` that belongs to a byte address on a word memory, and explain the number 0xC00 in it.
+- [ ] With Vivado: `make test` in `labs/bram-share-vivado` ends with `GO: every check passed`, with 2 or 3 block RAMs in your core.
+- [ ] With a board: `memtest.check` says `ok`, and `bram_share.py` reports 1,027 clocks.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Right values, all N places late or early | The address or its valid bit waits for the wrong number of clocks | Count from the edge that puts out the address to the edge that writes the result |
+| The first word of each run is wrong, the rest is right | The valid bit starts one clock too early or too late | Delay `running` through the same number of registers as the address |
+| Software reads every word one place late | The memory has one more register than *Read Latency* says | Remove the output register on that port, or set the latency to match |
+| Every word reads 0 | The write enable, or the wrong half of the address range | Write and read back IN first. OUT cannot be written from software |
+| The result is the one from the run before | `start` was already 1, so there was no rising edge | Write 0, then 1 |
+| A few samples are old, and it changes from run to run | Software read before `done`, or wrote during `busy` | Keep to the handshake. Check that you read `done` and not `busy` |
+| `Bus error` from Python | An access that is not a whole, aligned 32-bit word | Go through `mmio.array` or `mmio.read` with offsets that are multiples of 4 |
+
+<details>
+<summary>One good answer (try it yourself first)</summary>
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/bram-share/solution/conj_worker.vhd">{doneVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/bram-share/solution/conj_worker.sv">{doneSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+</details>
+
+## What to remember
+
+- One writer for each buffer, and a handshake that says whose turn it is. The block RAM does not protect you.
+- Software counts bytes, your logic counts words. Off by 4, or aliased by a power of two, is the sign of a mix-up.
+- Send the address, its valid bit and the data through the same number of registers. Then nothing is ever one place off.
+- Test a memory by writing into each word its own address. The pattern of the mistake names the wire.
+- A spectrum proves frequency and level. Only a comparison sample by sample proves order, delay and sign.
+
+<Sources
+  from={{}}
+  note={<>AMD PG078, <i>AXI Block RAM Controller</i> (byte addresses, read latency, no collision detection, memory size from the address range); UG573, <i>UltraScale Architecture Memory Resources</i> (block sizes, output register); PG144, <i>AXI GPIO</i>; Arm's AXI specification (byte lanes). PYNQ's <code>MMIO</code> class: the <a href="https://github.com/Xilinx/PYNQ">PYNQ</a> source. The fault patterns, the spectra and the clock counts are output of this module's lab.</>}
+/>

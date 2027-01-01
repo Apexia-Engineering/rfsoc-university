@@ -1,0 +1,332 @@
+---
+title: "C/RTL co-simulation: a test bench that can say no"
+sidebar_label: "7. Co-simulation"
+sidebar_position: 7
+description: See what co-simulation really compares, run it with open tools on hand-written RTL, and improve a test bench until it catches three broken designs.
+tools: [python, iverilog, vitis, vivado]
+weight: core
+matters: Co-simulation reports PASS for broken hardware if main() returns 0, and the only protection is a test bench that you have seen fail.
+engineer_review: pending
+tool_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/cosim/src/tb_energy.cpp';
+import wrap from '!!raw-loader!./labs/cosim/tb/wrap.cpp';
+import cosimPy from '!!raw-loader!./labs/cosim/cosim.py';
+
+By the end of this module you can say exactly what a passed <Term>C/RTL co-simulation</Term> proves. You run one with free tools, on RTL that we broke in three ways, and you write the test bench that catches all three. And you read the latency and the interval it measures, and notice when a kernel with an <Term>II</Term> of 1 still loses samples.
+
+**You need:** [module 1](./01-setup.mdx) for the kernel, [module 2](./02-cpp-to-rtl.mdx) for its schedule, and Icarus Verilog from [S1](../s1-free-sim-tools). Work in `labs/cosim`.
+
+## Three steps, one verdict
+
+Co-simulation sounds as if C++ and RTL ran side by side and a tool compared them. That is not what happens. There are three steps, one after the other:
+
+```mermaid
+sequenceDiagram
+  participant T as Test bench, main()
+  participant C as C++ kernel
+  participant R as RTL simulation
+  Note over T,C: 1. Run as C simulation
+  T->>C: every call
+  C-->>T: results
+  Note over T,R: all inputs are saved
+  Note over R: 2. Simulate the RTL
+  T->>R: the saved inputs
+  Note over R: its outputs are saved
+  Note over T,R: 3. Run the test bench again
+  R-->>T: each call returns the saved output
+  Note over T: main() returns 0 or not
+```
+
+In the third step the function in your test bench is a stand-in. It does no work. It returns what the RTL produced. Then **your code** decides whether that is good, and the tool looks at one number: the value that `main()` returns. Zero is a pass.
+
+Nobody else compares anything. If your test bench prints both values, they differ, and it returns 0, then the last line says:
+
+```text
+INFO: [COSIM 212-1000] *** C/RTL co-simulation finished: PASS ***
+```
+
+*(Example from AMD UG1399, Automatically Verifying the RTL.)* AMD says it in plain words in the same guide: if the test bench returns zero, the simulation has passed, regardless of what happened in it.
+
+<Quiz
+  id="c140-who-compares"
+  title="Who compares?"
+  questions={[
+    {
+      prompt: "The RTL has a bug and returns a wrong sum. The test bench prints the sum and returns 0. What does co-simulation report?",
+      choices: [
+        {text: "FAIL, because the tool compares the RTL with the C++ result", why: "It does not. It saves both, and hands the RTL's result to your test bench."},
+        "PASS",
+        {text: "A warning about a mismatch", why: "For that, something would have to know the right value. Only your test bench can."},
+      ],
+      answer: 1,
+      explain: "The verdict is the return value of main(), and nothing else.",
+    },
+    {
+      prompt: "Your test bench fills its inputs with random numbers, seeded from the clock of the computer. What goes wrong?",
+      choices: [
+        {text: "Nothing, random data is good test data", why: "Random data is good. A seed that changes is not."},
+        "`main()` runs twice, with two different sets of data, so the saved outputs belong to other inputs",
+        {text: "The simulation becomes too slow", why: "The amount of data is the same."},
+      ],
+      answer: 1,
+      explain: "Steps 1 and 3 both run main(). With a new seed, the expected values of step 3 do not fit the outputs of step 2. Use a fixed seed. AMD's guide asks for the same.",
+    },
+  ]}
+/>
+
+## Run one without Vitis
+
+The lab does the three steps with `g++` and Icarus Verilog. The RTL is the hand-written energy kernel from module 2. It has the ports and the handshake Vitis HLS would give it. `cosim.py` is a short script that goes through the same steps as the tool, so read it if anything here is unclear.
+
+```bash
+cd ~/rfsoc-university/courses/c140-hls/labs/cosim
+H140_SRC=solution python3 cosim.py -v
+```
+
+```text
+RTL: no bug
+1  C simulation        5 call(s) of energy(), main() returned 0
+2  RTL simulation      latency 1028 clocks, a new run every 1029
+3  check of the RTL    main() returned 0: PASS
+   | 0 of 5 blocks wrong
+```
+
+Before you use it on something broken, look at the second line. It is the other thing co-simulation is for.
+
+## Latency and interval, measured
+
+C synthesis **calculates** the clocks for the longest path through the code. Co-simulation **counts** them, for your data. Module 2 said $1023 \times 1 + 4 = 1027$ clocks for the loop. One more goes by while the kernel sees `ap_start`. So 1028 is what we expected, to the clock.
+
+The interval is 1029, one more than the latency, as you drew it in [module 3](./03-interfaces.mdx). That is normal for a kernel that finishes one <Term>block-level protocol</Term> run before it accepts the next. Now do the sum that matters for a converter:
+
+<NumericAnswer
+  id="c140-gapless"
+  title="Does it keep up?"
+  prompt="The kernel takes 1024 samples in each run and can start a run every 1029 clocks. The clock is 307.2 MHz. What is the highest sample rate it can take without losing any, in MSPS?"
+  answer={305.7}
+  tolerance={0.1}
+  unit="MSPS"
+  traps={[
+    {value: 307.2, tolerance: 0.05, why: "That is the rate inside the loop, with an II of 1. Between two runs, 5 clocks go by in which the kernel takes nothing."},
+    {value: 308.7, tolerance: 0.1, why: "You divided the wrong way round. Clocks without samples make it slower, not faster."},
+    {value: 306, tolerance: 0.05, why: "That divides by the latency, 1028. The next run starts one clock after that: use the interval."},
+  ]}
+  explain="1024 / 1029 × 307.2 = 305.7 MSPS. It looks like nearly the same. Behind a converter at 307.2 MSPS it loses 5 samples in every block, 1.5 million each second, for ever. A FIFO in front only delays the first loss."
+/>
+
+The loop has an II of 1, the report is clean, and the kernel still cannot run without gaps. **The II of a loop is not the interval of the kernel.** For a stream that never stops, build the kernel without a start, with `ap_ctrl_none`, or let its runs overlap. Modules 8 to 11 do that.
+
+To measure an interval at all, the kernel must run at least **twice**. With a single call in the test bench, Vitis reports the latency only, and so does our script:
+
+```text
+2  RTL simulation      latency 1028 clocks, interval unknown, since there was only one run
+```
+
+<GutCheck
+  id="c140-gut-faster-than-report"
+  title="Better than the report"
+  call="believe"
+  callWhy={{
+    wrong: "Two numbers that differ by one or two per cent in this direction are what you should see. What does each of them count?",
+    check: "The explanation is in how the two numbers are made, and there is nothing left to look up.",
+  }}
+  reasons={[
+    "Synthesis counts the longest path through the code, and real data sometimes takes a shorter one",
+    {text: "Co-simulation runs at a higher clock", why: "Both numbers are clocks, not nanoseconds."},
+    {text: "The RTL skips some samples", why: "Then the results would be wrong. This kernel's outputs were compared and match."},
+  ]}
+  reason={0}
+  tell="Measured below calculated is the normal direction. Measured above calculated means that something waited, usually for a stream, and you should find the stall. Much lower, such as half, means that a loop ended early: fine if the data says so, and a warning if the test bench only sends short packets. For the throughput of the real system use the measured interval, 574, and for a promise use the calculated one, 587."
+>
+
+The packet kernel whose throughput you checked in module 4, from synthesis and from co-simulation *(from a README in AMD's Vitis-Tutorials)*:
+
+```text
+                     latency      interval
+C synthesis          681 clocks   587 clocks
+RTL co-simulation    675 clocks   574 clocks    results match exactly
+```
+
+</GutCheck>
+
+<Limits id="c140-cosim-ratio" />
+
+## A test bench that always passes
+
+Here is the test bench you start with. It looks like a hundred others:
+
+<CodeBlock language="cpp" title="labs/cosim/src/tb_energy.cpp">{starter}</CodeBlock>
+
+It calls the kernel. It prints a result. It says *Test passed*. Now run it against one of the three broken versions of the RTL:
+
+<GutCheck
+  id="c140-gut-pass-whatever"
+  title="Test passed, twice"
+  call="wrong"
+  callWhy={{
+    believe: "Compare the two energies. The input was the same in both runs.",
+    check: "You have both numbers. They should be equal to the last digit, and they are not.",
+  }}
+  reasons={[
+    "The same input gave two different sums, and the test bench said 'passed' both times, so it compares nothing",
+    {text: "Rounding explains the difference between C++ and RTL", why: "There is no rounding here. The sum is exact in both."},
+    {text: "The RTL saw the samples one clock late", why: "It may be something like that. But the finding is that the test bench did not notice."},
+  ]}
+  reason={0}
+  tell="Look for the comparison in the test bench. If there is no expected value, there is no test. Here the two sums differ by 63996425, which is the square of 8000 or nearly: one sample of a tone with amplitude 8000 is missing. And the latency is 1027 where it used to be 1028. Two clues on the screen, and a program that says everything is fine."
+>
+
+C simulation printed:
+
+```text
+energy = 65536133574
+Test passed
+```
+
+And co-simulation, with the same input:
+
+```text
+2  RTL simulation      latency 1027 clocks, interval unknown, since there was only one run
+3  check of the RTL    main() returned 0: PASS
+   | energy = 65472137149
+   | Test passed
+```
+
+</GutCheck>
+
+## What a good one does
+
+Three bugs are planted in the RTL. Each needs something else from the test bench:
+
+| The bug | Who finds it |
+| --- | --- |
+| The last sample is left out | anyone who **compares** with an expected value |
+| The sum has 40 bits, not 42 | someone who sends **the largest input**: I and Q at −32768 in every sample |
+| The sum is never cleared | someone who calls the kernel **twice**, with different data |
+
+The second one is the sneaky one. A full-scale tone has an energy of $1.0994 \times 10^{12}$, and 40 bits reach to $1.0995 \times 10^{12}$. It fits, by a hair. Noise fits too. Only the one block that your <Term>golden model</Term> would call absurd shows the bug. That is what corner cases are for: they are not likely, they are decisive.
+
+The third one cannot be seen in a single call. Everything that stays in a kernel from one run to the next, such as a `static` variable, a FIFO that was not emptied, or a counter, needs at least two calls to show itself.
+
+<Parsons
+  id="c140-honest-bench"
+  title="The bones of an honest test bench"
+  prompt="Put the lines in order. Two lines do not belong."
+  lines={[
+    "int main() {",
+    "  int failures = 0;",
+    "  for (int block = 0; block < 5; block++) {",
+    "    fill(x, block);",
+    "    long long want = reference(x);",
+    "    long long got = energy(x);",
+    "    failures += (got != want);",
+    "  }",
+    "  return failures != 0;",
+    "}",
+  ]}
+  distractors={[
+    {text: "    long long want = energy(x);", why: "That asks the kernel for its own answer. In step 3 both values come from the RTL, and they always agree."},
+    {text: "  return 0;", why: "That passes whatever was counted."},
+  ]}
+  swappable={[[4, 5]]}
+  explain="The reference must be worked out another way than the kernel does it. And return failures != 0 rather than failures: the operating system keeps only 8 bits of that value, so 256 failures would read as a pass."
+/>
+
+### Lab: fail on purpose
+
+Write `src/tb_energy.cpp` so that it passes for the good RTL and fails for each broken one:
+
+```bash
+make cosim       # the good RTL and the three broken ones, with what your test bench prints
+make test
+```
+
+`make test` is strict in both directions. A test bench that fails for everything is no better than one that passes for everything.
+
+This is the habit to take with you: **do not trust a test that you have never seen fail.** With Vitis you cannot easily break the generated RTL, but you can break the C++ for one run of C simulation. Change a `<` to `<=`, shorten a sum by one bit, leave out the last sample. If the test bench stays green, you have found the thing to fix. F3 calls this [mutation testing](../f3-verification), and it takes ten minutes.
+
+<FieldNote>When you take over somebody's kernel, do this before you read the code. Plant one bug, run their test, and see. It tells you in a minute how much all the green ticks in the project are worth.</FieldNote>
+
+## What co-simulation shows, and what it does not
+
+| Question | Does co-simulation answer it? |
+| --- | --- |
+| Does the RTL compute what the C++ computes? | Yes, for the data you send, if you compare |
+| Is a FIFO too small? | Yes. It stops and prints which processes wait for each other |
+| Is a DEPENDENCE promise false? | It checks, for the data you send. Module 4's counter would have passed |
+| What are the real latency and interval? | Yes, with at least two calls |
+| Does the kernel survive a slow neighbour? | Only if you ask: `cosim.random_stall=true` |
+| Does it meet timing? | No. The simulation has no wire delays |
+| What happens after a reset in the middle of a run? | No. It starts from power-up, once |
+| Does the software start it correctly? | No. The tool's own driver does that |
+
+The seventh row deserves a warning. By default, the reset of an HLS block clears **only the control logic**. A `static` array or a running sum keeps its old value through a reset, and gets its first value only when the chip is configured. On your desk you will never see that. On the board, the second test after a reset starts with data from the first. If it matters, set `syn.rtl.reset=state`, or clear the state in the code, which you can test.
+
+One more difference can show up here: values that were never set. In C++ an uninitialized variable holds whatever was in memory, often a zero. In the RTL simulation it is an <Term>X</Term>, and the X spreads. If co-simulation fails where C simulation passes, look for that first. Then look for a loop that reads past the end of an array.
+
+## With Vitis
+
+*These steps follow AMD's documentation and have not been run for this page yet.*
+
+```bash
+cd ~/rfsoc-university/courses/c140-hls/labs/vitis-hls
+make csynth K=remove_mean
+make cosim  K=remove_mean
+```
+
+Do it twice: first with `LATE_DEPTH` at 2 in your `labs/stream-depth/src/remove_mean.h`, and then with your answer from module 5. The first run should stop with a deadlock report, and the second one should pass. Then you have seen the tool say no, too.
+
+Three options are worth knowing. They go into the configuration file:
+
+- `cosim.trace_level=port` keeps the waveforms of the ports. Use it when something stalls.
+- `cosim.random_stall=true` makes the streams pause at random. Every kernel that will live between other blocks should pass with it.
+- `cosim.O=true` compiles the test bench with optimization. It helps when a simulation takes hours.
+
+<Ask id="c140-ask-cosim-proof" />
+
+## Check your work
+
+- [ ] `make test` passes: your test bench accepts the good RTL and rejects the three others.
+- [ ] You can say for each of the three bugs which line of your test bench catches it.
+- [ ] You can explain why a kernel with an II of 1 may still lose samples.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `your test bench returns 0 although the sum has 40 bits` | The largest block is missing | Every I and every Q at −32768, all 1024 of them |
+| `your test bench returns 0 although the sum is never cleared` | One call only, or the same data in each call | Send silence after a loud block |
+| The good RTL fails too | The expected value overflows, or the data is random without a fixed seed | 64-bit integers, and a seed that you set |
+| `the RTL made fewer results than the test bench asks for` | `main()` calls the kernel more often in step 3 than in step 1 | The number of calls must not depend on results |
+| `@E [SIM-4] *** C/RTL co-simulation finished: FAIL ***` from Vitis, and C simulation passes | The RTL differs, or an uninitialized value, or a full FIFO | Look for a deadlock report first, then for an X |
+
+<details>
+<summary>The stand-in between test bench and kernel: <code>labs/cosim/tb/wrap.cpp</code></summary>
+
+<CodeBlock language="cpp" title="labs/cosim/tb/wrap.cpp">{wrap}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The three steps: <code>labs/cosim/cosim.py</code></summary>
+
+<CodeBlock language="python" title="labs/cosim/cosim.py">{cosimPy}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Co-simulation runs your test bench twice. The verdict is what `main()` returns the second time.
+- Compare with a value you worked out another way, and return a failure.
+- Send the extremes, and call the kernel more than once.
+- Do not trust a test you have never seen fail.
+- The interval of the kernel is not the II of its loop. Work out the sample rate from the interval.
+- A pass says nothing about timing, resets or the software.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1399: <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Automatically-Verifying-the-RTL">Automatically Verifying the RTL</a> (the three phases and the message), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Writing-a-Test-Bench">Writing a Test Bench</a> (the return value), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Analyzing-RTL-Simulations">Analyzing RTL Simulations</a> (latency and interval), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/C-Test-Bench-and-C-Source-Code">C Test Bench and C Source Code</a> (seeds, undefined values), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Co-Simulation-Configuration">Co-Simulation Configuration</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Verification-of-DATAFLOW-and-DEPENDENCE">Verification of DATAFLOW and DEPENDENCE</a> and <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/RTL-Configuration">RTL Configuration</a> (what a reset clears). The measured and the calculated clocks: <code>packet_receiver/README.md</code> in the AIE-ML channelizer tutorial of AMD's <a href="https://github.com/Xilinx/Vitis-Tutorials">Vitis-Tutorials</a>.</>}
+/>

@@ -2,8 +2,8 @@
 -- SPDX-License-Identifier: MIT
 --
 -- The same in VHDL, with the assertion in PSL: it fails on two clocks, and the testbench ends with
--- the words TEST PASSED. PSL may stand in comments, and ghdl -fpsl reads it there. Tools that do not
--- know PSL then still accept the file.
+-- the words TEST PASSED. The PSL stands in comments, so tools that do not know it still accept the
+-- file, and ghdl needs -fpsl to read it.
 
 library ieee;
 use ieee.std_logic_1164.all;

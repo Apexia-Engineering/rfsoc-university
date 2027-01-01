@@ -1,0 +1,384 @@
+---
+title: "Capstone: verify a FIFO and a streaming FIR"
+sidebar_label: "8. Capstone"
+sidebar_position: 8
+description: Plan, write and grade a complete verification of two real streaming blocks, against Python models, with random backpressure, and with sixteen planted bugs that are known to you only by letter.
+tools: [cocotb, iverilog, ghdl]
+weight: core
+matters: "\"How would you verify a FIFO?\" is the classic interview question for this job. After this module you can answer it with your own code, and with a score."
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import fifoSv from '!!raw-loader!./labs/capstone/rtl/axis_fifo.sv';
+import fifoVhd from '!!raw-loader!./labs/capstone/rtl/axis_fifo.vhd';
+import firSv from '!!raw-loader!./labs/capstone/rtl/axis_fir.sv';
+import firVhd from '!!raw-loader!./labs/capstone/rtl/axis_fir.vhd';
+import level from './figures/fifo-level.json';
+
+By the end of this module you have verified two blocks the way a professional would: from a written plan, against independent models, under random backpressure, with coverage that says when to stop and planted bugs that say how good the result is.
+
+**You need:** modules 1 to 4, and module 7 for the last step. NumPy is used for the filter's model.
+
+The two designs are given, and they are correct. Your tests are marked with sixteen broken copies, eight for each block. The grader names them only by letter. What is wrong in each is for you to work out from your own test's message. The answers are in `bugs_fifo.yaml` and `bugs_fir.yaml`, and reading them first spoils the exercise.
+
+```bash
+cd ~/rfsoc-university/courses/f3-verification/labs/capstone
+make test       # both starters pass
+make grade      # and catch 2 of 8 and 2 of 8
+```
+
+## The plan comes first
+
+Before any Python, write one row for each line of the specification. Which stimulus could show that the line is not true, and which check would notice?
+
+Here is the FIFO. Its specification has six lines, in the comment at the top:
+
+<Tabs groupId="hdl">
+<TabItem value="verilog" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/capstone/rtl/axis_fifo.sv">{fifoSv}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/capstone/rtl/axis_fifo.vhd">{fifoVhd}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Two rows of the plan, done as an example:
+
+| Line | What it says | Stimulus that could break it | The check |
+| --- | --- | --- | --- |
+| 2 | It holds exactly DEPTH beats | Output stalled for good, source pushing more than DEPTH beats | Exactly DEPTH were taken, `s_tready` is 0, and all of them come out afterwards |
+| 5 | One beat per clock | 200 beats, no gaps, no stalls | First to last takes 200 clocks, at the input and at the output |
+
+Write the other four yourself. The work is in the third column. A check without the right stimulus can never fail, as module 1 showed, and a plan makes you look for the stimulus while it is still cheap.
+
+Notice line 2. It says *exactly*. A FIFO of 16 that holds 15 never gives a wrong value, and a scoreboard has nothing to complain about. But somebody chose 16 because a burst of 16 has to fit.
+
+<Quiz
+  id="f3-plan-rows"
+  title="Which test for which line?"
+  questions={[
+    {
+      prompt: "Line 3 says that `level` is the number of beats inside. What is the best check?",
+      choices: [
+        {text: "At the end of the test, `level` is 0", why: "True for many broken counters as well. A level that is wrong in the middle and right at the end passes."},
+        {text: "`level` never goes above DEPTH", why: "Good as an assertion, but a level that is always one too low would pass."},
+        "On every clock, `level` equals the beats that went in minus the beats that came out, counted by the testbench",
+      ],
+      answer: 2,
+      explain: "It costs four lines and it runs in every test. It also finds other faults early: in the reference test it is this check that catches three of the eight bugs, before any data is wrong.",
+    },
+    {
+      prompt: "Line 6: 'A reset empties it, at any time.' Which stimulus tests it?",
+      choices: [
+        {text: "The reset at the start of every test", why: "The FIFO is empty anyway at that moment. This reset shows that the design wakes up, and nothing more."},
+        {text: "A reset after all traffic has stopped and the FIFO has drained", why: "It is empty again. 'At any time' has to include the awkward times."},
+        "A reset while beats are inside and the source is still offering another one",
+      ],
+      answer: 2,
+      explain: "Stress the words at any time. The awkward moment is when the design wants to do something else on the same clock.",
+    },
+  ]}
+/>
+
+## Part 1: the FIFO
+
+### Is it ever full?
+
+The starter sends 50 beats, with a gap on half of the clocks and a stall on one in five. That sounds like healthy traffic. Make it 3,000 beats and look at the result:
+
+<GutCheck
+  id="f3-gut-never-full"
+  title="Three thousand beats"
+  ask="A 16-beat FIFO. 3,000 random beats went in and came out, in order, with the right tlast. There were 781 clocks of backpressure at the output. Is the FIFO verified?"
+  call="check"
+  callWhy={{
+    believe: "Everything that was compared is right. Which of the six lines of the specification did this traffic put to the test?",
+    wrong: "The result is right as far as it goes, and there was backpressure. How far did the FIFO fill up?",
+  }}
+  reasonPrompt="What do you check?"
+  reasons={[
+    "The highest level reached: with more chances to leave than to arrive, a queue stays nearly empty, and a FIFO's faults are at full",
+    {text: "Whether 3,000 beats are enough", why: "With this traffic three million would hardly differ. Each further level is four times less likely than the one before."},
+    {text: "Whether 781 clocks of backpressure are enough", why: "They show that the output stalled now and then. A stall of one or two clocks does not fill 16 places."},
+  ]}
+  reason={0}
+  tell="For any buffer, the first question is: how full did it get? The coverage report of this very run says: never. All bins for 'full' and for 'one place left' are empty, and five of the eight planted bugs pass this traffic without a failed comparison. Count what the traffic does to the state of the design, and not how much traffic there was."
+>
+
+```text
+gap = 0.5, stall = 0.2
+3000 beats checked, 781 clocks of backpressure
+```
+
+</GutCheck>
+
+This is what that traffic looks like next to traffic that changes its mind every 60 clocks:
+
+<Plot data={level} alt="Number of beats inside a 16-beat FIFO over 600 clocks. With a fixed traffic mix it stays between 0 and 4. With a mix that changes every 60 clocks it goes up to 16 and back to 0 several times." caption="Simulated: two traffic patterns for the same FIFO. The fixed mix was run for a million clocks as well, and never got above 8." />
+
+You can work out why. On a clock on which both sides are free, a beat arrives with a chance of 0.5 and one leaves with a chance of 0.8. The level goes up when one arrives and none leaves: 0.5 × 0.2 = 0.1. It goes down when one leaves and none arrives: 0.8 × 0.5 = 0.4. In the long run, each level is therefore visited 0.1 / 0.4 = one quarter as often as the one below it.
+
+<NumericAnswer
+  id="f3-level-odds"
+  title="How rare is full?"
+  prompt="Another test uses a gap of 0.4 and a stall of 0.5, so a beat arrives with chance 0.6 and leaves with chance 0.5. By what factor is each level more, or less, likely than the one below it?"
+  answer={1.5}
+  tolerance={0.01}
+  unit="times"
+  traps={[
+    {value: 0.667, why: "That is down over up. Up is 0.6 × 0.5 = 0.30, down is 0.5 × 0.4 = 0.20, and you want up over down."},
+    {value: 1.2, why: "That divides the two chances, 0.6 / 0.5. But when both happen on one clock, the level does not change. Take only the clocks on which one of them happens alone."},
+  ]}
+  explain="Up: 0.6 × (1 − 0.5) = 0.30. Down: 0.5 × (1 − 0.6) = 0.20. The ratio is 1.5, so this FIFO fills up and stays near full. It is never empty for long, and now the corners at the other end are the ones you miss. No single mix visits both ends."
+/>
+
+So let the traffic change: a stretch of filling, a stretch of draining, one with both sides at full speed, one with the output stopped. And measure, with the coverage helper of module 4, which regions of the level met which kind of clock:
+
+```python
+level = Point("level", region, ["empty", "one", "between", "one left", "full"])
+moves = Point("moves", lambda m: m, ["none", "in", "out", "both"])
+Coverage(Cross(level, moves, ignore=impossible), ...)
+```
+
+20 combinations, of which four cannot happen: nothing leaves an empty FIFO, and nothing enters a full one. Say so in `impossible`, and the remaining 16 must all be hit.
+
+<Limits id="f3-fifo-peak" />
+
+<FieldNote>In a receiver, the first FIFO after the converter tells you how the system is doing. Keep a register with the highest level since reset, and put it where software can read it. A level that creeps up over an hour is a clock or a throughput problem long before it is a lost sample.</FieldNote>
+
+### The reset that hid a bug
+
+The first version of this module's reference test caught seven of the eight FIFO bugs. It did have a test for a reset in the middle of traffic. It applied the reset while the source was offering a beat, as the plan asks. Then it stopped the source, and called the same start-up routine that every test uses, which applied a second reset, with nothing else going on. The broken copy ignored the first reset and obeyed the second. The test passed.
+
+Reading that test, you would not have noticed. Planting the bug showed it in ten seconds. This is the whole argument for mutation testing: **you cannot see the hole in a test by looking at the test.**
+
+## Part 2: the filter
+
+<Tabs groupId="hdl">
+<TabItem value="verilog" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/capstone/rtl/axis_fir.sv">{firSv}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/capstone/rtl/axis_fir.vhd">{firVhd}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+### The model
+
+The specification gives you everything: eight taps, an exact sum, a rounding rule and a clip. In NumPy that is two lines, and `np.convolve` on integers is exact:
+
+```python
+y = np.convolve(np.asarray(x, dtype=np.int64), TAPS)[: len(x)]
+return np.clip((y + 16384) >> 15, -32768, 32767)
+```
+
+Note what is *not* in the model: packets, gaps, stalls and clocks. Line 3 says that a packet boundary does not matter to the filter, and line 4 says that timing does not matter to the values. The model leaves both out, and so each comparison tests both lines.
+
+### The constant that proves little
+
+The starter sends 1,000 twenty times and checks that the last output is 1,000. That is right: the taps add up to 32,768, which is 1.0. It is a good first test and a poor only one. Change the order of the taps, forget to round, lose the packet marks: a constant comes out the same.
+
+An **impulse** does better. Send one large sample among zeros, and the taps come out one after another, each on a beat of its own.
+
+<GutCheck
+  id="f3-gut-impulse"
+  title="One wrong beat"
+  ask="Your impulse test sends 0, then −32768, then zeros. It fails with this message. In the specification, h[5] is 4608. Would you take this to the designer as a fault in the design?"
+  call="believe"
+  callWhy={{
+    check: "What would you check? The input is as simple as it gets, and seven of the eight taps came out right. Compare the two numbers digit by digit.",
+    wrong: "If the model or the alignment were wrong, other beats would differ too. Only one does.",
+  }}
+  reasons={[
+    "Exactly one tap is wrong, and it is wrong in a way people make: 4680 is 4608 with two digits swapped",
+    {text: "The sign is wrong", why: "The impulse is negative, so every tap comes out with its sign turned. That is expected, and the model agrees."},
+    {text: "An error of 72 steps is too large for rounding", why: "True, and it helps. But what convinces is that one tap alone is off."},
+  ]}
+  reason={0}
+  tell="An impulse turns a filter into a list you can read. Beat 1 carries the impulse, so beat 6 carries h[5]. One wrong number in a list of eight is a typing error, and 4608 against 4680 even shows which one. With random samples the same fault gives thousands of small differences and no hint. So start with an impulse whenever you meet a filter, and read its output next to the table of taps."
+>
+
+```text
+impulse: m beat 6: got -4680 last=0, expected -4608 last=0
+```
+
+</GutCheck>
+
+### The worst case
+
+Line 2 mentions a clip. When does this filter clip? Its gain for a constant is 1.0, so it looks as if it never could. But four of the taps are negative, and a sample can be negative too. The largest possible sum comes from eight full-scale samples, each with the sign of its tap:
+
+$$
+\sum_k |h_k| = 2 \, (1024 + 1536 + 4608 + 14336) = 43008, \qquad \frac{43008}{32768} = 1.3125
+$$
+
+So the output can reach 1.31 times full scale, 2.4 dB over. A filter with a gain of 1 in its passband needs room above 1, or a clip that works.
+
+<NumericAnswer
+  id="f3-fir-growth"
+  title="How many bits for the sum?"
+  prompt="Samples are 16-bit signed numbers, and the sizes of the taps add up to 43,008. What is the smallest signed word, in bits, that can hold any sum this filter can produce?"
+  answer={32}
+  tolerance={0.1}
+  unit="bits"
+  traps={[
+    {value: 35, why: "That is the safe formula: 16 + 16 bits for a product, plus 3 for eight of them. It is right for any eight taps. For these taps the sum is smaller. The design uses 35, and that is fine."},
+    {value: 31, why: "31 bits reach up to 2^30 = 1,073,741,824. The largest sum is 43,008 × 32,768 = 1,409,286,144."},
+    {value: 33, why: "One too many. Check: 2^31 = 2,147,483,648 is above the largest sum."},
+  ]}
+  explain="The largest size is 43,008 × 32,768 = 1.409 × 10^9. That lies between 2^30 and 2^31, so 31 bits for the size and one for the sign: 32. A designer who keeps 31 bits has a filter that works until the day the signal is large, and then flips the sign of the output. One of the planted bugs is exactly that."
+/>
+
+Will random samples find the clip? With uniform random samples the output clips about once in 800 beats. A run of 2,000 samples gives two or three clips on average, and one run in eleven gives none. So do not leave it to chance. Build the eight samples from the signs of the taps, and assert in the test itself that the model clips. Otherwise somebody changes a tap one day, and the test goes on passing without testing the clip.
+
+```python
+top = np.where(TAPS[::-1] > 0, 32767, -32768)
+assert model(top)[-1] == 32767, "this test does not reach the clip"
+```
+
+<GutCheck
+  id="f3-gut-one-step"
+  title="One step, once"
+  ask="On another copy of the filter the same test gives this. The values are right to within four parts in 100,000. Is the design good enough?"
+  call="wrong"
+  callWhy={{
+    believe: "Close, yes. But does line 2 of the specification leave any room for a step?",
+    check: "You have what you need: an exact specification, an exact model, and a difference. Which way does it go?",
+  }}
+  reasons={[
+    "The specification fixes the rounding exactly, so an exact match is required, and one step low is what a missing half step looks like",
+    {text: "The relative error is too large for a 16-bit filter", why: "It is small, and a data sheet might accept it. The reason to reject it is that the specification says exactly what the result must be."},
+    {text: "The model uses floating point", why: "It uses 64-bit integers, which are exact here."},
+  ]}
+  reason={0}
+  tell="When the arithmetic is fixed by the specification, close is wrong. One step low, on results that are not ties, is the signature of rounding down. Look at the mean error over a few thousand random samples, as in module 2: it will be half a step low, and that is a line at 0 Hz in everything that comes after the filter."
+>
+
+```text
+worst_case: m beat 4: got -26625 last=0, expected -26624 last=0
+```
+
+</GutCheck>
+
+### Backpressure must not change a single bit
+
+Line 4 is the line that matters most in a streaming design, and it has a neat test. Send the same samples twice, once at full speed and once with gaps and stalls. The outputs must be identical, whatever they are. You do not even need a model for it. With the model you get it for free: one list of expected values, and every kind of traffic has to produce it.
+
+Faults of this kind come from one mistake: some part of the pipeline moves when the rest stands still. So make the stalls irregular, and make both sides busy at once. A stall with an empty input shows nothing.
+
+## Two changes that no test can find
+
+Suppose you plant two more bugs. One reverses the order of the taps. The other keeps the sum in 32 bits instead of 35.
+
+<Quiz
+  id="f3-equivalent"
+  title="They survive everything"
+  questions={[
+    {
+      prompt: "Your tests catch neither of these two. What is the right conclusion?",
+      choices: [
+        {text: "The tests have two holes", why: "Try to write a test that fails. Which input would give a different output?"},
+        "Both changes leave every output as it was, so there is nothing to catch",
+        {text: "They only show at full scale, and the tests do not go there", why: "The worst-case test does go there, and it still passes. 32 bits are exactly enough for these taps."},
+      ],
+      answer: 1,
+      explain: "The taps are symmetric, so reading them backwards gives the same filter. And the largest sum fits in 32 bits, as you have just worked out. These are equivalent mutants. We ran the second one: the reference test passes, as it should.",
+    },
+    {
+      prompt: "Somebody replaces the taps with a set that is not symmetric, and whose sizes add up to 70,000. What about the two changes now?",
+      choices: [
+        {text: "They are still harmless, because the structure is the same", why: "Both were harmless because of these particular taps."},
+        "Both become real bugs, and the same tests catch them",
+        {text: "Only the reversed order matters", why: "70,000 × 32,768 = 2.29 × 10^9 is above 2^31, so the 32-bit sum overflows too."},
+      ],
+      answer: 1,
+      explain: "That is the reason to keep a fault that does no harm today out of a design, and the reason to keep the tests for it.",
+    },
+  ]}
+/>
+
+## Done, and how you know
+
+"Done" is a decision, and it is called <Term>sign-off</Term>. Make it from evidence that somebody else could check:
+
+- Every line of the specification has a test, and you can name it.
+- Every test counts its checks and fails at zero.
+- Coverage is complete against a list you would defend in a review, with a reason next to each bin you took out.
+- All planted bugs are caught, and the survivors are shown to be harmless.
+- The worst case, the longest stall, the full buffer, a reset in the middle and the full speed have all been tested on purpose, and not by luck.
+- New seeds have stopped finding anything, for three divided by the failure rate you are prepared to accept.
+- It all runs with one command, on every push.
+
+None of that says that the design is right. It says how hard you tried to show that it is wrong, and that is the most a test can ever say.
+
+## Lab: sixteen letters
+
+Work on one block at a time, with `make fifo` and `make fir`.
+
+1. Finish the plan table in the comment at the top of each test file.
+2. Write the FIFO tests. `../axis.py` has the source, sink, monitor and scoreboard from module 3, and `../fcov.py` has the coverage. Print the highest level in every test.
+3. Each time a letter is caught, read your test's own message and write down in one sentence what is wrong in the design. Only then look it up in the bug file. Being able to name the fault from the message is half of the skill.
+4. Write the filter's model and its tests. Impulse first.
+5. Run everything again with `HDL=vhdl`.
+6. When you have sixteen of sixteen, run your tests with ten other seeds: `python3 ../grade.py --good --seed 11 --bugs bugs_fifo.yaml`. Does the coverage still close?
+
+```bash
+make fifo
+make fir
+make grade HDL=vhdl
+make solution              # the reference: 8 of 8 and 8 of 8
+```
+
+`make bug NAME=fifo_d` prints what was changed for one letter. Save it for the end.
+
+**Further, if you like it here:**
+
+- Prove the FIFO with the tools of [module 6](./06-assertions-and-formal.mdx). Set DEPTH to 4, and start with the level. Which of the eight letters does the proof catch?
+- Write your own planted bug, one that your tests miss. Then fix the tests.
+- Copy the workflow of [module 7](./07-regression-and-ci.mdx) into a repository of your own, with your two tests in it. It is a good thing to show in an interview.
+
+<Ask id="f3-ask-verify-fifo" />
+
+## Check your work
+
+- [ ] `make grade` ends with 8 of 8 twice, in both languages.
+- [ ] For each letter, you can say in one sentence what was wrong and which test found it.
+- [ ] Your FIFO test fails if the FIFO was never full.
+- [ ] Your filter test contains the eight samples that give the largest sum, and asserts that they clip.
+- [ ] Someone else can read your plan and find a line that you forgot.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `level says ..., but ... beats are inside` on the good design | You count a beat on the wrong clock, or your count does not start from an empty FIFO | Compare before you update the count, at each `RisingEdge` |
+| `N bins never hit: level x moves: full & none ...` | The traffic never fills the FIFO | Add stretches with a stall of 0.9 and no gaps |
+| A filter test fails from the second packet on | The model starts afresh for each packet | One `np.convolve` over the whole stream |
+| Everything after the first few outputs is shifted by one | The model or the test dropped the first outputs | The filter gives one output per input from the first sample on |
+| The second run inside one test behaves strangely | Two clocks were started on the same pin | Start the clock once per test |
+| One letter stays MISSED | You may be testing its line, but not at the moment it needs | Read your plan's third column again. Then read `needs` in the bug file |
+
+## What to remember
+
+- Plan from the specification: one row per line, and the stimulus is the hard column.
+- For a buffer, ask how full it got. Traffic that never changes never visits both ends.
+- For a filter: an impulse to read the taps, the signs of the taps for the worst case, and an exact model for everything else.
+- Backpressure may change when, and never what.
+- A surviving planted bug is either a hole in the test or no bug at all. Find out which.
+- You cannot see the hole in a test by reading it.
+
+<Sources
+  from={{}}
+  note={<>Arm IHI 0051, <i>AMBA AXI-Stream Protocol Specification</i>. The <a href="https://docs.cocotb.org/en/stable/">cocotb documentation</a>. NumPy reference, <a href="https://numpy.org/doc/stable/reference/generated/numpy.convolve.html">numpy.convolve</a>. The level statistics follow from a simple birth and death process, derived on the page and checked with a million simulated clocks. Clip rates were measured on a thousand simulated runs of 2,000 samples. All messages are output from the lab, on Icarus Verilog and GHDL.</>}
+/>

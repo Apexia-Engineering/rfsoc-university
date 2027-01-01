@@ -23,7 +23,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import hlslab  # noqa: E402
-import model  # noqa: E402
+import tuner_model as model  # noqa: E402
 
 
 @functools.lru_cache(maxsize=None)

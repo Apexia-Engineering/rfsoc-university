@@ -72,6 +72,7 @@ With $n$ = 4096 the bins are 600 kHz apart and the axis runs from 0 to 2457.0 MH
 `labs/first-capture/first_capture.py` multiplies the capture by a **Blackman-Harris <Term>window</Term>** before the FFT and divides by the sum of the window. Two things follow:
 
 - **0 dBFS is a complex tone of amplitude 1.0** in the samples `transfer()` returns, when it sits exactly on a bin. A tone of amplitude 0.25 reads −12.0 dBFS. How many dBm that is at the SMA is what module 8 measures.
+- **The ADC clips well before 0 dBFS on this scale.** It takes real samples, and the mixer that makes complex ones keeps half the amplitude of a real tone. So a tone that just fills the ADC reads about −6 dBFS here, with I and Q peaking at 0.5. Treat anything above −7 dBFS as close to clipping.
 - **Strong tones stay in their own bins.** Without a window, a tone that falls between bins smears across the spectrum: ten bins away it is still only 30 dB down, enough to hide a weaker signal there. The window's price is a wider peak, 8 bins between its first nulls, and a reading up to 0.83 dB low when the tone falls halfway between two bins.
 
 The <Term>noise floor</Term> the lab reports is the average power per bin away from the peak.<FieldNote>It is a plain average, so a second strong line pulls it up. One other line at −27 dBFS lifts this figure from −99 to −60 in a 4096-sample capture. When a floor surprises you, look at the plot, or take the median instead.</FieldNote> Here is a simulated 1000 MHz tone at amplitude 0.25, with noise 60 dB below full scale:
@@ -183,6 +184,8 @@ cd courses/c101-first-light/labs/first-capture
 python3 first_capture.py --board --tx 1 --rx 3 --rf 1000
 ```
 
+The last line it prints says whether the tone is unbroken. The section "Did every sample arrive?" below explains it.
+
 ADC_A is receiver channel 3, as you confirmed in module 1. To see the spectrum, run this in a notebook in that folder:
 
 ```python
@@ -215,6 +218,69 @@ The floor will not be the simulation's −93 dBFS, because the model's noise is 
 
 <Limits id="c101-floor-32768" />
 
+## Did every sample arrive?
+
+A long capture can look fine and have a hole in it. Here is why, in numbers. Each complex sample is 4 bytes, so one channel makes 2457.6 × 4 = **9830 MB/s**. The base overlay's road to the processor's memory is 128 bits wide at 310 MHz: **4960 MB/s**, half of that. The rest has to wait in <Term>FIFO</Term> memories on the way. If they fill up, samples are thrown away, and `transfer()` does not tell you. It counts what it asked for, not what arrived.
+
+So how much room is there? I and Q each have their own DMA, and each DMA holds 32,768 bytes. That gives you one rule to remember and two cases to know:
+
+| Capture | What happens |
+| --- | --- |
+| up to **16384** samples, any channel | 32,768 bytes each for I and Q. The whole capture fits in the DMAs, so nothing can be lost |
+| 32768 samples on ADC_A, ADC_C or ADC_D | A second FIFO of 8,192 bytes for I and another for Q helps. It should fit, as long as the memory takes data at about 86% of full speed or better |
+| 32768 samples on **ADC_B** | This channel is built without the second FIFO. By our count I or Q loses about 2,000 samples near the end, and more when the memory is busy |
+
+These numbers come from the overlay's design files and from AMD's source for the DMA, put through a small model. Nobody has measured them on a board for this course. That is a good reason to let every long capture prove itself, and there are three quick ways:
+
+1. **Count the bytes.** After a capture of `n` samples, each DMA should have received `2 * n`:
+
+   ```python
+   x = rx.transfer(32768)
+   rx.axi_dma_real.recvchannel.transferred, rx.axi_dma_imag.recvchannel.transferred   # expect 65536 twice
+   ```
+
+2. **Watch the tone turn.** In a loopback both ends share one clock, so the tone turns at one steady rate from the first sample to the last. Lost samples move everything behind them, and the tone jumps.
+3. **Compare the floors.** The floor at 32768 samples must be 9.0 dB below the one at 4096. A hole smears the tone over the whole spectrum and lifts it.
+
+`first_capture.py --board` does the first two for you and prints the answer. This is what one missing group of eight samples looks like, which is the smallest loss there can be, because the fabric moves eight at a time:
+
+```bash
+python3 first_capture.py --simulate --n 32768 --lose 8
+```
+
+```text
+32768 samples, 75.0 kHz bins, centred on 1228.8 MHz: peak at 1000.0 MHz, -12.9 dBFS; floor -80.6 dBFS per bin
+tone leaves its track by up to 92 degrees, from about sample 24576: samples were lost
+```
+
+<Limits id="c101-capture-steady" />
+
+If samples go missing, two things may also happen on the board. `transfer()` may **never return**, because the marker that ends the capture was among the lost samples and the DMA is still waiting for it. Stop the kernel and load the overlay again. Or it returns, and the end of the array is not from this capture at all. In both cases the cure is the same: take 16384 samples. That costs you 3 dB of floor and nothing else.
+
+<GutCheck
+  id="c101-gut-longer-is-worse"
+  title="Longer, and worse"
+  ask="Two captures of the same tone, one after the other. The peak is right both times. Would you use the long one?"
+  call="wrong"
+  callWhy={{believe: "The peak is fine. Now compare the floors. Which way should the second one have moved, and by how much?", check: "A third capture might differ, but this one is already spoiled. What should eight times the samples do to a noise floor?"}}
+  reasons={[
+    "The floor should have dropped by 9 dB and it rose by 13, so this capture is not one unbroken stretch of the tone",
+    {text: "The noise is higher because more samples hold more noise", why: "There is more noise in total, but it is shared among eight times as many bins. Each bin holds less."},
+    {text: "The peak fell from −12.4 to −12.9 dBFS, so the cable is loose", why: "Half a decibel is a clue, but a loose cable lowers the tone and leaves the floor where it was."},
+  ]}
+  reason={0}
+  tell="Noise goes down by 3 dB for every doubling. When a longer capture has a higher floor, the extra samples did not join up with the first ones. One break in the tone is enough: the FFT has to build the step from every frequency it has. Here eight samples of 32,768 are missing, and nothing in the samples themselves looks odd. The same happens when you join two separate captures end to end."
+>
+
+```text
+ 4096 samples, 600.0 kHz bins, centred on 1228.8 MHz: peak at 1000.2 MHz, -12.4 dBFS; floor -93.3 dBFS per bin
+32768 samples, 75.0 kHz bins, centred on 1228.8 MHz: peak at 1000.0 MHz, -12.9 dBFS; floor -80.6 dBFS per bin
+```
+
+Simulated with the lab: the second capture has lost eight samples.
+
+</GutCheck>
+
 ## Move the NCO
 
 The capture covers 2457.6 MHz centred on the ADC's NCO. To look somewhere else, move the NCO:
@@ -244,6 +310,8 @@ Keep the NCO and the axis together: pass the same `nco` to `freq_axis` and `peak
   explain="1500 − 1600 = −100 MHz, so the tone sits 100 MHz below the centre, about 167 bins below the centre (−100 / 0.6). The lab's --simulate --rf 1500 --nco 1600 run shows it at 1499.8 MHz."
 />
 
+**A moved NCO shows some signals twice.** With the NCO at 1600 MHz the axis runs from 371.2 to 2828.8 MHz, and the ADC has nothing real to show above 2457.6. What you see there is zone 1 again, mirrored. A tone at 2400 MHz gives two lines of the same size, at 2400 and at 4915.2 − 2400 = 2515.2 MHz. Lower down the copy gets through the filter's slope: a tone at 2000 MHz leaves a second line at 457.6 MHz, 17 dB weaker. For tones below about 1840 MHz the filter removes the copy, which is why the 1500 MHz tone above looks clean. Put the NCO back to 1228.8 MHz when you want the whole of zone 1 with the fewest copies.
+
 When a reading is off, the size of the error names the mistake:
 
 <Limits id="c101-nco-error" />
@@ -260,6 +328,7 @@ tx.control.enable = False
 - [ ] `make test` passes in `labs/first-capture`, and you can explain both simulated output lines.
 - [ ] On the board, the 1000 MHz tone reads at 1000.2 MHz with 4096 samples, and at 1000.0 MHz with 32768.
 - [ ] With the NCO at 1600 MHz, the same tone still reads at its true frequency, because you passed `nco=1600`.
+- [ ] `first_capture.py --board --n 16384` and `--n 32768` both end with `none lost`, or you know which length to stay below.
 
 ## If it does not work
 
@@ -267,6 +336,8 @@ tx.control.enable = False
 | --- | --- | --- |
 | The tone reads 371.2 MHz too high or too low after moving the NCO | The axis still uses 1228.8 MHz | Pass the same `nco` to `peak` and `freq_axis` as you set on the block |
 | Moving the NCO changes nothing | `UpdateEvent` was not called | Use `fc.set_adc_nco`, which calls it |
+| `transfer()` never returns | The end of a long capture was lost, or the converter has no clock | Stop the kernel, load the overlay and run `base.init_rf_clks()`, then take 16384 samples or fewer |
+| `samples were lost`, or fewer bytes than `2 * n` | The FIFOs filled up in a long capture | Take 16384 samples. Please [tell us](https://github.com/Apexia-Engineering/rfsoc-university/issues/new) the channel and the length |
 | `ValueError: Packet size incorrect, should be in range 16 to 32768.` | `n` outside the range `transfer()` accepts | Use 16 to 32768 samples |
 | `ModuleNotFoundError: No module named 'first_capture'` | The notebook is in another folder | Open it in `labs/first-capture`, or add that folder to `sys.path` as in module 2 |
 
@@ -279,5 +350,5 @@ tx.control.enable = False
 
 <Sources
   from={{}}
-  note={<>The base overlay's radio driver, <code>rfsystem/hierarchies.py</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (sample scaling, packet limits, mixer frequencies and event sources). The <code>xrfdc</code> driver in <a href="https://github.com/Xilinx/PYNQ">PYNQ</a> (<code>UpdateEvent</code>, <code>EVENT_MIXER</code>). AMD PG269 v2.6 (mixer and decimation filter). AMD DS926 (RF-ADC noise density). F. J. Harris, "On the use of windows for harmonic analysis with the discrete Fourier transform", Proc. IEEE 66(1), 1978 (Blackman-Harris window, scalloping loss and noise bandwidth).</>}
+  note={<>The base overlay's radio driver, <code>rfsystem/hierarchies.py</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (sample scaling, packet limits, mixer frequencies and event sources), its <code>packet_generator</code> core and the 4x2's <code>base.tcl</code> (bus widths, clocks and FIFOs on the way to memory). AMD's AXI DMA source, as shipped with Vivado (depth of the DMA's own FIFO), and AMD PG059 (the 512-deep FIFO of the AXI Interconnect). The <code>xrfdc</code> driver in <a href="https://github.com/Xilinx/PYNQ">PYNQ</a> (<code>UpdateEvent</code>, <code>EVENT_MIXER</code>). AMD PG269 v2.6 (mixer and decimation filter). AMD DS926 (RF-ADC noise density). F. J. Harris, "On the use of windows for harmonic analysis with the discrete Fourier transform", Proc. IEEE 66(1), 1978 (Blackman-Harris window, scalloping loss and noise bandwidth).</>}
 />

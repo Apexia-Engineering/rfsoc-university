@@ -1,0 +1,218 @@
+---
+title: "Install SoC Blockset's support for RFSoC, and what it does not support"
+sidebar_label: "4. SoC Blockset for RFSoC"
+sidebar_position: 4
+description: Install the support package for AMD devices, find out which RFSoC boards it builds for, and set up the route that works for the RFSoC 4x2, which is not one of them.
+tools: [matlab, vivado]
+weight: useful
+matters: The course's Tier 1 board is not supported by SoC Blockset, and the product page does not say so in those words.
+tool_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [13]
+---
+
+By the end of this module you know whether SoC Blockset can help with your board. If it can, its support package is installed and connected. If it cannot, and for the RFSoC 4x2 it cannot, you have the route that does work, and a real design that took it.
+
+**You need:** for the installation, MATLAB with SoC Blockset and HDL Coder, on Windows or Linux. For the decision, nothing. If you own an RFSoC 4x2, read to the end of the next section and then the one called "The route for the RFSoC 4x2".
+
+## Is your board on the list?
+
+SoC Blockset needs a <Term>support package</Term> for each family of boards: their pins, clocks, memory, Linux image and ready-made Vivado designs, which it calls <Term>reference designs</Term>. The one for AMD parts is called *SoC Blockset Support Package for AMD FPGA and SoC Devices*. Its list of RFSoC boards is short:
+
+| Board | Chip | Supported | Notes from MathWorks' table |
+| --- | --- | --- | --- |
+| ZCU111 | ZU28DR, Gen 1 | yes | The most complete support, with several reference designs |
+| ZCU208 | ZU48DR, Gen 3 | yes | Modelling, IP core generation, verification |
+| ZCU216 | ZU49DR, Gen 3 | yes | The same |
+| ZCU670 | ZU67DR, DFE | partly | No verification features, no multi-tile synchronization |
+| **RFSoC 4x2** | **ZU48DR, Gen 3** | **no** | **Not in the table** |
+| RFSoC 2x2 | ZU28DR, Gen 1 | no | Not in the table |
+
+So, plainly: **SoC Blockset does not build for the RFSoC 4x2.** We checked MathWorks' current table in December 2026.
+
+It is tempting to argue that the 4x2 has the same chip as the ZCU208. It does, and this is where the line runs:
+
+| Depends on the chip only | Depends on the board |
+| --- | --- |
+| The behaviour of the RF data converters in simulation | Which converter goes to which connector |
+| Generated HDL | The clock chips and how they are programmed |
+| DSP and memory counts | DDR memory type, timing and pins |
+| | The Linux image and its device tree |
+| | The ready-made Vivado design |
+
+Everything on the left works for a 4x2 if you choose the ZCU208 as the model's board. Everything on the right is wrong for it. A bitstream that SoC Builder makes for a ZCU208 has the ZCU208's pins in it. Do not load it on a 4x2.<FieldNote>Same chip, wrong pins is not a harmless mistake. An output of the FPGA may drive a net that another chip on the board is driving too. The two fight, both get warm, and nothing tells you. Never load a bitstream that was built for another board, not even to see whether the LED blinks.</FieldNote>
+
+<Quiz
+  id="s6-4x2-support"
+  title="What can a 4x2 owner do?"
+  questions={[
+    {
+      prompt: "You own an RFSoC 4x2 and have SoC Blockset. Which of these is sound? Choose all that apply.",
+      choices: [
+        "Simulate a receive chain, with the board set to ZCU208, to study the converter's decimation and data width",
+        "Generate the filter as an IP core and place it in a Vivado design made for the 4x2",
+        {text: "Let SoC Builder make a ZCU208 bitstream and load it on the 4x2", why: "Pins, clocks and memory belong to the other board. At best nothing works."},
+        {text: "Boot the ZCU208 Linux image from the package on the 4x2", why: "Its boot files describe other memory and other peripherals."},
+      ],
+      answer: [0, 1],
+      explain: "The chip side carries over and the board side does not. Ask of every feature: does it need to know a pin, a clock chip or the DDR? If yes, it is board-specific.",
+    },
+  ]}
+/>
+
+## The route for the RFSoC 4x2
+
+Use the tools for what they are good at, and keep the board out of it:
+
+```mermaid
+flowchart LR
+    A[Model in MATLAB<br/>or Simulink] --> B[HDL Coder<br/>target: Generic Xilinx Platform]
+    B --> C[IP core<br/>AXI4-Stream and AXI4-Lite]
+    C --> D[Your Vivado design for the 4x2<br/>converters, clocks, DMA]
+    D --> E[Bitstream<br/>on PYNQ]
+```
+
+**Generic Xilinx Platform** is a target in HDL Coder's IP core workflow that knows no board. It writes an ordinary Vivado IP core with AXI ports. You add it to a block design that already works on your board, such as the one you build in course 120 or PYNQ's base overlay. Course 160 does exactly this.
+
+This is not a theory. The University of Strathclyde's open-source [spectrum analyzer](https://github.com/strath-sdr/rfsoc_sam) runs on the RFSoC 4x2, the RFSoC 2x2, the ZCU111 and the ZCU208. Its FFT and spectrum processing came out of HDL Coder, its decimation filters came out of System Generator, and the report HDL Coder wrote is in the repository. It names the target:
+
+```text
+IP core name       SpectrumAnalyser
+Target platform    Generic Xilinx Platform
+Target tool        Xilinx Vivado
+Target language    VHDL
+Model              spectrum_analyser
+HDL Coder version  3.16
+```
+
+One generated core, four boards, and a Vivado project per board around it. Course 160 opens that core and measures it.
+
+### Could you add the 4x2 yourself?
+
+Yes, in principle. SoC Blockset has an interface for new boards (`soc.sdk.BoardSupport`), and MathWorks documents it with a ZCU106 and a PYNQ-Z2 as examples. HDL Coder has one too (`hdlcoder.Board` and `hdlcoder.ReferenceDesign`). Before you start, know this:
+
+- Neither example is an RFSoC. MathWorks' pages do not say whether the RF Data Converter block works on a custom board.
+- You have to supply the Vivado design, the constraints and the Linux side yourself. That is most of a board support package, and it needs redoing for each Vivado version.
+- You gain the button. You still need to understand everything behind it.
+
+For one design it is not worth it. For a laboratory with twenty 4x2 boards and a MATLAB course every year, it might be.
+
+<Quiz
+  id="s6-when-board-def"
+  title="Worth a board definition?"
+  questions={[
+    {
+      prompt: "Your group has one 4x2 and wants two filters designed in Simulink on it this year. What do you recommend?",
+      choices: [
+        {text: "Write a board definition first, so that everything after it is one click", why: "Weeks of work that must be repeated for new tool versions, to save a few minutes, twice."},
+        "Generate IP cores for the generic platform and place them by hand",
+        {text: "Buy a ZCU208, because it is supported", why: "It would work, and it costs several times the board you have. For two filters, placing a core by hand is enough."},
+      ],
+      answer: 1,
+      explain: "Placing an IP core in a block design takes minutes. Automation pays back when you repeat something often, and this is twice.",
+    },
+  ]}
+/>
+
+## If your board is on the list: install the package
+
+1. In MATLAB, open **Home > Add-Ons > Get Hardware Support Packages**.
+2. Search for *SoC Blockset Support Package for AMD FPGA and SoC Devices*. Older pages say Xilinx instead of AMD.
+3. Sign in and install it. The package is free, and it does nothing without a SoC Blockset license.
+4. At the end, choose **Setup Now**. The wizard walks through the host's network card, the microSD card, and the first connection. On Linux some steps are manual, and the wizard links to them.
+5. Point MATLAB at the Vivado that the package was tested with. That is not the course's Vivado: see [module 2](./02-version-pairs.mdx).
+
+```matlab
+hdlsetuptoolpath('ToolName', 'Xilinx Vivado', 'ToolPath', '<path to the tested vivado program>');
+matlabshared.supportpkg.getInstalled          % lists the packages and their versions
+```
+
+The card that the wizard writes contains MathWorks' own Linux, not PYNQ. Use a second card and label both.
+
+<GutCheck
+  id="s6-gut-same-chip"
+  title="It builds, so it must be right"
+  ask="May she load this bitstream?"
+  call="wrong"
+  callWhy={{
+    believe: "Vivado checks a design against the constraints it was given. It cannot know which board is on your desk.",
+    check: "The board line settles it. There is nothing to measure, and trying it is the one thing you should not do.",
+  }}
+  reasons={[
+    "The constraints are for the ZCU208's pins, and the board on the desk is an RFSoC 4x2",
+    {text: "The worst negative slack is too small", why: "Positive slack means timing is met, however small it is. It is not the problem here."},
+    {text: "The chip is different", why: "It is the same chip, which is why Vivado had no reason to complain."},
+  ]}
+  reason={0}
+  tell="Three greens and the wrong name on the first line. Vivado verified the design against the ZCU208's constraint file, perfectly. Before you program any board, compare one thing by eye: the board in the project and the board on the desk."
+>
+
+A summary a student wrote before programming her RFSoC 4x2. The layout is ours and the situation is made up.
+
+```text
+Hardware board     Xilinx Zynq UltraScale+ RFSoC ZCU208 Evaluation Kit
+Device             xczu48dr
+Timing             met, WNS +0.021 ns
+Design rule check  passed
+Bitstream          written
+Board on the desk  RFSoC 4x2 (xczu48dr)
+```
+
+</GutCheck>
+
+## Is it worth having for simulation alone?
+
+Sometimes. The RF Data Converter block can simulate decimation, interpolation and the mixers, and it checks the numbers you type against the chip's limits. It knows, for instance, which decimation factors a Gen 3 part has, and that an ADC of a ZU48DR runs from 1000 to 5000 MSPS and one of a ZU49DR from 500 to 2500 MSPS. That catches a plan that cannot work before you open Vivado.
+
+You do not need the product for that, though. A few lines of Python know the same limits. The lab `chain-plan` in course 160 is that script, and here is what it says about the capstone's converter settings on a ZCU216:
+
+```text
+RF-ADC                       4915.20 MSPS  real
+mixer and decimate by 16      307.20 MSPS  complex, 1228.8 MHz at 0 Hz
+fabric clock                  307.20 MHz   1 complex sample per clock
+usable band                  1105.92 to 1351.68 MHz
+4915.2 MSPS is outside the XCZU49DR's RF-ADC range, 500 to 2500
+```
+
+<NumericAnswer
+  id="s6-zcu216-decimation"
+  title="Move the plan to a ZCU216"
+  prompt="The ZCU216's ADCs stop at 2500 MSPS, so you run them at 2457.6. Which decimation factor keeps the stream at 307.2 MSPS?"
+  answer={8}
+  tolerance={0.01}
+  traps={[
+    {value: 16, why: "That gives 153.6 MSPS. The converter now runs at half the rate, so half the decimation is enough."},
+    {value: 2, why: "2457.6 / 2 is 1228.8 MSPS, which needs four samples per clock at 307.2 MHz."},
+  ]}
+  explain="2457.6 / 307.2 = 8, and 8 is on the list of Gen 3 decimation factors. One thing does not carry over: with the slower converter, the first Nyquist zone ends at 1228.8 MHz. A band centred there lies half in zone 1 and half in zone 2, and the halves fold onto each other. The centre has to move too."
+/>
+
+<Ask id="s6-ask-unsupported-board" />
+
+## Check your work
+
+- [ ] You found your board in MathWorks' current table, or found that it is missing.
+- [ ] With a supported board: the package is installed, `getInstalled` lists it, and MATLAB reaches the board over the network.
+- [ ] With an RFSoC 4x2: you can explain the generic route in two sentences, and you have a Vivado design for your board to put a core into, or know that course 120 makes one.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| The 4x2 is missing from the **Hardware board** list | It is not supported | The generic route above. A reinstall does not add it |
+| The RF Data Converter block is missing from the library | The support package is not installed, only SoC Blockset | Install the package |
+| Setup cannot reach the board | The host's network card has another address, or PYNQ's card is in the slot | Use the address the wizard shows, and the card the wizard wrote |
+| The build stops at a version check | MATLAB found the wrong Vivado | `hdlsetuptoolpath` with the tested version |
+
+## What to remember
+
+- SoC Blockset builds for the ZCU111, ZCU208, ZCU216 and ZCU670. Not for the RFSoC 4x2.
+- Same chip does not mean same board. Never load another board's bitstream.
+- HDL Coder's generic platform works for every board: it makes an IP core, and you place it.
+- Writing your own board definition is possible, unproven for RFSoC, and rarely worth it for one design.
+
+<Sources
+  from={{}}
+  note={<>MathWorks, <a href="https://www.mathworks.com/help/soc/ug/supported-third-party-tools-and-hardware.html">SoC Blockset supported third-party tools and hardware</a>, <a href="https://www.mathworks.com/help/soc/ref/rfdataconverter.html">RF Data Converter block</a>, <a href="https://www.mathworks.com/help/soc/ug/reference-designs-for-rfsoc-devices.html">reference designs for RFSoC devices</a>, <a href="https://www.mathworks.com/help/soc/ug/what-is-board-support.html">What is board support?</a>, <a href="https://www.mathworks.com/help/soc/ug/Using-a-Custom-Board-with-SoC-Blockset.html">using a custom board</a> and <a href="https://www.mathworks.com/help/hdlcoder/ug/generate-a-custom-ip-core.html">generate a custom IP core</a>. University of Strathclyde, <a href="https://github.com/strath-sdr/rfsoc_sam">rfsoc_sam</a> (BSD 3-Clause): its README for the boards, and the report in <code>boards/ip/iprepo/SpectrumAnalyser_v1_1/doc</code>.</>}
+/>

@@ -49,7 +49,7 @@ class FakeBench:
 
 class BoardBench:
     source = "board"
-    known_spurs = (1228.8,)         # fs / 4, where the offset of the ADC's interleaved halves lands
+    known_spurs = (1228.8,)         # 2 fs / 8: offsets of the ADC's eight interleaved sub-ADCs
 
     def __init__(self, lab101: float):
         self.level = lab101

@@ -64,8 +64,11 @@ export function chain({stages, input, bw, adcNsd}: ChainState) {
 export function judgeChain(s: ChainState): Call {
   const c = chain(s);
   const tight = c.nodes.map((n, i) => ({...n, i: i + 1})).sort((a, b) => a.room - b.room)[0];
-  if (c.headroom <= 0) return {verdict: 'wrong', why: `The ADC clips: ${num(c.level, 1)} dBm arrives and full scale is +${ADC_FS_DBM} dBm. Take ${num(6 - c.headroom, 0)} dB of gain out before you look at anything else.`};
-  if (tight && tight.room < 10) return {verdict: 'wrong', why: `Stage ${tight.i} (${tight.name}) is compressing. Its input is ${num(tight.room, 0)} dB below its IIP3, and gain falls off from about 10 dB below. Reduce the gain in front of it.`};
+  const free = s.stages.findIndex((v) => v.gain < 0 && v.nf < -v.gain - 0.05);
+  if (free >= 0) return {verdict: 'wrong', why: `Stage ${free + 1} (${s.stages[free].name}) loses ${num(-s.stages[free].gain, 1)} dB with a noise figure of ${num(s.stages[free].nf, 1)} dB. No part at room temperature can do that: a loss is also a noise figure. Every number after it is too good.`};
+  // The first part that gives up comes first: what follows it gets a signal that is already bent.
+  if (tight && tight.room < 10) return {verdict: 'wrong', why: `Stage ${tight.i} (${tight.name}) is compressing. Its input is ${num(Math.abs(tight.room), 0)} dB ${tight.room < 0 ? 'above' : 'below'} its IIP3, and gain falls off from about 10 dB below. ${tight.i === 1 ? 'Put an attenuator in front, or a part with a higher IIP3.' : 'Reduce the gain in front of it.'}`};
+  if (c.headroom <= 0) return {verdict: 'wrong', why: `The ADC clips: ${num(c.level, 1)} dBm arrives and full scale is +${ADC_FS_DBM} dBm. Take ${num(10 - c.headroom, 0)} dB of gain out before you look at anything else.`};
   if (c.headroom < 10) return {verdict: 'suspicious', why: `Only ${num(c.headroom, 1)} dB of headroom. A single tone fits, but a wideband signal peaks some 10 to 12 dB above its average and will clip.`};
   if (tight && tight.room < 20) return {verdict: 'suspicious', why: `Stage ${tight.i} (${tight.name}) runs ${num(tight.room, 0)} dB below its IIP3. Two such tones make products only ${num(2 * tight.room, 0)} dB down. Check it before you blame the ADC.`};
   if (c.lift < 3) return {verdict: 'suspicious', why: `The ADC's own noise is ${c.lift < 0 ? 'above' : 'close to'} the chain's. The system noise figure is ${num(c.system, 1)} dB, not the ${num(c.nf, 1)} dB of the front end. Add gain.`};

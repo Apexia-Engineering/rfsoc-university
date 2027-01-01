@@ -1,0 +1,397 @@
+---
+title: "Capstone: an FM receiver, from NumPy to RTL"
+sidebar_label: "9. Capstone: FM receiver"
+sidebar_position: 9
+description: Take a broadcast FM receiver from a NumPy script through an integer golden model to RTL, one block at a time, until forty milliseconds of radio come out bit for bit the same.
+tools: [cocotb, iverilog, ghdl]
+weight: useful
+matters: A chain of blocks at four different sample rates is what real DSP work looks like. A finished one, with a golden model and a testbench, is also something you can show in an interview.
+engineer_review: pending
+rfsoc_book:
+  chapters: [7]
+  note: The chapter on complex exponentials is the background for the mixer, and for why I and Q carry a phase.
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import fmInput from './figures/fm-input.json';
+import fmMultiplex from './figures/fm-multiplex.json';
+import fmAudio from './figures/fm-audio.json';
+import fmNoWrap from './figures/fm-no-wrap.json';
+import sticks from './figures/deemphasis-sticks.json';
+import mixerSv from '!!raw-loader!./labs/fm-receiver/rtl/fm_mixer.sv';
+import mixerVhd from '!!raw-loader!./labs/fm-receiver/rtl/fm_mixer.vhd';
+import firSv from '!!raw-loader!./labs/fm-receiver/solution/fir_decim.sv';
+import firVhd from '!!raw-loader!./labs/fm-receiver/solution/fir_decim.vhd';
+import discSv from '!!raw-loader!./labs/fm-receiver/solution/fm_discriminator.sv';
+import discVhd from '!!raw-loader!./labs/fm-receiver/solution/fm_discriminator.vhd';
+import deSv from '!!raw-loader!./labs/fm-receiver/solution/deemphasis.sv';
+import deVhd from '!!raw-loader!./labs/fm-receiver/solution/deemphasis.vhd';
+
+By the end of this capstone you have a working FM broadcast receiver in RTL. It takes complex samples at 1.92 MSPS, tunes to one station between two stronger ones, and gives 16-bit audio at 48 kSPS that matches your Python model in every bit. You write the three blocks in the middle. Everything runs in simulation, on signals that the lab makes itself.
+
+**You need:** modules 2 to 6, and the HDL of your choice at the level of [F1](../f1-verilog) or [F2](../f2-vhdl). Do one block at a time.
+
+## The plan
+
+```mermaid
+flowchart LR
+  iq["I/Q<br/>1.92 MSPS"] --> mix["mixer<br/>station to 0 Hz"]
+  mix --> ch["low-pass,<br/>keep 1 in 8"]
+  ch -->|"240 kSPS"| disc["discriminator<br/>phase, then change of phase"]
+  disc --> af["low-pass,<br/>keep 1 in 5"]
+  af -->|"48 kSPS"| de["de-emphasis"]
+  de --> out["audio<br/>16 bits"]
+```
+
+The steps are the ones of this course, in order: a NumPy receiver, the same in integers, frozen test cases for every block, RTL for each block, then the chain. **Never debug the chain.** When every block is bit-true on its own, the chain works on the first or second try. When one is not, the chain only tells you that the audio sounds bad.
+
+## The signal
+
+An FM station moves its carrier frequency up and down with the audio. In the complex samples, frequency is how fast the phase turns:
+
+$$
+z(t) = A\, e^{\,j\phi(t)}, \qquad \frac{1}{2\pi}\frac{d\phi}{dt} = \Delta f \cdot m(t)
+$$
+
+Here $m(t)$ is the program, between −1 and +1, and $\Delta f$ is the largest swing, 75 kHz in the Americas and western Europe. So a receiver has one real idea in it: **measure the phase, and see how far it moved since the last sample.**
+
+The program is more than sound. The sum of left and right is where an old mono radio expects it, a steady **pilot** tone sits at 19 kHz, and the difference of left and right is hidden around 38 kHz. Our receiver is mono: it keeps the sum and throws the rest away.
+
+The lab makes its own radio band: the wanted station 250 kHz above the centre, two neighbours with twice its amplitude, and noise. Left carries 1000 Hz and right 2500 Hz, so you know what has to come out.
+
+<Plot data={fmInput} alt="Spectrum from minus 960 to plus 960 kHz with three humps, at minus 350, 250 and 650 kHz. The wanted one, at 250 kHz, is the weakest." caption="Simulated. The shaded band is what the channel filter keeps." />
+
+Run the model first. It is the complete receiver, in integers, next to the same thing in floating point:
+
+```bash
+cd ~/rfsoc-university/courses/f8-numpy-to-fpga/labs/fm-receiver
+make golden
+```
+
+```text
+76800 I/Q samples in, 1920 audio samples out
+  i        1920000 SPS   largest  24714   rms  10427.4
+  mix_i    1920000 SPS   largest  24726   rms  10411.9
+  chan_i    240000 SPS   largest   5118   rms   3425.4
+  disc      240000 SPS   largest  10335   rms   5247.8
+  wide       48000 SPS   largest   8259   rms   4175.5
+  audio      48000 SPS   largest   6310   rms   3265.6
+1000 Hz at 3690, 2500 Hz at 2777, everything else 2.45 rms: 62.5 dB
+in floating point: 3690, 2777 and 2.39 rms
+integers minus floating point: mean -0.003, rms 0.498, largest 2.14 LSB
+```
+
+Before you build anything, check one of those numbers by hand. If you can predict it, you understand the scaling of the whole chain.
+
+<NumericAnswer
+  id="f8-fm-amplitude"
+  title="Predict the audio level"
+  prompt="The discriminator gives 65,536 for one full turn per sample, at 240 kSPS. The left channel is a tone of amplitude 0.40 and the right has none at 1000 Hz. Mono is (L + R) / 2, and it uses 90 % of the 75 kHz swing. What amplitude should the 1000 Hz tone have at the output?"
+  answer={3686}
+  tolerance={8}
+  traps={[
+    {value: 7373, why: "That forgets the half in (L + R) / 2."},
+    {value: 4096, why: "That leaves out the 90 %. The other tenth of the swing belongs to the pilot."},
+    {value: 20480, why: "That is the output for the full 75 kHz swing. The tone uses 0.9 × 0.2 of it."},
+  ]}
+  explain="75 kHz is 75 / 240 of a turn per sample, or 20,480. Times 0.9, times 0.40 / 2, is 3686. The model measures 3690. The missing 0.1 % is real: the digital de-emphasis is not exactly the inverse of the analog one in the transmitter."
+/>
+
+## How many multipliers?
+
+Count clocks per sample, as in module 6. Nothing here is fast. At 1.92 MSPS, even a slow fabric clock has many clocks to spend on each sample, so this design **folds**: one multiplier per filter, used over and over.
+
+| Block | Samples per second in | Work per output | Clocks it has, at 16 per input sample | Clocks it uses |
+| --- | --- | --- | --- | --- |
+| Mixer | 1,920,000 | 4 products at once | 16 | 1 |
+| Channel filter, twice | 1,920,000 | 128 taps, every 8th sample | 128 | 128 |
+| Discriminator | 240,000 | 16 CORDIC steps | 128 | 18 |
+| Audio filter | 240,000 | 256 taps, every 5th sample | 640 | 256 |
+| De-emphasis | 48,000 | 1 product | 640 | 3 |
+
+<NumericAnswer
+  id="f8-fm-min-clock"
+  title="The slowest clock"
+  prompt="The channel filter has 128 taps, one multiplier, and gives one output for every 8 input samples at 1.92 MSPS. What is the lowest clock that keeps up, in MHz?"
+  answer={30.72}
+  tolerance={0.01}
+  unit="MHz"
+  traps={[
+    {value: 245.76, why: "That computes every output. A filter that keeps one in 8 computes only the one it keeps: 128 products per 8 samples."},
+    {value: 15.36, why: "That is half of what is needed. 128 / 8 = 16 clocks per input sample."},
+    {value: 61.44, why: "I and Q each have a multiplier of their own, so they do not add up."},
+  ]}
+  explain="128 taps / 8 samples = 16 clocks per input sample. 16 × 1.92 MHz = 30.72 MHz. The lab's receiver raises a flag called overrun if the clock is slower than that, and one of the tests runs it at 15 clocks per sample to see that it does."
+/>
+
+## Block 1: the mixer, given
+
+To move the station from 250 kHz to 0 Hz, multiply by a wave that turns the other way. A 32-bit <Term>phase accumulator</Term> steps by a constant for every sample. Its top 10 bits look up sine and cosine in a table of 1024 entries.
+
+This block is complete. Read it: it shows the style of the others, and it has two details to notice. The phase register **wraps, and that is right**, because a phase of one turn is a phase of zero. And it steps only when a sample arrives, for the reason you know from module 4.
+
+<Tabs groupId="hdl">
+<TabItem value="verilog" label="SystemVerilog" default>
+<CodeBlock language="verilog" title="rtl/fm_mixer.sv">{mixerSv}</CodeBlock>
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+<CodeBlock language="vhdl" title="rtl/fm_mixer.vhd">{mixerVhd}</CodeBlock>
+</TabItem>
+</Tabs>
+
+## Block 2: a filter that keeps one in R
+
+`work/fir_decim` is used three times: for I, for Q, and for the audio. In NumPy it is one line:
+
+```python
+np.convolve(x, h)[:len(x)][r - 1 :: r]
+```
+
+Hardware does not compute the outputs it would throw away. After every $R$-th sample a counter walks through the taps, and one multiplier and one accumulator do the sum. The memory, the counter and the control flags are written. You write three steps: read the right sample, accumulate, and round and clamp.
+
+Two things in the given part are worth a look, because both are easy to get wrong.
+
+**The sample memory is twice as long as the filter.** While the 128 products are being added up, new samples keep arriving. In a memory of exactly 128 places, the newest would land on the oldest, which is read last.
+
+**Which samples are kept is part of the specification.** `[r - 1 :: r]` and `[:: r]` are both correct decimators, and they give different numbers.
+
+<Quiz
+  id="f8-decimation-phase"
+  title="Off by a fraction"
+  questions={[
+    {
+      prompt: "Your decimator matches nothing: 9,596 of 9,600 outputs differ from the golden model. The audio sounds perfect. What is likely?",
+      choices: [
+        {text: "The taps are wrong", why: "Wrong taps would change the sound: they let the neighbours in or cut the highs."},
+        "It keeps a different one of every 8 samples, so each output is the right signal at a slightly different moment",
+        {text: "The rounding is wrong", why: "Rounding changes values by one. And it leaves about half of them right, not four in 9,600."},
+      ],
+      answer: 1,
+      explain: "That is the measured result of using `[:: 8]` and not `[7 :: 8]`. Shifting the list does not help, because the error is a fraction of an output sample. To find it, feed the block a single impulse and see which taps come out: with R = 8 you get every eighth tap, and the first one tells you the phase.",
+    },
+    {
+      prompt: "Why does the accumulator start at one half, and not at zero?",
+      choices: [
+        "Because the half has to be added once for rounding, and the start of the sum is a free place to do it",
+        {text: "To avoid an overflow", why: "It brings the sum a tiny bit closer to one."},
+        {text: "Because the first product arrives one clock late", why: "The flag `first` handles that. The half is about rounding."},
+      ],
+      answer: 0,
+      explain: "Add half, then drop the low bits: the rule of module 2. Loading the half at the start saves an adder at the end.",
+    },
+  ]}
+/>
+
+```bash
+make test BLOCK=fir            # add HDL=vhdl if that is your language
+```
+
+The starter says `176 of 176 outputs differ, first at 0: got 0, want -2`. Work from the first output on.
+
+## Block 3: the discriminator
+
+Now the one idea of FM. A <Term>discriminator</Term> turns frequency into a number. The phase of a sample is the angle of the point I + jQ. Python has `np.angle`. Hardware has a <Term>CORDIC</Term>, which finds an angle with nothing but shifts and adds.
+
+Picture the point on a dial. Turn it toward the horizontal axis by 45°, then by 26.6°, then 14.0°, each step half as steep as the last. At every step, look at which side of the axis you are on and turn the other way. Add up the angles, and after 16 steps the sum is the angle you started with. The steps were not picked at random. Turning by the angle whose tangent is $2^{-i}$ needs only a shift by $i$ places:
+
+$$
+x' = x + (y \gg i), \quad y' = y - (x \gg i), \quad a' = a + \arctan(2^{-i}) \qquad \text{for } y \ge 0
+$$
+
+and the opposite signs for $y < 0$. The vector grows by 1.65 along the way, which does not matter here, because you only want the angle. The register needs room for it, though.
+
+The angle is a 16-bit number in which 65,536 is a full turn. Then the output is the phase minus the last phase, in 16 bits.
+
+<GutCheck
+  id="f8-gut-phase-spikes"
+  title="Spikes in the audio"
+  ask="A first version keeps the phase difference in 17 bits, 'so that it cannot overflow'. Here are 2.5 ms of its output. Has the extra bit made it safer?"
+  call="wrong"
+  callWhy={{
+    believe: "A station swings by 75 kHz at most, which is 20,480 here. What would 60,000 mean?",
+    check: "You can read the height of the spikes off the axis, and compare it with a number you know.",
+  }}
+  reasons={[
+    "The spikes are 65,536 away from where they should be: the phase passed half a turn, and the difference was not allowed to wrap back",
+    {text: "The noise is too strong for FM", why: "Noise does make clicks in a weak FM signal. They are not all exactly one turn high, and this station is well above the noise."},
+    {text: "The CORDIC needs more steps", why: "More steps make small errors smaller. These errors are a full turn."},
+  ]}
+  reason={0}
+  tell="Phase is a circle. Going from 179° to −179° is a step of +2°, and plain subtraction says −358°. In 16 bits, with a full turn as 65,536, the subtraction wraps, and the wrapped result is the right one. This is the exception to everything you learned about overflow: for angles, the wrap is the arithmetic. So the fix for these spikes is to take a bit away."
+>
+
+<Plot data={fmNoWrap} alt="Output between minus 10000 and 10000 with narrow spikes up to plus and minus 60000." caption="Simulated: the integer model with the final wrap removed. 625 of 9,599 differences in 40 ms go the long way round." />
+
+</GutCheck>
+
+```bash
+make test BLOCK=disc
+```
+
+<Parsons
+  id="f8-cordic-step"
+  title="One step of the CORDIC"
+  prompt="Put one clock of the CORDIC in order, in SystemVerilog. Two lines do not belong."
+  lines={[
+    "if (y >= 0) begin",
+    "  x <= x + (y >>> i);",
+    "  y <= y - (x >>> i);",
+    "  a <= a + atan(i);",
+    "end else begin",
+    "  x <= x - (y >>> i);",
+    "  y <= y + (x >>> i);",
+    "  a <= a - atan(i);",
+    "end",
+  ]}
+  distractors={[
+    {text: "  y <= y - (x >> i);", why: "x can never be negative here, but y can, and the habit will catch you there: `>>` fills with zeros."},
+    {text: "  a <= a + 16'(i);", why: "The angle grows by the arctangent from the table, not by the step number."},
+  ]}
+  swappable={[[1, 2], [2, 3], [5, 6], [6, 7]]}
+/>
+
+Both lines use the old `x` and the old `y`. With `<=` you get that for nothing. In the Python model it takes two extra variables. Look for them in `cordic_phase`.
+
+## Block 4: de-emphasis
+
+FM stations boost the treble before they transmit, because that is where FM noise is worst. The receiver has to take it back with a simple low-pass, the <Term>de-emphasis</Term>. The time constant is 75 µs in the Americas and 50 µs in most of the rest of the world. <FieldNote>Use the wrong one and the radio still works. It sounds a little dull or a little sharp, and nobody can say why. A tone at 10 kHz comes out about 3 dB too high or too low. Constants like this belong at the top of the file with their source beside them.</FieldNote>
+
+In hardware it moves a fraction of the way to the input on every sample:
+
+$$
+s \leftarrow s + \alpha\,(x - s), \qquad \alpha = 1 - e^{-1/(48000 \times 75\,\mu s)} = 0.2425
+$$
+
+It has feedback, so it cannot be pipelined like the filters. It runs at 48 kSPS, where that costs nothing: this is the "move it to where the samples are slow" of module 6.
+
+The register `s` keeps 8 more bits below the point than the audio. Here is why:
+
+<Plot data={sticks} alt="Two decays from 2000 toward zero. The one without extra bits stops at 2 and stays there. The other reaches zero." caption="Computed: the same filter with 0 and with 8 extra bits, after the input goes to zero." />
+
+Without them, the filter never reaches zero. At $s = 2$ the next step would be $0.2425 \times 2 = 0.485$, which rounds to nothing, so it stays at 2 for ever. On music you would not notice. In a level meter, a loop filter or anything that should settle, you would. <FieldNote>The extra bits are called guard bits, and every filter with feedback needs some. The number follows from the coefficient: the smallest step that still moves the register is about half of 1/α, so a slow filter with α = 0.001 needs about nine bits only to avoid sticking.</FieldNote>
+
+```bash
+make test BLOCK=deemph
+```
+
+## The chain
+
+When the blocks pass, connect them. `rtl/fm_rx` is given, because it is only wires.
+
+```bash
+make test BLOCK=chain
+make test                # everything, the too-slow clock included
+make full                # 40 ms of radio through your RTL, about a minute
+```
+
+```text
+RTL: 1920 audio samples, 0 differ from the golden model
+1000 Hz at 3690, 2500 Hz at 2777, everything else 2.45 rms: 62.5 dB
+```
+
+The second line was measured on the samples that came out of the RTL. It is the same as the model's, to the last digit, and by now that should not surprise you. It is what zero differences means.
+
+<Plot data={fmAudio} alt="Audio spectrum with two lines at 1 and 2.5 kHz near minus 20 dBFS, a floor around minus 105 dBFS and a drop above 17 kHz." caption="Simulated, and bit-true to the RTL. The floor falls above 17 kHz, where the audio filter ends." />
+
+<Limits id="f8-fm-audio-snr" />
+
+Look at the discriminator's output as well. It shows what the audio filter is for, and it is a good test of your nerves:
+
+<GutCheck
+  id="f8-gut-multiplex"
+  title="Tones nobody sent"
+  ask="The program was two tones, 1000 and 2500 Hz. The discriminator shows both, and five more lines besides. Is your discriminator making spurs?"
+  call="believe"
+  callWhy={{
+    wrong: "Before you blame the block, write down the frequencies of the five. Do they have anything to do with FM stereo?",
+    check: "The axis tells you. One is at 19 kHz. Where is the middle of the other four?",
+  }}
+  reasons={[
+    "19 kHz is the pilot, and 35.5, 37, 39 and 40.5 kHz are 38 kHz plus and minus the two tones: a stereo station looks like this",
+    {text: "They are harmonics of the two tones", why: "Harmonics of 1000 Hz would start at 2000 and 3000, and there is nothing there. 35.5 and 40.5 kHz are not multiples of either tone."},
+    {text: "They are below the tones, so they do not matter", why: "They matter: they are within 6 dB of the music. That is why the audio filter has to remove them."},
+  ]}
+  reason={0}
+  tell="Name every line before you call one a spur. The pilot is at −20 dB, which is the 10 % that the transmitter gave it. The other four are the difference between left and right, moved up to 38 kHz. And the floor that rises to the right is another good sign: noise after an FM discriminator grows with frequency. A flat floor would be the thing to worry about."
+>
+
+<Plot data={fmMultiplex} alt="Spectrum from 0 to 120 kHz with lines at 1, 2.5, 19, 35.5, 37, 39 and 40.5 kHz and a noise floor that rises with frequency." caption="Simulated. The output of the discriminator before the audio filter, from the integer model." />
+
+</GutCheck>
+
+Then listen to it. `make listen` writes `build/listen.wav`, three seconds of a rising scale through the golden model. Your RTL gives the same bits, so this is what your hardware sounds like.
+
+## What it costs
+
+Yosys builds the whole receiver from **8 DSP slices, 4 small block RAMs, about 1,270 LUTs and 820 flip-flops**. Four of the multipliers are in the mixer, one in each filter and one in the de-emphasis. The RFSoC on a 4x2 board has 4,272 DSP slices.
+
+<NumericAnswer
+  id="f8-fm-stations"
+  title="A whole band"
+  prompt="You run the receiver at 307.2 MHz and not at 30.72. If you share its multipliers between stations, with memories to match, how many stations can this one set of multipliers serve?"
+  answer={10}
+  tolerance={0.1}
+  unit="stations"
+  traps={[
+    {value: 160, why: "That is the number of clocks per input sample. Each station needs 16 of them."},
+    {value: 534, why: "That is 4272 / 8, which is how many copies would fit. The question is about one set, used more often."},
+  ]}
+  explain="307.2 / 1.92 = 160 clocks per sample, and a station uses 16: ten stations from 8 multipliers. This is how receivers for a whole band are built, and it is why folding matters as much as unrolling."
+/>
+
+## From here to a board
+
+This receiver starts at 1.92 MSPS, and an RF-ADC starts at 4915.2 MSPS. Its own <Term>decimation</Term> goes up to 40, which leaves 122.88 MSPS. Another factor of 64 has to come from filters in the fabric. [F4](../f4-dsp-for-fpgas) covers that chain, [101](../c101-first-light/index.md) the converter and the rules for connecting an antenna or a generator safely, and [120](../c120-vivado-rtl) the Vivado side. The four blocks you wrote can go in unchanged.
+
+<details>
+<summary>The reference answers</summary>
+
+<Tabs groupId="hdl">
+<TabItem value="verilog" label="SystemVerilog" default>
+<CodeBlock language="verilog" title="solution/fir_decim.sv">{firSv}</CodeBlock>
+<CodeBlock language="verilog" title="solution/fm_discriminator.sv">{discSv}</CodeBlock>
+<CodeBlock language="verilog" title="solution/deemphasis.sv">{deSv}</CodeBlock>
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+<CodeBlock language="vhdl" title="solution/fir_decim.vhd">{firVhd}</CodeBlock>
+<CodeBlock language="vhdl" title="solution/fm_discriminator.vhd">{discVhd}</CodeBlock>
+<CodeBlock language="vhdl" title="solution/deemphasis.vhd">{deVhd}</CodeBlock>
+</TabItem>
+</Tabs>
+
+</details>
+
+<Ask id="f8-ask-walk-me-through" />
+
+## Check your work
+
+- [ ] `make test` ends with `9 passed`.
+- [ ] `make full` says that 0 of 1920 audio samples differ.
+- [ ] You can predict the output level for a station with half the swing, before you run it.
+- [ ] You can explain to a friend why one overflow in this design is a bug and another is the point.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `fir` fails from the first output, which is small and wrong | The first outputs use fewer than 128 samples, and the rest must count as zero | Read zero when `k >= have` |
+| `fir` is right until a loud part, then jumps | No clamp | Compare with ±full scale before you take the low 16 bits |
+| `disc` fails only where I is negative | The first half turn is missing, or `>>` was used on a negative number | Keep the given half turn. Use `>>>`, or `shift_right` on `signed` |
+| `deemph` runs away to huge values | `ALPHA` was taken as a signed number, or `s` is updated on every clock | Give it a zero on top, and update `s` only when `v2` is high |
+| Every block passes and the chain does not | A block was changed after its test, or `overrun` is high | Run the block tests again. Then read the message: it names `overrun` if that is it |
+| Linting says `Signal is not used` | In a starter, that is the part you have not written yet | Use it as a to-do list |
+
+## What to remember
+
+- Model first, then integers, then blocks, then the chain. Each step is checked against the one before it.
+- Predict levels by hand. One correct prediction proves the scaling of the whole chain.
+- Slow samples: fold. 8 multipliers run a receiver with 128 and 256 taps in it.
+- A phase should wrap. A sum should not.
+- Filters with feedback need extra bits below the point, or they stick.
+
+<Sources
+  from={{}}
+  note={<>ITU-R, <a href="https://www.itu.int/rec/R-REC-BS.450/en">Recommendation BS.450, Transmission standards for FM sound broadcasting at VHF</a> (deviation, pre-emphasis and the pilot-tone system). J. E. Volder, "The CORDIC trigonometric computing technique", <i>IRE Transactions on Electronic Computers</i> EC-8(3), 1959. AMD, <a href="https://docs.amd.com/v/u/en-US/ds889-zynq-usp-rfsoc-overview">DS889, Zynq UltraScale+ RFSoC overview</a> (DSP slice count) and PG269 (decimation factors). The signals are synthetic, and every measured number comes from <code>labs/fm-receiver</code>. The receiver has not been built in Vivado or run on a board.</>}
+/>

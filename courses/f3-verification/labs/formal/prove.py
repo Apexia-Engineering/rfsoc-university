@@ -64,7 +64,7 @@ def sby(name: str, mode: str, files: dict[str, str], top: str, depth: int) -> di
         "seconds": time.monotonic() - start,
         "failed": re.findall(r"failed assertion \S+ at (\S+?):(\d+)\S*(?: step (\d+))?", text),
         "reached": [int(s) for s in re.findall(r"reached cover statement .* step (\d+)", text)],
-        "unreached": re.findall(r"unreached cover statement \S+ at (\S+?):(\d+)", text),
+        "unreached": re.findall(r"Unreached cover statement at \S+: (\S+?):(\d+)", text),
         "log": work / "out" / "logfile.txt", "trace": work / "out" / "engine_0" / "trace.vcd", "text": text,
     }
 
@@ -85,19 +85,21 @@ def check(name: str, files: dict[str, str], top: str, depth: int, modes=("bmc", 
         r = sby(f"{name}-{mode}", mode, files, top, depth)
         if mode == "cover":
             what = f"reached at step {', '.join(map(str, r['reached']))}" if r["reached"] else "nothing reached"
-            what += "".join(f"; never: {line_of(files, f, n)}" for f, n in r["unreached"])
+            lost = [line_of(files, f, n) for f, n in r["unreached"]]
+        elif r["status"] == "UNKNOWN":
+            what = "no counterexample from reset, but induction failed"
         elif r["failed"]:
             f, n, step = r["failed"][0]
             what = (f"step {step}: " if step else "") + line_of(files, f, n)
         elif r["status"] == "PASS":
             what = f"no counterexample in {depth} step{'s' if depth > 1 else ''}" if mode == "bmc" else "true for ever, by induction"
-        elif r["status"] == "UNKNOWN":
-            what = "true so far, but induction could not finish: see the trace_induct.vcd"
         else:
             what = next((s for s in r["text"].splitlines() if "ERROR" in s), "see the log")
         print(f"  {mode:<6} {r['status']:<8} {what}  ({r['seconds']:.1f} s)", flush=True)
         if r["status"] != "PASS":
             ok = False
+            for line in lost if mode == "cover" else []:
+                print(f"         never: {line}")
             for name, value in inputs(r["trace"].with_name("trace_tb.v")) if depth == 1 else []:
                 print(f"         {name} = {value}")
             print(f"         log: {r['log'].relative_to(LAB)}")

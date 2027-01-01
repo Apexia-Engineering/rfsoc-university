@@ -1,0 +1,367 @@
+---
+title: "Capstone: spectrum analyzer in HLS"
+sidebar_label: "12. Capstone"
+sidebar_position: 12
+description: Build the shared spectrum analyzer as one HLS kernel, pass five of its six acceptance tests in C simulation, and finish the sixth on an RFSoC 4x2.
+tools: [python, vitis, vivado, pynq]
+weight: core
+matters: An instrument with a written test for every claim is the best thing you can show in an interview, and this one is small enough to explain in ten minutes.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+rfsoc_book:
+  chapters: [5]
+  notebooks: [C2]
+  note: Windows, averaging and the spectrum as a measurement. The notebook shows a finished analyzer on the board.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import toneFig from './figures/m12-tone.json';
+import kernelSrc from '!!raw-loader!./labs/spectrum-hls/src/spectrum_hls.cpp';
+import takeSrc from '!!raw-loader!./labs/spectrum-hls/src/take.h';
+import mapSrc from '!!raw-loader!./labs/spectrum-hls/hls_map.py';
+import csimSrc from '!!raw-loader!./labs/spectrum-hls/csim.py';
+import buildSrc from '!!raw-loader!./labs/spectrum-hls-vivado/build.tcl';
+import boardSrc from '!!raw-loader!./labs/spectrum-hls-vivado/run_on_board.py';
+
+By the end of this module you have the course's spectrum analyzer as one C++ function: 307.2 MHz wide, 4096 bins, up to 65,536 averages. It passes five of the six acceptance tests on your laptop, and it is <Term>bit-true</Term> to the same <Term>golden model</Term> as the RTL version of course 120. You know why the sixth cannot pass there, and you have the script and the procedure to finish it on the board.
+
+**You need:** modules [8](./08-fir-mixer-nco.mdx) to [11](./11-rfdc-streams.mdx), and module [3](./03-interfaces.mdx) for the <Term>register map</Term> of an HLS kernel. The first half runs with `g++` in `labs/spectrum-hls`. The second half needs Vitis HLS, Vivado with a license for the RFSoC, and an RFSoC 4x2 with PYNQ and the loopback cable from [S4](../s4-pynq-bringup).
+
+Every Tier 1 course builds this instrument, so you can compare the flows. The [capstone page](pathname:///capstone) has the numbers of each.
+
+## Six tests, written before the code
+
+| Test | Passes when |
+| --- | --- |
+| 1. ID | The ID register reads `0x53504543` |
+| 2. Tone | 1300 MHz reads within one bin (75 kHz) and within 1 dB of the 101 lab |
+| 3. Resolution | Two tones 300 kHz apart show a dip of 10 dB or more |
+| 4. Averaging | 256 averages cut the scatter of the noise 16 times |
+| 5. Floor | With a terminated input, the floor is flat within 3 dB |
+| 6. No gaps | After 60 seconds of runs, no clock was without a sample |
+
+Tests 2 to 5 are about values. Test 1 is about registers, and test 6 is about time. In HLS these three are very different in difficulty, and not in the order that you may expect.
+
+## Values: the kernel
+
+<CodeBlock language="cpp" title="labs/spectrum-hls/src/spectrum_hls.cpp">{kernelSrc}</CodeBlock>
+
+Most of it you know. The window and the FFT come from module 9, unchanged. `accumulate` is its averager with two additions: it remembers the largest bin, and it writes the last frame straight into the result memory. So no extra pass over the data is needed.
+
+One call is one run of $4096 \cdot 2^k$ samples. Every process handles all of them in a single loop, and so they all work at the same time. Nothing in the chain waits for the end of a frame.
+
+<Parsons
+  id="c140-capstone-region"
+  title="The dataflow region"
+  prompt="Put the body of run() in order. Two lines do not belong."
+  lines={[
+    "#pragma HLS dataflow",
+    "hls::stream<iq_t> samples;",
+    "hls::stream<cdata_t> windowed, bins;",
+    "take(s_axis_i, s_axis_q, samples, avg_log2, seen);",
+    "window<N>(samples, windowed, avg_log2);",
+    "fft4096(windowed, bins, avg_log2);",
+    "accumulate(bins, power, avg_log2, peak);",
+  ]}
+  distractors={[
+    {text: "if (avg_log2 > 16) return;", why: "No control inside a dataflow region: no if, no return. Check the argument in the function around it."},
+    {text: "ap_uint<2> flags = 0;", why: "A local variable with an initial value is a process of its own, and it may not be initialized here. The flags leave through an argument."},
+  ]}
+  swappable={[[1, 2]]}
+/>
+
+### One flag, and a deadlock avoided
+
+`take` finds out whether a sample was missing. `accumulate` runs last. So why not pass the flags from `take` to `accumulate` and let it write the status? Because a process can only start when its scalar arguments are there. `accumulate` would wait for the flags, which `take` writes after its last sample. Meanwhile nobody empties the FIFOs, they fill up, and `take` cannot finish. Both wait for ever, and C simulation runs through without a complaint.<FieldNote>Draw every dataflow region once with its scalars as well as its streams. The streams are the ones everybody checks. The scalar that runs from the first box to the last is the one that stops the design.</FieldNote>
+
+So the flags leave the region directly, and the function around it adds them to the sticky bits when everything is done.
+
+<Quiz
+  id="c140-capstone-deadlock"
+  title="Who waits for whom?"
+  questions={[
+    {
+      prompt: "You do it the other way, with the flags as an argument of `accumulate`. Which tool is the first to show you the problem?",
+      choices: [
+        "C/RTL co-simulation, which stops with a deadlock",
+        {text: "C simulation, because the result is wrong", why: "C simulation runs the functions one after the other with endless streams. take is finished before accumulate starts, and all values are right."},
+        {text: "C synthesis, because the II is not 1", why: "Every loop still has an II of 1. The problem is between the processes, not inside them."},
+      ],
+      answer: 0,
+      explain: "A deadlock needs things that happen at the same time and FIFOs that can be full. Only the RTL has both. Module 5 shows how to see it with threads and bounded streams as well.",
+    },
+  ]}
+/>
+
+### The front door
+
+<CodeBlock language="cpp" title="labs/spectrum-hls/src/take.h">{takeSrc}</CodeBlock>
+
+It does three jobs. It drops 64 stale samples. It looks for samples at the end of the converter's range, which means that the input was too strong. And it notices clocks without a sample: because the loop has an II of 1, a turn in which `read_nb` comes back empty is a clock in which the converter had nothing.
+
+C simulation cannot test the last part with a normal stream, because such a stream is either full of samples or at its end. So the function is a template. The design uses `hls::stream`, and the test uses a small class that returns nothing for a few turns on purpose.
+
+## Registers: the map that HLS gives you
+
+In course 120 the ID register sits at offset 0x00. Here it cannot. Vitis HLS keeps the first offsets of its AXI4-Lite port for itself: start, done and idle at 0x00, interrupts up to 0x0C. Arguments begin at 0x10.
+
+| Register | Capstone | HLS kernel |
+| --- | --- | --- |
+| Start | 0x04, bit 0 | 0x00, bit 0 (`ap_start`) |
+| Busy, done | 0x0C, bits 0 and 1 | From `ap_idle`, 0x00, bit 2 |
+| AVG_LOG2 | 0x08 | 0x10 |
+| ID | 0x00 | 0x20 |
+| Overflow, gap | 0x0C, bits 2 and 3 | 0x30, bits 0 and 1 |
+| FRAMES | 0x10 | 0x40 |
+| PEAK_BIN | 0x14 | 0x50 |
+| Spectrum | 0x1000 | 0x8000 |
+
+You could wrap the kernel in RTL to get the old map back. In software it takes a hundred lines, comments included. `CapstoneMap` sits between the driver and the bus and translates. The driver of the capstone, its acceptance tests and every notebook that uses them run without a change:
+
+<CodeBlock language="python" title="labs/spectrum-hls/hls_map.py">{mapSrc}</CodeBlock>
+
+Three differences remain, and the comments name them. They are typical of HLS kernels:
+
+- **An output register reads 0 until the first call has ended.** So the ID would be 0 on a fresh bitstream. The adapter first makes one short call that only clears.
+- **A run cannot be stopped.** There is no abort. If no samples come, the kernel waits for ever, and only a reset of the whole block helps.
+- **FRAMES jumps from 0 to the end.** It is written when the call returns and not while it runs.
+
+<GutCheck
+  id="c140-gut-id-zero"
+  title="The ID is zero"
+  ask="You load the new bitstream and read the kernel's ID register at 0x20 with a bare MMIO read, before you have started anything. It returns 0. The register at 0x00 returns 0x4. What do you conclude?"
+  call="believe"
+  callWhy={{
+    wrong: "A wrong address or a dead block would not answer with a sensible 0x4. What does 0x4 mean in the register at 0x00?",
+    check: "What you would check next is right there in the second line. Decode it.",
+  }}
+  reasons={[
+    "0x4 is ap_idle: the block is alive and waiting. Its outputs are registers that are first written when a call ends",
+    {text: "The address map is wrong, and 0x4 is part of some other register", why: "Possible in general. But an idle HLS kernel reads exactly 0x4 at offset 0, and that fits perfectly."},
+    {text: "The clock of the kernel is not running", why: "Then the read would not come back at all, or with an error."},
+  ]}
+  reason={0}
+  tell="0x4 at offset zero is an HLS kernel saying hello: idle, not started, not done. The ID is a value that the C++ function writes, and the function has not run yet. Make one call and read again. If I want an ID that is there from the first clock, I have to build it in RTL."
+>
+
+```text
+offset 0x20    0x00000000
+offset 0x00    0x00000004
+```
+
+What the documented register behaviour gives. Not recorded on a board.
+
+</GutCheck>
+
+## Five of six on your laptop
+
+`csim.py` compiles the kernel with `g++`, dresses it up as its own register window, and hands it to the capstone's driver and tests. The samples are simulated.
+
+```bash
+cd ~/rfsoc-university/courses/c140-hls/labs/spectrum-hls
+make test
+make accept
+```
+
+```text
+flow c140-hls, C simulation, source: simulated samples, HLS kernel compiled with g++
+PASS    1. ID: reads 0x53504543
+PASS    2. Tone: peak at 1299.975 MHz, -25 kHz from 1300.000; -12.67 dBFS, -0.26 dB from the 101 lab
+PASS    3. Resolution: peaks at 1299.825 and 1300.125 MHz, -18.7 and -18.6 dBFS, with a 22.9 dB dip between them
+PASS    4. Averaging: scatter 5.35 dB with 1 frame, 0.265 dB with 256: 16.1 times less in linear power; the mean floor moved -0.03 dB
+PASS    5. Floor: median -103.3 dBFS per bin, 0.52 dB from lowest to highest over 1106.0 to 1351.6 MHz
+MISSING 6. No gaps: no soak in capture.json
+5 of 6 passed
+```
+
+<Plot data={toneFig} alt="Spectrum with a tone at 1300 MHz at minus 12.7 dBFS and a flat noise floor near minus 103 dBFS over 307.2 MHz." caption="What test 2 looks at, with 16 averages. Simulated samples. The kernel gives the same integers as the model that drew this." />
+
+These are the numbers that course 120 gets from its RTL, apart from the noise, which has another seed. That is what a bit-exact model buys you: two teams, two languages, one result.
+
+Why is test 6 missing and not passed? C simulation has no clock. The kernel asks for a sample and gets one, however long it took to ask. So it cannot be late, and a test that cannot fail is not a test. What you can show on the laptop is the logic of the gap bit, and the tests do that. What you need for the rest is co-simulation and a board.
+
+<NumericAnswer
+  id="c140-capstone-run"
+  title="How long does a run take?"
+  prompt="From the first sample to done, one run of 2^k frames takes 4096 × 2^k clocks for the samples, and about 4200 more to push the last frame out of the FFT. How long does a run with AVG_LOG2 = 10 take at 307.2 MHz, in ms?"
+  answer={13.667}
+  tolerance={0.006}
+  unit="ms"
+  traps={[
+    {value: 0.1365, tolerance: 0.002, why: "AVG_LOG2 is an exponent: 10 means 1024 frames and not 10."},
+    {value: 13.653, tolerance: 0.004, why: "That is only the samples. The last frame needs 4200 more clocks to get out."},
+    {value: 27.3, tolerance: 0.1, why: "The time to empty the FFT comes once per run, not once per frame."},
+  ]}
+  explain="(4096 × 1024 + 4200) / 307.2 MHz = 13.667 ms. Keep this formula. On the board it is the fastest test of the whole design."
+/>
+
+## Time: synthesis, and then the board
+
+From here on you need AMD's tools. We have none where this page is written. The commands follow UG1399, and the Tcl was only run through a stand-in that checks its flow. If something stops, please [tell us](https://github.com/Apexia-Engineering/rfsoc-university/issues/new).
+
+```bash
+cd ../spectrum-hls-vivado
+make ip          # C simulation, synthesis, packaging
+make cosim       # two runs of two frames through the RTL
+```
+
+Before you open the report, write down what it should say:
+
+| Look at | Expect | Why |
+| --- | --- | --- |
+| II of every loop | 1 | Anything else loses samples |
+| DSP | About 46 | The card below |
+| Block RAM | About 30 (36 Kb) | 20 for the same memories as in the RTL core, and 8 more: HLS keeps the running sum and the result in two memories |
+| Co-simulation | PASS, about 12,500 clocks per run | Two frames are 8192 samples. Add 64 stale ones and about 4200 clocks to empty the chain |
+
+<Limits id="c140-kernel-dsp" />
+
+<NumericAnswer
+  id="c140-capstone-bram"
+  title="The price of a second memory"
+  prompt="The kernel keeps 4096 running sums of 64 bits, and the register window holds another copy. How many block RAMs of 36 Kb does one such memory need? A block RAM can be 4096 words of 9 bits, and up to 2048 words of 18 bits."
+  answer={8}
+  tolerance={0.1}
+  traps={[
+    {value: 7, why: "64 bits / 9 is 7.1. You cannot buy a tenth of a block RAM."},
+    {value: 7.1, tolerance: 0.05, why: "That is the exact share. Round up to whole blocks."},
+    {value: 16, why: "That is for both memories together."},
+  ]}
+  explain="4096 words of 9 bits fit into one, and 64 bits need 8 of those (the eighth is mostly empty). The RTL core shares one memory between averaging and reading, because its author could say who may use the port and when. HLS gives you two, and for 8 of 1080 block RAMs that is usually fine."
+/>
+
+Then build the whole design:
+
+```bash
+make test
+```
+
+The script does not draw a new block design. It takes the one of course [120](../c120-vivado-rtl), with its converter, clocks and waveform player, removes the RTL core, and puts the kernel in its place under the same name. So the two analyzers see the same samples, and any difference between them is the core.
+
+<details>
+<summary><code>build.tcl</code> and <code>run_on_board.py</code></summary>
+
+<CodeBlock language="tcl" title="labs/spectrum-hls-vivado/build.tcl">{buildSrc}</CodeBlock>
+
+<CodeBlock language="python" title="labs/spectrum-hls-vivado/run_on_board.py">{boardSrc}</CodeBlock>
+
+</details>
+
+### On the board
+
+1. Connect DAC_A to ADC_A. In AMD's base overlay these are transmitter 1 and receiver 3. Measure the reference level for test 2 there, before you load your own design:
+
+   ```bash
+   cd /home/xilinx/jupyter_notebooks/rfsoc-university/courses/c101-first-light/labs/measure
+   python3 measure.py --board --tone 1300 --gain 0.25 --tx 1 --rx 3
+   ```
+
+2. Copy the bitstream: `make board IP=...` on your computer.
+3. First the stopwatch, because it takes one second and finds the worst fault:
+
+   ```bash
+   cd /home/xilinx/jupyter_notebooks/rfsoc-university/courses/c140-hls/labs/spectrum-hls-vivado
+   python3 run_on_board.py /home/xilinx/rf.bit --time
+   ```
+
+   65,536 frames must take 873.8 ms, give or take the few milliseconds of a Python program.
+4. Then all six tests, with your reference level in place of −12.4:
+
+   ```bash
+   python3 run_on_board.py /home/xilinx/rf.bit -12.4
+   ```
+
+   It asks you to change the cable for a 50 Ω terminator before tests 4 and 5.
+
+<GutCheck
+  id="c140-gut-half-speed"
+  title="No gap was seen"
+  ask="The first bitstream of a modified kernel. The tone is a clean line, 90 dB above the floor. STATUS bit 3 says that no clock was without a sample. The 1300 MHz tone reads 1371.225 MHz, and the long run takes 1747.6 ms. A colleague suspects the clock chip. Where do you look?"
+  call="wrong"
+  callWhy={{
+    believe: "A tone at 1300 MHz should read 1300 MHz. By what factor is its distance from 1228.8 wrong?",
+    check: "You have three numbers and they agree with each other. What is 1747.6 divided by 873.8?",
+  }}
+  reasons={[
+    "Everything is off by a factor of 2: the kernel takes every second sample, so a loop has an II of 2",
+    {text: "The reference clock runs at the wrong frequency", why: "If the sample clock were off by two, the mixer and the DAC would move as well, and the PLLs would not lock."},
+    {text: "The gap bit is broken", why: "It is right. The converter did send a sample on every clock. The kernel just did not take them all, and it has no way to know."},
+  ]}
+  reason={0}
+  tell="71.2 MHz above the centre became 142.4, and 874 ms became 1748. Two factors of exactly two, from two independent measurements. So the kernel works at half the sample rate, and takes sample 0, 2, 4. It is a clean signal, just not the one you think. The gap bit watches the converter. The stopwatch watches the kernel. You need both."
+>
+
+```text
+peak            1371.225 MHz      (sent: 1300.000)
+level             -12.67 dBFS
+STATUS              0010          done, no overflow, no gap
+65536 frames     1747.6 ms        (one sample per clock: 873.8)
+```
+
+Worked out with the golden model on every second sample. Not recorded on a board.
+
+</GutCheck>
+
+## HLS or RTL?
+
+You now have the same instrument twice. Compare them honestly:
+
+| | RTL core (120) | HLS kernel |
+| --- | --- | --- |
+| Code, without comments | About 850 lines of Verilog, bus interface included | About 250 lines of C++, and the tool writes the bus interface |
+| A test with 256 averages | Needs Verilator | `g++`, some seconds |
+| Register map | The one in the specification | The tool's, with an adapter |
+| Stopping a run | Yes | No |
+| Result memory | Shared, 8 block RAMs | Two, 16 block RAMs |
+| Timing of single clocks | You decide | The tool decides, and you verify |
+
+The pattern is general. What is arithmetic gets shorter and easier to change in HLS. What is protocol gets harder. A sensible project draws the line there, and not by taste.
+
+<Ask id="c140-ask-hls-or-rtl" />
+
+## Make it yours
+
+1. **Peak hold.** Keep the largest power of each bin and not the mean. Predict what happens to the noise floor before you run it.
+2. **Another window.** Blackman-Harris needs new weights and nothing else. How much wider does the tone become, and does test 3 still pass?
+3. **Overlap.** Frames that overlap by half do not miss short pulses. Which process has to change, and how fast must the FFT be then?
+
+Write the test first. `csim.py` gives you the whole instrument as a Python object, so a test is a few lines.
+
+<details>
+<summary>The C simulation driver: <code>csim.py</code></summary>
+
+<CodeBlock language="python" title="labs/spectrum-hls/csim.py">{csimSrc}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes, and `make accept` shows five PASS and one MISSING.
+- [ ] You can explain the deadlock that the flags would have caused, with a pencil.
+- [ ] Your report agrees with your predictions, or you know why it does not.
+- [ ] On the board, the long run takes 873.8 ms and all six tests pass.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `reads 0x00000000: wrong address, wrong bitstream, or the core has no clock` | The driver talks to the kernel without `CapstoneMap` | Wrap the MMIO object |
+| `the kernel is still busy` | A run waits for samples that do not come | Check `TVALID` at the input. Then reload the bitstream: a run cannot be stopped |
+| Twice the frequency offset and twice the time | An II of 2 | Look at the loops of `take`, `window`, every stage, and `accumulate` |
+| Co-simulation does not end | A FIFO or a scalar that waits | See "One flag, and a deadlock avoided", and module 13 |
+| The peak is mirrored about 1228.8 MHz | I and Q are exchanged | Even stream to `s_axis_i`, odd stream to `s_axis_q` |
+| Test 5 names a line at 1228.8 MHz | Interleaving offset of the ADC, or your own rounding | [Module 13](./13-debug-and-gotchas.mdx) tells them apart |
+
+## What to remember
+
+- Write the tests first. Then sort them: values, registers, time. C simulation can only answer the first two.
+- Flags and other scalars must not flow from an early process to a late one.
+- HLS owns the first 16 bytes of its register map. An adapter in software is cheaper than a fight.
+- The stopwatch and the gap bit look at different faults. Use both.
+- Predict the report before you open it.
+
+<Sources
+  from={{}}
+  note={<>The shared core, model and acceptance tests in <a href="https://github.com/Apexia-Engineering/rfsoc-university/tree/main/capstone">capstone/</a>, and the block design of course 120, in this repository. AMD UG1399, <i>Vitis High-Level Synthesis User Guide</i> (S_AXILITE control register map and offsets, canonical dataflow and scalar channels, non-blocking reads, co-simulation, command line). AMD PG269 (RF-ADC stream ports). AMD UG573, <i>UltraScale Architecture Memory Resources</i> (block RAM aspect ratios). F. J. Harris, "On the use of windows for harmonic analysis with the discrete Fourier transform", Proc. IEEE 66(1), 1978.</>}
+/>

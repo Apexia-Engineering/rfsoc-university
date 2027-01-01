@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: MIT
 """The tuner in NumPy, bit for bit: oscillator, mixer and filter, and the files for the test bench.
 
-    python3 model.py --taps src/taps.h           design the filter and write its taps for C++
-    python3 model.py --vectors build/vectors     in.txt and expected.txt for Vitis HLS
+    python3 tuner_model.py --taps src/taps.h           design the filter and write its taps for C++
+    python3 tuner_model.py --vectors build/vectors     in.txt and expected.txt for Vitis HLS
 
 Formats: samples Q1.15, oscillator and baseband Q2.16, taps Q1.17. Frequencies in MHz.
 """
@@ -91,7 +91,7 @@ def taps_header() -> str:
     t = taps()[: HALF + 1]
     rows = [", ".join(f"{v}.0 / 131072" for v in t[r : r + 4]) for r in range(0, len(t), 4)]
     return ("// SPDX-FileCopyrightText: 2026 Apexia LLC\n// SPDX-License-Identifier: MIT\n//\n"
-            "// Written by model.py --taps. Do not edit. Taps 0 to 16 of 33; the rest mirror them.\n"
+            "// Written by tuner_model.py --taps. Do not edit. Taps 0 to 16 of 33; the rest mirror them.\n"
             "#ifndef C140_TAPS_H\n#define C140_TAPS_H\n\n"
             f"const int TAPS = {TAPS};\nconst int HALF = {HALF};                                       // the middle tap\n"
             "#define TAPS_LIST { \\\n  " + ", \\\n  ".join(rows) + " }\n\n#endif\n")

@@ -32,7 +32,9 @@ module fm_mixer #(
   function automatic logic signed [15:0] round_clamp(input logic signed [32:0] v);
     logic signed [32:0] r;
     r = (v + 33'sd16384) >>> 15;     // a product of two 15-bit fractions has 30 of them
-    return (r > 33'sd32767) ? 16'sd32767 : (r < -33'sd32768) ? -16'sd32768 : 16'(r);
+    if      (r >  33'sd32767) round_clamp =  16'sd32767;
+    else if (r < -33'sd32768) round_clamp = -16'sd32768;
+    else                      round_clamp = 16'(r);
   endfunction
 
   always_ff @(posedge clk) begin

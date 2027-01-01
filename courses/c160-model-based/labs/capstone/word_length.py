@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Apexia LLC
 # SPDX-License-Identifier: MIT
-"""How much noise does an FFT's word length add, and is it worth the DSP slices?
+"""What does an FFT's word length do to the noise floor, and what does it cost in DSP slices?
+
+Every stage here halves its result, so the output is the spectrum divided by N.
 
 The FFT here is the golden model's (radix 2, halved and rounded at every stage) with the word
 length and the twiddle length as parameters. It is not the FFT in DSP HDL Toolbox, which splits
@@ -49,10 +51,17 @@ def windowed(frames: int = 16, noise_dbfs: float | None = -69.0) -> np.ndarray:
     return ((i + 1j * q) / 2**15).reshape(frames, N) * (sm.hann() / 2**16)
 
 
-def added_noise(x: np.ndarray, data_bits: int, tw_bits: int) -> float:
-    """Mean error power per bin, in dBFS: what the word length adds to every bin."""
-    err = fft_words(x, data_bits, tw_bits) - np.fft.fft(x) / N
-    return float(10 * np.log10(np.mean(np.abs(err) ** 2) / sm.coherent_gain() ** 2))
+def away_from_tone() -> np.ndarray:
+    keep = np.ones(N, bool)
+    keep[(np.arange(-8, 9) + sm.mhz_to_bin(1300.0)) % N] = False
+    return keep
+
+
+def floor_and_zeros(y: np.ndarray) -> tuple[float, float]:
+    """Mean level of the bins away from the tone, in dBFS, and the share that is exactly zero."""
+    quiet = y[:, away_from_tone()]
+    return (float(10 * np.log10(np.mean(np.abs(quiet) ** 2) / sm.coherent_gain() ** 2)),
+            float(np.mean(quiet == 0)))
 
 
 def dsps_per_multiplier(data_bits: int, tw_bits: int) -> int:
@@ -63,17 +72,13 @@ def dsps_per_multiplier(data_bits: int, tw_bits: int) -> int:
 
 def main() -> int:
     x = windowed()
-    exact = np.abs(np.fft.fft(x) / N) ** 2
-    away = np.ones(N, bool)
-    away[(np.arange(-8, 9) + sm.mhz_to_bin(1300.0)) % N] = False
-    floor = 10 * np.log10(exact[:, away].mean() / sm.coherent_gain() ** 2)
-    print(f"noise already in the samples: {floor:.1f} dBFS per bin\n")
-    print(f"{'data bits':>9}{'twiddle bits':>14}{'noise added':>14}{'floor rises by':>16}{'DSP48E2 for the FFT':>22}")
+    true_floor, _ = floor_and_zeros(np.fft.fft(x) / N)
+    print(f"noise floor of the samples themselves: {true_floor:.1f} dBFS per bin\n")
+    print(f"{'data bits':>9}{'twiddle bits':>14}{'floor reads':>14}{'bins at zero':>14}{'DSP48E2, 20 products':>22}")
     for data, tw in ((16, 16), (18, 18), (20, 20), (24, 18), (24, 24)):
-        add = added_noise(x, data, tw)
-        rise = 10 * np.log10(1 + 10 ** ((add - floor) / 10))
+        floor, zeros = floor_and_zeros(fft_words(x, data, tw))
         # A 4096-point radix-2^2 FFT has five complex multipliers of four products each.
-        print(f"{data:>9}{tw:>14}{add:>9.1f} dBFS{rise:>13.2f} dB{20 * dsps_per_multiplier(data, tw):>22}")
+        print(f"{data:>9}{tw:>14}{floor:>14.1f}{zeros:>14.1%}{20 * dsps_per_multiplier(data, tw):>22}")
     return 0
 
 

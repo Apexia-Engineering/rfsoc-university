@@ -26,6 +26,7 @@ grade:
 	@$(GRADE) --hdl $(HDL)
 
 bug:
+	$(if $(NAME),,$(error Say which bug: make bug NAME=... The names are in the output of make grade))
 	@$(GRADE) --bug $(NAME) --hdl $(HDL)
 
 solution:
@@ -43,4 +44,4 @@ check:
 	else echo "check: the starter passes the good design and misses planted bugs, as it should"; fi
 
 clean:
-	@rm -rf build sim_build results.xml __pycache__ tests/__pycache__ solution/__pycache__ .pytest_cache
+	@rm -rf build sim_build results.xml __pycache__ */__pycache__ ../__pycache__

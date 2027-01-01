@@ -1,0 +1,351 @@
+---
+title: "Registers, BRAM and the first compile"
+sidebar_label: "2. Registers, BRAM, first compile"
+sidebar_position: 2
+description: Put registers and shared memories into a drawing, predict the address map, know which readings of a running counter to trust, and decide from two numbers whether a finished build may be loaded.
+tools: [casper, python]
+tool_check: pending
+weight: core
+matters: Software-visible registers and memories are in every FPGA product, and "it built" is not the same as "it works". Both lessons carry over to any tool.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/first-compile/starter/plan.py';
+import gate from '!!raw-loader!./labs/first-compile/timing_gate.py';
+
+By the end of this module you can add registers and shared memories to a CASPER design, say where each one will sit in the address map before you build, explain why a correct counter sometimes reads wrong, and refuse a build that only looks finished.
+
+**You need:** [module 1](./01-platform-block.mdx), and Python 3 with NumPy for the lab in `labs/first-compile`. To build, the [S5](../s5-casper-setup) setup. The drawing and compiling steps are written from CASPER's library and have not been run in MATLAB for this course. The Python half of the build has been run, and its output on this page is real.
+
+## The registers
+
+A `software_register` is 32 bits wide, always. Its direction is named *from the processor's point of view*, which takes a moment to get used to:
+
+| I/O direction | Who writes | Who reads | Typical use |
+| --- | --- | --- | --- |
+| `From Processor` | Software | Your circuit | Enable, reset, gain, length |
+| `To Processor` | Your circuit, on every clock | Software | Counters, status, flags |
+
+There is no register that both sides write. If you need one value in both directions, draw two registers.
+
+These are the fields that matter:
+
+| Field | Meaning |
+| --- | --- |
+| Initial Value | What a `From Processor` register holds until software writes |
+| Bitfield names, `[msb...lsb]` | Names for parts of the 32 bits, **top bits first** |
+| Bitfield widths | The width of each part |
+| Bitfield binary pts | How many of its bits are behind the binary point |
+| Bitfield types | 0 unsigned, 1 signed, 2 Boolean |
+| Provide sim input/output | The white port for simulation |
+
+The name of the block is the name you will type in Python, so choose it as you would choose a variable's name: `acc_len`, not `register7`.
+
+Use the Initial Value. A register that starts at zero means that a gain is zero, a length is zero, and nothing comes out until the last line of your start-up script has run. A design that does something sensible before software arrives is much easier to bring up.
+
+### Several fields in one register
+
+Suppose a register `ctrl` has the names `[gain start]`, the widths `[18 1]`, the binary points `[17 0]` and the types `[1 2]`. So `start` is a Boolean in bit 0, because it comes *last*. `gain` is a signed number with 17 fraction bits, in bits 1 to 18.
+
+To set the gain to 0.5 and start:
+
+$$
+0.5 \times 2^{17} = 65536, \qquad 65536 \times 2^{1} + 1 = 131073 = \texttt{0x20001}
+$$
+
+`casperfpga` does this sum for you ([module 3](./03-casperfpga.mdx)). Do it by hand once, because you will need it on the day when you look at a raw register and wonder.
+
+<NumericAnswer
+  id="c150-pack-fields"
+  title="Pack a control word"
+  prompt="The same register ctrl. What is its 32-bit value, in decimal, for gain = 0.25 and start = 1?"
+  answer={65537}
+  tolerance={0.1}
+  traps={[
+    {value: 32769, why: "0.25 × 2^17 is 32768, but gain begins at bit 1. Shift it up by one before you add start."},
+    {value: 294912, why: "That puts start into bit 18 and gain at the bottom. The names go from the top bits to the bottom bits."},
+    {value: 131073, why: "That is a gain of 0.5."},
+    {value: 65536, why: "You forgot start, which is bit 0."},
+  ]}
+  explain="0.25 × 2^17 = 32768. Shifted up by one bit it is 65536, and start adds 1: 65537, or 0x10001."
+/>
+
+## When a correct register reads wrong
+
+Your circuit and the processor's bus run on two clocks that know nothing about each other. So how does a value get across? In the RFSoC platforms, a `To Processor` register is one module, `cdc_synchroniser`. We looked inside. Its comment says that it synchronises "a static bus signal", and that is exactly what it does: on every clock of the *bus*, it copies all 32 bits at once.
+
+For a value that stands still, this is perfect. For a value that changes now and then, it is nearly perfect. But what about a counter that changes on *every* clock?
+
+When a counter goes from 7 to 8, four bits change: `0111` becomes `1000`. The four wires have different lengths, so the changes do not arrive at the same picosecond. If the bus clock ticks in the middle, it picks up some new bits and some old ones, and reads `1111`, or `0000`. Such a value is called <Term>torn</Term>. The counter never held it.
+
+How often does that happen, and how bad is it? Say the fastest and the slowest bit arrive $s$ apart, in a clock period $T$. Half of all steps change only one bit, and one bit cannot be torn. A step that changes bits 0 to $k$ happens with a probability of $2^{-(k+1)}$, and is caught with a probability of about $s/T$. So:
+
+- **small errors are common**: a few per cent of all reads, off by a handful of counts. You will never notice, because the counter moves by thousands between two reads anyway
+- **large errors are rare**: to be off by about $2^k$, the read must hit a step that changes bit $k$, and only one step in $2^k$ does that. With the numbers below, an error of a million comes about once in ten million reads
+
+The lab has a model of it, with 1 ns between the fastest and the slowest bit. That is a round number and not a measurement:
+
+```bash
+cd courses/c150-casper/labs/first-compile
+python3 hardware_models.py torn
+```
+
+<GutCheck
+  id="c150-gut-torn"
+  title="Seven in ten million"
+  ask="A script watched a running counter overnight. Seven of ten million readings were off by more than 65,536 counts, and the next reading was always fine. Do you believe that the counter itself works?"
+  call="believe"
+  callWhy={{
+    check: "What could you check that is not on the screen? The next reading is right every time. A counter that had really jumped would stay wrong.",
+    wrong: "A counter that loses a million counts cannot find them again one read later. So where did the odd number come from?",
+  }}
+  reasons={[
+    "The next reading is right again, so the error is in the reading and not in the counter",
+    {text: "Seven in ten million is too few to matter", why: "It may matter very much, if one of the seven switches something off. Rare is not the same as harmless."},
+    {text: "The network corrupted the numbers", why: "The network protects its data with checksums. And a network error has no reason to prefer running counters."},
+  ]}
+  reason={0}
+  tell="An error that heals itself was never in the state, only in the copy. Then ask which values are ever wrong: here only running counters, never a length or an ID. That is the signature of a bus that crosses two clocks bit by bit. In software, read twice and compare. In the drawing, hold the value still while it is read, or send a count that changes one bit at a time."
+>
+
+Output of the model:
+
+```text
+10,000,000 reads, 1 ns between the fastest and the slowest bit, 4.069 ns clock
+torn: 3.9 %, off by more than 100: 4537, off by more than 65,536: 7
+the worst: 2,411,935, 1,650,784, 244,459, 77,920, 77,920
+```
+
+</GutCheck>
+
+So the rule for your own drawings is simple: **give software numbers that stand still**. `acc_cnt` in CASPER's spectrometer changes four times a second, and can be trusted. If software must follow something fast, latch it into a second flip-flop row when a control bit changes, and let software read that.<FieldNote>A Gray code is the classic cure, because only one bit changes from one value to the next, and one bit cannot be torn. That is how the read and write pointers of every asynchronous FIFO cross from one clock to the other.</FieldNote>
+
+### A counter that needs two registers
+
+At 245.76 MHz a 32-bit counter starts again every 17.5 s. So you draw a 64-bit counter and give software the two halves, `count_hi` and `count_lo`. Now there is a second way to tear a number, and it is much more common, because Python is slow.
+
+<GutCheck
+  id="c150-gut-back-in-time"
+  title="Back in time"
+  ask="A 64-bit clock counter, read every two seconds as two registers, first the high half and then the low one. Did the counter run backwards?"
+  call="wrong"
+  callWhy={{
+    believe: "A counter that can only add has no way back. Look at the size of the jump and compare it with a power of two.",
+    check: "The next line settles it: the count is back where it should be. So what happened in between?",
+  }}
+  reasons={[
+    "The low half wrapped after the high half had been read, so the value is 2³² too small",
+    {text: "The fabric clock stopped for a moment", why: "Then the next step would be small too. Instead it is too large by the same amount."},
+    {text: "The counter was reset", why: "After a reset it would go on from zero. The next value continues the old series."},
+  ]}
+  reason={0}
+  tell="Add 2³² = 4,294,967,296 to the bad step and you get 491,520,000, the same as all the others. An error that is exactly a power of two is never physics. Read high, low, high again. If the two high halves differ, start over. Every 64-bit counter on a 32-bit bus needs this, in every toolflow."
+>
+
+| Time | `count_hi` | `count_lo` | Together | Step |
+| --- | --- | --- | --- | --- |
+| 0 s | 4 | 2,820,489,328 | 20,000,358,512 | |
+| 2 s | 4 | 3,312,009,328 | 20,491,878,512 | +491,520,000 |
+| 4 s | 4 | 3,803,529,328 | 20,983,398,512 | +491,520,000 |
+| 6 s | 4 | 82,032 | 17,179,951,216 | **−3,803,447,296** |
+| 8 s | 5 | 491,602,032 | 21,966,438,512 | +4,786,487,296 |
+| 10 s | 5 | 983,122,032 | 22,457,958,512 | +491,520,000 |
+
+Computed, for a clock of 245.76 MHz and 0.7 ms between the two reads.
+
+</GutCheck>
+
+<Limits id="c150-counter-pace" />
+
+## The shared memories
+
+A `shared_bram` is a memory with two doors. Your circuit uses one, on the fabric clock. Software uses the other, on the bus clock. It is the way to hand over a whole spectrum instead of a number.
+
+| Field | Meaning |
+| --- | --- |
+| Address width | 2 to this power is the number of words |
+| Data Width | 8, 16, 32, 64 or 128 bits |
+| Register Primitive Output, Register Core Output | One more clock of delay each on the way out, and easier timing |
+| Initial values | For simulation only |
+
+Your circuit gives it an address, the data, and a write enable, `we`. Two habits avoid most surprises. Drive the address from a counter that starts at zero *on purpose*, with a reset. And hold `we` high for exactly as many clocks as you have words.
+
+### What it costs
+
+The chip on the 4x2 has 1,080 <Term>BRAM</Term> blocks. Each holds 32,768 bits of data, and 4,096 more that only some widths can use. In a memory with two independent doors, a block is at most 36 bits wide. So count both ways, and take the larger number:
+
+$$
+\text{blocks} \ge \max\left( \left\lceil \frac{\text{words} \times \text{width}}{32768} \right\rceil,\ \left\lceil \frac{\text{width}}{36} \right\rceil \right)
+$$
+
+<NumericAnswer
+  id="c150-snapshot-cost"
+  title="What does a snapshot cost?"
+  prompt="CASPER's published spectrometer has a snapshot memory of 2^14 words of 128 bits. How many BRAM blocks does it need, at least?"
+  answer={64}
+  tolerance={0.1}
+  traps={[
+    {value: 4, why: "That covers the width, 128 / 36. But four blocks hold only 1,024 such words."},
+    {value: 8, why: "2^14 × 128 bits are 262,144 bytes. Divide bits by bits."},
+    {value: 57, why: "You divided by 36,864. At 36 bits wide, four blocks side by side give 144 bits, and 16 of those stay empty."},
+    {value: 128, why: "That is the cost of the two snapshots together. The question is about one."},
+  ]}
+  explain="2^14 × 2^7 = 2^21 bits, and 2^21 / 2^15 = 2^6 = 64 blocks. The design has two of them: 128 blocks, or 12 % of the chip, for a debug aid."
+/>
+
+<Limits id="c150-bram-share" />
+
+Snapshots are the usual reason why a small design is suddenly a large one. They are also the first thing to shrink when a build does not fit.
+
+## Where everything goes
+
+You never type an address in CASPER. You still want to understand the map, because you will meet it in error messages and in the `.fpg`. We gave CASPER's Python a design with two memories, a snapshot and five registers of its own, and this is the map it made:
+
+```text
+snap_ss_bram   3 a0000000         4000
+spec           3 a0004000         1000
+trace          3 a0005000         1000
+count_hi       1 a0006000         4
+count_lo       1 a0006004         4
+ctrl           3 a0006008         4
+gain           3 a000600c         4
+snap_ss_ctrl   3 a0006010         4
+snap_ss_status 1 a0006014         4
+trace_wr       3 a0006018         4
+sys            1 a0006020         20
+```
+
+That is the file `core_info.tab`. The columns are the name, 3 for read and write or 1 for read only, the address, and the size in bytes. The last two are in hexadecimal. Three rules explain all of it:
+
+1. The bus begins at `0xA0000000`.
+2. **Largest first.** Each block must start at a multiple of its own size, and this order makes sure of that.
+3. All software registers together are one block. Inside it they stand in alphabetical order.
+
+The second rule has a consequence that people meet sooner or later.
+
+<Quiz
+  id="c150-hard-coded-address"
+  title="A fixed address"
+  questions={[
+    {
+      prompt: "A colleague writes a C program that reads count_lo at 0xA0006004. It works. Next week you double the depth of the snapshot and rebuild. What does his program read?",
+      choices: [
+        {text: "count_lo, as before. You did not touch it", why: "You did not touch the register. But everything after the snapshot moved up by the size that you added."},
+        "A word in the middle of a memory, with no error",
+        {text: "An error from the bus", why: "The address still exists. It belongs to something else now."},
+      ],
+      answer: 1,
+      explain: "The snapshot grows from 0x4000 to 0x8000 bytes, so 0xA0006004 now lies inside it. No check can notice this. Always go through the names in the .fpg that belongs to the running design.",
+    },
+  ]}
+/>
+
+In the lab you write a function that predicts this map, and it must agree with the real one above.
+
+## Build it
+
+The steps are those of [S5 module 9](../s5-casper-setup/09-smoke-test.mdx), so here only the parts that are new:
+
+1. Draw the blocks, and press **Run** in Simulink with a stop time of a few hundred. A mistake found here costs seconds. Found after the build, it costs a coffee and a walk to the board.
+2. Run the doctor from S5. Then type `jasper`.
+3. While it runs, predict two numbers: how many BRAM blocks you will use, and the address of your first register.
+4. When it ends, compare. `core_info.tab` is in the build folder, next to `vivado.log`.
+
+Predicting costs a minute. It turns every build into a test of what you understand. A build that uses 600 blocks when you expected 70 has told you something important, and only people with an expectation notice.
+
+### A finished build is not a good build
+
+CASPER's scripts print the timing result in one of two forms and go on in both cases. You will have an `.fpg` either way. What is a file like that worth, if the <Term>slack</Term> is a little below zero?
+
+<GutCheck
+  id="c150-gut-million-sums"
+  title="A million sums"
+  ask="A 32-bit adder in a design with a worst setup slack of −0.2 ns. The sum from the tutorial is right, and so are a million random ones. Would you ship it?"
+  call="wrong"
+  callWhy={{
+    believe: "A million is an impressive number. But which paths did those million sums use?",
+    check: "The timing report is the check, and it has already failed. No number of tests can turn a negative slack into a positive one.",
+  }}
+  reasons={[
+    "Random sums almost never use the slowest path, where a carry runs through all 32 bits",
+    {text: "A million tests are not enough. Run a hundred million", why: "The longest carry in these million was 22 bits, and each further bit needs twice as many tries. One chosen sum gets there at once."},
+    {text: "−0.2 ns is smaller than the measurement error of the timing tool", why: "The tool does not measure. It calculates the worst case, over the temperature and voltage range of the part. That is the promise you need."},
+  ]}
+  reason={0}
+  tell="Ask what the slow path is, and then make a test that uses it. Here one addition is enough: all ones plus one. Timing failures hide in rare data, and they move with temperature. So a design with negative slack passes every test on the bench and fails in the field, in summer, with somebody else's numbers."
+>
+
+Output of the lab's model, in which every bit of carry takes 50 ps:
+
+```text
+worst setup slack -0.2 ns
+15 + 35 = 50
+1,000,000 random pairs: 0 wrong, longest carry 22 bits
+0xffffffff + 1 = 0xf0000000, should be 0x00000000
+```
+
+The first three lines are what the test engineer saw. The last one is the sum that nobody tried.
+
+</GutCheck>
+
+So let a script decide, and not your mood at seven in the evening. `timing_gate.py` reads the log, and its exit code is 1 if setup or hold failed:
+
+```bash
+python3 timing_gate.py ~/casper/work/my_design/vivado.log && cp ~/casper/work/my_design/outputs/* /srv/designs/
+```
+
+```text
+DO NOT LOAD: worst setup slack -0.031 ns, worst hold slack +0.010 ns, total setup slack -0.212 ns
+```
+
+That is its output for a log with a small violation, made for the test. What do you do with a real one? In this order: look at which path it is, add a delay block on that path if an extra clock does no harm, switch on the output registers of the memories and FFT blocks nearby, and only then lower the clock. In CASPER's published models you will find delay and pipeline blocks everywhere. That is why.
+
+<Ask id="c150-ask-negative-slack" />
+
+## The exercise
+
+`starter/plan.py` has three functions to fill in: the address map, a set of sums that would have caught the late carry, and a safe way to read a running counter.
+
+```bash
+make test          # checks yours
+make solution      # the same checks on ours
+```
+
+## Check your work
+
+- [ ] `make test` passes with your own `plan.py`.
+- [ ] You can say, without running anything, where `sys_board_id` would be in a design with only ten registers.
+- [ ] You know which of your registers change while software reads them.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| A `From Processor` register always reads what you wrote, and the circuit ignores it | The name belongs to another register, or the wire goes nowhere | Look for the name in `top.v`, and follow the wire |
+| A `To Processor` register reads 0 for ever | The circuit feeds it zero, or nothing runs | Read `sys_clkcounter` twice. If it stands still, there is no clock |
+| A memory reads all zeros, or the pattern starts in the middle | `we` is never high, or the address counter has no reset | A snapshot on `we` and the address |
+| The build stops with too few BRAMs | Snapshots | Halve their depth |
+| Timing fails only since the last small change | The change used up what was left | Compare the worst path in both reports |
+
+<details>
+<summary>The exercise and the gate: <code>labs/first-compile</code></summary>
+
+<CodeBlock language="python" title="labs/first-compile/starter/plan.py">{starter}</CodeBlock>
+
+<CodeBlock language="python" title="labs/first-compile/timing_gate.py">{gate}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Direction is named from the processor's side, and field names go from the top bits down.
+- A register is safe to read if its value stands still. A running counter is nearly always right, and very rarely wildly wrong.
+- Errors that are exactly a power of two come from reading, not from physics.
+- Count the BRAM blocks before you build. Snapshots are the big ones.
+- Slack first, file second. A passing test does not repair a failed timing report.
+
+<Sources
+  from={{}}
+  note={<>CASPER's <a href="https://github.com/casper-astro/mlib_devel">mlib_devel</a>, commits 0b8150e (m2021a) and b34bc4b (m2022a): <code>sw_reg.py</code>, <code>bram.py</code>, <code>cdc_synchroniser.vhd</code>, <code>verilog.py</code> (the order of the address map), <code>toolflow.py</code> (the timing messages), and the forms of <code>software_register</code> and <code>shared_bram</code>. The address map was made with <code>exec_flow.py --middleware</code> of m2022a. The register map of CASPER's published <code>rfsoc4x2_tut_spec_cx.fpg</code>. CASPER's <a href="https://casper-toolflow.readthedocs.io/projects/tutorials/en/latest/tutorials/rfsoc/tut_spec.html">spectrometer tutorial</a> (the data widths of a shared BRAM). AMD DS889 (1,080 block RAMs in the XCZU48DR) and UG573 (width and depth of a block).</>}
+/>

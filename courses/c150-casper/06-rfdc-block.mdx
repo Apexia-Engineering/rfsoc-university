@@ -1,0 +1,445 @@
+---
+title: "The RFDC yellow block on the 4x2"
+sidebar_label: "6. The RFDC block"
+sidebar_position: 6
+description: Choose a sample rate, a decimation and a width that fit together, know which mistakes the tools catch and which they let pass, and bring the converters to state 15 from Python.
+tools: [casper, python]
+tool_check: pending
+board_check: pending
+weight: core
+matters: Every converter design starts with the same sum, samples in equals samples out, and most first designs fail because two boxes disagree about it.
+engineer_review: pending
+rfsoc_book:
+  chapters: [9, 10]
+  note: "How RF-ADCs work, and complete receiver examples. Neither uses CASPER."
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import calc from '!!raw-loader!./labs/rfdc-clock/rfdc_clock.py';
+
+By the end of this module you can set up the RFDC <Term>yellow block</Term> for the RFSoC 4x2, prove on paper that its clock fits the rest of your design, and take the converters from "programmed" to "sampling" with six lines of Python.
+
+**You need:** Python 3 for the lab in `labs/rfdc-clock`. To draw and build, the setup from [S5](../s5-casper-setup/05-clone-and-configure.mdx). To run it, a board with CASPER's image ([S5 module 7](../s5-casper-setup/07-platform-image.mdx)), or nothing at all: every sum on this page can be done without one.
+
+The rules below were read from CASPER's own files. They are the same on the branches `m2021a` and `m2022a`.
+
+## Four connectors, two tiles
+
+The chip on the 4x2 has four ADC <Term>tile</Term>s with two ADCs each. The board wires two of the tiles to connectors. The block names its outputs after the tile and the ADC, and not after what is printed on the board:
+
+| Connector | Tile, ADC | Real output | I and Q outputs | `adc_chan_sel` in CASPER's tutorials |
+| --- | --- | --- | --- | --- |
+| ADC_D | 224, first | `m00_axis_tdata` | `m00`, `m01` | 0 |
+| ADC_C | 224, second | `m02_axis_tdata` | `m02`, `m03` | 1 |
+| ADC_B | 226, first | `m20_axis_tdata` | `m20`, `m21` | 2 |
+| ADC_A | 226, second | `m22_axis_tdata` | `m22`, `m23` | 3 |
+
+The first digit is the tile number minus 224. The second digit counts in twos, because each ADC owns two output streams. With real output it uses only the first. With I/Q output the second one carries Q.
+
+The order looks backwards, and it is: connector A is the *last* one. So when a tutorial says "ADC 0", put the cable into ADC_D. This course loops DAC_A into ADC_A, which is number 3.
+
+<Quiz
+  id="c150-port-of-b"
+  title="Find the port"
+  questions={[
+    {
+      prompt: "Your design uses I/Q output, and the signal goes into ADC_B. Which two ports carry it?",
+      choices: [
+        {text: "`m10` and `m11`", why: "That is tile 225. It exists in the chip, but the 4x2 has no connector for it."},
+        {text: "`m20` and `m22`", why: "Those are the I outputs of two different ADCs, ADC_B and ADC_A. It would even look plausible: two noisy signals."},
+        "`m20` and `m21`",
+      ],
+      answer: 2,
+      explain: "ADC_B is the first ADC of tile 226, so its streams are m20 for I and m21 for Q. On a quad tile, such as in the ZCU216, I and Q of one ADC share a single port. Do not carry wiring from one board to the other.",
+    },
+  ]}
+/>
+
+## Samples in, samples out
+
+The ADC takes billions of samples a second. The logic runs at a few hundred megahertz. So each clock of the logic has to carry several samples side by side. Nothing may pile up and nothing may run dry, so:
+
+$$
+f_\text{clock} = \frac{f_s}{\text{decimation} \times \text{samples per clock}}
+$$
+
+That one line is most of this module. CASPER's spectrometer for the 4x2 samples at 3932.16 <Term>MSPS</Term>, decimates by 2 and takes 8 samples on each clock: $3932.16 / (2 \times 8)$ = 245.76 MHz.
+
+The block works the sum out and shows it as **Required AXI4-Stream Clock**. You then type the same number into the *platform* block, as **User IP Clock Rate**. They are two separate boxes in two separate blocks, and nothing copies one into the other.
+
+<NumericAnswer
+  id="c150-user-clock"
+  title="What goes into the platform block?"
+  prompt="You sample at 4915.2 MSPS with I/Q output, decimate by 4 and choose 8 samples per clock. What must the User IP Clock Rate be, in MHz?"
+  answer={153.6}
+  tolerance={0.01}
+  unit="MHz"
+  traps={[
+    {value: 614.4, why: "You left out the decimation. 614.4 MHz is also above the 512 MHz that the block allows."},
+    {value: 307.2, why: "You counted I and Q as two samples on one port. On a dual tile they leave on separate ports, so 8 per clock means 8 complete I/Q pairs."},
+    {value: 1228.8, why: "That is the rate after decimation, in samples. Divide by 8 to get clocks."},
+  ]}
+  explain="4915.2 / 4 / 8 = 153.6 MHz. The sum for I/Q is the same as for real samples here. On a quad tile it would be twice this, because I and Q share the port there."
+/>
+
+The lab lists every combination that the block accepts at a given rate. Four rows of its table for 4915.2 MSPS:
+
+```bash
+cd courses/c150-casper/labs/rfdc-clock
+python3 rfdc_clock.py --fs 4915.2 --options
+```
+
+```text
+  1x  10:491.52  11:446.836  12:409.6
+  2x  5:491.52  6:409.6  7:351.086  8:307.2  9:273.067  10:245.76  11:223.418  12:204.8
+  8x  2:307.2  3:204.8  4:153.6  5:122.88  6:102.4  7:87.771  8:76.8  9:68.267  10:61.44  11:55.855  12:51.2
+ 16x  1:307.2  2:153.6  3:102.4  4:76.8  5:61.44  6:51.2  7:43.886  8:38.4  9:34.133  10:30.72  11:27.927  12:25.6
+```
+
+Read `8:307.2` as "8 samples per clock need 307.2 MHz". Two limits cut the table off: the block allows no clock above 512 MHz, and no more than 12 samples on one clock.
+
+Not every entry is a good choice. CASPER's FFT takes a power of two at a time, so 5, 7 and 11 lead nowhere. And a slow clock with many samples uses more logic, while a fast clock with few is harder to get through timing. CASPER's designs for this board sit at 245.76 MHz. Begin there.<FieldNote>Width and clock trade against each other, but not evenly. Going from 8 samples at 245.76 MHz to 4 at 491.52 halves the multipliers and makes timing very hard. Going to 16 at 122.88 doubles the multipliers and makes timing easy. When a build misses timing by a little, work on the logic. When it misses by a lot, change this line.</FieldNote>
+
+## Two more clocks
+
+Behind the sum are two clocks that come from chips on the board:
+
+- **491.52 MHz into the tiles.** A <Term>PLL</Term> in each tile multiplies it up to the sample rate. At 3932.16 MSPS it runs an oscillator at 11,796.48 MHz, which is 24 times the reference, and divides by 3. The block offers a list of reference clocks that would work in theory. On the 4x2, only 491.52 is really there.
+- **122.88 MHz into the logic.** A clock generator makes your fabric clock out of it. It can only make certain ratios. [Module 1](./01-platform-block.mdx) has the details.
+
+Now put in numbers that do not belong to this board, 4000 MSPS and 250 MHz, and let the lab judge:
+
+```bash
+python3 rfdc_clock.py --fs 4000 --dec 2 --spc 8 --user 250 --ref 500
+```
+
+```text
+into the logic   2000.00 MSPS real, 8 per clock at 250.000 MHz, 128 bits per clock and ADC, 32.00 Gb/s
+tile PLL         VCO 12000.00 MHz, then / 3
+usable band      0 to 800.00 MHz
+fabric clock     122.88 x 62 / 5 / 6 = 253.952 MHz
+PROBLEM  the board's clock file gives the tiles 491.52 MHz, not 500
+         nobody tells you
+PROBLEM  250 MHz cannot be made from 122.88: the logic will run at 253.952 MHz
+         nobody tells you
+2 problem(s)
+```
+
+## Who tells you?
+
+This is the table to remember. Each rule is real, and what differs is *who notices* when you break it:
+
+| Rule | Who checks it | What you see |
+| --- | --- | --- |
+| 500 to 5000 MSPS | The block's window | `Maximum sample rate for this ADC is 5000 Msps` |
+| Both ADCs of a tile need the same clock | The block's window | The clock box reads `*Axis Clocking Invalid*` |
+| At most 512 MHz and 12 samples | The block's window | The choice is not in the list |
+| RFDC clock = platform clock | CASPER's Python, minutes into the build | The message below |
+| The fabric clock can be made from 122.88 MHz | **Nobody** | A design that runs at another speed |
+| The reference clock is the one on the board | **Nobody** | A tile that never gets ready |
+
+The message, with its text from `rfdc.py` and example numbers filled in:
+
+```text
+ERROR: expected rfdc core axi stream clock rate 307.200 MHz on tile 224 does not match platform selected clock
+rate of 245.760 MHz.
+```
+
+Be glad when you see it. It costs two minutes. The two rules that nobody checks cost a day.
+
+<Quiz
+  id="c150-messenger"
+  title="Will it stop you?"
+  questions={[
+    {
+      prompt: "You change the decimation from 2x to 4x, press OK, and type `jasper`. You forgot the platform block. What happens?",
+      choices: [
+        {text: "The design builds and runs with half the bandwidth", why: "That would need the new clock in both places. CASPER's Python compares the two numbers first."},
+        "The build stops early, and the message names both clock rates",
+        {text: "Vivado fails after an hour with a timing error", why: "The check comes long before Vivado. Catching it early is why it exists."},
+      ],
+      answer: 1,
+      explain: "4x with 8 samples needs 122.88 MHz and the platform block still says 245.76. Either change the platform block, or go to 4 samples per clock, which brings you back to 245.76.",
+    },
+  ]}
+/>
+
+## Oldest at the bottom
+
+Each sample fills 16 bits. The ADC has 14, and it puts them at the **top** of the word. So without decimation the lowest two bits are empty, and one step of the converter is 4 counts.
+
+Inside one clock's worth of samples, the *oldest* sits at the bottom of the word and the newest at the top. CASPER's DSP blocks want it the other way round. That is why every CASPER design for an RFSoC has a green **munge** block after the converters. <Term>munge</Term> cuts a wide word into pieces and puts them back in the order that you list. In CASPER's complex design the list is:
+
+```text
+[7, 15, 6, 14, 5, 13, 4, 12, 3, 11, 2, 10, 1, 9, 0, 8]
+```
+
+Number the pieces from the top of the word: 0 to 7 are I, newest first, and 8 to 15 are Q, newest first. So the list begins with the oldest I, then the oldest Q, then the next pair.
+
+<NumericAnswer
+  id="c150-word-order"
+  title="Read a word"
+  prompt="One clock of a real design with 4 samples per clock reads 0x0014 0008 FFF0 0004, top of the word first. What was the second sample in time, as a signed number?"
+  answer={-16}
+  tolerance={0.1}
+  traps={[
+    {value: 8, why: "You started at the top. The top holds the newest sample."},
+    {value: 65520, why: "Right piece, but the samples are signed. 0xFFF0 is 65520 − 65536."},
+    {value: 4, why: "That is the oldest, so the first in time."},
+  ]}
+  explain="Oldest first, the samples are 0x0004, 0xFFF0, 0x0008, 0x0014, or 4, −16, 8, 20. All four are multiples of 4, as they should be when a 14-bit ADC fills the top of 16 bits."
+/>
+
+What if you leave the munge block out? Nothing stops you, and the spectrum even has a line in the right place.
+
+<GutCheck
+  id="c150-gut-comb"
+  title="A busy band"
+  ask="One clean tone from a generator, 799.68 MHz, goes into a new spectrometer. Is the band really this busy?"
+  call="wrong"
+  callWhy={{
+    believe: "One generator, eight lines, and the strongest is not at the generator's frequency. Subtract each line from the next before you decide.",
+    check: "You can do the check in your head: what is the distance between neighbours?",
+  }}
+  reasons={[
+    "The lines are 245.76 MHz apart, and that is the clock of the logic",
+    {text: "They are harmonics of the tone", why: "Harmonics fall at multiples of 799.68 MHz, folded back into the band. These are evenly spaced."},
+    {text: "The input is clipping", why: "Clipping makes harmonics, and the strongest line would still be the tone."},
+  ]}
+  reason={0}
+  tell="Measure the spacing first. Real signals do not know your fabric clock. A comb at exactly that distance means that something is repeated or shuffled once per clock, and the usual suspect is the order of the samples inside the word. Here all eight samples of each clock went in backwards."
+>
+
+| Line (MHz) | 62.40 | 308.16 | 553.92 | 799.68 | 1045.44 | 1291.20 | 1536.96 | 1782.72 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| dBFS | −43.9 | −43.9 | −42.5 | −38.9 | −29.8 | −30.0 | −39.0 | −42.5 |
+
+Made with the model of module 7, with the samples of each clock reversed. In the right order the same tone gives one line, −26.0 dBFS.
+
+</GutCheck>
+
+## Which way is up?
+
+With I/Q output and the fine <Term>mixer</Term>, the block shifts your band down to zero before it decimates. You type the shift as an <Term>NCO</Term> frequency, in **GHz**. Its sign depends on the <Term>Nyquist zone</Term>.
+
+A real tone at $f$ has two halves, at $+f$ and $-f$. The NCO value is *added* to both. To bring $+f$ to zero you add $-f$, so in zone 1 the number is negative. CASPER's complex design has −0.98304: it puts 983.04 MHz in the middle.
+
+Above $f_s/2$ the ADC folds. A 2500 MHz tone in an ADC at 3932.16 MSPS looks the same as one at $2500 - 3932.16 = -1432.16$ MHz. That is the half you want, because it moves the same way as the real signal. To bring it to zero you add $+1432.16$. So:
+
+| You want | Zone | NCO frequency | If you get the sign wrong |
+| --- | --- | --- | --- |
+| 1228.8 MHz at 4915.2 MSPS | 1 | −1.2288 GHz | The band is mirrored about the middle |
+| 2500 MHz at 3932.16 MSPS | 2 | +1.43216 GHz | The same |
+| 1500 MHz at 2000 MSPS | 2 | +0.5 GHz | The same. This is CASPER's example for quad tiles |
+
+<NumericAnswer
+  id="c150-nco-zone2"
+  title="Second zone"
+  prompt="You want 3000 MHz in the middle of an I/Q band, the right way up, and the ADC samples at 4915.2 MSPS. What do you type as the NCO frequency, in GHz?"
+  answer={1.9152}
+  tolerance={0.0005}
+  unit="GHz"
+  traps={[
+    {value: -3, why: "−3 GHz is outside ±fs/2, which is all an NCO can do. Fold it first."},
+    {value: -1.9152, why: "That finds the signal and turns it upside down. In an even zone the sign is plus."},
+    {value: 1915.2, why: "The block wants gigahertz. The Python call wants megahertz."},
+  ]}
+  explain="3000 − 4915.2 = −1915.2 MHz is where the useful half sits, so add +1915.2 MHz, which is +1.9152 GHz."
+/>
+
+The box called **Nyquist Zone** moves nothing. In AMD's driver, for an ADC, it sets one bit of the calibration that lines up the slow converters inside. Set it to the zone that your signal is in, so that the calibration is right. It cannot un-mirror anything.
+
+<GutCheck
+  id="c150-gut-goes-down"
+  title="The generator goes up"
+  ask="The display shows a strong, clean line, and it follows the generator. Do you trust its frequency axis?"
+  call="wrong"
+  callWhy={{
+    believe: "It follows, yes. In which direction?",
+    check: "The two columns are the check. Add the numbers in each row.",
+  }}
+  reasons={[
+    "The reading falls when the generator rises, so the band is upside down",
+    {text: "The reading is a few hundred MHz off, so the NCO frequency is wrong", why: "A wrong NCO value shifts every reading by the same amount. Here the difference changes from row to row."},
+    {text: "The generator is not locked to the board", why: "That makes an error of parts per million, and not of a gigahertz."},
+  ]}
+  reason={0}
+  tell="Never test a frequency axis with one tone. Move it up by 10 MHz and watch. Here each row adds up to 3932.16, the sample rate: the signal is in the second zone and you are looking at its mirror image. A narrow line survives that. A modulated signal comes out with its spectrum reversed, and will not demodulate."
+>
+
+| Generator (MHz) | Spectrometer reads (MHz) |
+| --- | --- |
+| 2500 | 1432.16 |
+| 2510 | 1422.16 |
+| 2520 | 1412.16 |
+
+Computed for 3932.16 MSPS, decimation by 2 and the NCO at −0.98304 GHz.
+
+</GutCheck>
+
+## Wake it up
+
+Loading the design does not start the converters. They also need clocks, and those come from chips that somebody has to program.
+
+```python
+import casperfpga
+fpga = casperfpga.CasperFpga('192.168.2.140')
+fpga.upload_to_ram_and_program('rfsoc4x2_tut_rfdc_cx.fpg')     # its .dtbo must be next to it
+
+rfdc = fpga.adcs['rfdc']
+rfdc.init()
+rfdc.progpll('lmk', 'rfsoc4x2_PL_122M88_REF_245M76.txt')       # the logic's clock, and a reference
+rfdc.progpll('lmx', 'rfsoc4x2_LMX_REF_245M76_OUT_491M52.txt')  # 491.52 MHz for the tiles
+rfdc.status()
+```
+
+`show_clk_files()` lists the clock files on the board. CASPER's page for the 4x2 says that the image programs both chips at boot. Its tutorial programs them by hand, so that you see what happens before and after. `status()` returns a dictionary. An example of its form:
+
+```text
+{'ADC0': {'Enabled': 1, 'State': 15, 'PLL': 1}, 'ADC1': {'Enabled': 0},
+ 'ADC2': {'Enabled': 1, 'State': 15, 'PLL': 1}, 'ADC3': {'Enabled': 0}}
+```
+
+`ADC0` is tile 224 here, and `ADC2` is tile 226. They are tiles and not connectors.
+
+Each tile climbs a fixed ladder, and the number says on which step it stands. **15 is the only good number.** Any other one is the name of the thing that it is waiting for:
+
+<Limits id="c150-rfdc-state" />
+
+<GutCheck
+  id="c150-gut-state-six"
+  title="Half alive"
+  ask="Registers answer, and the fabric clock is right. But both tiles stand on step 6. A colleague wants to build again with other RFDC settings. Good idea?"
+  call="wrong"
+  callWhy={{
+    believe: "The settings might be wrong, but ask first what step 6 waits for, and who supplies it.",
+    check: "Everything you need is here. The logic has its clock. Who makes the clock for the tiles?",
+  }}
+  reasons={[
+    "Step 6 waits for a clock from outside, so no setting inside the design can be the first suspect",
+    {text: "The calibration has failed", why: "Calibration is steps 11 to 13. The tiles have not come that far."},
+    {text: "The fabric clock should be 491.52 MHz", why: "That is the tiles' reference. The fabric clock of this design is 245.76 MHz, and it is fine."},
+  ]}
+  reason={0}
+  tell="Two chips make the clocks on this board. The LMK feeds the logic, and the LMX chips behind it feed the tiles. A good fabric clock with tiles on step 6 says that the first one is programmed and the second is not. It is one line of Python, not a build. Only when the tiles still wait after that do you check whether the design asks for the reference that the board supplies."
+>
+
+An example of the form, with the values this fault gives:
+
+```text
+>>> fpga.estimate_fpga_clock()
+246.4
+>>> rfdc.status()
+{'ADC0': {'Enabled': 1, 'State': 6, 'PLL': 0}, 'ADC1': {'Enabled': 0},
+ 'ADC2': {'Enabled': 1, 'State': 6, 'PLL': 0}, 'ADC3': {'Enabled': 0}}
+```
+
+</GutCheck>
+
+Now a trap in the numbers themselves. `status()` says `'PLL': 1`. The library also has `get_pll_lock_status()`, and its help text says that **1 is unlocked and 2 is locked**.
+
+<GutCheck
+  id="c150-gut-pll-one"
+  title="Locked or not?"
+  ask="Two calls, one after the other, on a board that works. Do they contradict each other?"
+  call="believe"
+  callWhy={{
+    check: "Look up what each call means by 1. They ask the same hardware and use two different scales.",
+    wrong: "State 15 cannot be reached with an enabled PLL that is not locked. So read the 1 again.",
+  }}
+  reasons={[
+    "One call passes on a bit, where 1 means locked. The other uses AMD's constants, where 2 means locked",
+    {text: "The PLL locked between the two calls", why: "A tile only reaches state 15 after its PLL has locked."},
+    {text: "The second call counts the number of locked PLLs", why: "It was asked about one tile."},
+  ]}
+  reason={0}
+  tell="State 15 settles it. When two numbers about the same thing disagree, look for a third one that depends on both. And before you compare status values, find out where each comes from: here one is a bit out of a hardware register, and the other is a constant from a driver's header file."
+>
+
+```text
+>>> rfdc.status()['ADC2']
+{'Enabled': 1, 'State': 15, 'PLL': 1}
+>>> rfdc.get_pll_lock_status(2, rfdc.ADC_TILE)
+2
+```
+
+Example of the form, from the documentation of both calls.
+
+</GutCheck>
+
+<Parsons
+  id="c150-bring-up"
+  title="From power-on to samples"
+  prompt="Put the steps in an order in which every step has what it needs. One does not help."
+  lines={[
+    "Program the LMK: 122.88 MHz for the logic",
+    "Program the LMX: 491.52 MHz for the tiles",
+    "Load the .fpg, with its .dtbo in the same folder",
+    "rfdc.init()",
+    "rfdc.status(): every enabled tile says 15",
+    "Look at raw samples before any spectrum",
+  ]}
+  distractors={[{text: "rfdc.shutdown() on every tile, to be safe", why: "That takes the tiles down from step 15. Use shutdown and startup only after you change a setting that needs it, such as the PLL."}]}
+/>
+
+The LMK comes first because the LMX chips use its output as their reference.
+
+This order is not quite the one in the code above. `progpll` belongs to the `rfdc` object, which exists only once a design is loaded, so the code loads first. The tiles do not mind: they climb on as soon as their clock appears. The logic might, because its clock generator was switched on without an input. So after `progpll`, check `fpga.estimate_fpga_clock()` as well. If it is not what the `.fpg` says, load the design once more. The clock chips keep running, whatever you load. Or program them over SSH before anything else, as in [S5 module 9](../s5-casper-setup/09-smoke-test.mdx).
+
+## The first samples
+
+Capture some with the snapshot blocks of [module 5](./05-snapshots-bram-ethernet.mdx), with 50 Ω on the input. Do not take an FFT yet. Compute one number: the standard deviation.
+
+What should it be? AMD's typical figure for the noise of this ADC is −154 <Term>dBFS</Term> in each hertz. Over the 1966.08 MHz of the first zone that adds up to $-154 + 92.9 = -61.1$ dBFS, compared with a sine that fills the range. Such a sine has a standard deviation of $32768 / \sqrt{2}$ counts, so the noise has 20.5. The mixer and the decimation by 2 leave a quarter of that power in I and a quarter in Q: **10 counts** in each.
+
+<Limits id="c150-snapshot-rms" />
+
+If that number is right, the clock, the reset, the word order and the sign all work well enough to go on. Then connect a tone and turn the knobs:
+
+```python
+rfdc.set_dsa(2, 1, 10)                                     # tile 2, second ADC: ADC_A, 10 dB
+rfdc.set_fine_mixer_freq(2, 1, rfdc.ADC_TILE, -1300.0)     # megahertz here, gigahertz in the block
+```
+
+The second argument counts ADCs, 0 or 1, and not output streams.<FieldNote>Units change at the border between two programs. The block's box wants −1.3 and the Python call wants −1300. With −1.3 in the Python call you get a valid setting, no error, and a band centred on 1.3 MHz. Write the unit in the name of your variable: nco_mhz, nco_ghz.</FieldNote>
+
+<Ask id="c150-ask-gsps-in-fabric" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/rfdc-clock`.
+- [ ] You can say, without the table, which port carries the Q samples of ADC_A.
+- [ ] For your own design, `rfdc_clock.py` ends with `fits`.
+- [ ] If you have a board: every enabled tile is in state 15, and terminated I samples scatter by about 10 counts.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `expected rfdc core axi stream clock rate ... does not match` | The two clock boxes differ | Compare Required AXI4-Stream Clock with User IP Clock Rate |
+| `At least one ADC slice must be enabled on each enabled ADC tile` | You switched off both ADCs, but not the tile | Untick Enable Tile as well |
+| `fpga.adcs` is empty, or an error names a `.dtbo` | The overlay file is missing or has another name | Keep `name.fpg` and `name.dtbo` together ([S5 module 9](../s5-casper-setup/09-smoke-test.mdx)) |
+| State 6, `PLL` 0 | No clock reaches the tile | Program the LMX, then ask again |
+| State 15, all samples zero or constant | You read a tile without a connector, or the wrong port | Check the table at the top of this page |
+| The NCO change does nothing | You used `force=0` and no `update_event()` | Leave `force` at its default |
+
+<details>
+<summary>The lab: <code>labs/rfdc-clock/rfdc_clock.py</code></summary>
+
+<CodeBlock language="python" title="labs/rfdc-clock/rfdc_clock.py">{calc}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Fabric clock = sample rate / decimation / samples per clock. Type it into the platform block yourself.
+- ADC_A is the last one: tile 226, `m22` for I, `m23` for Q, number 3.
+- Nobody checks the reference clock, or whether the fabric clock can be made.
+- Lines spaced by your fabric clock mean that samples are out of order.
+- Zone 1 wants a negative NCO frequency, zone 2 a positive one. Test it by moving a tone.
+- 15 is the only good state. Every other number names what is missing.
+
+<Sources
+  from={{}}
+  note={<>CASPER's <a href="https://github.com/casper-astro/mlib_devel">mlib_devel</a>, branch m2021a at commit 0b8150e, and the same files on m2022a at b34bc4b: <code>rfdc.py</code>, <code>rfdc_mask.m</code>, <code>update_axis_clk.m</code>, <code>calc_rfpll_vco.m</code>, <code>calc_refclk.m</code>, <code>clk_factors.py</code>, <code>rfsoc4x2.yaml</code>. <a href="https://github.com/casper-astro/casperfpga">casperfpga</a>, branch py38 at f083e0b: <code>rfdc.py</code>. CASPER, <a href="https://casper-toolflow.readthedocs.io/projects/tutorials/en/latest/tutorials/rfsoc/tut_rfdc.html">The RFDC interface</a>, and the models and .fpg files in <a href="https://github.com/casper-astro/tutorials_devel">tutorials_devel</a>. AMD PG269, <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter/Power-on-Sequence-Steps">Power-on Sequence Steps</a> and the mixer chapter; AMD DS926 (RF-ADC noise density); AMD's rfdc driver in embeddedsw (lock constants, Nyquist zone bit). Real Digital, RFSoC 4x2 Reference Manual (connectors). No step that needs MATLAB, Vivado or a board has been run for this page yet.</>}
+/>

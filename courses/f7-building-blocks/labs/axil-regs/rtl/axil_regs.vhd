@@ -140,21 +140,27 @@ begin
           case to_integer(unsigned(s_axil_araddr(ADDR_W - 1 downto 2))) is
 
             when 0 =>
+
               s_axil_rdata <= std_logic_vector(to_unsigned(ID, 32));
 
             when 1 =>
+
               s_axil_rdata <= ctrl;
 
             when 2 =>
+
               s_axil_rdata <= len;
 
             when 3 =>
+
               s_axil_rdata <= (31 downto 4 => '0') & status;
 
             when 4 =>
+
               s_axil_rdata <= count_in;
 
             when others =>
+
               s_axil_rdata <= (others => '0');
               s_axil_rresp <= SLVERR;
 

@@ -5,6 +5,7 @@
 #   make test            your tests on the good designs
 #   make grade           then sixteen planted bugs, known only by letter
 #   make fifo, make fir  one block at a time
+#   make bug NAME=fifo_d what was changed for one letter. It spoils that one
 #   make solution        grade the reference tests
 #   make check           CI
 #   make clean
@@ -14,7 +15,7 @@ PYTHON ?= python3
 HDL    ?= sv
 GRADE  := $(PYTHON) ../grade.py --hdl $(HDL)
 
-.PHONY: test grade fifo fir solution check clean
+.PHONY: test grade fifo fir bug solution check clean
 
 test:
 	@$(GRADE) --good --bugs bugs_fifo.yaml
@@ -28,6 +29,10 @@ fifo:
 
 fir:
 	@$(GRADE) --bugs bugs_fir.yaml
+
+bug:
+	$(if $(NAME),,$(error Say which letter: make bug NAME=fifo_d))
+	@$(GRADE) --bug $(NAME) --bugs bugs_$(firstword $(subst _, ,$(NAME))).yaml
 
 solution:
 	@$(GRADE) --tests solution --bugs bugs_fifo.yaml
@@ -47,4 +52,4 @@ check: solution
 	done
 
 clean:
-	@rm -rf build __pycache__ tests/__pycache__ solution/__pycache__
+	@rm -rf build __pycache__ */__pycache__ ../__pycache__

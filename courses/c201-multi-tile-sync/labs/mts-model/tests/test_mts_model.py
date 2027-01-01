@@ -101,3 +101,12 @@ def test_capture_shows_the_skew_it_was_given():
     for i in range(1, 4):
         got = skew.phase_slope(skew.DEFAULT_TONES, skew.phase_difference(x[0], x[i], skew.DEFAULT_TONES, 4000), 16000)
         assert got.skew_ps / 250 == pytest.approx(r.skew[1, i], abs=0.001)
+
+
+def test_the_scan_picks_the_window_nearest_to_64_and_keeps_the_tiles_together():
+    plan, board = mm.PLANS["open"], mm.Board()
+    rng = np.random.default_rng(0)
+    flags = {t: mm.scan_flags(plan, board, t, rng) for t in range(4)}
+    codes = mm.pick_codes(flags, ref=2)
+    assert abs(codes[2] - 64) == min(abs(c - 64) for c in mm.windows(flags[2]))
+    assert max(codes.values()) - min(codes.values()) < 0.25 * plan.t1 / board.tap_ps  # limit c201-code-spread

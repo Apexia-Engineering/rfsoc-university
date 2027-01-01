@@ -1,0 +1,406 @@
+---
+title: "Interrupts, timers and the R5F"
+sidebar_label: "5. Interrupts, timers, R5F"
+sidebar_position: 5
+description: Connect an interrupt, write a handler that ends it, work out how many interrupts a processor can take, find the clock behind a wrong time, and decide what belongs on an R5F core.
+tools: [vitis, vivado, python, pytest]
+weight: core
+matters: One missing register read turns a working program into one that never returns from an interrupt, and one typed-in clock makes every time it measures wrong by the same factor.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import tickerC from '!!raw-loader!./labs/irq-ticker/app/ticker.c';
+import mainC from '!!raw-loader!./labs/irq-ticker/app/main.c';
+import flagC from '!!raw-loader!./labs/irq-ticker/flag.c';
+import modelPy from '!!raw-loader!./labs/irq-ticker/irq_model.py';
+import levelLine from './exercises/level-line.wave.json';
+import loadFig from './figures/m05-load.json';
+import clocksFig from './figures/m05-clocks.json';
+
+By the end of this module you can get a periodic interrupt from a timer, write a handler that really ends the interrupt, say in advance what share of the processor it costs, and trace a time that is wrong by a factor back to its clock.
+
+**You need:** [module 4](./04-memory-map-caches-dma.mdx). The lab runs on your computer, with AMD's timer driver. For the board you need the design in `labs/dma-loop-vivado`, because Real Digital's own design has all timers switched off ([module 1](./01-setup.mdx)).
+
+## Who tells whom
+
+A device that wants attention raises a wire. In this chip the wire goes to an <Term>interrupt controller</Term>, the GIC, which decides which core hears about it and in which order. There is one for the A53 cores and one for the R5F cores. Every wire has a number:
+
+| Source | GIC number | Notes |
+| --- | --- | --- |
+| First counter of the first <Term>triple-timer counter</Term> | 68 | Level |
+| `pl_ps_irq0[0]` to `[7]` | 121 to 128 | Your logic. Level or edge, you choose |
+| `pl_ps_irq1[0]` to `[7]` | 136 to 143 | The same |
+
+Three switches have to be on before the processor notices anything: the **device** must be allowed to raise its wire, the **controller** must let this number through, and the **core** must accept interrupts at all. Each is off after a reset. In the BSP, one function does the last two and connects your handler:
+
+```c
+XSetupInterruptSystem(&ticker, handler, cfg->IntrId[0], cfg->IntrParent, XINTERRUPT_DEFAULT_PRIORITY);
+```
+
+Number and parent come from the driver's configuration table, and so from your block design. There is no reason to type 68 anywhere.
+
+<NumericAnswer
+  id="c130-gic-number"
+  title="The second wire"
+  prompt="In your design, the DMA's receive interrupt is wired to pl_ps_irq0, bit 1. Which number does it have in the GIC?"
+  answer={122}
+  tolerance={0.1}
+  unit=""
+  traps={[
+    {value: 90, why: "That is the same interrupt counted without the first 32, as device trees write it. The GIC's registers and the technical reference manual use 122."},
+    {value: 121, why: "That is bit 0."},
+    {value: 137, why: "That is bit 1 of the other group, pl_ps_irq1."},
+  ]}
+  explain="The group starts at 121, so bit 1 is 122. A device tree counts shared interrupts from 32 and writes 122 - 32 = 90. You will meet both numbers for the same wire, and mixing them up gives a handler that never runs."
+/>
+
+## A level stays until you take it down
+
+A timer's wire is a **level**: it goes high and stays high. It does not fall because somebody noticed it. It falls when its cause is removed, and for the triple timer that means: when software reads its status register. AMD's manual says it in one sentence: the register holds the event until it is read, and the read resets it.
+
+<WaveDraw puzzle={levelLine} />
+
+That gives the one rule of this module. **A handler must remove the cause, at the device.** Telling the GIC that you are done is not enough, and the BSP does that for you anyway.
+
+What happens if you forget? The handler returns. The wire is still high. The processor enters the handler again, at once. It does not come back to your main program, not even for one line. This is an <Term>interrupt storm</Term>, and with one interrupt source it is complete:
+
+```text
+$ app/ticker.c
+
+130 module 5: a timer interrupt
+the timer counts at 99999985 Hz
+without interrupts the main loop runs 1000000 times in 100 ms
+model: 500000 handler calls in a row, 1.101 s, and the main program has not run
+```
+
+<GutCheck
+  id="c130-gut-first-tick-freeze"
+  title="Frozen at the first tick"
+  ask="A program prints its banner and its first two lines, starts a timer at 1000 Hz, and stands still. The debugger can stop the core without trouble. It is in the interrupt handler. Run and stop again: in the handler. Ten times in a row. The author thinks 1000 interrupts per second are too many for this processor. Are they?"
+  call="wrong"
+  callWhy={{
+    believe: "A thousand a second is one every 1.2 million clock cycles. Even a slow handler needs a few thousand.",
+    check: "The ten stops are the measurement. At 1000 Hz and a few microseconds each, how often should you find the core in the handler?",
+  }}
+  reasons={[
+    "Ten of ten in the handler means it is there all the time: the wire is never taken down, because the handler does not read the timer's status",
+    {text: "The debugger always stops inside an interrupt handler", why: "It stops wherever the core is. In a healthy program that is nearly always the main loop."},
+    {text: "The stack is too small for so many interrupts", why: "They do not nest here. And a broken stack ends in an exception, not in the same handler each time."},
+  ]}
+  reason={0}
+  tell="Stopping a program ten times is a cheap profiler. At 1000 Hz and 2 microseconds I expect to hit the handler once in 500 tries. Ten out of ten is a storm. I look for the line that clears the cause at the device, and it is either missing or it clears the wrong bit."
+>
+
+```text
+without interrupts the main loop runs 1000000 times in 100 ms
+model: 500000 handler calls in a row, 1.101 s, and the main program has not run
+```
+
+Simulated: AMD's timer driver with the starter of this lab.
+
+</GutCheck>
+
+The puzzle above showed a second thing. The status is **one bit**. Two ticks before the handler gets to it are one tick for the handler. So do not build a clock by counting interrupts if anything in your program can block them for longer than one period. Read a free-running counter for the time, and use the interrupt only as a reason to look.
+
+An **edge** is the other kind: the GIC remembers that the wire went up, and the wire may fall again on its own. That suits a pulse from your logic, and it has its own trap. The pulse must be wide enough for the GIC's clock to see it, and one clock cycle of a fast PL clock may not be. For your own blocks a level with a status register is the safer habit.
+
+### Lab: ticker.c
+
+The starter has three faults, and one of them stops the whole processor:
+
+<CodeBlock language="c" title="labs/irq-ticker/app/ticker.c (the starter)">{tickerC}</CodeBlock>
+
+```bash
+cd courses/c130-vitis-linux/labs/irq-ticker
+make test
+make show        # the board's program, with the reference handler and with yours
+```
+
+The second fault is worth a look ahead. `XTtcPs_CfgInitialize` returns `XST_DEVICE_IS_STARTED` if the timer is already running. After a power-up it never is. After you have loaded your program a second time without a reset, it is. So this fault only appears on the second try of the day.
+
+<Parsons
+  id="c130-ticker-order"
+  title="Start a ticking timer"
+  prompt="Put the steps in order. One line does not belong."
+  lines={[
+    "XTtcPs_Config *cfg = XTtcPs_LookupConfig(XPAR_XTTCPS_0_BASEADDR);",
+    "XTtcPs_CfgInitialize(&t->timer, cfg, cfg->BaseAddress);",
+    "XTtcPs_SetInterval(&t->timer, interval);   // from XTtcPs_CalcIntervalFromFreq",
+    "XSetupInterruptSystem(t, ticker_isr, cfg->IntrId[0], cfg->IntrParent, XINTERRUPT_DEFAULT_PRIORITY);",
+    "XTtcPs_EnableInterrupts(&t->timer, XTTCPS_IXR_INTERVAL_MASK);",
+    "XTtcPs_Start(&t->timer);",
+  ]}
+  distractors={[{text: "XTtcPs_ClearInterruptStatus(&t->timer, XTTCPS_IXR_INTERVAL_MASK);   // once, so that it is clear from now on", why: "Clearing once before the start does not help. The cause comes back with every tick, so the clearing belongs into the handler."}]}
+  swappable={[[2, 3]]}
+  explain="The handler is connected before the device may interrupt, and the device starts last. In the other order the first interrupt arrives while nobody is registered for it."
+/>
+
+## The variable that never changes
+
+The handler counts, the main program waits for the count. Here are the same few lines of C, compiled three ways:
+
+<CodeBlock language="c" title="labs/irq-ticker/flag.c">{flagC}</CodeBlock>
+
+```bash
+make flag
+```
+
+```text
+gcc -O0                  it came
+gcc -O2                  still waiting after 5 s
+gcc -O2 -DWITH_VOLATILE  it came
+```
+
+<GutCheck
+  id="c130-gut-o2-breaks-it"
+  title="Only with optimization"
+  ask="A program waits for an interrupt and works in the debug build. In the release build, with -O2, it hangs. The team decides that the optimizer is broken, and ships with -O0. Good decision?"
+  call="wrong"
+  callWhy={{
+    believe: "Then the bug stays in, and it comes back with the next compiler or the next line of code. What did the program promise to the compiler?",
+    check: "The print-out has the answer in its third line. Which single word separates it from the second?",
+  }}
+  reasons={[
+    "The compiler sees a loop in which nothing changes the variable, so it reads it once. The word volatile tells it that something else may",
+    {text: "-O2 makes the loop so fast that the interrupt cannot get in between", why: "An interrupt comes between any two instructions. Speed does not keep it out."},
+    {text: "-O2 removes the handler, because main never calls it", why: "Its address is passed to a function, so it has to stay. It runs, and nobody looks at the result."},
+  ]}
+  reason={0}
+  tell="When something works at O0 and fails at O2, I suspect the code first, and a missing volatile before anything else. The compiler only has to respect what it can see in this thread of the program. An interrupt, a DMA and a hardware register are all outside of it. And no, it is not enough for a DMA buffer: volatile makes the compiler read again, but it reads from the cache."
+>
+
+```text
+gcc -O0                  it came
+gcc -O2                  still waiting after 5 s
+gcc -O2 -DWITH_VOLATILE  it came
+```
+
+Run on a laptop, where a signal from the operating system plays the interrupt.
+
+</GutCheck>
+
+## What an interrupt costs
+
+Every interrupt takes time away from the main program: save the registers, ask the GIC who it was, run your handler, restore. How long that is depends on your handler and on what happens to be in the caches. This module assumes 2 µs, and the lab's program measures the real number on your board. It counts how often an empty loop gets round in 100 ms, without interrupts and with them. In the model, where each interrupt costs exactly 2 µs, this comes out:
+
+```text
+without interrupts the main loop runs 1000000 times in 100 ms
+1000 Hz: 100 ticks in 100 ms, 0.19 % of the processor gone, 1900 ns each
+10000 Hz: 1000 ticks in 100 ms, 1.99 % of the processor gone, 1990 ns each
+100000 Hz: 10000 ticks in 100 ms, 19.99 % of the processor gone, 1999 ns each
+```
+
+The load is the rate times the cost, and that gives a straight line to a hard wall. At 2 µs the wall stands at 500,000 per second:
+
+<Plot data={loadFig} alt="Share of the processor left for the main program against the interrupt rate, for a cost of 1, 2 and 5 microseconds per interrupt. Each curve stays near 100 % and then drops to zero, at 1,000,000, 500,000 and 200,000 interrupts per second." caption="Simulated, one periodic interrupt. There is no warning on the way down: at a tenth of the limit you still have 90 %, and ten times further there is nothing." />
+
+So for a stream of samples, never ask for an interrupt per sample. Ask for one per block. One complex channel of the RF design in course 120 delivers 307.2 MSPS times 4 bytes, which is 1228.8 MB/s:
+
+```bash
+python3 irq_model.py
+```
+
+```text
+1228.8 MB/s, one interrupt per block
+    block   interrupts/s   processor
+    1 KiB      1200000   100.0 %
+    4 KiB       300000    60.0 %
+   16 KiB        75000    15.0 %
+   64 KiB        18750     3.8 %
+ 1024 KiB         1172     0.2 %
+
+a FIFO of 16 KiB is full after 13.3 us
+```
+
+The last line is the other half of the question: <Term>interrupt latency</Term>. While nobody answers, the samples pile up. The FIFO in front of the DMA decides how long the processor may be busy with something else. What counts is the **longest** delay and not the usual one: the longest stretch with interrupts switched off, plus every handler that goes first.
+
+<NumericAnswer
+  id="c130-irq-load-16k"
+  title="Half the block"
+  prompt="Your stream delivers 1228.8 MB/s, and each interrupt costs 2 µs. You want blocks of 8 KiB (8192 bytes). What share of the processor do the interrupts take, in percent?"
+  answer={30}
+  tolerance={0.5}
+  unit="%"
+  traps={[
+    {value: 15, why: "That is for 16 KiB. Half the block means twice as many interrupts."},
+    {value: 7.5, why: "You went in the wrong direction: smaller blocks cost more, not less."},
+    {value: 0.3, why: "As a fraction that is right. The question asks for percent."},
+  ]}
+  explain="1228.8e6 / 8192 = 150,000 interrupts per second, times 2 µs is 0.30. It works, and a third of a core is gone before you have looked at a single sample. 64 KiB cost 3.8%."
+/>
+
+<Limits id="c130-irq-load" />
+
+<GutCheck
+  id="c130-gut-cost-noise"
+  title="Cheaper when they are rare?"
+  ask="Look at the three measured costs above: 1900, 1990 and 1999 ns. The program measures the same handler each time. So is the method bad, or do interrupts really get cheaper when there are fewer of them? Can you trust the last number?"
+  call="believe"
+  callWhy={{
+    wrong: "Before you throw it away: how finely can this method see? The percentage has two digits after the point.",
+    check: "You can settle it with the print-out. What is one hundredth of a percent of 100 ms, divided by 100 ticks?",
+  }}
+  reasons={[
+    "The load is cut to 0.01%. At 100 ticks that is a step of 100 ns in the result, and at 10,000 ticks a step of 1 ns. So all three agree, and the last is the sharpest",
+    {text: "At a low rate the handler is still in the cache from the last time", why: "It would be the other way round: rare code is more likely to have been pushed out, and then it costs more."},
+    {text: "The timer runs faster at low rates", why: "The tick counts are exactly right at all three rates."},
+  ]}
+  reason={0}
+  tell="Before I explain a difference I ask how small a difference the method can show. One hundredth of a percent of a tenth of a second is 10 microseconds, spread over 100 ticks: 100 nanoseconds of blur. 1900 and 2000 are the same number here. That is also why you measure a small cost at a high rate."
+>
+
+```text
+1000 Hz: 100 ticks in 100 ms, 0.19 % of the processor gone, 1900 ns each
+10000 Hz: 1000 ticks in 100 ms, 1.99 % of the processor gone, 1990 ns each
+100000 Hz: 10000 ticks in 100 ms, 19.99 % of the processor gone, 1999 ns each
+```
+
+Simulated, with 2000 ns per interrupt.
+
+</GutCheck>
+
+## Times that are wrong by a factor
+
+There are two clocks behind everything a program knows about time. The triple timers run from the 100 MHz bus clock. `sleep`, `usleep` and `XTime_GetTime` use the processor's own counter, and [module 1](./01-setup.mdx) showed that this one runs at 33.33 MHz on the 4x2. Both are in `xparameters.h`. Trouble starts when somebody types a number instead:
+
+<Plot data={clocksFig} alt="Four straight lines of the time a program believes against real time over 60 seconds: usleep in a loop on the R5F reaches 67 s, on the A53 60.6 s, sleep 60 s, and a counter taken for 100 MHz reaches only 20 s." caption="Computed from AMD's source and the clocks of the 4x2. A loop that waits with usleep and counts seconds runs fast, because each wait is a little short." />
+
+| Your result | The cause |
+| --- | --- |
+| Measured times are 3.00 times too short, waits three times too long | 100,000,000 typed in, and the counter runs at 33,333,328 Hz |
+| The same with 18 | Half of the processor's 1200 MHz: the rule for the older Zynq-7000. A comment in AMD's own source still says so |
+| Waits are 1% short on an A53, 10% short on an R5F | `usleep` first works out whole counts per microsecond: 33 instead of 33.33, and 7 instead of 7.81 |
+| Times are right up to some minutes and then start again at 0 | An R5F counter with 32 bits: 2^32 counts at 7.81 MHz are 550 s |
+
+<GutCheck
+  id="c130-gut-third-of-ticks"
+  title="Two of three ticks are missing"
+  ask="A timer is set to 1000, 10,000 and 100,000 Hz, and the program counts ticks for 100 ms. It gets a third of what it expects. The author writes in the log: the processor loses two of three interrupts, probably because of the load. Do you agree?"
+  call="wrong"
+  callWhy={{
+    believe: "If load were the cause, which of the three rows would be the worst?",
+    check: "Divide each row by what it should be. You will not need a second measurement.",
+  }}
+  reasons={[
+    "The ratio is one third at every rate, also at the slow one where the processor is idle. That is a clock, and not a loss",
+    {text: "Interrupts get lost in pairs when they are level-sensitive", why: "A lost tick depends on how long something blocks. It gives a number that changes, and not the same third at each rate."},
+    {text: "100 ms is too short to count 1000 Hz reliably", why: "At worst that costs one tick of a hundred."},
+  ]}
+  reason={0}
+  tell="Losses depend on load and change from run to run. A clock gives the same clean fraction everywhere. 33, 333, 3333: that is one third to four digits, so the timer is fed with 33.3 MHz and the software believes 100. I would read the clock settings, and leave the handler alone."
+>
+
+```text
+1000 Hz: 33 ticks in 100 ms
+10000 Hz: 333 ticks in 100 ms
+100000 Hz: 3333 ticks in 100 ms
+```
+
+Simulated: the lab's program with the timer's real clock set to 33,333,328 Hz.
+
+</GutCheck>
+
+<Limits id="c130-tick-ratio" />
+
+<FieldNote>Write every measured time as a ratio to the expected one before you think about it. 0.333, 3.00, 0.99, 18: you can look each of these up. "It took 2.97 seconds" tells you nothing.</FieldNote>
+
+## When the A53 is the wrong place
+
+An A53 core is fast on average. It has two levels of cache, it guesses, and sometimes a line has to come all the way from the DDR. Under Linux, the kernel decides as well when your code runs. If something must happen within ten microseconds **every time**, none of that helps.
+
+For this the chip has two Cortex-R5F cores:
+
+| | Cortex-A53 | Cortex-R5F |
+| --- | --- | --- |
+| Made for | Work per second | The same time, every time |
+| Clock on the 4x2 | 1200 MHz | 500 MHz |
+| Addresses | 64-bit, all memory | 32-bit, the lowest 4 GB |
+| Fast memory | 1 MB L2, shared, a cache | 128 KB of <Term>TCM</Term> for each core: no cache, no surprises |
+| A cache line | 64 bytes | 32 bytes |
+| Flush and invalidate | One function with two names | Two different functions. An invalidate really throws changes away |
+| Longest wait for a handler | Nobody states one: it depends on caches and DDR | Built to keep it short: long loads and stores from memory can be broken off and started again |
+| Typical job | Linux, network, processing | Control loops, safety, watching the hardware |
+
+The rule for using one is simple. Put the handler, its data and its stack into the TCM. Code in DDR on an R5F gives you a slower processor with the same uncertainty.
+
+Two cores can also run **in lock-step**: both do the same work, and hardware compares them. You then have one core, with all 256 KB of TCM, for jobs where a wrong result is worse than none.
+
+`build.py ticker --core r5` builds this module's program for the first R5F. `run.py` starts only A53 programs, so load it with a launch configuration in Vitis, which has the switches for resetting the R5F pair and for split mode.
+
+<Quiz
+  id="c130-a53-or-r5f"
+  title="Which core?"
+  questions={[
+    {
+      prompt: "A power amplifier has to be switched off within 20 µs after a temperature alarm from the PL. Linux runs on the A53 cores. Where does this belong?",
+      choices: [
+        {text: "In a Linux program with the highest priority", why: "Most of the time it would be fast enough. Nobody can promise it for every time, and this is about the one time."},
+        "In the PL if it is a simple rule, and otherwise on an R5F, with its code in the TCM",
+        {text: "On an A53 core in bare metal, because it is 2.4 times as fast", why: "Linux has the A53 cores. And the longest delay is the question here, not the speed."},
+      ],
+      answer: 1,
+      explain: "A comparison and a switch are a few lines of HDL, and they take nanoseconds. Software is for decisions that are too complicated for that. When it has to be software with a guarantee, the R5F was made for it.",
+    },
+    {
+      prompt: "You move a DMA routine from the A53 to an R5F. It calls Xil_DCacheInvalidateRange before the transfer, in the place where the program has just written a header into the same cache lines. On the A53 it worked. What can happen now?",
+      choices: [
+        "The header is thrown away, because on the R5F invalidate does not write changes back first",
+        {text: "Nothing, the function has the same name", why: "The name is the same, and the instruction is not. On the A53 it cleans the line first."},
+        {text: "The R5F has no data cache, so the call does nothing", why: "It has 32 KB of data cache for each core."},
+      ],
+      answer: 0,
+      explain: "Write flush where you mean flush, also where the A53 does not care. Then the code can move.",
+    },
+  ]}
+/>
+
+<Ask id="c130-ask-storm" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/irq-ticker`.
+- [ ] You can name the line in your handler that removes the cause.
+- [ ] You can work out the load of your own design: rate, cost, block size.
+- [ ] With a board: the program prints a cost per interrupt. Put it into `irq_model.py --cost-us` and read the table again.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The handler never runs | One of the three switches: device, controller, core. Or the number is off by 32 | Read the timer's status by hand. If its bit is set, the device is fine, and the rest is the GIC |
+| The program stops at the first interrupt | The cause is not cleared: a storm | Read the status register in the handler |
+| It works once, and after loading it again `ticker_open` fails with 5 | The timer still runs from the last time | Stop it, then initialize. Or reset before you load |
+| The main program never sees the counter change, only with `-O2` | No `volatile` | Add it |
+| Every time is off by the same factor | A typed-in clock | `COUNTS_PER_SECOND` and the driver's `InputClockHz` |
+| Ticks are missing, a different number each time | Something blocks interrupts for more than one period | Shorter handlers, and no prints in a handler |
+| `no timer: status 2` | The design has no timer switched on | `PSU__TTC0__PERIPHERAL__ENABLE` in the block design |
+
+## What to remember
+
+- A handler removes the cause at the device. Otherwise it is entered again at once, for ever.
+- One status bit can hold one event. Count time with a counter, and not with interrupts.
+- Load is rate times cost, and the wall comes without a warning. One interrupt per block.
+- A clean fraction is a clock. A changing number is a loss.
+- The R5F is for the longest delay, and only with its code in the TCM.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1085, <i>Zynq UltraScale+ Device TRM</i> (interrupt numbers, triple-timer counters, RPU and TCM, L2 cache). ARM DDI 0460, <i>Cortex-R5 TRM</i> (low interrupt latency, cache maintenance) and DDI 0500, <i>Cortex-A53 TRM</i>. The drivers and the waits: <code>drivers/ttcps</code>, <code>lib/bsp/standalone</code> and <code>lib/sw_services/xiltimer</code> in <a href="https://github.com/Xilinx/embeddedsw">Xilinx/embeddedsw</a>. Clock values: Real Digital's <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a>.</>}
+/>
+
+<details>
+<summary>The board's program: <code>labs/irq-ticker/app/main.c</code></summary>
+
+<CodeBlock language="c" title="labs/irq-ticker/app/main.c">{mainC}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The load model: <code>labs/irq-ticker/irq_model.py</code></summary>
+
+<CodeBlock language="python" title="labs/irq-ticker/irq_model.py">{modelPy}</CodeBlock>
+
+</details>

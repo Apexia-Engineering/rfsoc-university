@@ -29,7 +29,7 @@ import spectrum_model as model  # noqa: E402
 
 
 def build(work: Path) -> Path:
-    """Compile once. Delete build/ to do it again."""
+    """Compile, but only when a source is newer than the program."""
     exe = work / "obj" / "Vanalyzer_path"
     sources = [LAB / "tb" / "bench.cpp", LAB / "tb" / "analyzer_path.v", LAB / "hdl" / "iq_select.v",
                *sorted((CORE / "rtl").glob("*.sv")), CORE / "rtl" / "spectrum_core.v"]

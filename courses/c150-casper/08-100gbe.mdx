@@ -1,0 +1,316 @@
+---
+title: "100GbE streaming"
+sidebar_label: "8. 100GbE streaming"
+sidebar_position: 8
+description: Work out whether your samples fit on the wire, cut them into packets with a count, receive them, and say for every missing packet who lost it.
+tools: [casper, python]
+tool_check: pending
+board_check: pending
+weight: useful
+matters: Any instrument that streams has to answer one question for its whole life, "did we get everything?", and only a count in each packet can answer it.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import packetWords from './exercises/packet-words.wave.json';
+import net from '!!raw-loader!./labs/gbe-receiver/netlab.py';
+import ledger from '!!raw-loader!./labs/gbe-receiver/starter/ledger.py';
+
+By the end of this module you can send raw samples from the RFSoC 4x2 to a computer over its 100 Gb/s port, prove beforehand that they fit, and account for every packet: received, late, or lost, and if it was lost, where.
+
+**You need:** [module 6](./06-rfdc-block.mdx), and Python 3 with NumPy on **Linux** for the lab in `labs/gbe-receiver`. It sends real packets through your computer's own network stack, so you need no board and no fast card. For the real thing: a computer with a 100 Gb/s <Term>NIC</Term>, a <Term>QSFP28</Term> cable, and AMD's free license for the hard 100G block in the chip (`cmac_usplus`), which you request on AMD's site and add to your license file before you build.
+
+## Does it fit?
+
+Do this sum before you draw anything. CASPER's streaming design sends the I/Q samples of one ADC: 1966.08 million a second, 16 bits for I and 16 for Q.
+
+$$
+1966.08 \times 10^6 \times 32\ \text{bits} = 62.9\ \text{Gb/s}
+$$
+
+But the wire carries more than samples. Each packet has overhead, and some of it is invisible to every tool on your computer:
+
+| Part of a packet | Bytes | Who sees it |
+| --- | --- | --- |
+| Samples: 2048 I/Q pairs | 8192 | your program |
+| CASPER's header, with the packet count | 64 | your program |
+| UDP and IP headers | 8 + 20 | the kernel. These count towards the <Term>MTU</Term> |
+| Ethernet header | 14 | a capture tool |
+| Checksum, preamble, gap between packets | 4 + 8 + 12 | nobody |
+| **On the wire** | **8322** | |
+
+So the wire needs 8322 bytes for every 8192 bytes of samples, and 62.9 Gb/s becomes 63.9. The lab does the sum for you:
+
+```bash
+cd courses/c150-casper/labs/gbe-receiver
+python3 packets.py
+python3 packets.py --streams 2
+```
+
+```text
+samples    62.91 Gb/s
+line       63.91 Gb/s of 100, 98.4 % of it samples
+packets   960000 /s, each 8284 bytes against the MTU
+fits
+samples   125.83 Gb/s
+line      127.83 Gb/s of 100, 98.4 % of it samples
+packets  1920000 /s, each 8284 bytes against the MTU
+DOES NOT FIT
+```
+
+One ADC at this rate fits and two do not. No setting changes that.
+
+<NumericAnswer
+  id="c150-eight-bits"
+  title="Two inputs after all"
+  prompt="You keep only the top 8 bits of I and of Q, so that one packet of 2048 samples has 4096 bytes of samples and the same 64-byte header. How much of the 100 Gb/s line do two inputs need, in Gb/s?"
+  answer={64.91}
+  tolerance={0.1}
+  unit="Gb/s"
+  traps={[
+    {value: 62.91, why: "That is the samples alone. Add the header and the 66 bytes around each packet."},
+    {value: 63.91, why: "The overhead per packet stays the same when the packet gets smaller, so it weighs twice as much here."},
+    {value: 127.83, why: "That is two inputs with 16 bits."},
+  ]}
+  explain="Each packet takes 4096 + 64 + 66 = 4226 bytes on the wire. Two inputs make 2 × 960,000 packets a second: 1.92 million × 4226 × 8 = 64.91 Gb/s. Three inputs still fit, at 97.4, with almost nothing to spare."
+/>
+
+Is it all right to throw 8 bits away? [Module 7](./07-spectrometer.mdx) has the rule: keep the noise above one step. The terminated converter's noise is 10 counts of the 16-bit word, and one step of the top 8 bits is 256 counts. So for weak signals, no. Pick the 8 bits according to your signal, and not always from the top.
+
+<Limits id="c150-line-load" />
+
+There is a second limit, inside the chip. The 100GbE <Term>yellow block</Term> takes 512 bits on a clock. At 245.76 MHz that could be 125.8 Gb/s, more than the line can carry. So `tx_valid` must not be high all the time. In this design it is high for 129 clocks out of 256.
+
+## Cut it into packets
+
+The <Term>packetizer</Term> in CASPER's model `rfsoc4x2_stream_rfdc_100g.slx` is small, and a good one to copy. The model is there to open, and nobody has run these steps in MATLAB for this course yet:
+
+1. **Munge** the samples so that the oldest comes first in the packet: I0, Q0, I1, Q1. In a 512-bit word the lowest bytes leave first.
+2. **Two words make one.** The RFDC delivers 256 bits on each clock, and the 100GbE block wants 512. Two registers take turns, and the older half goes to the bottom.
+3. **A <Term>FIFO</Term>** collects them. When it holds 128 words, a packet's worth is ready.
+4. **The header.** One word with a 64-bit **packet count** at the bottom and zeros above it. The count goes up by one for each packet.
+5. **128 words of samples**, straight out of the FIFO.
+6. **`tx_end_of_frame`** together with the last word.
+7. `tx_byte_enable` is all ones, the destination is 10.17.16.10 port 60000, and the block's own address is 10.17.16.60. **Enable Large TX Frames** is on.
+
+Step 6 is where first designs fail. Try it with a packet of four words:
+
+<WaveDraw puzzle={packetWords} />
+
+After the last word, CASPER's documentation asks you to hold `tx_valid` low for a few clocks while the block empties its FIFO. This design has 127 idle clocks between packets, so it never comes close.<FieldNote>Check the arithmetic on any page about packets, CASPER's included. Its tutorial has a second design that sends 132 words, and gives the packet as 8448 bytes of payload plus 42 of headers, 8480 in total. The sum is 8490. It is a slip of the pen and harms nobody, until you put it into a filter that keeps only packets of the expected size.</FieldNote>
+
+The model also has two registers that are worth more than they look. `fifo_full` goes to 1 if the FIFO ever filled up, and stays there. `gbe_ovflow_reg` counts how often the 100GbE block could not keep up. If both read 0, nothing was lost before the cable.
+
+## The computer's side
+
+```bash
+sudo ip link set enp193s0f0 mtu 9000 up          # your card's name instead
+sudo ip addr add 10.17.16.10/24 dev enp193s0f0
+sudo tcpdump -i enp193s0f0 -c 3 udp port 60000
+```
+
+`tcpdump` should report a UDP length of 8256. A capture tool that shows whole frames says 8298.
+
+<Quiz
+  id="c150-silent-link"
+  title="Link up, nothing there"
+  questions={[
+    {
+      prompt: "Both ends show a link. The FPGA's packet counter climbs. Your program receives nothing, and neither does tcpdump. What do you look at first?",
+      choices: [
+        {text: "The packet count in the header", why: "You cannot read a header that never arrives."},
+        "The MTU on the card, and on every switch in between: a packet of 8284 bytes does not fit into 1500",
+        {text: "The size of the socket's buffer", why: "tcpdump sees packets before they get to any socket. It is blind too, so the loss is earlier."},
+      ],
+      answer: 1,
+      explain: "A switch or card that is set to 1500 throws away larger packets, mostly without telling anybody but its own counters. It is the most common reason for an empty screen, and CASPER's tutorial warns of it.",
+    },
+  ]}
+/>
+
+If the FPGA does not know the card's hardware address, it has to ask for it with <Term>ARP</Term>. If that fails, for example because a firewall eats the question, you can put the address in by hand. The object that `casperfpga` makes from the yellow block has the method:
+
+```python
+gbe = fpga.gbes['onehundred_gbe']
+gbe.get_gbe_core_details()                                     # its own address, port, state
+gbe.set_single_arp_entry('10.17.16.10', 0x0C42A1B2C3D4)        # your card's MAC address
+```
+
+CASPER's own receiver opens a *raw* socket and sees every frame on the wire, as root. An ordinary UDP socket is simpler and needs no root, but the kernel only hands over what is addressed to it. So the address and the port must match.
+
+## Keep the books
+
+Now the part that matters most. The network does not promise to deliver. It can lose a packet, deliver two in the wrong order, or deliver one twice. **The count in the header is the only witness.** CASPER's tutorial script reads the count and leaves the checking to you.
+
+Write down what you expect next. When a packet comes:
+
+- It is the one you expect: fine.
+- It is further ahead: the ones in between are missing, *for now*.
+- It is one of the missing ones: it was late. Take it off the list.
+- It is one that you have: a duplicate. Do not use it twice.
+- It is far behind: somebody restarted the sender. Close the books and begin again.
+
+`starter/ledger.py` has a version that only knows the second case. Make it pass the tests:
+
+```bash
+make test          # your Ledger
+make solution      # ours, and the network tests
+```
+
+<details>
+<summary>The exercise: <code>labs/gbe-receiver/starter/ledger.py</code></summary>
+
+<CodeBlock language="python" title="labs/gbe-receiver/starter/ledger.py">{ledger}</CodeBlock>
+
+</details>
+
+## Who lost it?
+
+There are four places where a packet can die, and each has a counter. So *where* is a question you can answer:
+
+| Place | Who knows |
+| --- | --- |
+| In the FPGA, before the cable | `fifo_full`, `gbe_ovflow_reg` |
+| On the cable or in a switch | The switch's port counters, and what remains when all others are zero |
+| In the network card | `ethtool -S`. On an NVIDIA (Mellanox) card: `rx_discards_phy` and `rx_out_of_buffer` |
+| In the kernel, because your program was busy | `nstat -az UdpRcvbufErrors`, or ask the socket, as the lab does |
+
+Try two kinds of loss. The lab runs a sender and a receiver on your own computer. First a switch that loses 1%, then a receiver that stops for 0.3 seconds. This is real output, from the small shared machine that built this page. Yours will have other numbers:
+
+```bash
+python3 netlab.py demo --switch-drops 0.01
+```
+
+```text
+received 4945, late 0, duplicates 0, restarts 0, wrong size 0
+lost     55 (1.100 %) in 55 gaps, longest 1
+         0 thrown away by this computer, 55 lost before it
+rate     0.32 Gb/s, 4771 packets/s, largest sample 0.250 of full scale
+```
+
+<GutCheck
+  id="c150-gut-one-gap"
+  title="A bad switch"
+  ask="A second run loses a quarter of its packets. Somebody wants to order a better switch. Do you sign?"
+  call="wrong"
+  callWhy={{
+    believe: "A quarter is terrible, and something must change. Find the line that says who did it.",
+    check: "The check has been done. Read the third line, and then the second: how many gaps are there?",
+  }}
+  reasons={[
+    "All the missing packets were thrown away by this computer, in one single gap",
+    {text: "1236 packets are too few to say anything", why: "Any loss is worth explaining. And these 1236 come with an explanation."},
+    {text: "The rate is only 0.25 Gb/s, so the link must be broken", why: "That is how fast this Python sender sends. It would be slow on a perfect link too."},
+  ]}
+  reason={0}
+  tell="Look at the shape of a loss before its size. Random losses are many small gaps: one here, one there. One long gap means that somebody stopped listening for a while. Here it was our own program: 1236 packets at 5000 a second are a quarter of a second. Look for what takes that long. It is usually a plot, a write to disk or a print."
+>
+
+```text
+received 3764, late 0, duplicates 0, restarts 0, wrong size 0
+lost     1236 (24.720 %) in 1 gaps, longest 1236
+         1236 thrown away by this computer, 0 lost before it
+rate     0.25 Gb/s, 3782 packets/s, largest sample 0.250 of full scale
+```
+
+</GutCheck>
+
+## Keeping up
+
+Now the hard truth. The board sends 960,000 packets a second, one every 1.04 µs. With `--fast`, the same lab on the same machine took in 15,600 a second and lost 39% of what came. One Python loop is some sixty times too slow.
+
+A buffer helps you over a short pause. How short?
+
+<NumericAnswer
+  id="c150-look-away"
+  title="How long can you look away?"
+  prompt="Your socket has a buffer of 8 MiB (8,388,608 bytes). The board sends 960,000 packets a second with 8256 bytes each. Counting only these bytes, after how many milliseconds without reading is the buffer full?"
+  answer={1.058}
+  tolerance={0.02}
+  unit="ms"
+  traps={[
+    {value: 8.47, why: "You divided bytes by bits per second, or the other way round. The stream is 7.93 gigabytes a second."},
+    {value: 1016, why: "That is the number of packets that fit. Divide by 960,000 a second."},
+  ]}
+  explain="8256 × 960,000 = 7.93 GB/s, and 8,388,608 / 7.93×10⁹ = 1.06 ms. In reality it is less, because the kernel also counts its own overhead for each packet. An operating system can easily leave your program waiting that long."
+/>
+
+What people do about it, from easy to hard:
+
+1. **Do not stream.** The spectrometer of module 7 turns 62.9 Gb/s into 16 kB every 273 ms. That is what it is for.
+2. **Take short bursts.** CASPER's script catches 256 packets, stops, draws, and catches again. There is a hole between bursts, and with enough buffer none inside them.
+3. **Share the work.** Send to several UDP ports, so that the card spreads the packets over several receive queues and processors.
+4. **Leave the kernel out.** Frameworks such as DPDK, or the card's own library, put packets straight into your memory. This is how observatories record at line rate.
+
+Whatever you choose, **decide what a hole means for your data**. Never close it up as if nothing had happened: every later sample would then have the wrong time. Put zeros there and mark them. Or arrange your FFT so that it never needs two packets. With 2048 samples in a packet and an FFT of 1024 or 2048, a lost packet costs one spectrum and spoils none.
+
+<GutCheck
+  id="c150-gut-too-many"
+  title="212 too many"
+  ask="A well-built receiver counts for 60 seconds by the computer's clock. Nothing is lost. But it got 212 packets more than the sum says. Do you accept the result?"
+  call="believe"
+  callWhy={{
+    check: "You can check it here. What fraction of 57.6 million is 212?",
+    wrong: "Duplicates would show in the books, and there are none. What else could make 60 seconds not quite 60 seconds?",
+  }}
+  reasons={[
+    "212 in 57.6 million is 3.7 parts per million: the board and the computer do not share a clock",
+    {text: "The receiver counted some packets twice", why: "Then the ledger would report duplicates."},
+    {text: "The FPGA sends faster when its FIFO is fuller", why: "It sends one packet for every 2048 samples, and the samples come from a clock that does not care about FIFOs."},
+  ]}
+  reason={0}
+  tell="Turn every small difference into parts per million. A few parts are what two ordinary crystals differ by, so 60 seconds here are not exactly 60 seconds there. If it were exactly 57,600,000, I would ask whether the time was measured at all. And if it were off by a per cent, no crystal could explain it."
+>
+
+```text
+expected   960000 packets/s x 60 s = 57600000
+received   57600212, late 0, duplicates 0
+lost       0
+```
+
+An example, worked out for two clocks that differ by 3.7 ppm.
+
+</GutCheck>
+
+<Limits id="c150-packet-rate" />
+
+<Ask id="c150-ask-lost-packets" />
+
+## Check your work
+
+- [ ] `make test` passes with your own `Ledger`.
+- [ ] You can say why two inputs with 16 bits do not fit, without a computer.
+- [ ] `python3 netlab.py demo --stall 0.3` blames your computer, and `--switch-drops 0.01` does not.
+- [ ] On a board: `python3 netlab.py listen --seconds 2` on the computer with the card. It will lose most packets, and the last lines tell you where.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| The build stops with a license error that names `cmac_usplus` | The free license for the 100G block is missing | Request it from AMD, add it, and check it in Vivado's license manager |
+| No link | The cable or module does not suit one end, or one end does not use <Term>RS-FEC</Term> | CASPER's design has RS-FEC on. Set the same on the card, and compare with `ethtool --show-fec enp193s0f0` |
+| Link, and nothing in `tcpdump` | MTU, somewhere | 9000 on every device in between |
+| `tcpdump` sees packets, your program does not | Wrong address, wrong port, or a firewall | `ip addr`, and the port in the program |
+| The count starts again at 0 | Somebody loaded the design again or wrote `pkt_rst` | The ledger calls that a restart |
+| `wrong size` is not 0 | Another sender uses this port, or your format is out of date | Look at one packet with `tcpdump -X` |
+
+<details>
+<summary>The lab: <code>labs/gbe-receiver/netlab.py</code></summary>
+
+<CodeBlock language="python" title="labs/gbe-receiver/netlab.py">{net}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Count the bits before you draw: samples, headers, and 66 bytes per packet that few tools show.
+- Put a count into every packet. Without it you cannot even ask whether something is missing.
+- `tx_end_of_frame` comes *with* the last valid word.
+- Nothing arrives although there is a link: MTU.
+- Many small gaps: the network. One long gap: your own program.
+- Compare the packet rate with the sum. A few parts per million are two clocks. Anything more is a question.
+
+<Sources
+  from={{}}
+  note={<>CASPER, <a href="https://casper-toolflow.readthedocs.io/projects/tutorials/en/latest/tutorials/rfsoc/tut_100g.html">100GbE tutorial</a>, and the model <code>rfsoc4x2_stream_rfdc_100g.slx</code>, its .fpg and its scripts in <a href="https://github.com/casper-astro/tutorials_devel">tutorials_devel</a> at commit d14b793 (addresses, packet layout, registers). CASPER's <a href="https://github.com/casper-astro/mlib_devel">mlib_devel</a>, branch m2021a at 0b8150e: <code>onehundred_gbe.py</code>, <code>rfsoc4x2.yaml</code>. <a href="https://github.com/casper-astro/casperfpga">casperfpga</a>, branch py38 at f083e0b: <code>onehundredgbe.py</code>, <code>tengbe.py</code>. IEEE 802.3 (frame, preamble and gap). AMD PG203, UltraScale+ Integrated 100G Ethernet Subsystem. The Linux kernel's page on <a href="https://docs.kernel.org/networking/device_drivers/ethernet/mellanox/mlx5/counters.html">mlx5 counters</a>, and <code>socket(7)</code> (SO_RXQ_OVFL). The lab ran on Linux over loopback. No 100 Gb/s link has been used for this page yet.</>}
+/>

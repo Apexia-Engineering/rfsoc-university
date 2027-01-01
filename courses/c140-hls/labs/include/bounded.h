@@ -5,9 +5,10 @@
 // of finite depth, and say so when none of them can move any more.
 //
 // Each process reads and writes its streams with blocking calls only, so whether the
-// network stops, and where, does not depend on how the threads happen to be scheduled.
-// That makes a deadlock found here one the hardware has too, if its FIFOs are this deep.
-// What this does not show is time: clock cycles exist only in the RTL.
+// network stops, and where, does not depend on how the threads happen to be scheduled. A
+// deadlock found here is one the hardware has too, if its FIFOs are this deep. The reverse is
+// not quite true: a pipeline may do two writes in one clock and then needs room for both, where
+// a thread does one after the other. And there is no time here. Clocks exist only in the RTL.
 #ifndef COURSE140_BOUNDED_H
 #define COURSE140_BOUNDED_H
 

@@ -1,0 +1,50 @@
+# Interview questions for 130, modules 7 to 13. `weak` says what a weak answer leaves out.
+- id: c130-ask-clock-bringup
+  level: engineer
+  question: "You write the start-up code for a board with a clock generator, two synthesizers and a data converter. What does it do, and how does it know that it worked?"
+  answer: "It goes downstream: the clock generator, then the synthesizers, then the converter's tiles, then the alignment of the tiles if we need it, because each one calibrates on what the one before gives it. Between the steps it waits for a condition with a time limit, and it keeps the fixed pauses that the data sheets ask for. Before I trust a status bit I read something that only the right chip can answer, such as an ID, because a dead bus reads all ones or all zeros. It logs each chip by name and refuses to go on if one fails. And I test it with a few hundred power cycles from a script, since a start that fails once in twenty passes any test at the desk."
+  weak: "Writing the register files and then sleeping for a second. It works on the bench, and it cannot tell a locked chip from an empty socket."
+  follow: "It works after every reboot and fails after some power-ups. What is the difference between the two?"
+  lesson: c130-vitis-linux/clocks-and-mts
+- id: c130-ask-driver-never-probes
+  level: engineer
+  question: "You added a block to the FPGA and a node to the device tree. Linux boots, there is no error, and the driver does nothing. How do you find out why?"
+  answer: "I follow the node on its way. First, is it in /proc/device-tree, so is the board using my new tree at all? Then, is there a device for it under /sys/bus/platform/devices? If not, its status is disabled or its parent is not a bus that Linux walks through. If there is a device without a driver link, no loaded driver claims its compatible string, or the driver is waiting for a clock or another supplier, which the list of deferred devices shows. If it has a driver, I look at /proc/interrupts for the right number and a count that moves. No message is normal in the first three cases, because for Linux nothing went wrong."
+  weak: "Searching dmesg for the word error. The most common causes print nothing."
+  follow: "/proc/interrupts shows GIC number 153 for your block. What happened?"
+  lesson: c130-vitis-linux/device-tree-for-pl
+- id: c130-ask-uio-or-kernel
+  level: engineer
+  question: "We have our own accelerator in the FPGA. Should its driver be in user space or in the kernel?"
+  answer: "I start with UIO. The program maps the registers and sleeps on the interrupt, a bug in it kills a process and not the system, and we can change it without touching the kernel. I move to a kernel driver when one of four things is needed: a reaction within microseconds, several programs that share the block, DMA buffers with proper cache handling, or a place in a kernel framework such as IIO or networking. Often a mix is right: a small kernel part for the buffers and the interrupt, and everything that changes every week in user space."
+  weak: "Saying that the kernel is faster. Register accesses are the same. What differs is the time until somebody reacts to an interrupt, and who cleans up after a crash."
+  follow: "The interrupt output of your block stays high until the next start. What does that mean for the handler?"
+  lesson: c130-vitis-linux/uio-and-dma
+- id: c130-ask-lost-packets
+  level: engineer
+  question: "A board streams samples over UDP to a PC, and the PC reports 2% loss. Where do you look?"
+  answer: "First at the pattern, because 2% says nothing. Single packets spread over the whole run point at the wire, so I look at the error counters of both ports and change the cable. Long runs of lost packets point at the receiver: its socket buffer holds about a millisecond at full gigabit rate by default, and the program was away for longer. Then the kernel's count of receive buffer errors goes up by the same number. The cure is a larger buffer and a thread that does nothing but receive. And I check that the sender did not lose the samples before they were packed, which needs a counter in the header that starts at the ADC."
+  weak: "Switching to TCP. It hides the loss from the receiver, and the sender then has to throw samples away itself."
+  follow: "Your sample number in the header has 32 bits and the rate is 307.2 MSPS. What happens, and when?"
+  lesson: c130-vitis-linux/streaming
+- id: c130-ask-safe-update
+  level: senior
+  question: "We have a thousand boards in the field and want to update their boot image over the network. How do you make sure that none of them dies?"
+  answer: "No moment may exist in which the board has no bootable image. So there are two: the one that is updated, and a golden one that no update ever touches. The new file is checked before anything is written, written under a name that nobody boots from, read back and compared, and only then renamed. I find out what the boot ROM and the first boot loader really check, since on this chip a file that was cut short still has a good header and causes no fallback, and I add checksums to the parts for that. The board reports after the start which image it is running. And we test by cutting the power at random moments, hundreds of times, before the first customer gets it."
+  weak: "Having a backup image without ever testing the event that should bring it into use."
+  follow: "The board fell back to the golden image, you repaired the first one, and after a reboot it still runs the golden one. Why?"
+  lesson: c130-vitis-linux/boot-chain
+- id: c130-ask-many-clients
+  level: engineer
+  question: "An instrument on a board can make one measurement at a time. Ten people want to watch it in their browsers. How do you build the server?"
+  answer: "One thread owns the instrument and measures back to back. It keeps only the newest result, with a running number. Each client gets its own connection, asks for a result newer than the last one it has, and waits until there is one. A slow client skips results and can see from the number how many. Changes of settings go to the owner as messages, are made between two measurements and get a number of their own, so that a client can ask for a result that was made with its settings. Nothing a client does can hold up the instrument or another client."
+  weak: "A lock around the hardware, and a measurement for each request. It is correct, and then one person on bad Wi-Fi or ten impatient ones decide how fast everybody gets data."
+  follow: "Two users set different averaging. What should happen?"
+  lesson: c130-vitis-linux/capstone
+- id: c130-ask-debug-order
+  level: new-grad
+  question: "A system with an FPGA, Linux and a web page shows no data. You have never seen it before. What do you do in the first ten minutes?"
+  answer: "I do not restart it. I go from the bottom up with questions that change nothing: which boot image and kernel are running, are the clocks locked, is the FPGA configured and with which version, is the device in the tree, does it have a driver, does its interrupt count go up, and what does the program say in its log. The first layer that gives a wrong answer is where I work, because everything above it is only its echo. I write down each answer with the time, and I compare them with a system that works, if there is one."
+  weak: "Opening the source code of the web page, because that is where the fault can be seen."
+  follow: "Every layer looks fine, and the spectrum shows a clean noise floor. Where now?"
+  lesson: c130-vitis-linux/debug

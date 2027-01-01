@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 """Judge a routed build before it goes near a board.
 
-    python signoff.py signoff.txt --board xczu48dr-ffvg1517-1-e
+    python signoff.py signoff.txt --board xczu48dr-ffvg1517-2-e
     python signoff.py examples/*.txt
 
 signoff.txt holds one fact per line, as scripts/signoff.tcl writes it in Vivado.

@@ -50,7 +50,8 @@ export function judgeAlias(s: AliasState): Call {
   const lines = toneLines(s);
   const t = lines[0];
   const half = s.fs / 2;
-  const edge = Math.abs(s.tone - Math.round(s.tone / half) * half);
+  // The nearest zone edge that has another zone behind it. 0 Hz has none.
+  const edge = Math.abs(s.tone - Math.max(Math.round(s.tone / half), 1) * half);
   const mirrored = t.zone % 2 === 0;
   const close = lines
     .slice(1)
@@ -66,7 +67,7 @@ export function judgeAlias(s: AliasState): Call {
       : {verdict: 'wrong', why: `The decimation filter removes the tone, because the NCO is tuned to another part of the band. ${lines.slice(1).some((l) => l.out.some((o) => o.fate === 'kept')) ? 'What is still there are its harmonics. Do not take one for the signal.' : 'You get an empty spectrum and nothing is broken.'}`};
   }
   if (edge < 0.02 * s.fs) return {verdict: 'suspicious', why: `The tone is only ${num(edge, 0)} MHz from a zone edge. No analog filter is steep enough there to keep the next zone out.`};
-  if (close.gap < 20) return {verdict: 'suspicious', why: `Harmonic ${close.order} lands ${num(close.gap, 1)} MHz from the tone. No filter after the ADC can take it out without touching the tone.`};
+  if (close.gap < 20) return {verdict: 'suspicious', why: `Harmonic ${close.order} lands ${num(close.gap, 1)} MHz from the tone. A signal wider than that overlaps it, and then no filter after the ADC can separate the two.`};
   return {
     verdict: 'right',
     why: `Zone ${t.zone}, so the tone shows at ${num(t.seen, 1)} MHz${mirrored ? ' and the band is mirrored: raise the input and the line moves down' : ''}. Harmonic ${close.order} is the closest, ${num(close.gap, 0)} MHz away.`,

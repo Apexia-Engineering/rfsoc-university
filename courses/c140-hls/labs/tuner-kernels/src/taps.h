@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Apexia LLC
 // SPDX-License-Identifier: MIT
 //
-// Written by model.py --taps. Do not edit. Taps 0 to 16 of 33; the rest mirror them.
+// Written by tuner_model.py --taps. Do not edit. Taps 0 to 16 of 33; the rest mirror them.
 #ifndef C140_TAPS_H
 #define C140_TAPS_H
 

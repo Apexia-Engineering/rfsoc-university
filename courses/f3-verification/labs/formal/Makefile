@@ -8,7 +8,7 @@
 #   make depth      one bug, looked for in 5 clocks and then in 12
 #   make vacuous    what one careless assumption hides
 #   make corner     two claims about all 2^64 inputs of a complex multiplier
-#   make silent     a failing assertion that four out of five runs do not count as a failure
+#   make silent     one failing assertion, six ways to run it, and who notices
 #   make tools      what each open tool accepts of SystemVerilog's assertions
 #   make check      CI
 #   make clean
@@ -58,4 +58,4 @@ check: solution depth corner silent
 	else echo "check: the starter properties hold for the good design and miss a bug, as they should"; fi
 
 clean:
-	@rm -rf build __pycache__
+	@rm -rf build vunit_out __pycache__ */__pycache__ ../__pycache__

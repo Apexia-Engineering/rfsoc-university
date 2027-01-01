@@ -19,6 +19,7 @@ from dataclasses import dataclass
 LMK04828_VCO0 = (2370.0, 2630.0)      # TI LMK04828 data sheet, VCO0
 LMX2594_VCO = (7500.0, 15000.0)       # TI LMX2594 data sheet
 TILE_PLL_VCO = (8500.0, 13200.0)      # AMD PG269, RF-ADC tile PLL
+TILE_PLL_N = (13, 160)                # the same table; the reference divider R is taken as 1
 
 
 @dataclass
@@ -74,8 +75,10 @@ def check(p: Plan) -> list[str]:
     ms = [m for m in [2, 3, 4] + list(range(6, 65, 2)) if TILE_PLL_VCO[0] <= p.fs * m <= TILE_PLL_VCO[1]]
     if not ms:
         problems.append(f"tile PLL: no output divider puts {p.fs} MHz times M inside {TILE_PLL_VCO}")
-    elif not is_integer(p.fs * ms[0] / p.tile_ref):
-        problems.append("tile PLL: the feedback divider is not a whole number")
+    elif not any(is_integer(p.fs * m / p.tile_ref) and TILE_PLL_N[0] <= p.fs * m / p.tile_ref <= TILE_PLL_N[1]
+                 for m in ms):
+        problems.append(f"tile PLL: no whole feedback divider from {TILE_PLL_N[0]} to {TILE_PLL_N[1]} "
+                        f"gives {p.fs} MHz from {p.tile_ref} MHz")
     # Multi-tile sync needs SYSREF to divide every clock it aligns.
     for name, f in [("tile reference", p.tile_ref), ("sample clock", p.fs), ("fabric clock", p.fabric),
                     ("PL reference", p.pl_ref)]:

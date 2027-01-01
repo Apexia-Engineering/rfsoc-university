@@ -1,0 +1,349 @@
+---
+title: "Bare-metal hello on the A53"
+sidebar_label: "2. Hello on the A53"
+sidebar_position: 2
+description: Load a program into the A53 over JTAG, know what has run before main, print numbers that are right, and read a wrong clock off a garbled terminal.
+tools: [vitis, python, pytest]
+weight: core
+matters: Nothing on the terminal, or garbage on it, is the first result of almost every new board, and both can be settled in minutes instead of days.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import helloC from '!!raw-loader!./labs/hello/app/hello.c';
+import fixedC from '!!raw-loader!./labs/hello/app/fixed.c';
+import runPy from '!!raw-loader!./labs/vitis-apps/run.py';
+import uartPy from '!!raw-loader!./labs/hello/uart_clock.py';
+import uartFig from './figures/m02-uart-samples.json';
+
+By the end of this module you can load your own program into the first A53 core, say which steps ran before `main`, print numbers without a hidden error, and name the cause when the terminal shows garbage or nothing at all.
+
+**You need:** [module 1](./01-setup.mdx), and the serial console from [S3 module 6](../s3-petalinux-yocto/06-serial-network-nfs.mdx). The lab runs on your computer with AMD's own `xil_printf` and timer code. The last part needs an RFSoC 4x2 and its USB cable, and no RF connection.
+
+## What runs before main
+
+On your laptop, somebody else has set up the memory before your program starts. Here it is you, or code that you link in. After a reset the DDR does not work yet, the PLLs are not locked, and the serial port has no clock.
+
+```mermaid
+flowchart LR
+  R[reset] --> F["FSBL (in on-chip memory):<br/>PLLs, DDR, pins, clocks"]
+  F --> B["boot.S (in your program):<br/>vectors, MMU table, caches, stack"]
+  B --> C["crt0:<br/>variables to zero"]
+  C --> M["main()"]
+```
+
+The <Term>FSBL</Term> is a program of its own. It runs in the chip's 256 KB of on-chip memory, because that works without any setup, and it does what the processor block in Vivado was told to do. Only after it can anything be loaded into DDR. The next two boxes come from the <Term>BSP</Term> and are part of your `.elf`. They matter because of what they leave behind:
+
+- **The caches are on**, and the DDR is cached. Nothing in this module notices. In [module 4](./04-memory-map-caches-dma.mdx) everything does.
+- **You run at <Term>exception level</Term> 3**, the highest. There is no protection: a program at this level can switch off its own clock.
+- **The program starts at address 0**, where the DDR starts. A null pointer therefore points at real memory with your own code in it.
+
+The program of this module prints two of these facts, and then it checks its clock against your watch:
+
+<CodeBlock language="c" title="labs/hello/app/hello.c">{helloC}</CodeBlock>
+
+On your computer it runs against a small model of the processor's counter:
+
+```bash
+cd courses/c130-vitis-linux/labs/hello
+python3 show.py solution
+```
+
+```text
+130 module 2: hello from the Cortex-A53
+exception level 3, program at 0x55B6EC5E9E50
+the system counter runs at 33.333328 MHz
+1 s by my clock: 1.000 s
+2 s by my clock: 2.000 s
+```
+
+The address is the laptop's. On the board `main` sits a little above address 0.
+
+<Quiz
+  id="c130-null-restart"
+  title="A banner that keeps coming back"
+  questions={[
+    {
+      prompt: "A program prints its banner, works for a while, and then the banner appears again, and again. There is no reset button pressed and the FSBL does not print. Its callback pointer was never set. What happens?",
+      choices: [
+        {text: "Calling address 0 causes an exception, and the exception handler restarts the program", why: "There is no exception. Address 0 is ordinary DDR on this chip, and the default handlers never restart anything: they stay in an endless loop."},
+        "The program calls address 0, and the first instruction there is the jump to its own start-up code",
+        {text: "The watchdog resets the chip", why: "Then the FSBL would run again, and you would have to load the program again over JTAG."},
+      ],
+      answer: 1,
+      explain: "The vector table is the first thing in the program, at address 0, and its first entry is a branch to boot. So a call through a null function pointer is a clean restart. A write through a null pointer is worse: it damages that table, and the program dies much later, at the next exception.",
+    },
+  ]}
+/>
+
+## Print numbers that are right
+
+`printf` from the C library works on the A53, but it is large, and it takes memory from the heap. So many bare-metal programs use AMD's `xil_printf`. It is small because it leaves things out, and it does not tell you what. `make printf` runs AMD's own source, next to the C library:
+
+```text
+"%d"           should be -42                is -42
+"%08x"         should be 0000beef           is 0000BEEF
+"%5d|"         should be    42|             is    42|
+"%lu"          should be 5000000000         is 5000000000
+"%d"           should be 705032704          is 705032704
+"%.3f MHz"     should be 33.333 MHz         is  MHz
+"%d.%d"        should be 33.5               is 33.5
+```
+
+Look at the last three, because each is a way to fool yourself:
+
+- **There is no `%f`.** The number vanishes, and the text around it stays. On a 32-bit processor such as the R5F it is worse: the function does not take the value from its place, so the numbers after it are wrong as well.
+- **`%d` takes the low 32 bits.** The value here was 5,000,000,000. Frequencies in hertz, bytes of a large capture and counter values do not fit into 32 bits. Use `%lu` with a `u64` on the A53.
+- **`%d.%d` loses zeros.** The value in the last line was 33.005. Whole part 33, thousandths 5, and out comes 33.5.
+
+<GutCheck
+  id="c130-gut-lost-zero"
+  title="A clock half a megahertz off"
+  ask="A program measures its clock in hertz and prints it in megahertz. The board's crystal is 33.3333 MHz within a few parts per million. The print-out says 33.5 MHz. Is the crystal bad?"
+  call="wrong"
+  callWhy={{
+    believe: "0.5% is a hundred times more than a crystal is ever off. Something else made this number.",
+    check: "You can check it from your chair: read the two halves of the print as two separate integers.",
+  }}
+  reasons={[
+    "Half a percent is impossible for a crystal, and 33.5 is how 33.000005 or 33.005 looks when the zeros after the point get lost",
+    {text: "The counter drops counts when interrupts arrive", why: "It is hardware and runs on by itself. And lost counts would make the number smaller, by an amount that changes each time."},
+    {text: "xil_printf rounds to one digit after the point", why: "It does not know about the point. It prints two integers with a dot between them."},
+  ]}
+  reason={0}
+  tell="The print is lying, not the clock. Crystals are off by parts per million, and half a percent is five thousand of them. I have a strong suspicion as soon as I see one single digit after the point in a number that ought to have six. Printing a fraction with two %d is so common that I look for it first."
+>
+
+```text
+$ print_fixed(33000005, 6), with the starter of this lab
+33.5
+```
+
+</GutCheck>
+
+### Lab: print_fixed
+
+`app/fixed.c` is the version everybody writes first. Make it right for every value and up to nine decimals:
+
+<CodeBlock language="c" title="labs/hello/app/fixed.c (the starter)">{fixedC}</CodeBlock>
+
+```bash
+make test
+```
+
+The first run downloads the few driver files it needs from AMD's repository, 1.2 MB, and checks each of them. The tests use large values, values with zeros after the point, and no decimals at all.
+
+## Load it, in the right order
+
+Set the board's BOOT switch to JTAG ([S4 module 2](../s4-pynq-bringup/02-flash-the-image.mdx) shows it), connect the USB cable, open the console, and switch on. Then:
+
+```bash
+cd courses/c130-vitis-linux/labs/vitis-apps
+vitis -s build.py hello --xsa ../../../c120-vivado-rtl/labs/gpio-blinky-vivado/build/gpio_blinky_top.xsa
+make run PROGRAM=hello BIT=../../../c120-vivado-rtl/labs/gpio-blinky-vivado/build/gpio_blinky_top.bit
+```
+
+The second command does by hand what the SD card does at every start. Its order is the order of dependence:
+
+<CodeBlock language="python" title="labs/vitis-apps/run.py">{runPy}</CodeBlock>
+
+<Parsons
+  id="c130-load-order"
+  title="Loading over JTAG"
+  prompt="Put the debugger's steps in order. One line does not belong."
+  lines={[
+    "s.rst(type=\"system\")",
+    "s.fpga(file=\"gpio_blinky_top.bit\")",
+    "s.dow(\"fsbl.elf\")",
+    "s.con()          # let it run for a moment, then stop it",
+    "s.dow(\"hello.elf\")",
+    "s.con()          # watch the console",
+  ]}
+  distractors={[{text: "s.rst(type=\"system\")   # a clean start for hello.elf", why: "A system reset between the FSBL and your program undoes what the FSBL did. The DDR would stop working again."}]}
+  explain="hello.elf is linked into DDR, so the FSBL has to run first. Leave it out, and the download itself fails or the memory does not hold what you wrote. That is a good thing to know: a memory write error during the download is a message about the FSBL, and not about your program."
+/>
+
+If you prefer buttons, the launch configuration in Vitis has the same steps as check boxes: program the device, initialize with the FSBL, reset the processor, stop at the entry. Switch the last one on for your first try. A debugger that stops at `main` has just proved the FSBL, the DDR and the download.
+
+Now hold your watch against the lines. After ten of them, ten seconds have to be over. If they are, the counter's frequency is what the software believes.
+
+<FieldNote>Count ten lines with your phone's stopwatch once on every new board, before you write anything else. It costs ten seconds, and it checks the crystal, the PLL setup and the frequency constant in one go. A serial link or a protocol on a clock that is 3% off fails now and then, and for a long time that looks like a bug in your code.</FieldNote>
+
+## Garbage is a measurement
+
+[S3 module 6](../s3-petalinux-yocto/06-serial-network-nfs.mdx) showed that silence and garbage are different faults. Garbage means that the transmitter runs, the pins are right and the ground is connected. Only the speed is wrong, and the speed has one source.
+
+The serial port divides its reference clock twice. With the clock $f$ and the two dividers CD and BDIV:
+
+$$
+\text{baud} = \frac{f}{\text{CD} \times (\text{BDIV} + 1)}
+$$
+
+AMD's driver computes the dividers from the clock **it was told** in `xparameters.h`. For 100 MHz and 115200 baud it picks CD = 124 and BDIV = 6, which makes 100,000,000 / 868 = 115,207 baud. The wire gets whatever clock the chip **really** has, divided by the same 868. So the speed on the wire is wrong by exactly the factor by which the clock is wrong:
+
+```bash
+python3 uart_clock.py --told 100 --real 150
+```
+
+```text
+the driver writes CD = 124, BDIV = 6
+on the wire: 172811 baud, +50.01 % from 115200
+the terminal shows b'`|\xf9\xe8^Kt '
+```
+
+That was `Hello World`. The figure shows how the first letter turned into something else. The terminal waits for the line to fall and then looks at it once per bit time. But its bit time is 1.5 of the sender's. It walks through nearly one and a half letters, and reads 0x60. The stop bit comes out low as well, which is a <Term>framing error</Term>, and some terminals then show a different character or none.
+
+<Plot data={uartFig} alt="The voltage on a serial line for the letters H and e, sent 1.5 times too fast, with marks where a terminal at 115200 baud samples it: the mark for bit 5 falls into the stop bit of H, and the later ones into the next letter." caption="Computed from the frame format. The marks are where a terminal at 115200 baud looks: start bit, bits 0 to 7, stop bit. Bit 5 is already the stop bit of the H, and bits 6 and 7 belong to the e." />
+
+Now turn it round. Change the speed of your terminal until the text is readable. Try 57600, 76800, 172800 and 230400 first. `picocom` takes any number. The ratio to 115200 is the ratio of the clocks:
+
+```bash
+python3 uart_clock.py --told 100 --readable-at 172800
+```
+
+```text
+ratio 1.500: the UART clock is 150.0 MHz, not 100
+  fits: 50 MHz crystal taken for 33.333 MHz
+```
+
+One value for the board's crystal is typed into the processor block. Every PLL multiplies it. If that value is wrong, then every clock on the chip is wrong by the same factor: processor, DDR, serial port. So a terminal that is readable at 172800 tells you about the DDR as well.
+
+<NumericAnswer
+  id="c130-readable-at"
+  title="Readable at the wrong speed"
+  prompt="The software was told that the UART clock is 100 MHz, and it set up 115200 baud. The terminal is only readable at 76800. What is the UART's real clock, in MHz?"
+  answer={66.7}
+  tolerance={0.5}
+  unit="MHz"
+  traps={[
+    {value: 150, why: "You turned the ratio over. The wire is slower than planned, so the clock is slower too."},
+    {value: 76.8, why: "That is the speed. The clock is the told clock times the ratio of the speeds."},
+  ]}
+  explain="76800 / 115200 = 2/3, and 2/3 of 100 MHz is 66.7 MHz. 2/3 is also 33.333 / 50: a board with a 33.333 MHz crystal and a design that was told 50. Then everything on the chip runs at two thirds."
+/>
+
+<Limits id="c130-baud-ratio" />
+
+<GutCheck
+  id="c130-gut-readable-edge"
+  title="Readable, so leave it?"
+  ask="The console of a new board is readable, every character. Somebody puts an oscilloscope on the line and measures 8.31 µs for one bit, where 115200 baud should give 8.68 µs. That is 4.5% fast. The team says: it is readable, so it is fine. Is it?"
+  call="check"
+  callWhy={{
+    believe: "Compare 4.5% with the last line of the evidence. How much room is left, and for whom?",
+    wrong: "Nothing is broken today: every character arrives. But would you ship it?",
+  }}
+  reasons={[
+    "It works with one percent to spare. And every other clock on the chip comes from the same source, so it is probably off by the same 4.5%",
+    {text: "4.5% is normal for a serial port, because its dividers are whole numbers", why: "At 100 MHz they come within hundredths of a percent. This much has another cause."},
+    {text: "The oscilloscope cannot measure a bit that accurately", why: "Any scope gives you a tenth of a percent on 8 microseconds, if you measure over several bits."},
+  ]}
+  reason={0}
+  tell="Readable tells me that it is less than about five percent off, and nothing better than that. I would not touch the serial port. I would ask where 4.5% comes from, because the DDR and the processor run on the same clock tree. And look at the first line: when the digits are right and the letters are wrong, the sender is slow, and the last bit of each byte is read one bit early."
+>
+
+```text
+sender -6.0 %   \xed\xef\xe4\xf5\xec\xe5 2: \xe8\xe5\xec\xec\xef...
+sender -5.0 %   module 2: hello from the A53
+sender -2.0 %   module 2: hello from the A53
+sender +0.0 %   module 2: hello from the A53
+sender +2.0 %   module 2: hello from the A53
+sender +4.0 %   module 2: hello from the A53
+sender +4.5 %   module 2: hello from the A53
+sender +5.5 %   m\x8b\xd5lY\x92:B\x95l\xeb\x81f\xae\xab\x81t\xab...
+```
+
+From `python3 uart_clock.py --edge`: the same sentence, sent at different speeds to a terminal at 115200 baud.
+
+</GutCheck>
+
+<GutCheck
+  id="c130-gut-baud-off"
+  title="Seven baud too many"
+  ask="Somebody works out the speed of their serial port from the register values and gets 115207 baud, not 115200. They want to find better dividers before they trust the console. Do they need to?"
+  call="believe"
+  callWhy={{
+    wrong: "How wrong may a serial port be before a bit is lost? Work out how far the last sample has moved after ten bits.",
+    check: "No measurement is needed. Ten bits at an error of 0.006% is a sum you can do in your head.",
+  }}
+  reasons={[
+    "0.006% moves the last sample of a byte by less than a thousandth of a bit, and half a bit is allowed",
+    {text: "The receiver measures the speed and follows it", why: "An ordinary UART does not. It times everything from the falling edge of the start bit."},
+    {text: "The error averages out over many bytes", why: "It does not have to. Each byte starts its timing again, so it never adds up in the first place."},
+  ]}
+  reason={0}
+  tell="The dividers are whole numbers, so the speed is never exact, and it does not need to be. Two or three percent between both ends is where it gets risky, because after ten bits that is a quarter of a bit and both ends have errors of their own. Seven in 115200 is nothing. I would worry about a deviation with a percent sign."
+>
+
+```text
+UART1 reference clock   99,999,985 Hz
+CD 124, BDIV 6          divide by 868
+on the wire             115,207 baud
+```
+
+From `psu_init` in Real Digital's design for the 4x2.
+
+</GutCheck>
+
+## When there is nothing at all
+
+Do not change anything yet. Stop the processor and ask it where it is. In the debugger's shell, after connecting and selecting the A53:
+
+```python
+s.stop()
+s.rrd()          # the registers. Look for pc, the program counter
+s.bt()           # who called whom, if the program was built with debug information
+```
+
+| The program counter is | So | Look at |
+| --- | --- | --- |
+| In `main`, in `sleep` or in `outbyte` | It runs, and prints to where nobody listens | `standalone_stdout`: UART0 or UART1. Then the cable and the port |
+| In `Xil_Assert` | A driver was called with something it does not accept. It loops for ever **without a message** | `bt`: the caller is the line to look at |
+| In `Xil_SyncErrorHandler` or `Xil_SErrorHandler` | An access went wrong. The default handlers say nothing either | [Module 4](./04-memory-map-caches-dma.mdx) reads the fault registers |
+| Somewhere in the FSBL | Your program was never loaded | The order of the steps |
+| The debugger cannot stop the core at all | The core waits for a bus that does not answer | The PL: is the bitstream loaded, is its clock running? [Module 3](./03-platforms-bsps-drivers.mdx) |
+
+The second row surprises everybody. AMD's drivers check their arguments with `Xil_AssertVoid`, and a failed check calls a function that loops. On a laptop an assertion prints a line. Here it is a silent full stop.
+
+<Ask id="c130-ask-no-output" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/hello`.
+- [ ] You can say what the FSBL does that your program cannot do for itself.
+- [ ] You can name the clock ratio from a speed at which the text is readable.
+- [ ] With a board: the banner appears, and ten lines take ten seconds on your own watch.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| A download error at address 0 or anywhere in DDR | The FSBL has not run, so there is no DDR | Load and run the FSBL first. Give it a moment |
+| No target found | Cable driver, power, or another program holds the cable | [S2 module 6](../s2-vivado-vitis/06-jtag-and-udev.mdx) |
+| Nothing on the terminal, and the program counter is in `sleep` | `printf` goes to UART0 | `standalone_stdout` = `psu_uart_1`, then build platform and program again |
+| Garbage | The real clock is not the one the software was told | Find the readable speed, and take the ratio |
+| `xiltimer.h: No such file or directory` or the same for `xtime_l.h` | The example is from another generation of the BSP | New BSPs have `xiltimer.h` with the same `XTime_GetTime` |
+| It works after a start from the SD card and not over JTAG | The card's FSBL had set something up that yours does not | Compare the two XSAs. The FSBL is made from them |
+| Ten lines take nine seconds, or thirty | A typed-in clock, or a delay with a rounding error | [Module 5](./05-interrupts-timers-r5f.mdx) takes delays apart |
+
+## What to remember
+
+- No DDR without the FSBL. Reset, bitstream, FSBL, program, in this order.
+- `xil_printf` has no `%f`, and `%d` is 32 bits. Check how you print before you doubt what you measured.
+- Garbage on the terminal is a measurement of a clock ratio. Silence is not.
+- Assertions and exceptions are silent here. Stop the processor and read where it is.
+- Ten printed seconds against a watch check more than any register.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1400 (launch configurations, Python XSDB). AMD UG1085, <i>Zynq UltraScale+ Device TRM</i> (UART baud rate generator, on-chip memory, system counter). The behaviour of <code>xil_printf</code>, the vector table, the start-up code, <code>Xil_Assert</code> and the exception handlers was read in, and where possible run from, AMD's sources: <code>lib/bsp/standalone</code> and <code>drivers/uartps</code> in <a href="https://github.com/Xilinx/embeddedsw">Xilinx/embeddedsw</a>.</>}
+/>
+
+<details>
+<summary>The UART arithmetic: <code>labs/hello/uart_clock.py</code></summary>
+
+<CodeBlock language="python" title="labs/hello/uart_clock.py">{uartPy}</CodeBlock>
+
+</details>

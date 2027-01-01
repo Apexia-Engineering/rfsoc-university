@@ -65,16 +65,19 @@ def test_report_finds_the_jumps_of_a_marginal_board(tmp_path, capsys):
     assert "whole fabric words of 4" in capsys.readouterr().out
 
 
-def test_report_on_a_good_board():
+def test_report_on_a_good_board(capsys):
     b = mb.SimBoard("ZCU208")
     f = mb.on_grid(mb.TONES[4000.0], 4000.0, b.n)
     rows = []
     for _ in range(20):
         b.restart("mts")
         sync, _ = b.sync(104, "error")
-        rows.append(dict(restart="mts", sync=sync, skew=mb.measure(b, f)))
+        rows.append(dict(board="ZCU208", restart="mts", sync=sync, skew=mb.measure(b, f)))
     got = mb.report(rows, 4000.0, 8)
     assert got["jumps"] == 0 and got["latencies"] == [104] and got["bound"] == pytest.approx(0.139, abs=0.001)
+    raw = [lat - off for r in rows for lat, off in zip(r["sync"]["ADC"]["latency"], r["sync"]["ADC"]["offset"])]
+    assert f"a target from {max(raw)} to {min(raw) + 31} suits" in capsys.readouterr().out
+    assert max(raw) <= 104 <= min(raw) + 31
 
 
 def test_log_level_is_the_second_integer(tmp_path):

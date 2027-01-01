@@ -55,6 +55,6 @@ export function judgeFifo(s: FifoState): Call {
   if (r.lost > 0) return {verdict: 'wrong', why: `Overflow: ${count(r.lost)} of ${count(r.offered)} samples are gone. The averages are fine, but one burst needs ${count(r.needed)} places and there are ${count(s.depth)}.`};
   if (r.average > 0.97 * s.read) return {verdict: 'suspicious', why: `It holds, but the reader keeps only ${num((1 - r.average / s.read) * 100, 1)} % in hand. One missed slot, such as a DDR refresh, and the fill never comes back down.`};
   if (s.depth < 1.25 * r.needed + 8) return {verdict: 'suspicious', why: `It fits, just: ${count(r.needed)} needed of ${count(s.depth)}. Full and empty flags cross clock domains and arrive a few clocks late, so leave room for that.`};
-  if (s.depth >= 16 * r.needed && s.depth > 64) return {verdict: 'suspicious', why: `No overflow, but ${count(s.depth)} places for a need of ${count(r.needed)}. Oversized FIFOs cost block RAM and can hide a rate mismatch until the demo.`};
+  if (s.depth >= 16 * r.needed && s.depth > 512) return {verdict: 'suspicious', why: `No overflow, but ${count(s.depth)} places for a need of ${count(r.needed)}. Oversized FIFOs cost block RAM and can hide a rate mismatch until the demo.`};
   return {verdict: 'right', why: `The burst fills ${count(r.peak)} of ${count(s.depth)} places and the gap drains it again. The peak stays the same burst after burst, which is the sign to look for.`};
 }

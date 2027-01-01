@@ -1,0 +1,464 @@
+---
+title: "Timing in depth: setup, hold and the sums behind a path report"
+sidebar_label: "11. Timing in depth"
+sidebar_position: 11
+description: Rebuild every line of a timing path report by hand, see why a slower clock cures setup and never hold, and know which corner and which pair of edges a number belongs to.
+tools: [vivado, iverilog, python, pytest]
+weight: core
+matters: Setup and hold is the most common FPGA interview topic, and the follow-up questions are about hold, skew and corners. At work, one misread hold number can send a dead board to a customer.
+engineer_review: pending
+tool_check: pending
+---
+
+import settleFig from './figures/settle-sweep.json';
+
+By the end of this module you can take any path report apart, rebuild its slack with a pencil, and say which fix can work and which cannot. You will also know the one timing failure that you never, under any pressure, load onto a board.
+
+**You need:** [module 8](./08-first-timing-analysis.mdx) for slack, WNS and WHS, and the lab `labs/setup-hold`, which needs only Python and Icarus Verilog.
+
+Module 8 used one sum with one clock. This module adds what a real report contains: the clock's own delay to each register, the fast and the slow version of the chip, and two clocks that are not the same.
+
+## One edge sends, another edge catches
+
+Every check is between two registers and two clock edges. The <Term>launch edge</Term> sends the data out of the first register. The capture edge catches it at the second. Two things can go wrong:
+
+- The data arrives **too late** for the capture edge. That is a setup failure.
+- The data arrives **too early**. The new value reaches the second register while it is still catching the old one. That is a hold failure.
+
+Look at which edges each check uses, because everything else follows from it:
+
+```text
+launch clock    __|‾‾‾|___|‾‾‾|___
+                  A       B
+capture clock   __|‾‾‾|___|‾‾‾|___
+                  A'      B'
+
+setup:  data sent at A must arrive before B'      (one period later)
+hold:   data sent at A must not arrive until A' has finished   (the same edge)
+```
+
+Setup has a whole period to work with. Hold has none. Its two edges are the same edge, at two places on the chip, so **the clock period is not in the sum at all**.
+
+You do not have to take that on trust. The lab has three flip-flops in a row with real delays. Each one checks its own setup and hold time, and gives an unknown value when the data moves too close to the edge. Run it at clock periods from 2.5 ns to 1 µs, once with a slow path between the flip-flops and once with a path that is too quick:
+
+```bash
+cd courses/f6-fpga-engineering/labs/setup-hold
+make sweep
+```
+
+<Plot data={settleFig} alt="Share of wrong bits against clock period on a log scale. The setup failure disappears above 2.87 nanoseconds. The hold failure stays at 48.8 percent from 2.5 nanoseconds to 1000 nanoseconds." caption="Simulated. A setup failure ends at a definite clock period. A hold failure does not care: it is as bad at 1 MHz as at 400 MHz." />
+
+The slow path works from 2.88 ns upwards, just as its arithmetic says (0.08 + 2.76 + 0.03 = 2.87 ns). The quick path is wrong half of the time at **every** period. Each bit runs through two flip-flops on one edge, and no clock is slow enough to stop it.
+
+## Setup slack, with the clock's own path
+
+In module 8, skew was one number. In the report you see where it comes from. The clock starts at a pin or an MMCM, runs through a buffer and across the chip, and reaches the two registers at slightly different times.
+
+- **Data arrives** at launch edge + launch clock path + data path.
+- **Data is needed** by capture edge + capture clock path − uncertainty − setup time.
+
+Setup slack is needed minus arrives. For the worst case, take the **longest** launch clock and data and the **shortest** capture clock. Here are the numbers of the lab's long path, 3.255 ns of period, as `python slack.py` prints them:
+
+```text
+LONG PATH, setup at the slow corner
+  launch edge                            0.000
+  launch clock, longest                  2.400
+  clock to Q, logic, nets, longest       2.760
+  data arrives                                   5.160
+  capture edge                           3.255
+  capture clock, shortest                2.050
+  clock pessimism removed                0.220
+  clock uncertainty                     -0.035
+  setup time                            -0.030
+  data is needed                                 5.460
+  slack (MET)      needed - arrives           0.300
+```
+
+The delays are round numbers for learning. The lines are the same as in Vivado, where the two totals are called **arrival time** and **required time**.
+
+### Why pessimism has to be given back
+
+One line in that list looks odd: 0.220 ns of "pessimism removed". Here is the reason.
+
+Both registers sit on the same clock tree. The first part of the wire, from the buffer to the point where the two branches part, is **one and the same wire**. At one moment it has one delay. But we used its longest delay, 1.72 ns, for the launch register and its shortest, 1.50 ns, for the capture register. That case cannot happen. So the analysis gives the difference back:
+
+$$
+\text{CPR} = t_\text{shared, longest} - t_\text{shared, shortest} = 1.72 - 1.50 = 0.22\ \text{ns}
+$$
+
+This is <Term>clock pessimism removal</Term>. In a Vivado report the line is `clock pessimism`. It is added to the required time for setup and taken away for hold, so it always helps you. The closer two registers sit on the clock tree, the longer their shared wire, and the more you get back. Registers in two distant regions share little.<FieldNote>A path with a large skew and very little pessimism removed tells you that the two clock pins split early. Look for two clock buffers where you expected one.</FieldNote>
+
+### Uncertainty is not a safety margin you can spend
+
+The uncertainty line collects the things about the clock that nobody can predict: jitter of the input clock, jitter added by the MMCM, and phase error when two outputs of one MMCM are compared. Vivado works it out for each path and prints the parts. It is small for one clean clock. If you see 0.2 ns or more, look at the MMCM settings ([module 5](./05-fpga-clocks.mdx) has the limits) or for a line with `set_clock_uncertainty` that somebody left behind.
+
+<NumericAnswer
+  id="f6-slack-full"
+  title="The whole sum"
+  prompt="A path at 250 MHz. Launch clock, longest: 2.310 ns. Data path, longest: 3.720 ns. Capture clock, shortest: 2.020 ns. Shared clock wire: 1.400 to 1.610 ns. Uncertainty 0.040 ns, setup 0.030 ns. What is the setup slack in ns?"
+  answer={0.13}
+  tolerance={0.002}
+  unit="ns"
+  traps={[
+    {value: -0.08, why: "You left out the pessimism. The shared wire cannot be 1.610 ns and 1.400 ns at once, so 0.210 ns come back."},
+    {value: -0.29, why: "The pessimism helps you. You subtracted it from the time by which the data is needed."},
+    {value: 0.21, why: "Uncertainty takes time away, and setup too. At least one of them went in with the wrong sign."},
+  ]}
+  explain="Arrives: 2.310 + 3.720 = 6.030. Needed: 4.000 + 2.020 + 0.210 − 0.040 − 0.030 = 6.160. Slack: 0.130 ns. Without the pessimism correction the tool would report a failure that cannot happen in silicon."
+/>
+
+## Hold slack: everything turned round
+
+For hold the data must not be too quick, so the worst case is the opposite one: **shortest** launch clock and data, **longest** capture clock.
+
+```text
+SHORT PATH, hold at the fast corner
+  launch edge                            0.000
+  launch clock, shortest                 1.200
+  clock to Q, logic, nets, shortest      0.190
+  data arrives                                   1.390
+  capture edge                           0.000
+  capture clock, longest                 1.430
+  clock pessimism removed               -0.110
+  clock uncertainty                      0.000
+  hold time                              0.040
+  data is needed                                 1.360
+  slack (MET)      arrives - needed           0.030
+```
+
+Three differences from setup are worth saying aloud:
+
+1. Slack is **arrives minus needed**. For setup, early is good. For hold, late is good.
+2. The capture edge is at 0, not at 3.255.
+3. Both edges are the same clock edge, so most jitter moves them together and the uncertainty is zero or very small.
+
+Hold slack is made of a few tens of picoseconds. So a hold failure is almost always about **skew**. When the capture clock arrives 0.2 ns late, a register that feeds its neighbour directly cannot be slow enough.
+
+### What to do about a hold failure
+
+First, look at when you measured it. After placement, before routing, negative hold slack is normal. The router will take some short paths for a walk, adding wire until they pass. It does that without being asked.
+
+<Limits id="f6-whs-placed" />
+
+If hold still fails **after routing**, something is wrong with the design, not with the router's luck. In order of likelihood:
+
+- **A clock that went through logic.** A LUT or a register in the clock path adds delay that other registers on that clock do not see. Use a clock enable instead ([module 4](./04-rtl-paradigm.mdx)).
+- **Two clock buffers** between registers that talk to each other.
+- **A wrong constraint**: an input delay that is too small, or a multicycle path without its hold line ([module 13](./13-timing-exceptions.mdx)).
+- **Congestion** so bad that the router gave up.
+
+<GutCheck
+  id="f6-gut-hold-6ps"
+  title="Six picoseconds"
+  ask="The demonstration is tomorrow. One endpoint fails hold by 6 ps, and setup has lots of room. A colleague says: load it, and to be safe we run the clock at half speed. Do you?"
+  call="wrong"
+  callWhy={{
+    believe: "Half speed gives setup another 3.255 ns. Hold gets nothing. It fails in the same way at 1 MHz, as the figure above shows.",
+    check: "There is nothing to measure. A board that works today shows only that this chip, at this temperature, is a little slower than the worst case. The next one may not be.",
+  }}
+  reasons={[
+    {text: "6 ps is too small to matter", why: "It is small, and the register does not know that. Setup by 6 ps would be a matter of a slightly slower clock. Here there is no such way out."},
+    "Hold compares two arrivals of the same clock edge, so a slower clock changes nothing",
+    {text: "The setup slack of 0.412 ns shows that the clock is constrained wrongly", why: "0.4 ns is an ordinary result. It is simply unrelated to the failure."},
+  ]}
+  reason={1}
+  tell="Setup fails: the board is slower than promised. Hold fails: the board is broken, at any speed, and it may show only on a cold morning or on the tenth unit. I never load a build with a hold failure, not even for a quick look, because every strange result afterwards has an excuse."
+>
+
+| | |
+| --- | --- |
+| WNS | +0.412 ns |
+| WHS | −0.006 ns |
+| THS failing endpoints | 1 |
+| Clock | 307.2 MHz, all registers constrained |
+| Stage | after routing |
+
+Example of the format, made up for this exercise. The same numbers are in `labs/signoff/examples/hold.txt`, which [module 16](./16-ultrafast-checklist.mdx) uses.
+
+</GutCheck>
+
+<GutCheck
+  id="f6-gut-setup-21ps"
+  title="Twenty-one picoseconds"
+  ask="Same evening, another build. One endpoint fails setup by 21 ps, and hold is clean. The colleague suggests running tomorrow's demonstration in the lab at 300 MHz instead of 307.2 MHz. Sound?"
+  call="believe"
+  callWhy={{
+    wrong: "The path needs 3.276 ns. At 300 MHz it gets 3.333 ns. Every setup check within this clock gains 78 ps.",
+    check: "The sum is the check: 1000 / (3.255 + 0.021) is 305.3 MHz, and 300 is below it. What remains is to make sure that the clock on the board really runs at 300.",
+  }}
+  reasons={[
+    "The path needs 3.276 ns, a 300 MHz clock gives it 3.333 ns, and hold does not fail",
+    {text: "Setup failures never show up in the lab anyway", why: "They do, on a warm day or on another board. What saves you here is the slower clock, not luck."},
+    {text: "21 ps is less than the clock uncertainty", why: "The uncertainty has already been subtracted. The 21 ps are missing after that."},
+  ]}
+  reason={0}
+  tell="A small setup miss has an honest way out for the lab: tell everybody the lower clock, and change the clock. For a product I would still fix the path, or put the real 300 MHz into the constraints and build again, so that the report and the board describe the same thing."
+>
+
+| | |
+| --- | --- |
+| WNS | −0.021 ns |
+| TNS failing endpoints | 1 |
+| WHS | +0.012 ns |
+| Clock | 307.2 MHz, one clock in the design |
+| Stage | after routing |
+
+Example of the format, made up for this exercise (`labs/signoff/examples/setup.txt`).
+
+</GutCheck>
+
+## Two corners, four numbers
+
+A chip is not equally fast every day. Delays are longest in slow silicon at low voltage, and shortest in fast silicon at high voltage. Each such extreme is a <Term>timing corner</Term>. Vivado analyses a slow and a fast corner, and in each of them both setup and hold. So every path has four slacks, and the report shows the worst:
+
+```text
+path   corner   setup slack   hold slack
+long   slow           0.300        2.130
+long   fast           1.790        0.990
+short  slow           2.640        0.270
+short  fast           2.970        0.030
+```
+
+The pattern is the usual one. **The long path decides setup, at the slow corner. The short path decides hold, at the fast corner.** The path that limits your clock frequency and the path that fails hold are two different paths, often in different parts of the design.
+
+It is the usual pattern and not a law. With a large skew, either check can be worst at either corner, and that is why the tool always runs all four. Never switch one off to save time.
+
+<GutCheck
+  id="f6-gut-wrong-corner"
+  title="Hold with room to spare"
+  ask="A colleague changed a clock buffer and reports: 'I checked the shortest path. Hold has 0.22 ns of slack.' This is the report. Enough for you?"
+  call="check"
+  callWhy={{
+    believe: "0.220 ns is right, for slow silicon. In fast silicon this same path fails.",
+    wrong: "The number is right. It answers only half of the question.",
+  }}
+  reasons={[
+    {text: "0.22 ns is too large for a hold slack", why: "Larger than usual, and quite possible for a path with some wire in it."},
+    {text: "Pessimism was not removed", why: "It was: 0.220 ns of it, in the line above the hold time."},
+    "The report is for the slow corner, and hold is usually worst at the fast one",
+  ]}
+  reason={2}
+  tell="The corner belongs to the number, like a unit. 'Hold slack 0.22' is half a sentence. Ask for the fast corner too: here it is −0.020 ns, and the build is dead. In Vivado, report_timing_summary already takes the worst of all corners, so use that before you look at single paths."
+>
+
+```text
+SHORT PATH, hold at the slow corner
+  launch clock, shortest                 2.100
+  clock to Q, logic, nets, shortest      0.290
+  data arrives                                   2.390
+  capture edge                           0.000
+  capture clock, longest                 2.340
+  clock pessimism removed               -0.220
+  hold time                              0.050
+  data is needed                                 2.170
+  slack (MET)      arrives - needed           0.220
+```
+
+Computed with the lab's `slack.py --add-delay -0.05`.
+
+</GutCheck>
+
+The corners also explain why fixing hold costs setup. Wire that adds 0.1 ns in the fast corner adds more in the slow one.
+
+<NumericAnswer
+  id="f6-hold-costs-setup"
+  title="What the router's detour costs"
+  prompt="A path fails hold by 0.090 ns at the fast corner, so the router adds wire worth 0.100 ns there. In the slow corner the same wire takes 1.9 times as long. The path had 0.150 ns of setup slack at the slow corner. What is left, in ns?"
+  answer={-0.04}
+  tolerance={0.002}
+  unit="ns"
+  traps={[
+    {value: 0.05, why: "You used 0.100 ns in both corners. The same wire is slower in the slow corner."},
+    {value: 0.34, why: "Extra delay helps hold and hurts setup. You added it to the setup slack."},
+    {value: 0.06, why: "The fix has to be counted with its full size, 0.100 ns, and then scaled."},
+  ]}
+  explain="0.150 − 1.9 × 0.100 = −0.040 ns. A path with little slack on both sides cannot be fixed by wire at all. This happens where the skew is large, and the cure is the clock, not the path."
+/>
+
+<Quiz
+  id="f6-skew-both-ways"
+  title="Skew"
+  questions={[
+    {
+      prompt: "The capture clock arrives 0.15 ns later than the launch clock. What does that do?",
+      choices: [
+        "It helps setup by 0.15 ns and hurts hold by 0.15 ns",
+        {text: "It hurts both, because skew is always bad", why: "For setup, a late capture edge gives the data more time. Designers sometimes use that on purpose."},
+        {text: "It hurts setup and helps hold", why: "The other way round. A capture edge that comes later gives late data more time, and early data more chance to break in."},
+      ],
+      answer: 0,
+      explain: "Capture clock later: more time before the needed moment, so setup gains. But the old value has to stay put for longer too, so hold loses the same amount. The fast path of the lab fails for exactly this reason.",
+    },
+    {
+      prompt: "A path in one clock fails hold at the fast corner. Which change cures it?",
+      choices: [
+        {text: "A clock of half the frequency", why: "The period is not in the hold sum."},
+        {text: "Another pipeline register in the middle of the path", why: "Now there are two paths, each of them even shorter."},
+        {text: "Higher placement effort for the two registers", why: "Closer together means less wire and even less delay."},
+        "More data delay, or less skew between the two clock pins",
+      ],
+      answer: 3,
+      explain: "Only the terms in the sum can help: more delay between the registers, or a capture clock that arrives less late. The router can add delay. You can remove skew by using one clock buffer and a clock enable.",
+    },
+  ]}
+/>
+
+## Two clocks: which pair of edges?
+
+Now let the two registers have different clocks from the same MMCM, one of 250 MHz (4 ns) and one of 200 MHz (5 ns). Setup is checked from a launch edge to the next capture edge. But which one? They slide past each other:
+
+| Launch edges (4 ns) | Next capture edge (5 ns) | Distance |
+| --- | --- | --- |
+| 0 | 5 | 5 |
+| 4 | 5 | **1** |
+| 8 | 10 | 2 |
+| 12 | 15 | 3 |
+| 16 | 20 | 4 |
+| 20 = start again | | |
+
+The analysis writes both clocks out until the pattern repeats, and takes the **smallest** distance. So the requirement is 1 ns, much less than either period. That is not a mistake. Sooner or later a launch edge comes 1 ns before a capture edge, and that bit has 1 ns to get across.
+
+```bash
+python slack.py --edges 4 5
+```
+
+```text
+setup requirement   1.000 ns
+hold requirement    0.000 ns
+```
+
+<NumericAnswer
+  id="f6-req-400-250"
+  title="From 400 MHz to 250 MHz"
+  prompt="Data goes from a 400 MHz clock to a 250 MHz clock, both from one MMCM with their rising edges lined up at time 0. What is the setup requirement in ns?"
+  answer={0.5}
+  tolerance={0.001}
+  unit="ns"
+  traps={[
+    {value: 4, why: "That is the first pair: launch at 0, capture at 4. Look at the pairs after it."},
+    {value: 1.5, why: "Launch at 2.5, capture at 4. Close, but write out a few more: the pattern repeats only after 20 ns."},
+    {value: 2.5, why: "One fast period is what you get when one frequency is a whole multiple of the other. 400 / 250 is 1.6."},
+  ]}
+  explain="Launch edges: 0, 2.5, 5, 7.5, … Capture edges: 4, 8, 12, … From 7.5 to 8 is 0.5 ns. Almost nothing crosses this chip in 0.5 ns, so treat the two clocks as unrelated, or choose 500 and 250 MHz."
+/>
+
+When the two clocks have nothing to do with each other, the pattern never repeats. Vivado gives up after 1,000 cycles and uses the smallest distance it has found until then. This is where the absurd requirements of a few picoseconds come from that you met in module 8. `python slack.py --edges 10 3.255` gives 0.005 ns.
+
+<Limits id="f6-requirement-share" />
+
+<GutCheck
+  id="f6-gut-1ns-requirement"
+  title="One nanosecond"
+  ask="A control register crosses from 250 MHz to 200 MHz, two outputs of one MMCM. The path fails, and the report says that it has only 1.000 ns. Both clocks are slower than that by far. Is the tool right?"
+  call="believe"
+  callWhy={{
+    wrong: "A tiny requirement is often nonsense, and here it is not. The two clocks come from one MMCM, and a 4 ns edge really does come 1 ns before a 5 ns edge, once in every 20 ns.",
+    check: "Write out the edges: 4 and 5 are 1 ns apart. That is the whole check, and it takes ten seconds.",
+  }}
+  reasonPrompt="Why is it 1.000 ns?"
+  reasons={[
+    {text: "It is the difference between the two frequencies", why: "50 MHz would be 20 ns. By accident the difference of the two periods is 1 ns, but the rule is the smallest distance between edges. For 400 and 250 MHz the two differ."},
+    "The launch edge at 4 ns is followed by the capture edge at 5 ns",
+    {text: "The MMCM's phase error is 1 ns", why: "Phase error is far smaller, and it is counted in the uncertainty."},
+  ]}
+  reason={1}
+  tell="Before I call a requirement wrong, I ask where the clocks come from. Same MMCM: the number is real, and I need a crossing circuit or better frequencies. Different sources: the number is meaningless, and I still need a crossing circuit, plus a constraint that says so. Either way, moving the registers closer is not the answer."
+>
+
+| | |
+| --- | --- |
+| Source clock | `clk_250`, 4.000 ns, from `mmcm_0/CLKOUT0` |
+| Destination clock | `clk_200`, 5.000 ns, from `mmcm_0/CLKOUT1` |
+| Requirement | 1.000 ns |
+| Data path delay | 1.140 ns |
+| Logic levels | 1 |
+
+Example of the format. The requirement is computed with the lab's `slack.py --edges 4 5`. The delay is made up.
+
+</GutCheck>
+
+### Where the hold edges come from
+
+Hold is always tied to setup. For each pair of setup edges, two things must not happen: this data must not be caught one capture edge **earlier**, and the next data must not be caught at **this** capture edge. The analysis checks both for every pair and keeps the worst. With clean, aligned clocks the answer is 0, as it was with one clock.
+
+Move one clock's phase and both edges move. Delay the capture clock by 0.3 ns at 4 ns and setup gets 0.3 ns instead of 4, because the next capture edge is now the one that comes just after the launch. `python slack.py --edges 4 4 --shift 0.3` shows it: 0.300 for setup, −3.700 for hold. That is rarely what you meant, and [module 13](./13-timing-exceptions.mdx) shows the constraint that repairs it. An MMCM output in an UltraScale+ chip is spared this by default: Vivado counts its phase shift as extra clock delay, and the edges stay where they are.
+
+## Read a path report in Vivado
+
+Ask for one path, both checks, with every line of both clock paths:
+
+```tcl
+report_timing_summary -delay_type min_max -max_paths 10 -file timing.rpt
+report_timing -setup -max_paths 5 -path_type full_clock_expanded
+report_timing -hold  -max_paths 5 -path_type full_clock_expanded
+report_clock_interaction -file clocks.rpt
+```
+
+Then read the top block with the sums of this module in mind:
+
+| Line | What it is | In this module |
+| --- | --- | --- |
+| Slack | Needed minus arrives, or the reverse for hold | The result |
+| Path Type | Max is setup, Min is hold, and the corner | "slow corner, longest" |
+| Requirement | Capture edge minus launch edge | 3.255, or the table of edges |
+| Data Path Delay | Clock to Q, logic and nets, with their shares | 2.760 |
+| Clock Path Skew | DCD − SCD + CPR for setup | 2.050 − 2.400 + 0.220 = −0.130 |
+| Clock Uncertainty | Jitter and phase error, with the parts | 0.035 |
+
+DCD is the destination clock delay, SCD the source clock delay, and CPR the pessimism. Setup slack from the header alone is then
+
+$$
+3.255 - 0.130 - 0.035 - 0.030 - 2.760 = 0.300\ \text{ns,}
+$$
+
+the same as the long way. If you can do this sum for a path you have never seen, you can read timing reports.
+
+Two more checks use the same machinery. **Recovery** is setup for an asynchronous reset pin, and **removal** is its hold: the reset must let go well before, or well after, a clock edge. [Module 15](./15-reset-strategy.mdx) needs them.
+
+## Lab: sums against simulation
+
+```bash
+python slack.py                      # the worked examples
+python slack.py --period 4.0         # which two columns change?
+python slack.py --add-delay 0.05     # and now?
+make test
+```
+
+1. Predict both outputs before you run them. Setup moves with the period, one for one. Added delay moves setup and hold in opposite directions.
+2. Find the `--add-delay` at which hold is best without breaking setup. The range is narrower than you might think: from −0.03 to +0.30 ns.
+3. In `sweep.py`, change the delay of the fast path from 0.04 to 0.14 ns. Its hold slack becomes +0.020 ns and every period works.
+
+`make test` compares the sums with the cases that AMD documents, and with the simulated flip-flops at periods just below and just above the limit.
+
+## Check your work
+
+- [ ] `make test` reports 17 passed.
+- [ ] You can write both slack sums from memory, with the right sign on the pessimism.
+- [ ] Given two periods, you can find the requirement with a list of edges.
+- [ ] You can explain to somebody why a hold failure is worse than a setup failure of the same size, in two sentences.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Your slack is off by exactly the pessimism | It went in with the wrong sign, or not at all | Add it to the needed time for setup, subtract it for hold |
+| Your hold sum contains the period | You used the setup edges | Same edge on both sides: the capture edge is 0 |
+| The requirement is a few picoseconds | The two clocks are not related | Find out where each comes from, then use a crossing circuit and [module 13](./13-timing-exceptions.mdx) |
+| WHS is negative after routing on one clock only | That clock goes through a LUT, or through a second buffer | `report_clock_networks` and the schematic of the capture clock path |
+| Hold fails on hundreds of paths into one block | Skew between two regions or two buffers | One buffer for both, or a crossing circuit between them |
+| A path passes alone and fails in the summary | You looked at one corner or only at setup | `-delay_type min_max`, and leave all corners on |
+
+<Ask id="f6-ask-hold" />
+
+## What to remember
+
+- Setup uses the next edge, hold uses the same edge. So the period is in the first sum and not in the second.
+- Setup is usually worst for long paths in slow silicon. Hold is usually worst for short paths in fast silicon.
+- Pessimism removal gives back what cannot happen: one wire being fast and slow at once.
+- A small setup failure makes a slower board. Any hold failure after routing makes a broken one.
+- Between two clocks, list the edges. The requirement is the smallest gap, and a tiny one is either real or meaningless, depending on where the clocks come from.
+
+<Sources
+  from={{}}
+  note={<>AMD UG906 (setup and hold equations, requirement, clock pessimism, path report fields), UG903 (clock expansion, uncertainty, corners) and UG949 (hold after placement and after routing). The delays in the examples are round teaching numbers, and the sweep comes from <code>labs/setup-hold</code>.</>}
+/>

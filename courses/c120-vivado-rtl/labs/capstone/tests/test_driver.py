@@ -27,7 +27,7 @@ class FakeBoard:
         self.info = Regs({0x00: an.BUILD_ID, 0x04: 0xC0FFEE01, 0x10: khz, 0x14: 307200})
         self.ctrl, self.spec = Regs({0x00: an.CTRL_ID}), Regs({regs.ID: regs.ID_VALUE})
         self.cable, self.noise, self.words, self.status = True, adc_noise, np.zeros(16384, np.uint32), an.DONE
-        self.rng = np.random.default_rng(8)
+        self.rng, self.mixers_set = np.random.default_rng(8), False
         self.spec.write, self.ctrl_writes = self._spec_write, []
         plain = self.ctrl.write
 
@@ -37,6 +37,9 @@ class FakeBoard:
             if addr == 0x10 and self.ctrl.get(0x04, 0) & an.PLAY | (not self.ctrl.get(0x04, 0) & an.TRIGGER):
                 self.ctrl[0x14] = self.status
         self.ctrl.write = ctrl_write
+
+    def set_mixers(self):
+        self.mixers_set = True
 
     def load(self, words):
         assert not self.ctrl.get(0x04, 0) & an.PLAY, "the table is rewritten while it plays"
@@ -116,3 +119,10 @@ def test_stops_before_a_clock_that_is_not_there(khz):
     hw.ctrl.read = None                     # touching the far side would hang a real bus
     with pytest.raises(RuntimeError, match="fabric clock"):
         an.Analyzer(hw)
+    assert not hw.mixers_set
+
+
+def test_sets_the_mixers_once_the_clocks_are_right():
+    hw = FakeBoard()
+    an.Analyzer(hw)
+    assert hw.mixers_set

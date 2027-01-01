@@ -13,12 +13,12 @@ LAB = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(LAB))
 import hlslab  # noqa: E402
 import measure  # noqa: E402
-import model  # noqa: E402
+import tuner_model as model  # noqa: E402
 
 
 def test_taps_header_is_the_model() -> None:
     header = hlslab.source(LAB, "taps.h").read_text()
-    assert header == model.taps_header(), "run `python3 model.py --taps src/taps.h`"
+    assert header == model.taps_header(), "run `python3 tuner_model.py --taps src/taps.h`"
 
 
 # ---- given: the oscillator and the mixer. These pass from the start.

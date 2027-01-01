@@ -69,6 +69,10 @@ $$L = 10 \log_{10}\left(\frac{\text{word}}{2^{58}}\right)\ \text{dBFS}$$
 
 It is 10 and not 20, because the word is a power.
 
+Full scale here means a **complex** tone of amplitude 1. One real tone at the SMA cannot get there. The mixer splits it into two halves, one at each side of zero, and the filter keeps one of them. A tone that just fills the ADC therefore reads −6.02 dBFS. That gives you a right limit for free:
+
+<Limits id="c110-iq-tone-top" />
+
 <NumericAnswer
   id="c110-peak-bin"
   title="Where is bin 3200?"
@@ -103,7 +107,7 @@ It is 10 and not 20, because the word is a power.
 
 - **Tune with an event, and measure afterward.** `tune()` writes the mixer and sends the update event. The next `measure()` starts a fresh run, so no average mixes two frequencies.
 - **Refuse a span that leaves the Nyquist zone.** The centre must stay between 153.6 and 2304 MHz, or the edges show folded signals at frequencies that do not exist there.
-- **Report the sticky bits in words**, in `health()`.
+- **Report the sticky bits in words**, in `health()`. The overflow bit means that I or Q reached the end of its range at the core. It says nothing about the ADC in front of the mixer.
 
 <details>
 <summary>The driver: <code>labs/spectrum-analyzer/analyzer.py</code></summary>
@@ -198,7 +202,7 @@ make board LAB101=-15.1                  # your number, not this one
 
 The spectra and the numbers go to `build/capture`, so somebody else can judge them again later, on another computer, with `capstone/model/acceptance.py`.
 
-Test 5 deserves patience. A real converter has spurs. The program lists every line that stands more than 3 dB above the floor and fails until you have named it. Name it honestly: find out what it is, then add its frequency to `known_spurs`. The one at 1228.8 MHz is on the list already. It is a quarter of the sample rate, where offsets between the ADC's interleaved halves land.
+Test 5 deserves patience. A real converter has spurs. The program lists every line that stands more than 3 dB above the floor and fails until you have named it. Name it honestly: find out what it is, then add its frequency to `known_spurs`. The one at 1228.8 MHz is on the list already. Each ADC here is eight slower ones that take turns, and small differences in their offsets leave lines at multiples of fs/8, which is 614.4 MHz. 1228.8 is the only multiple inside this band, as long as the NCO stays where it is ([F5 module 5](../f5-rf-sampling/05-spurs.mdx)).
 
 <Parsons
   id="c110-accept-order"
@@ -239,7 +243,7 @@ Test 5 deserves patience. A real converter has spurs. The program lists every li
   tell="Two neighbours at the same height: the tone is between them. With a Hann window the worst case is 1.42 dB low, and it is called scalloping. So a tone that reads −13.5 dBFS here and −12.0 after you move it by half a bin is one tone with one level. If you need better than that, fit a curve through the three highest bins, or use a flat-top window."
 >
 
-The signal generator is set to 1300.0125 MHz and the level should be −12.04 dBFS. The peak of the spectrum reads −13.46 dBFS, and it has two bins at the same height:
+The signal generator is set to 1300.0125 MHz, and its level should read −12.04 dBFS in the I/Q spectrum. The peak of the spectrum reads −13.46 dBFS, and it has two bins at the same height:
 
 <Plot data={leakFig} alt="Close-up of a tone in stems 75 kHz apart. The bins at 1299.975 and 1300.050 MHz are both at minus 13.46 dBFS, the next ones at minus 27.4." caption="Simulated with the golden model, 256 averages." />
 
@@ -349,14 +353,14 @@ A run of 1024 averages takes 13.67 ms: 13.65 ms of samples, and 13.7 µs to push
       explain: "The axis moved by 81.2 MHz and the data did not. This is the fault of module 7, and the fake core has it under the name `no-event`.",
     },
     {
-      prompt: "With both DACs at gain 0.25 and the two-tone test running, `health()` reports an overflow. What do you do?",
+      prompt: "A strong carrier at the input reads −4.5 dBFS in your spectrum. `health()` reports nothing, so the overflow bit is 0. Is the input level fine?",
       choices: [
-        "Lower both gains, reset the core to clear the sticky bit, and measure again",
-        {text: "Ignore it: both peaks are where they should be", why: "Samples at the end of the range are clipped. The dip between the tones then holds products that the clipping made."},
-        {text: "Raise the number of averages", why: "An average of clipped samples is still made of clipped samples."},
+        "No. One real tone cannot read above −6.02 dBFS in I/Q samples unless the ADC clips, and the core cannot see that",
+        {text: "Yes: 4.5 dB of room is left, and the overflow bit agrees", why: "Full scale of the spectrum is not full scale of the ADC. For one real tone the ADC is full at −6.02 dBFS."},
+        {text: "Yes, because clipping would set the overflow bit", why: "The bit watches I and Q, after the mixer and the filter. When a single tone clips the ADC, they still reach only about two thirds of their range."},
       ],
       answer: 0,
-      explain: "Two equal tones add up to twice the amplitude at their peaks, 6 dB more than one of them. The test uses half the gain for each tone for that reason.",
+      explain: "The overflow bit guards the core's own input. The ADC's clipping happens earlier, and the thresholds of module 7 watch for it. Add attenuation with the DSA until the reading follows dB for dB.",
     },
   ]}
 />

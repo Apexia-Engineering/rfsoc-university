@@ -1,0 +1,324 @@
+---
+title: "Parallelize: pipeline, unroll, several samples per clock"
+sidebar_label: "6. Parallelize"
+sidebar_position: 6
+description: Build one filter five ways, from one multiplier to four samples per clock, prove that all five give the same bits, and read what each one costs in clocks, DSP slices and logic.
+tools: [iverilog, ghdl, cocotb]
+weight: core
+matters: This is the reason to use an FPGA. Knowing which kind of parallelism you need, and what it costs, is the first design decision of every DSP block.
+engineer_review: pending
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import balancePuzzle from './exercises/balance.wave.json';
+import lanesApart from './figures/lanes-apart.json';
+import serialSv from '!!raw-loader!./labs/parallel/rtl/fir_serial.sv';
+import directSv from '!!raw-loader!./labs/parallel/rtl/fir_direct.sv';
+import par4Sv from '!!raw-loader!./labs/parallel/solution/fir_par4.sv';
+import par4Vhd from '!!raw-loader!./labs/parallel/solution/fir_par4.vhd';
+
+By the end of this module you can take one filter from 10 million samples per second to 1.2 billion at the same clock, say what each step costs, and prove that not one output bit changed on the way. You will write the version that takes four samples per clock yourself.
+
+**You need:** [module 5](./05-verify-with-cocotb.mdx), and generate loops from [F1](../f1-verilog) or [F2 module 12](../f2-vhdl/12-loops-and-generate.mdx). [F4](../f4-dsp-for-fpgas) covers filter structures and super sample rate in more depth.
+
+## Three different things called parallel
+
+- **Pipelining** puts registers between the steps, so the clock can run faster. Many samples are inside at once, each at a different step.
+- **Unrolling** builds the same step many times, so all of them happen in one clock.
+- **Lanes** take several samples per clock, when the samples arrive faster than any clock can run.
+
+And there is the opposite, <Term>folding</Term>: one multiplier used again and again, because the samples are slow. It belongs on the same list, because the goal is not to be fast. **The goal is to keep up, with as little hardware as you can.**
+
+Here is the same 31-tap filter, built five ways. All five pass the frozen vectors from module 2, which is the only reason the table means anything.
+
+| Version | Samples per clock | Latency (clocks) | DSP slices | LUTs | Flip-flops | MSPS at 300 MHz |
+| --- | --- | --- | --- | --- | --- | --- |
+| `fir_serial`, one multiplier | 1/31 | 35 | 1 | 98 | 139 | 9.7 |
+| `fir_direct`, no pipeline | 1 | 2 | 31 | 1465 | 514 | would not meet timing |
+| `fir_pipe`, pipelined | 1 | 8 | 31 | 919 | 2357 | 300 |
+| `fir_sym`, folded taps | 1 | 8 | 16 | 714 | 1726 | 300 |
+| `fir_par4`, four lanes | 4 | 8 | 122 | 3676 | 7902 | 1200 |
+
+The clocks were measured in simulation. The cells were counted by Yosys for UltraScale+, and the last column is arithmetic: the clock times the samples per clock. Yosys builds the adders out of <Term>LUTs</Term>. Vivado would put many of them inside the <Term>DSP slices</Term>, so expect fewer LUTs there, and use these counts to compare the versions with each other. <FieldNote>Nobody can tell you a clock speed from source code or from Yosys. 300 MHz is an assumption here, and a reasonable one for a pipelined design in this family. Only a timing report after place and route turns it into a fact.</FieldNote>
+
+## Pipeline: shorten the longest step
+
+`fir_direct` is the C loop, in hardware:
+
+```verilog
+always_comb begin
+  acc = HALF;
+  for (int k = 0; k < N; k++) acc = acc + ACC_BITS'(tap[k]) * fir_coefs_pkg::coef(k);
+end
+```
+
+It looks sequential and it is not. The tools <Term>unroll</Term> it into 31 multipliers and 31 additions, one behind the other, and everything has to settle between two clock edges. Is there time? AMD's data sheet gives a DSP slice used without its internal pipeline registers a top clock of 338 MHz in the slowest <Term>speed grade</Term>. That is 2.96 ns. At 300 MHz there are 3.33 ns, so the multiplication alone leaves 0.37 ns for 31 additions, the rounding and the wires. It simulates perfectly, and it will never run at that speed.
+
+The cure is to put a register after every step. Now the longest step is one multiplication or one addition, and nothing else has changed: same multipliers, same answer, six clocks later.
+
+**The one rule of pipelining: whatever meets has to have taken the same number of registers to get there.** Draw it:
+
+<WaveDraw puzzle={balancePuzzle} />
+
+Break that rule and the numbers look plausible, because each of them is right. They belong to different samples. In `fir_pipe` the valid bit obeys the same rule: it walks through eight registers, like its sample.
+
+<NumericAnswer
+  id="f8-pipeline-time"
+  title="What a pipeline costs"
+  prompt="You filter a block of 4096 samples with `fir_pipe` at 300 MHz. How many clocks longer does that take than with `fir_direct` at the same clock, if `fir_direct` could run that fast?"
+  answer={6}
+  tolerance={0.1}
+  unit="clocks"
+  traps={[
+    {value: 24576, why: "Latency is paid once per block, not once per sample. A new sample enters on every clock in both versions."},
+    {value: 8, why: "That is the whole latency of fir_pipe. fir_direct has 2 of its own."},
+  ]}
+  explain="Total = latency + samples − 1. That is 8 + 4095 against 2 + 4095: 6 clocks, or 20 ns, on a block of 13.7 µs. That is what the faster clock costs."
+/>
+
+## Unroll, or fold?
+
+31 multipliers, one sample per clock. Is that the right number? It depends on the sample rate, and on nothing else.
+
+`fir_serial` goes the other way: one multiplier, a small memory for the last 32 samples, and a counter that walks through the taps. It is a processor that knows one program. It needs 31 clocks for each sample, so at 300 MHz it handles 9.7 MSPS. For an audio filter that is two hundred times more than you need, and it costs one DSP slice out of thousands.
+
+Look at how busy the multipliers are. That one number tells you whether a design fits its job:
+
+$$
+\text{use} = \frac{\text{taps} \times \text{samples per clock}}{\text{multipliers}}
+$$
+
+`fir_serial` and `fir_pipe` both get 1: every multiplier works on every clock. Put `fir_pipe` behind a 10 MSPS source, and the same filter gets 0.03. Thirty of the 31 multipliers are then warming the chip.
+
+`fir_sym` gets 1.94, which looks impossible. The taps read the same from both ends, so two samples share each tap. Add the two first, multiply once:
+
+$$
+h[k]\,x[n-k] + h[k]\,x[n-30+k] = h[k]\,\bigl(x[n-k] + x[n-30+k]\bigr)
+$$
+
+Fifteen pairs and the middle tap make 16 multipliers, for the price of one extra adder each. The DSP slice even has that adder built in, in front of its multiplier. <FieldNote>The pair sum needs 17 bits, and the pre-adder of a DSP slice takes up to 27. Forgetting that extra bit is the usual bug in a symmetric filter. It passes every test in which the two samples of a pair are not both large at once, and a full-scale step finds it at once.</FieldNote>
+
+<Limits id="f8-multiplier-use" />
+
+<NumericAnswer
+  id="f8-fold-factor"
+  title="How few can keep up?"
+  prompt="A real signal at 15 MSPS goes through a symmetric 64-tap filter in a 300 MHz fabric. What is the smallest number of multipliers that keeps up?"
+  answer={2}
+  tolerance={0.1}
+  unit="multipliers"
+  traps={[
+    {value: 64, why: "That builds every product at once. There are 20 clocks between samples, so most of them would be idle."},
+    {value: 4, why: "64 / 20 = 3.2, so 4, if you ignore the symmetry. Adding the pairs first halves the work to 32 products."},
+    {value: 32, why: "That uses the symmetry and ignores the 20 clocks you have for each sample."},
+  ]}
+  explain="300 / 15 = 20 clocks per sample. Symmetry leaves 32 products. 32 / 20 = 1.6, so 2 multipliers."
+/>
+
+## Several samples per clock
+
+An RF-ADC on an RFSoC delivers billions of samples per second, and no fabric clock runs at that speed. So the samples come side by side, several per clock, each in its own <Term>lane</Term>. This is called <Term>super sample rate</Term>.
+
+Most people's first design for four lanes is four copies of the filter, one per lane. It fits the picture of four parallel streams. It accepts four samples per clock. Here is its frequency response, measured by sending it sines:
+
+<GutCheck
+  id="f8-gut-lanes-apart"
+  title="A low-pass with extras"
+  ask="The filter is a low-pass with its edge at 0.09 of the sample rate. Near 0 Hz the measured gain is 0 dB, as it should be. Is this the designed filter?"
+  call="wrong"
+  callWhy={{
+    believe: "Look past the left edge. What should this filter do to a tone at a quarter of the sample rate?",
+    check: "The plot has all you need. Measure the distance between the humps.",
+  }}
+  reasonPrompt="What was built?"
+  reasons={[
+    "Four separate filters, each seeing every fourth sample: the response repeats at exactly a quarter of the sample rate",
+    {text: "A filter with badly rounded taps", why: "Rounded taps lift the stop band a little, everywhere. They do not build a second pass band at full height."},
+    {text: "A filter with too few taps", why: "Too few taps make the edge slow. Here the edges are four times sharper than designed."},
+  ]}
+  reason={0}
+  tell="A pass band at a neat fraction of the sample rate is a structure, not an accident. Each lane holds every fourth sample, so as far as it can tell it runs at a quarter of the rate. Its response is squeezed by four and repeats every quarter of fs. A test with a slow sine passes. Send one impulse and the picture is complete: the taps come out with three zeros between them."
+>
+
+<Plot data={lanesApart} alt="Gain against frequency. The designed curve passes low frequencies and falls below minus 50 dB from 0.18 on. The measured curve falls at 0.02 and rises back to 0 dB around 0.25 and again at 0.5." caption="Simulated: the gain of the starter's structure and of the right one, one sine at a time." />
+
+</GutCheck>
+
+The lanes are not four streams. They are one stream, cut into pieces. Every output needs 31 **consecutive** samples, and those are spread over all four lanes and several clocks.
+
+So work it out on paper. In beat $m$ the samples $x[4m]$ to $x[4m+3]$ arrive, oldest in lane 0. Keep one shared history in which `hist[0]` is the newest sample of all. Right after the beat, `hist[0]` is $x[4m+3]$, and in general `hist[i]` is $x[4m+3-i]$. Lane $j$ has to produce
+
+$$
+y[4m+j] = \sum_{k=0}^{30} h[k]\, x[4m+j-k]
+$$
+
+and $x[4m+j-k]$ sits where $3 - i = j - k$, so at $i = 3 - j + k$. **Each lane uses the same history, and starts reading at a different place.** Lane 3 starts at the newest sample. Lane 0 starts three places back.
+
+<NumericAnswer
+  id="f8-history-depth"
+  title="How long is the history?"
+  prompt="You build the same 31-tap filter for 8 samples per clock, with one shared history. How many samples must it hold?"
+  answer={38}
+  tolerance={0.1}
+  unit="samples"
+  traps={[
+    {value: 31, why: "That is enough for the lane with the newest sample. Lane 0 starts 7 samples further back."},
+    {value: 248, why: "8 × 31 is the number of multipliers. The lanes share the history."},
+    {value: 39, why: "Close. The oldest lane starts P − 1 = 7 places back, not 8."},
+  ]}
+  explain="N + P − 1 = 31 + 7 = 38. The history hardly grows with the number of lanes. The multipliers do: 8 × 31 = 248."
+/>
+
+### Believe the odd number
+
+Four lanes of 31 multipliers make 124. Yosys reports this for the finished version:
+
+<GutCheck
+  id="f8-gut-122-dsp"
+  title="Two multipliers short"
+  ask="The source asks for 124 multiplications and the tool built 122. All 1952 outputs match the golden model. Did something get lost?"
+  call="believe"
+  callWhy={{
+    wrong: "The outputs are bit-true on vectors that exercise every tap. If a product were missing, the impulse would show it.",
+    check: "It is a good instinct to ask. The answer is in the symmetry of the taps: can two lanes ever want the same product?",
+  }}
+  reasons={[
+    "Two pairs of lanes compute the same product, the same sample times the same tap, and the tool builds each of them once",
+    {text: "Two taps are small enough to build from LUTs", why: "The smallest tap is −142. If that one were built in LUTs, it would be missing in every lane, not twice in all."},
+    {text: "Yosys counts DSP slices in pairs", why: "It counts cells. Each of these is one DSP48E2."},
+  ]}
+  reason={0}
+  tell="A count that is slightly too low has an explanation, or it has a bug, and it pays to know which. Here lane 2 needs tap 16 on the very sample that lane 0 needs tap 14 on, and those two taps are equal because the filter is symmetric. The same goes for lanes 3 and 1. Two products saved. The proof that nothing was lost is not the count. It is the bit-true test."
+>
+
+```text
+                        DSP            LUT  LUT as memory     flip-flops           BRAM
+fir_pipe                 31            919              2           2357              0
+fir_par4                122           3676              8           7902              0
+```
+
+</GutCheck>
+
+<Limits id="f8-assumed-clock" />
+
+## What you cannot speed up this way
+
+All of this worked because a FIR filter has no feedback. A recursive filter is different:
+
+$$
+y[n] = x[n] + a\, y[n-1]
+$$
+
+The next output needs the last one. Put a register into that loop, and $y[n-1]$ is not ready when it is needed. So the whole loop, one multiplication and one addition, has to fit in **one** clock. It sets the speed of the design, and no pipeline around it helps. The same is true of every accumulator, every level control and every phase-locked loop.
+
+There are ways out, and each has a price:
+
+- **Interleave.** If the loop takes three clocks, run three independent channels through it in turn. Each channel gets a third of the clock.
+- **Look ahead.** Put the equation into itself once: $y[n] = x[n] + a\,x[n-1] + a^2\, y[n-2]$. Now the loop has two clocks. But the rounding happens in different places, so the bits change. Run `python3 lookahead.py` to see how much: 60 % of 4000 outputs differ, by up to 3 steps. It is a new filter, and it needs its own golden model.
+- **Move it to where the samples are slow.** Put the recursive part after the decimation. The FM receiver in module 9 does exactly that.
+
+<Quiz
+  id="f8-loop-limit"
+  title="Where is the limit?"
+  questions={[
+    {
+      prompt: "An accumulator with a multiply in its loop takes 3 clocks from one result to the next. The fabric runs at 300 MHz. What can one channel reach?",
+      choices: [
+        {text: "300 MSPS, because the design is pipelined", why: "Pipelining overlaps samples that do not depend on each other. Here each one waits for the one before."},
+        "100 MSPS, one new result every 3 clocks",
+        {text: "900 MSPS, with three stages working at once", why: "Three stages can work at once only on three different channels. Each of them still gets 100 MSPS."},
+      ],
+      answer: 1,
+      explain: "HLS tools print this as an initiation interval of 3. When you see an interval larger than 1, look for the value that is written at the end of the loop and read at the beginning.",
+    },
+    {
+      prompt: "Which change makes `fir_pipe` handle samples that arrive at 1.2 GSPS with a 300 MHz clock?",
+      choices: [
+        {text: "More pipeline registers", why: "They allow a faster clock. They do not change the one sample per clock, and no clock in this fabric runs at 1.2 GHz."},
+        {text: "More bits in the sum", why: "That is precision. It has nothing to do with speed."},
+        "Four lanes that share one history",
+      ],
+      answer: 2,
+      explain: "Rate = clock × samples per clock. When the clock has run out, only the second factor is left.",
+    },
+  ]}
+/>
+
+## Lab: four samples per clock
+
+`work/fir_par4` has the four separate delay lines. The arithmetic is in `fir_core`, which takes a window of 31 samples and gives one output, so your job is only the wiring: one history, and four windows into it.
+
+```bash
+cd ~/rfsoc-university/courses/f8-numpy-to-fpga/labs/parallel
+make test                 # SystemVerilog, or HDL=vhdl
+```
+
+The starter fails with a message that already tells you a good deal:
+
+```text
+AssertionError: 1936 of 1952 outputs differ, first at 1: got 0, want -61. Differences per lane: [486, 484, 483, 483].
+```
+
+Output 0 is right, and output 1 is zero. The impulse went into lane 0, and lane 1 never heard of it. When you are done, compare all five versions:
+
+```bash
+make clocks               # measured in simulation
+make resources            # needs Yosys: pip install yowasp-yosys
+```
+
+<details>
+<summary>The reference answer</summary>
+
+<Tabs groupId="hdl">
+<TabItem value="verilog" label="SystemVerilog" default>
+<CodeBlock language="verilog" title="solution/fir_par4.sv">{par4Sv}</CodeBlock>
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+<CodeBlock language="vhdl" title="solution/fir_par4.vhd">{par4Vhd}</CodeBlock>
+</TabItem>
+</Tabs>
+
+</details>
+
+<details>
+<summary>The two extremes: <code>fir_serial.sv</code> and <code>fir_direct.sv</code></summary>
+
+The comparison versions exist in SystemVerilog only.
+
+<CodeBlock language="verilog" title="rtl/fir_serial.sv">{serialSv}</CodeBlock>
+
+<CodeBlock language="verilog" title="rtl/fir_direct.sv">{directSv}</CodeBlock>
+
+</details>
+
+<Ask id="f8-ask-four-per-clock" />
+
+## Check your work
+
+- [ ] `make test` ends with `5 passed`: your four lanes, and the four versions the lab gives you.
+- [ ] You can write down, without looking, which 31 places of the history lane 2 reads.
+- [ ] For a filter from your own work, you know the clocks per sample, and so which of the five you would build.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `Differences per lane` is zero for one lane only | That lane's window is right and the others start in the same place | The start has to depend on `j`: `P - 1 - j` |
+| Every lane is wrong, and the values look shuffled | Lane 0 was treated as the newest sample | The oldest sample is in the low bits: `hist[P-1-i] <= s_data[16*i +: 16]` |
+| The outputs are right for a few beats and then drift | The history moves by one place per beat | It has to move by `P` |
+| `make resources` says that Yosys is not installed | It is not part of the course environment | `pip install yowasp-yosys` in the virtual environment |
+
+## What to remember
+
+- Rate = clock × samples per clock. Pipelining raises the first, lanes raise the second.
+- Count clocks per sample first. If you have many, fold. If you have less than one, use lanes.
+- Everything that meets must have passed the same number of registers, the valid bit included.
+- Lanes are one stream cut into pieces. They share a history of N + P − 1 samples.
+- A loop sets its own speed. Move it, interleave it, or change the filter and its model.
+
+<Sources
+  from={{}}
+  note={<>AMD DS926, <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc/DSP48-Slice-Switching-Characteristics">DSP48 slice switching characteristics</a> (338 MHz without the internal pipeline registers and 645 MHz with all registers in use, both for the -1 speed grade at 0.85 V). AMD UG579 (the pre-adder). K. K. Parhi, <i>VLSI Digital Signal Processing Systems</i>, Wiley, 1999 (pipelining, folding, unfolding and look-ahead). Clocks measured with cocotb, cells counted with Yosys (<code>synth_xilinx -family xcup</code>) in <code>labs/parallel</code>. Nothing on this page was built in Vivado.</>}
+/>

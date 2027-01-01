@@ -1,0 +1,299 @@
+---
+title: "Setup: Vitis Unified IDE and PetaLinux"
+sidebar_label: "1. Setup"
+sidebar_position: 1
+description: Know which of AMD's software tools does which job, check a hardware export before you build on it, and build a first program for the RFSoC 4x2 from a script.
+tools: [vitis, petalinux, python, pytest]
+weight: core
+matters: Most lost first days with Vitis come from three things that one look at the hardware export would have shown, and a build that only exists as mouse clicks cannot be repeated.
+engineer_review: pending
+tool_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import xsaCheck from '!!raw-loader!./labs/xsa-check/xsa_check.py';
+import buildPy from '!!raw-loader!./labs/vitis-apps/build.py';
+
+By the end of this module you can say which tool turns what into what, read a hardware export and know what a program will find in it, and build a bare-metal program for the RFSoC 4x2 with one command instead of forty clicks.
+
+**You need:** Vitis and its cable drivers from [S2](../s2-vivado-vitis/03-unified-installer.mdx), PetaLinux from [S3](../s3-petalinux-yocto/index.md) for modules 7 and later, and an XSA. Course 120 makes the ones used here ([module 14](../c120-vivado-rtl/14-exporting-the-xsa.mdx)). The checks in `labs/xsa-check` need only Python, and they also run on the XSA that Real Digital ships with its board package.
+
+## Two ways to run software on the same chip
+
+The chip has four Cortex-A53 cores, two Cortex-R5F cores, and your logic in the <Term>PL</Term>. Software reaches all of it in one of two ways:
+
+| | <Term>Bare metal</Term> | Linux |
+| --- | --- | --- |
+| What runs | One program per core, and nothing else | A kernel, drivers, and as many programs as you like |
+| Built with | Vitis | PetaLinux or Yocto, and any cross compiler for programs |
+| Starts | As soon as it is in memory | After a boot of several stages, which you can read along with |
+| A register in the PL | You read its address | A driver, or a UIO device, gives you access (module 9) |
+| Gives you | Exact timing, full control, and short programs that prove that hardware works | Network, files, users, updates |
+| This course | Modules 1 to 6 | Modules 7 to 12 |
+
+Nearly every product ends with Linux, because it has to talk to a network. Bare metal comes first here for a practical reason. When a register does not answer under Linux, it can be the hardware, the device tree, the driver, a permission or your program. In a bare-metal program of thirty lines there is almost nowhere to hide.
+
+## What turns into what
+
+```mermaid
+flowchart LR
+  V[Vivado] -->|design.xsa| P[platform]
+  P --> F[FSBL: first stage boot loader]
+  P --> D[domain: processor + drivers]
+  D --> A[your program]
+  A -->|hello.elf| B[board]
+  F -->|fsbl.elf| B
+  V -->|design.xsa| L[PetaLinux]
+  L -->|BOOT.BIN, kernel, root files| B
+```
+
+Four words in Vitis stand for things you already know:
+
+- A **component** is a folder with something to build in it. A **workspace** is the folder that holds them. It is a result, like a build folder, and not a place to keep your sources.
+- A <Term>platform</Term> component is made from your <Term>XSA</Term>. It holds the hardware description, the <Term>FSBL</Term>, and one or more domains. Without the platform Vitis does not know your chip has an AXI GPIO at `0xA0000000`.
+- A <Term>domain</Term> is one processor with its software underneath: for bare metal, the <Term>BSP</Term> with the drivers for exactly the blocks in your design. An A53 program and an R5F program need two domains.
+- An **application** component is your program. It names a platform and a domain, and it links against that domain's library.
+
+On the way, Vitis turns the XSA into a <Term>system device tree</Term> first. That is the same text format that PetaLinux uses, and the drivers' tables are generated from it. So the two halves of this course start from one description, and a mistake in the XSA shows up in both.
+
+<Quiz
+  id="c130-which-tool"
+  title="Which tool?"
+  questions={[
+    {
+      prompt: "You changed the address of a block in Vivado and exported a new XSA. What has to be built again before a bare-metal program uses the new address?",
+      choices: [
+        {text: "Only the program", why: "The program takes the address from the platform. If the platform still has the old XSA inside, you compile the old address again, without any warning."},
+        "The platform, with the new XSA, and then the program",
+        {text: "Nothing: the address is read from the bitstream when the program starts", why: "No part of a bitstream can be asked for its address map at run time. The address is a constant in your compiled program."},
+      ],
+      answer: 1,
+      explain: "XSA, platform, program: in this order. Vitis has Switch / Re-Read XSA in the platform's settings for the first step.",
+    },
+    {
+      prompt: "You want to read one register of a running board, once, and there is no program on it yet. What is the smallest tool for the job?",
+      choices: [
+        {text: "An application component with a printf", why: "It works, and it takes a platform, a build and a console to read 32 bits."},
+        {text: "A PetaLinux image", why: "That is the largest tool there is."},
+        "The debugger's shell, XSDB",
+      ],
+      answer: 2,
+      explain: "XSDB reads and writes memory over JTAG, with no program at all. It is the multimeter of this course. Module 2 uses it to load programs.",
+    },
+  ]}
+/>
+
+## If your tutorial says xsct
+
+Most Vitis tutorials on the web were written for older releases. Two things in them no longer exist in the release this course uses:
+
+- **The `xsct` shell is gone.** For years it was the scripted way to build and to load. AMD's guide now says plainly that it is no longer available, and has tables that translate each old command into a **Python** call. Vitis runs Python scripts itself: `vitis -s build.py`. The debugger has the same kind of interface, in the Python module `xsdb`.
+- **Device numbers are gone.** Old examples say `XGpio_Initialize(&gpio, XPAR_GPIO_0_DEVICE_ID)`. In the new flow there is no `DEVICE_ID` at all, and drivers are found by their **address**. [Module 3](./03-platforms-bsps-drivers.mdx) shows why old code sometimes works anyway, which is worse.
+
+The Eclipse-based classic IDE with its `.project` files went the same way. If the steps of a tutorial do not match your window, look at its date before you look for the menu. The ideas still fit.
+
+| What you want | Command |
+| --- | --- |
+| Load the tools into this shell | `source <install folder>/settings64.sh` |
+| The window | `vitis -w my_workspace` |
+| A Python prompt with the same functions | `vitis -i` |
+| Run a build script, and end | `vitis -s build.py arguments` |
+| The version | `vitis -v` |
+
+One feature is worth knowing on day one. Everything you click is written down as Python in the workspace, in `_ide/workspace_journal.py`. Do a thing once by hand, open the journal, and copy the line into your script.
+
+## Read the export before you build on it
+
+An XSA is a zip file, and [120 module 14](../c120-vivado-rtl/14-exporting-the-xsa.mdx) opened one to see when it was built. Now ask it a different question: what will my program find? This is Real Digital's own design for the 4x2, which comes with its board package:
+
+```bash
+cd courses/c130-vitis-linux/labs/xsa-check
+python3 xsa_check.py design_1_wrapper.xsa
+```
+
+```text
+design_1_wrapper.xsa
+ok     bitstream: design_1_wrapper_new.bit
+ok     psu_init is there, so Vitis can build the first stage boot loader
+look   console: UART1 on MIO 32 .. 33. standalone_stdout has to be psu_uart_1
+ok     A53 cores: asked for 1200 MHz, got 1200 MHz
+ok     R5F cores: asked for 500 MHz, got 500 MHz
+look   processor's timer: asked for 100 MHz, got 33.3333 MHz   x 0.333
+ok     triple timers (pclk): asked for 100 MHz, got 100 MHz
+ok     UART1: asked for 100 MHz, got 100 MHz
+ok     pl_clk0: asked for 100 MHz, got 100 MHz
+look   no triple timer is switched on: there is no timer interrupt to program
+look   no interrupt from the PL can reach the processor
+ok     5 blocks answer in the PL
+         0x00A0000000      64 KiB  axi_gpio_0
+         0x00A0010000      64 KiB  axi_gpio_1
+         0x00A0020000      64 KiB  axi_gpio_2
+         0x00A0030000      64 KiB  axi_gpio_3
+         0x00A0040000      64 KiB  axi_gpio_4
+```
+
+`look` does not mean broken. It means: know this before you write a program. There are four of them in this design, and each has cost somebody an evening:
+
+- **The console is UART1.** The chip has two serial ports, and a design decides which one is connected to something. If `printf` goes to the other one, the program runs perfectly and says nothing.
+- **The processor's timer runs at a third of what was asked for.** Every delay and every time stamp rests on this clock.
+- **No <Term>triple-timer counter</Term> is switched on.** The BSP then has no driver for one, and an example that uses it does not even compile.
+- **No interrupt line from the PL is connected.** An interrupt handler for your DMA would wait for ever.
+
+The last two are choices of this particular design. Course 120's designs switch on what they need.
+
+<GutCheck
+  id="c130-gut-third-clock"
+  title="A third of the clock"
+  ask="A colleague sees the line about the timer and stops. Asked for 100 MHz and got 33.3333: the clock setup of this board is broken, we should not build on it. Do you stop the work?"
+  call="believe"
+  callWhy={{
+    wrong: "A broken clock is a wrong number that nobody knows about. Who knows about this one? Look at the third line of the evidence.",
+    check: "You have what you need in the evidence: the source of the clock, and what the software is told. Do they fit together?",
+  }}
+  reasons={[
+    "33.3333 MHz is the board's crystal, undivided, and the same value is written into the register that software reads the timer's speed from",
+    {text: "The A53 corrects the timer's speed on its own", why: "Nothing corrects it. The counter really advances 33.3 million times a second."},
+    {text: "The difference is a rounding error in the PLL", why: "A PLL misses by parts per million. A factor of exactly three is a different source."},
+  ]}
+  reason={0}
+  tell="Three times off looks dramatic, but it is the crystal straight through, and psu_init tells the processor the true number. Code that asks for the frequency is right. Code with 100000000 typed into it is wrong by three. So I would not touch the clock. I would search the program for a number that somebody typed."
+>
+
+```text
+block design   TIMESTAMP_REF_CTRL__FREQMHZ       100
+               TIMESTAMP_REF_CTRL__ACT_FREQMHZ   33.333328      source: PSS_REF_CLK
+psu_init.tcl   # Register : base_frequency_ID_register @ 0XFF260020
+               mask_write 0XFF260020 0xFFFFFFFF 0x01FCA050
+```
+
+From the files in Real Digital's `design_1_wrapper.xsa`. `0x01FCA050` is 33,333,328.
+
+</GutCheck>
+
+<NumericAnswer
+  id="c130-delay-by-three"
+  title="The typed-in number"
+  prompt="Old code waits by counting: it lets the counter advance by 10 × 100,000,000 and calls that ten seconds. The counter really runs at 33,333,328 Hz. How long does the wait last, in seconds?"
+  answer={30}
+  tolerance={0.1}
+  unit="s"
+  traps={[
+    {value: 3.33, why: "You divided where you should multiply. The counter is slower than the code believes, so it needs longer to get there."},
+    {value: 10, why: "That would be true if the counter ran at the speed in the code."},
+  ]}
+  explain="10 × 100,000,000 / 33,333,328 = 30.0 s. Waits become three times too long. Measured times go the other way: something that takes 30 s is reported as 10 s. The ratio is the same, and it names the mistake."
+/>
+
+<Limits id="c130-clock-actual" />
+
+## Build a program from a script
+
+`labs/vitis-apps/build.py` builds every bare-metal program of this course. It makes the platform, sets the console, builds, makes the application, copies the sources in, and builds that. Here is the whole path for the first one:
+
+```bash
+source <install folder>/settings64.sh
+cd courses/c130-vitis-linux/labs/vitis-apps
+vitis -s build.py hello --xsa ../../../c120-vivado-rtl/labs/gpio-blinky-vivado/build/gpio_blinky_top.xsa
+```
+
+It ends with `built build/hello/hello/build/hello.elf`, or with a sentence that says what is missing. Read the script once, it is short. Three choices in it are worth copying:
+
+1. **The workspace is deleted and made again each time.** A workspace collects history. A build that starts from nothing tells you that your sources are complete.
+2. **The console is set, not hoped for.** The script prints what Vitis chose, and changes it to `psu_uart_1`.
+3. **The sources stay in the lab.** The script copies them into the workspace. Edit them in the lab folder, which git sees, and build again.
+
+<CodeBlock language="python" title="labs/vitis-apps/build.py">{buildPy}</CodeBlock>
+
+<Parsons
+  id="c130-build-order"
+  title="From an XSA to a program"
+  prompt="Put the steps of the build in order. One line does not belong."
+  lines={[
+    "platform = client.create_platform_component(name=\"platform\", hw_design=xsa, os=\"standalone\", cpu=\"psu_cortexa53_0\", domain_name=\"standalone_a53\")",
+    "domain.set_config(option=\"os\", param=\"standalone_stdout\", value=\"psu_uart_1\")",
+    "platform.build()",
+    "app = client.create_app_component(name=\"hello\", platform=xpfm, domain=\"standalone_a53\", template=\"empty_application\")",
+    "app.import_files(from_loc=\"../hello/app\", files=[\"hello.c\"], dest_dir_in_cmp=\"src\")",
+    "app.build()",
+  ]}
+  distractors={[{text: "app.set_config(option=\"os\", param=\"xsa\", value=xsa)", why: "An application never sees the XSA. It gets everything about the hardware from its platform."}]}
+  explain="The console is a setting of the domain, so it has to be made before the platform is built: that build compiles the library which printf ends in. The application only exists on top of a finished platform."
+/>
+
+This script was written from AMD's documentation and tested against a stand-in for the `vitis` module, which checks the order of the calls and that every file exists. It has not been run with Vitis yet. If a call fails for you, compare it with the journal of a workspace you made by hand.
+
+<GutCheck
+  id="c130-gut-stale-platform"
+  title="It builds without an error"
+  ask="Someone moved the GPIO block to another address, exported the XSA, opened their application and pressed Build. No errors, no warnings. They are ready to load it. Are they?"
+  call="wrong"
+  callWhy={{
+    believe: "A clean build says that the program fits its platform. Put the four times in order, and ask what the platform fits.",
+    check: "You can already tell from the list. Which file should be newer than the XSA, and is not?",
+  }}
+  reasons={[
+    "The platform is older than the XSA, so the program was compiled with the old address",
+    {text: "The .elf is the newest file, so everything in it is up to date", why: "It is newer than its source. Everything it knows about the hardware comes from the platform, which is from the morning."},
+    {text: "Vitis should have printed a warning about the address", why: "It cannot know. Two different addresses are both fine numbers."},
+  ]}
+  reason={0}
+  tell="I read times from left to right: XSA, platform, program. Here the platform is two hours older than the XSA, so this program will talk to an address where nothing lives any more. On this chip that usually ends in an abort or a hang at the first access, and people then look for the fault in the logic. I make the build start from the XSA each time, and then this cannot happen."
+>
+
+```text
+11:30  platform/export/platform/platform.xpfm
+13:42  design.xsa
+13:51  hello/src/main.c
+13:52  hello/build/hello.elf
+```
+
+An example listing, made for this exercise.
+
+</GutCheck>
+
+<FieldNote>Put the XSA, the .elf and the output of xsa_check.py into one folder and name it after the git commit. When somebody asks in three months which addresses that program was built for, you have the answer in ten seconds, and nobody has to open Vivado.</FieldNote>
+
+## PetaLinux, in one paragraph
+
+Modules 7 to 12 need a Linux image for the board. [S3](../s3-petalinux-yocto/index.md) installed PetaLinux, made a project from an XSA, and booted it, and nothing about that changes here. What you will change is small and always in the same three places: the device tree in `system-user.dtsi`, the list of packages, and your own recipes. If S3's [smoke test](../s3-petalinux-yocto/07-smoke-test.mdx) passes on your computer, you are ready. If you do not have that computer yet, modules 1 to 6 do not need it.
+
+<Ask id="c130-ask-after-new-xsa" />
+
+## Check your work
+
+- [ ] `vitis -v` answers in a shell where you loaded the settings, and the release is the one in the strip at the top of this page.
+- [ ] `make test` passes in `labs/xsa-check`.
+- [ ] `xsa_check.py` on your own XSA shows a bitstream, a console and your blocks, and you can explain every line that says `look`.
+- [ ] `build.py hello` ends with `built`.
+- [ ] You can say what each of these is made from: platform, domain, application, FSBL.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `vitis: command not found` | The settings are not loaded in this shell | `source <install folder>/settings64.sh`, in every new terminal |
+| `xsct: command not found`, from a script you found | The script is for an older release | Translate it with the migration tables in AMD's UG1400, or use `build.py` as a pattern |
+| `no such file: ... Export it from Vivado first` from `build.py` | The path to the XSA is wrong, or the design was not built | Build the Vivado lab first. Then check the path |
+| `look no interrupt from the PL can reach the processor`, and your design has one | `PSU__USE__IRQ0` is off in the processor block, or you exported before you changed it | Switch it on, validate, build, export, in this order |
+| `cannot find corresponding devices` | The XSA was exported as an <Term>extensible platform</Term>, which is meant for acceleration and not for bare metal | Export it again with `-fixed` |
+| A setting you changed by hand is gone | `build.py` starts from nothing each time | Put the change into the script. The workspace journal has the line |
+
+## What to remember
+
+- XSA, platform, program. When the first changes, all three are built again.
+- Ask the XSA what your program will find: console, clocks, timers, interrupts, addresses.
+- "Asked for" and "got" are two numbers. Software has to use the second.
+- A workspace is a result. Sources and scripts live in git.
+- Tutorials with `xsct` or `DEVICE_ID` are for an older release. Keep the idea and translate the call.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1400, <i>Vitis Unified Software Platform Documentation: Embedded Software Development</i> (components, domains, launch options, workspace journal, Python API, and the chapter on migrating from XSCT). AMD UG1085, <i>Zynq UltraScale+ Device TRM</i> (processors, system counter). The export is <code>design_1_wrapper.xsa</code> from Real Digital's <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a>. The names of the drivers' functions: <a href="https://github.com/Xilinx/embeddedsw">Xilinx/embeddedsw</a>.</>}
+/>
+
+<details>
+<summary>The checker: <code>labs/xsa-check/xsa_check.py</code></summary>
+
+<CodeBlock language="python" title="labs/xsa-check/xsa_check.py">{xsaCheck}</CodeBlock>
+
+</details>

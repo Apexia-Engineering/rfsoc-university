@@ -15,8 +15,8 @@ fetched = pytest.mark.skipif(not inv.DESIGN.exists(), reason="the real design is
 
 def test_fixture():
     files = inv.read(LAB / "tests/fixture")
-    assert sorted(inv.closure(files, "Demo_src_Top")) == ["Demo_src_Mult", "Demo_src_Top"]
-    assert inv.instances(files, "Demo_src_Top") == {"Demo_src_Top": 1, "Demo_src_Mult": 2}
+    assert sorted(inv.closure(files, "Demo_src_Top")) == ["Demo_src_Mult", "Demo_src_Reg", "Demo_src_Top"]
+    assert inv.instances(files, "Demo_src_Top") == {"Demo_src_Top": 1, "Demo_src_Mult": 2, "Demo_src_Reg": 2}
     assert inv.multipliers(files["Demo_src_Mult"]) == [(16, 18)]
     assert inv.enable_drivers(files) == ["Demo_src_Top: enb <= clk_enable;"]
 

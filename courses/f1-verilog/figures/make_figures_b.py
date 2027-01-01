@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: MIT
 """Figures for F1 modules 7 to 12.
 
-    python3 courses/f1-verilog/figures/make_figures_b.py
+    python3 courses/f1-verilog/figures/make_figures_b.py          everything but the UART simulations
+    python3 courses/f1-verilog/figures/make_figures_b.py --baud   also simulate the UART (a few minutes)
 
 mem-cost.json     LUTs of a 16-bit memory against depth (module 7), from Yosys
 corner-odds.json  how likely random stimulus is to visit a corner (module 9), computed
@@ -12,6 +13,7 @@ uart-baud.json    bytes lost against baud rate error (module 12), simulated by l
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -60,6 +62,30 @@ def corner_odds() -> None:
     })
 
 
+def uart_baud() -> None:
+    """200 random bytes at each speed through the capstone's uart_rx, in Icarus Verilog."""
+    lab = HERE.parent / "labs" / "uart"
+    sys.path.insert(0, str(lab))
+    import baud_sweep as b
+
+    sim = b.build(lab / "solution" / "uart_rx.sv", 16)
+    errors = [round(-7 + 0.1 * k, 1) for k in range(141)]
+    curves = {gap: [round(100 * b.correct(sim, 16, e, gap, 200)[0] / 200, 1) for e in errors] for gap in (0, 2)}
+    low, high = b.limits(16)
+    save("uart-baud", {
+        "settings": "UART_RX · 16 CLOCKS PER BIT · 200 RANDOM BYTES PER POINT · SIMULATED",
+        "x": {"label": "Sender's baud rate compared with the receiver's (%)", "min": -7, "max": 7, "ticks": [-6, -4, -2, 0, 2, 4, 6]},
+        "y": {"label": "Bytes received correctly (%)", "min": 0, "max": 108, "ticks": [0, 25, 50, 75, 100]},
+        "series": [
+            {"name": "Frames with no gap", "x0": -7, "dx": 0.1, "y": curves[0]},
+            {"name": "Two idle bits between frames", "x0": -7, "dx": 0.1, "y": curves[2], "dash": True},
+        ],
+        "bands": [{"x0": round(low, 2), "x1": round(high, 2), "label": f"calculated: {low:.2f} % to +{high:.2f} %".replace("-", "\u2212")}],
+    })
+
+
 if __name__ == "__main__":
     mem_cost()
     corner_odds()
+    if "--baud" in sys.argv:
+        uart_baud()

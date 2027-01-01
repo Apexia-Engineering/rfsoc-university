@@ -1,0 +1,378 @@
+---
+title: "Regression and CI for hardware: seeds, flaky tests and a real workflow"
+sidebar_label: "7. Regression and CI"
+sidebar_position: 7
+description: Run every test on every push, read a failure rate like a measurement, decide how many clean seeds prove a fix, and make sure that a red test turns the build red.
+tools: [cocotb, iverilog]
+weight: core
+matters: A test that runs only when somebody remembers it protects nothing. CI is also a skill you can show an employer, in a public repository of your own.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import dut from '!!raw-loader!./labs/regression/rtl/sync_fifo.sv';
+import workflow from '!!raw-loader!./labs/regression/ci/hdl-tests.yml';
+import seedsPlot from './figures/seeds-needed.json';
+
+By the end of this module you can set up a <Term id="regression-suite">regression</Term> that runs on every push, tell from a handful of failing seeds how rare a bug is, say how many clean runs it takes before you may call it fixed, and read a workflow file for GitHub Actions line by line.
+
+**You need:** [module 4](./04-random-and-coverage.mdx). For the workflow itself you need a GitHub account, but you can do the whole lab without one.
+
+## Run everything, every time
+
+You finish a block, its tests pass, and you move on. Three weeks later somebody changes a shared package, and your block breaks. Nobody runs your tests, because nobody knows that they exist. The fault appears on the board two months later.
+
+A regression is the cure, and the idea is dull: keep every test, and run all of them after every change. <Term>CI</Term> is a server that does it for you. It works when three conditions hold:
+
+- **One command runs everything.** Here it is `make`. A person and a server type the same thing.
+- **The <Term id="exit-status">exit code</Term> tells the truth.** 0 means that all tests passed. Anything else means that something failed. Servers do not read.
+- **It is fast enough to wait for.** People wait ten minutes for a result. They do not wait for an hour. Long runs go into the night.
+
+## The bug at seed 7
+
+The lab's design is a small FIFO with a real fault in it. The test sends 200 clocks of random writes and reads and compares with a model, once for each <Term>seed</Term>. Here are 1,000 seeds:
+
+```bash
+cd ~/rfsoc-university/courses/f3-verification/labs/regression
+make thousand
+```
+
+```text
+  seed 7 fails at clock 102: full=1 empty=0 with 15 words inside
+  seed 20 fails at clock 166: full=1 empty=0 with 15 words inside
+  seed 29 fails at clock 122: full=1 empty=0 with 15 words inside
+  seed 53 fails at clock 98: full=1 empty=0 with 15 words inside
+  seed 79 fails at clock 66: full=1 empty=0 with 15 words inside
+  ... and 39 more
+depth 16: FAIL, 1000 run, 44 failed, the first was 7
+```
+
+44 of 1,000. Before you open a waveform, get what you can out of these lines.
+
+<GutCheck
+  id="f3-gut-one-cause"
+  title="Forty-four failures"
+  ask="A colleague looks at 44 failing seeds and sees 44 problems, and wants to plan two weeks for them. You say that it is one bug. Do you believe yourself?"
+  call="believe"
+  callWhy={{
+    check: "Compare the messages, and not the numbers of the seeds or the clocks. What differs?",
+    wrong: "Different bugs give different messages. How many different ones do you see?",
+  }}
+  reasons={[
+    "Every seed fails with the same message in the same situation: the FIFO says it is full, and the model counts one word fewer",
+    {text: "All of them are at different clocks", why: "That is true, and it is what you expect when random traffic reaches the same fault at different times. It does not count the causes."},
+    {text: "44 is a small share of 1,000", why: "The share tells you how rare the situation is. It does not say how many causes there are."},
+  ]}
+  reason={0}
+  tell="Group the failures by message before you count them. Hundreds of red lines are usually one or two causes. Take the failure that happens earliest in its run, because it leaves the least to read: of these five that is seed 79, at clock 66. Fix it, run everything again, and only then look at what is left."
+>
+
+```text
+  seed 7  fails at clock 102: full=1 empty=0 with 15 words inside
+  seed 20 fails at clock 166: full=1 empty=0 with 15 words inside
+  seed 29 fails at clock 122: full=1 empty=0 with 15 words inside
+  seed 53 fails at clock 98:  full=1 empty=0 with 15 words inside
+  seed 79 fails at clock 66:  full=1 empty=0 with 15 words inside
+```
+
+</GutCheck>
+
+Now the numbers. If you had stopped at the first failure, you would know that 1 of 7 seeds failed, and you might think that the rate is 14 %. It is 4.4 %. The first failing seed came early by luck. **One failure tells you that there is a bug. It does not tell you how often it shows.** For that you need to keep going and count.
+
+The rate matters because it decides how much your next green run is worth. If a share $p$ of the seeds fails, then $N$ seeds all pass with probability $(1 - p)^N$, bug or no bug.
+
+<NumericAnswer
+  id="f3-ten-seeds"
+  title="Ten seeds a night"
+  prompt="Your nightly run uses 10 new seeds. A bug shows on 4.4 % of seeds. What is the chance, in percent, that a given night sees nothing?"
+  answer={63.8}
+  tolerance={0.5}
+  unit="%"
+  traps={[
+    {value: 36.2, why: "That is the chance that the night finds it. You want the chance that it does not."},
+    {value: 56, why: "That subtracts 10 × 4.4 % from 100 %. Chances multiply: 0.956 to the power 10."},
+    {value: 95.6, why: "That is one seed. Ten of them have to pass."},
+  ]}
+  explain="0.956^10 = 0.638. Two nights out of three are green with the bug in the design. After a week, (0.638)^7 = 4 % is left, so it will be found, and the change that caused it is a week old by then."
+/>
+
+<Plot data={seedsPlot} alt="Chance of at least one failure against the number of seeds run, for bugs that show on 4.4, 1 and 0.1 percent of seeds. Points measured from the lab's 1,000 seeds in batches follow the 4.4 percent curve." caption="Lines are calculated. The points come from the lab: its 1,000 seeds, cut into batches of 1, 2, 5 and up to 100, and the share of batches with at least one failure." />
+
+## When is it fixed?
+
+You find the fault, you change a line, and you run the test again. It passes.
+
+<GutCheck
+  id="f3-gut-twenty-clean"
+  title="Twenty clean seeds"
+  ask="Before the fix, 4.4 % of the seeds failed. After it, you ran 20 seeds and all passed. Is it fixed?"
+  call="check"
+  callWhy={{
+    believe: "How likely were 20 clean seeds before the fix? Work out 0.956 to the power 20.",
+    wrong: "It may well be fixed. The question is what these 20 seeds can tell you about it.",
+  }}
+  reasonPrompt="What do you check?"
+  reasons={[
+    "How many clean seeds it takes: with the bug still in, 20 seeds pass four times out of ten, so this says little",
+    {text: "Whether seed 7 passes now", why: "Always run the seeds that failed, and it is the first thing to do. But a change can move the traffic just enough to miss the fault on those seeds and leave it in."},
+    {text: "Whether the test was changed by mistake", why: "Worth a look at the diff. But even with an untouched test, 20 seeds are too few."},
+  ]}
+  reason={0}
+  tell="A pass is only worth as much as its chance of failing. 0.956^20 is 0.41. So do two things. Run again the seeds that failed: all of them must pass now. Then run three divided by the old rate, here about 70 new seeds, and if all of those pass too you can be 95 % sure. And if you can explain in one sentence why the old line failed and the new one does not, you hardly needed the statistics. If you cannot, no number of seeds should satisfy you."
+>
+
+```text
+depth 16: PASS, 20 run, 0 failed
+```
+
+</GutCheck>
+
+<NumericAnswer
+  id="f3-clean-seeds"
+  title="A rarer one"
+  prompt="Another bug shows on 2 of 1,000 seeds. About how many clean seeds do you need after the fix to be 95 % sure that it is gone?"
+  answer={1496}
+  tolerance={12}
+  unit="seeds"
+  traps={[
+    {value: 500, why: "One expected failure still leaves a 37 % chance of seeing none."},
+    {value: 1000, why: "The same number again has an expected count of 2, and a 13.5 % chance of passing with the bug in."},
+    {value: 67, why: "That is for a rate of 4.4 %. This bug is 22 times rarer."},
+  ]}
+  hint="Three divided by the rate gets you close."
+  explain="ln(0.05) / ln(1 − 0.002) = 1,496. The rule of thumb gives 3 / 0.002 = 1,500."
+/>
+
+The same rule read backwards is useful every day: **if $N$ seeds have all passed, the failure rate is probably below $3/N$.** After 200 clean seeds, a bug that shows on 1 % of seeds may still be there. Statisticians call it the rule of three.
+
+## Make rare things common
+
+Waiting for a 4 % bug is annoying. Waiting for a 0.1 % bug is hopeless. So before you run more seeds, ask what the fault needs, and bring it about more often. In this design it needs a full FIFO. How often is a 16-word FIFO full, when writes come a little less often than reads? Seldom. A 4-word FIFO with the same traffic is full all the time. The logic is the same, because the depth is a parameter:
+
+```bash
+make depths
+```
+
+| Depth | Seeds that fail, of 200 |
+| --- | --- |
+| 4 | 196 |
+| 8 | 97 |
+| 16 | 7 |
+| 64 | 0 |
+
+One number changed, and a bug that hid from most runs shows on nearly every one. **Test the small version of everything that has a size:** FIFOs of 4, counters of 3 bits, packets of 2 samples, timeouts of 5 clocks. Then test the real size as well, for what only it can show.
+
+<GutCheck
+  id="f3-gut-depth-64"
+  title="Sixty-four words, no failure"
+  ask="Your product uses the FIFO at depth 64, so you test it at depth 64. It passes 200 seeds. Would you sign it off?"
+  call="check"
+  callWhy={{
+    believe: "You have just seen the same source fail at depth 16. What is different at 64?",
+    wrong: "The run is honest: nothing failed. What did it have a chance to find?",
+  }}
+  reasonPrompt="What do you check?"
+  reasons={[
+    "Whether the FIFO was ever full: with this traffic and 200 clocks it cannot come near 64 words, so the faulty line never ran",
+    {text: "Whether 64 is a power of two", why: "It is, as the design asks. The problem is the traffic."},
+    {text: "Whether 2,000 seeds pass as well", why: "They will. Each seed has the same 200 clocks of traffic, and none of them fills the FIFO."},
+  ]}
+  reason={0}
+  tell="The larger the design, the easier it passes, because its corners are further away. Zero failures at depth 64 next to 196 at depth 4 is a pattern worth remembering. So ask for the highest level reached, and print it at the end of every run. If it is not 64, the test has not tested a 64-word FIFO. In the product it will fill up, on the day the processor is busy for a millisecond."
+>
+
+```text
+depth 64: PASS, 200 run, 0 failed
+```
+
+</GutCheck>
+
+<Limits id="f3-failing-share" />
+
+## Old seeds and new seeds
+
+If random tests are more useful the more different seeds they see, why not use new seeds on every run? Because then a push that changes a comment can turn red, and the person who wrote the comment gets the blame. So use both, in different places:
+
+| When | Seeds | What a failure means |
+| --- | --- | --- |
+| On every push | The same fixed seeds, always | This change broke something |
+| Every night | New ones, written into the log | There is a bug, and nobody knows yet how old it is |
+| After a failure | That one seed, with a waveform | `make replay SEED=7` |
+| When it is fixed | The failing seed joins the fixed list | It will never come back unnoticed |
+
+New seeds are worth nothing if you cannot repeat them. So the first thing a nightly run prints is how to do that:
+
+```text
+seeds 1798782876:1798782885   (to repeat this run: python3 regress.py --seeds 1798782876:1798782885)
+  seed 1798782883 fails at clock 112: full=1 empty=0 with 15 words inside
+depth 16: FAIL, 10 run, 1 failed, the first was 1798782883
+```
+
+cocotb has a seed of its own. Without one it takes the time of day, prints `Seeding Python random module with ...` at the top of the log, and accepts the same number back through the environment variable `COCOTB_RANDOM_SEED`.
+
+## Flaky tests
+
+Run the same command four times on the same code, ten new seeds each. This is what we got:
+
+```text
+depth 16: PASS, 10 run, 0 failed
+depth 16: FAIL, 10 run, 1 failed, the first was 1798782883
+depth 16: PASS, 10 run, 0 failed
+depth 16: PASS, 10 run, 0 failed
+```
+
+A test that changes its mind is called **<Term id="flaky-test">flaky</Term>**, and the usual reaction is to run it again until it is green. Look at what that does here. The one red run was the one telling the truth.
+
+A flaky test always means that something is not under control. Find out what:
+
+| Cause | How it shows | Cure |
+| --- | --- | --- |
+| Random numbers without a recorded seed | Different failures each time | Seed everything, and print the seed |
+| A race on the clock edge | Changes with the simulator, or with a print | [Module 3](./03-cocotb-in-depth.mdx) |
+| Time on the wall in the test, such as a limit in real seconds | Fails on a busy server, passes on your desk | Use simulated time and clock counts |
+| Two tests that share a folder or a file | Fails only when they run at the same time | One build folder per test |
+| The order of a Python `set`, or of files in a folder | Fails on another machine | Sort before you use it |
+| A real, rare bug in the design | All of the above have been ruled out | Count the rate, and hunt it |
+
+While you look, take the test out of the set that blocks others, and write down who is looking and until when. What you must not do is teach a team that red sometimes means nothing. After a month, nobody reads red any more.
+
+<Quiz
+  id="f3-rerun"
+  title="It passed the second time"
+  questions={[
+    {
+      prompt: "A test failed in CI. You press 'run again' and it passes. Nothing in the code changed. What have you learned?",
+      choices: [
+        {text: "The first failure was a glitch on the server", why: "Possible, and you have no evidence for it. A server that gives wrong results would be a much bigger story than a rare bug."},
+        "The result depends on something that is not recorded, and the first run is the one worth reading",
+        {text: "The code is fine, because the latest result counts", why: "The latest result is one more sample. One failure in two runs is a failure rate of somewhere around a half."},
+      ],
+      answer: 1,
+      explain: "Save the log of the failing run before you press the button: some systems overwrite it. Then find the seed in it and repeat the failure on your desk.",
+    },
+    {
+      prompt: "Which of these belong into the log of every random run? Choose all that do.",
+      choices: [
+        "The seed, in a form you can paste into a command",
+        "The number of checks that were made",
+        "The commit that was tested",
+        {text: "Every value on every clock", why: "That is what a waveform of the failing seed is for. A log that nobody can read hides the line that matters."},
+      ],
+      answer: [0, 1, 2],
+      explain: "With those three, anybody can repeat the run, and can see whether it tested anything.",
+    },
+  ]}
+/>
+
+## A workflow, line by line
+
+GitHub Actions reads a file in `.github/workflows/` and runs what it says when something happens in the repository. Other servers, such as GitLab or Jenkins, have the same parts under other names. This one tests four of this course's labs on every push and looks for new trouble at night:
+
+<CodeBlock language="yaml" title="labs/regression/ci/hdl-tests.yml">{workflow}</CodeBlock>
+
+The lines that people leave out, and then wish they had not:
+
+- **`runs-on: ubuntu-24.04`**, and not `ubuntu-latest`. With *latest*, your simulators change on a day you did not choose, and a red build has two possible causes. The pinned packages in `requirements.txt` are there for the same reason.
+- **`timeout-minutes: 20`**. A test that hangs would otherwise hold the job for six hours, which is GitHub's default.
+- **`fail-fast: false`**. By default, the first red job in a matrix cancels the others. You want to know about all of them.
+- **`if: failure()`** on the upload. The logs are worth the most exactly when a step has failed, and by default no further step runs then.
+- **`shell: bash`**. This one is subtle enough for an exercise.
+
+<GutCheck
+  id="f3-gut-green-pipe"
+  title="A green build"
+  ask="The step runs a failing test and keeps its output with tee. The workflow does not mention a shell, so GitHub uses its default, bash -e. This is what that shell reports. The build is green. Is it right?"
+  call="wrong"
+  callWhy={{
+    believe: "The log contains a failure. Which program's exit code does the shell report for a line with a pipe in it?",
+    check: "You have both facts in front of you: the test says that it failed, and the step says 0.",
+  }}
+  reasons={[
+    "In a pipe, the exit code is that of the last command, and tee succeeded in writing the failure to a file",
+    {text: "bash -e stops at the first error, so the error must have been handled", why: "-e looks at the exit code of the whole pipe, and that is tee's."},
+    {text: "tee hides the output of the test", why: "It shows it, and writes it to the file as well. It is the exit code that gets lost."},
+  ]}
+  reason={0}
+  tell="The moment you see a pipe behind a test command, ask who delivers the exit code. Without pipefail it is the last program in the line, and tee, grep and tail nearly always succeed. Writing shell: bash in the workflow makes GitHub start bash with pipefail. Then prove it: commit a test that must fail, and see the build turn red. Do that once for every new workflow. It is mutation testing for your CI."
+>
+
+```text
+$ make test | tee test.log
+  seed 7 fails at clock 102: full=1 empty=0 with 15 words inside
+
+exit code of the step: 0
+```
+
+</GutCheck>
+
+`make pipe` shows the three cases next to each other:
+
+```text
+test > file                     exit code 1
+test | tee file                 exit code 0
+test | tee file, with pipefail  exit code 1
+```
+
+<FieldNote>The same trap waits outside of CI, in every Makefile and shell script. make uses /bin/sh, which may not know pipefail at all. The safest habit is to write the log to a file and print the file afterwards, or to let the test runner write its own log.</FieldNote>
+
+Two more things about the file. The `schedule` line is in UTC by default, and scheduled runs always test the default branch, not yours. It says 03:23 and not 03:00, because GitHub may delay runs at the start of an hour, when everybody else's are due. And this workflow calls the same `make` and `python3` commands as you do. Keep it that way. Logic that lives only in a YAML file cannot be tested on your desk.
+
+We checked the file with actionlint, a checker for workflow files, and ran its test commands here. To see it work, copy it into a fork of the course repository. The course's own workflow, [`labs-sim.yml`](https://github.com/Apexia-Engineering/rfsoc-university/blob/main/.github/workflows/labs-sim.yml), runs every lab of every course in the same manner, inside a container.
+
+## Lab: find it, fix it, prove it
+
+This time the design is wrong, and you fix it.
+
+<details>
+<summary>The FIFO with the bug: <code>rtl/sync_fifo.sv</code></summary>
+
+<CodeBlock language="systemverilog" title="labs/regression/rtl/sync_fifo.sv">{dut}</CodeBlock>
+
+</details>
+
+1. Run `make test`. 7 of 200 seeds fail. Write down the rate.
+2. Choose the seed that fails at the earliest clock, and run `make replay SEED=...`. Open the waveform it names, and look at the two clocks before the failure. What do `wr`, `rd` and `full` have in common?
+3. Find the line, and compare it with the specification at the top of the file. Fix it.
+4. Before you run anything: how many clean seeds do you need at depth 16? And at depth 4?
+5. Run them. Then run `make depths`.
+6. Run `make pipe`, and check your own scripts for pipes.
+
+```bash
+make test
+make replay SEED=79
+python3 regress.py --depth 4 --seeds 1:5
+make solution
+```
+
+<Ask id="f3-ask-flaky" />
+
+## Check your work
+
+- [ ] `make depths` passes at all four depths.
+- [ ] You can explain the bug in one sentence, with the words *full*, *read* and *write* in it.
+- [ ] You know how many seeds you ran after the fix, and why that many.
+- [ ] You have seen your CI, or `make`, go red on purpose.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The replay passes, but the seed failed in the long run | You changed the design or the traffic in between | A seed is only valid for the same code. Go back to the commit that failed |
+| The waveform file is not named | The build left no `.fst` file | Look in `build/tests/sync_fifo/sv/good/`, and read `sim.log` there |
+| Depth 16 passes and depth 4 fails after your fix | The fix made the bug rarer, and did not remove it | Good that you ran depth 4. Start again at step 2 |
+| The scheduled workflow never runs | Schedules run from the default branch only, and GitHub switches them off in a public repository after 60 days without activity | Merge the file first, or switch the workflow on again |
+| `Unable to find libpython` in CI | Python's shared library is missing on the server | Install `libpython3-dev`, as the workflow does |
+
+## What to remember
+
+- One command, a truthful exit code, and fast enough to wait for.
+- Group failures by message. Many red lines are usually one cause.
+- Three divided by the failure rate is the number of clean seeds that proves a fix. Zero failures in N runs means a rate below 3/N, and not zero.
+- Shrink the design to make its corners common.
+- Fixed seeds on every push, new seeds at night, and every seed in the log.
+- Never run a flaky test again until it is green. Find out what it depends on.
+
+<Sources
+  from={{}}
+  note={<>GitHub Docs, <a href="https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax">Workflow syntax for GitHub Actions</a> (default shells and pipefail, job timeout, fail-fast, schedules). The <a href="https://docs.cocotb.org/en/stable/">cocotb documentation</a> on <code>COCOTB_RANDOM_SEED</code>. <a href="https://github.com/rhysd/actionlint">actionlint</a>. J. A. Hanley and A. Lippman-Hand, "If nothing goes wrong, is everything all right? Interpreting zero numerators", <i>JAMA</i> 249(13), 1983 (the rule of three). All failure rates were measured with the lab.</>}
+/>

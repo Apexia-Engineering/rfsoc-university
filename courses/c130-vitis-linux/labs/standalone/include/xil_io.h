@@ -8,6 +8,11 @@
 #include "xil_types.h"
 #include "bus.h"
 
+#define INLINE __inline
+
+#define DATA_SYNC ((void)0)   // on the chip: wait until earlier accesses are done
+#define INST_SYNC ((void)0)
+
 static inline u8  Xil_In8(UINTPTR Addr)  { return (u8)bus_read(Addr, 1); }
 static inline u16 Xil_In16(UINTPTR Addr) { return (u16)bus_read(Addr, 2); }
 static inline u32 Xil_In32(UINTPTR Addr) { return (u32)bus_read(Addr, 4); }

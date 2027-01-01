@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: MIT
 //
 // Feeds in.txt (I and Q per line) to the generated 4096-point FFT, one sample per clock, and
-// writes every valid output. Prints the clock count and the time.
+// writes every valid output. Prints the clock count and the processor time.
 #include "VSpectrumAnalyser_src_FFT_HDL_Optimized_4096.h"
 #include "verilated.h"
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 
 int main(int argc, char **argv) {
   const long want = argc > 1 ? std::atol(argv[1]) : 4096;
@@ -21,7 +21,7 @@ int main(int argc, char **argv) {
   for (int i = 0; i < 10; i++) tick();
   dut->reset = 0;
   long clocks = 0, got = 0, first = -1;
-  const auto t0 = std::chrono::steady_clock::now();
+  const std::clock_t t0 = std::clock();
   while (got < want && clocks < 100000000) {
     int i, q;
     dut->validIn = std::fscanf(in, "%d %d", &i, &q) == 2;
@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
       got++;
     }
   }
-  const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const double s = static_cast<double>(std::clock() - t0) / CLOCKS_PER_SEC;
   std::printf("%ld %ld %.6f\n", clocks, first, s);
   return got == want ? 0 : 1;
 }

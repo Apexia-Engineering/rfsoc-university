@@ -6,8 +6,9 @@
 //   sample Q1.15  x  window Q0.16 (unsigned)  ->  31 fraction bits
 //   rounded to the FFT's 24-bit Q2.22         ->  22 fraction bits
 //
-// The ROM is filled at elaboration from $cos, so there is no file to find. For a
-// synthesizer that cannot do that, define SPECTRUM_TABLE_FILES and run `make tables`.
+// The ROM is filled at elaboration from $cos, so there is no file to find. That is
+// arithmetic on reals, which not every synthesizer accepts: define SPECTRUM_TABLE_FILES
+// and run `make tables` for one that does not.
 
 `default_nettype none
 

@@ -1,0 +1,437 @@
+---
+title: "The Zynq MPSoC IP: clocks, resets and ports from the processor"
+sidebar_label: "5. The Zynq MPSoC IP"
+sidebar_position: 5
+description: Know which settings of the processor block live in the bitstream and which do not, work out the clock you will really get, and measure it on the board.
+tools: [vivado, pynq, ghdl, iverilog, cocotb]
+weight: core
+matters: Half of a processor setting is wires and the other half is software. Engineers who do not know which half is which change a number, build for an hour, and find that nothing happened.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import meterVhd from '!!raw-loader!./labs/clk-meter/rtl/clk_meter.vhd';
+import meterSv from '!!raw-loader!./labs/clk-meter/rtl/clk_meter.sv';
+import doneVhd from '!!raw-loader!./labs/clk-meter/solution/clk_meter.vhd';
+import doneSv from '!!raw-loader!./labs/clk-meter/solution/clk_meter.sv';
+import meterXdc from '!!raw-loader!./labs/clk-meter-vivado/clk_meter.xdc';
+import meterPy from '!!raw-loader!./labs/clk-meter-vivado/sw/clk_meter.py';
+import clocksFig from './figures/m05-pl-clocks.json';
+
+By the end of this module you can read a setting of the processor block and say who puts it into effect and when. You can say which clock you will get before you ask for it, and you have built a meter that checks.
+
+**You need:** modules [1](./01-setup.mdx) and [2](./02-blinky-and-axi-gpio.mdx). What crosses between processor and logic in general is in [F7, module 12](../f7-building-blocks/12-ps-pl-interfaces.mdx).
+
+## A block that builds no logic
+
+Most IP blocks turn into LUTs and flip-flops. The Zynq UltraScale+ MPSoC block does not. The processor is already in the chip, finished, whatever you draw. What you configure is how it is set up, and how it is wired to your logic. Vivado writes the result into three different places:
+
+```mermaid
+flowchart TD
+  IP["Processor block<br/>187 settings from the board preset,<br/>plus yours"] --> W["Wires to your logic<br/>in the bitstream"]
+  IP --> I["psu_init<br/>register writes, run at boot"]
+  IP --> H[".hwh and .xsa<br/>a description for software"]
+```
+
+<Term id="psu-init">psu_init</Term> is a program: a long list of register writes that sets PLLs, memory timing, and the function of each processor pin. The boot loader contains it and runs it once after power-on. **Nothing of it is in the bitstream.**
+
+So every setting has its own moment:
+
+| Setting | Takes effect | If you only load a new bitstream from PYNQ |
+| --- | --- | --- |
+| Which AXI ports, clocks and interrupts are wired up | When the bitstream is loaded | Works |
+| Width of the AXI ports | Partly in the bitstream, partly in processor registers | PYNQ reads the `.hwh` and sets the registers |
+| Dividers of `pl_clk0` to `pl_clk3` | Processor registers | PYNQ sets them from the `.hwh` |
+| PLL frequencies, DDR timing and size, pins of SD card, UART, Ethernet | Only at boot, by `psu_init` | **No effect.** The board keeps what the boot image set |
+
+The last line is behind many confused evenings. And the two lines above it explain why a design can work from PYNQ and fail when you load the same bitstream over JTAG: then nobody sets the widths and the dividers.
+
+<Quiz
+  id="c120-who-applies-it"
+  title="Will it change anything?"
+  questions={[
+    {
+      prompt: "The logic should use the upper 2 GB of the processor's memory. You find that the DDR size in the processor block is wrong, correct it, build, and load the new .bit and .hwh from PYNQ. What changes in the memory controller?",
+      choices: [
+        "Nothing. It was set up by the boot image, before Linux started",
+        {text: "The new size is active as soon as the overlay is loaded", why: "The memory controller holds the running Linux at that moment. Setting it up again would pull the floor away."},
+        {text: "PYNQ sets it from the .hwh", why: "PYNQ sets clock dividers and port widths. It never touches the memory controller."},
+      ],
+      answer: 0,
+      explain: "Memory settings reach the chip through psu_init in the first-stage boot loader. To change them you build a new boot image from the new `.xsa`. That is the business of course 130.",
+    },
+    {
+      prompt: "A design is timed at 300 MHz on pl_clk1. To save power, you set pl_clk1 to 250 MHz from Python, without a new build. Is that safe for the logic?",
+      choices: [
+        {text: "No, every new frequency needs a new build", why: "A build with a 300 MHz constraint covers all slower clocks for setup. Hold does not depend on the frequency."},
+        "Yes. Slower than the constraint is fine, faster is not",
+        {text: "Yes, and 333 MHz would be fine too if the board is cool", why: "Nobody has checked the design at that speed. It may work on your desk and fail at a customer's."},
+      ],
+      answer: 1,
+      explain: "The constraint is a promise about the shortest period. A longer one keeps the promise. Do check the logic for numbers that assume 300 MHz, such as `CLK_HZ` in module 2, and for data rates that need it.",
+    },
+  ]}
+/>
+
+## Where the clock comes from
+
+Each <Term id="pl-clk">pl_clk</Term> has a short chain behind it. These are the real numbers for the RFSoC 4x2:
+
+```mermaid
+flowchart LR
+  X["Si5395<br/>33.33333 MHz"] --> P["I/O PLL<br/>× 90 / 2"]
+  P -- "1,500 MHz" --> D["÷ divisor 0<br/>÷ divisor 1"]
+  D --> G["on / off"] --> L["pl_clk0"]
+```
+
+Both divisors are whole numbers from 1 to 63. So the frequencies you can have are 1,500 MHz divided by whole numbers: 500, 375, 300, 250, 214.3, 187.5, 166.7, 150 and so on. **High up, the steps are huge.** You type a wish into the block, and Vivado gives you the nearest thing it can make:
+
+<Plot
+  data={clocksFig}
+  alt="Staircase of the nearest frequency the processor can make against the requested one, from 90 to 520 MHz. The steps are fine near 100 MHz and very wide above 200 MHz: everything from 275 to about 337 MHz gives 300 MHz. Five converter clocks are marked, and none of them lies on a step."
+  caption="Computed for dividers on the I/O PLL alone at 1,500 MHz. Vivado can also use another PLL of the processor, if that is free and can be set to fit."
+/>
+
+`make clocks` in the lab lists the frequencies that RFSoC designs tend to want:
+
+```text
+ requested      actual  divider    error
+   100.000   99.999990       15   -0.00 %
+   122.880  124.999987       12   +1.73 %
+   150.000  149.999985       10   -0.00 %
+   200.000  187.499981        8   -6.25 %
+   245.760  249.999975        6   +1.73 %
+   250.000  249.999975        6   -0.00 %
+   300.000  299.999970        5   -0.00 %
+   307.200  299.999970        5   -2.34 %
+   333.333  299.999970        5  -10.00 %
+   491.520  499.999950        3   +1.73 %
+```
+
+None of the converter clocks (122.88, 245.76, 307.2, 491.52) is in reach. That is no accident and no loss. Samples must run on a clock that comes from the converters themselves, and [module 10](./10-clock-chips-and-sysref.mdx) is about that one. A `pl_clk` is for registers and for moving data to memory.
+
+You find both numbers, the wish and the result, in the settings of the block. The build script of this lab prints them:
+
+```tcl
+get_property CONFIG.PSU__CRL_APB__PL1_REF_CTRL__FREQMHZ     $ps    ;# what you asked for
+get_property CONFIG.PSU__CRL_APB__PL1_REF_CTRL__ACT_FREQMHZ $ps    ;# what you get
+```
+
+<GutCheck
+  id="c120-gut-99m"
+  title="rst_ps8_0_99M"
+  ask="In Real Digital's example design for this board, Vivado named the reset block rst_ps8_0_99M. The clock is supposed to be 100 MHz. A colleague suspects a wrong divider. Would you leave it as it is?"
+  call="believe"
+  callWhy={{
+    wrong: "Which divider would give 99 MHz from 1,500 MHz? Try 15, and then try its neighbours.",
+    check: "You can settle it here. 1,500 / 15 = 100, and 1,500 / 16 = 93.75. There is nothing in between.",
+  }}
+  reasons={[
+    {text: "99 MHz is close enough to 100 MHz", why: "1 % would be far too much for a clock that a divider makes. The clock is not 99 MHz."},
+    "The clock is 99.999985 MHz, and the name keeps only the digits before the decimal point",
+    {text: "The reset block runs 1 MHz slower to be safe", why: "It runs on the same clock as everything else. It does not make one."},
+  ]}
+  reason={1}
+  tell="Dividers give a big error or none. If a pl_clk is off by a few parts per million, that is rounding. If it is off by percents, it is another divider. There is nothing in between, so a 1 % error can only be a name, a typing mistake, or a meter that is wrong."
+>
+
+```tcl
+# hw/design_1.tcl in RFSoC4x2-BSP
+set rst_ps8_0_99M [ create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 rst_ps8_0_99M ]
+```
+
+</GutCheck>
+
+### Read it from the chip
+
+The dividers sit in one register for each clock, and you can look at them on a running board:
+
+```python
+from pynq import MMIO
+crl = MMIO(0xFF5E0000, 0x100)          # the clock registers of the low-power domain
+hex(crl.read(0xC0)), hex(crl.read(0xC4))   # PL0_REF_CTRL, PL1_REF_CTRL
+```
+
+| Bits | Field |
+| --- | --- |
+| 2 to 0 | Source: 0 is the I/O PLL |
+| 13 to 8 | Divisor 0 |
+| 21 to 16 | Divisor 1 |
+| 24 | 1 switches the clock on |
+
+Vivado's settings for this board write `0x01010F00` into PL0_REF_CTRL: on, divided by 1, divided by 15. After power-on the same register holds `0x00052000`. Bit 24 is 0, and that is why `pl_clk0` is silent until somebody has set up the processor.
+
+<NumericAnswer
+  id="c120-decode-pl-clk"
+  title="Decode the register"
+  prompt="On a board whose I/O PLL runs at 1,500 MHz, PL1_REF_CTRL reads 0x01010600. What is the frequency of pl_clk1, in MHz?"
+  answer={250}
+  tolerance={0.1}
+  unit="MHz"
+  traps={[
+    {value: 1500, why: "You found divisor 1, which is 1. Divisor 0 is in bits 13 to 8."},
+    {value: 93.75, why: "You divided by 16. The digits 06 are divisor 0, and the 1 before them belongs to divisor 1."},
+    {value: 300, why: "That would be a divisor of 5, 0x01010500."},
+  ]}
+  explain="0x01010600: bit 24 is 1, so the clock is on. Divisor 1 is 0x01, divisor 0 is 0x06, and the source is 0, the I/O PLL. 1,500 / 6 / 1 = 250 MHz. `python3 plclk.py --decode 0x01010600` in the lab does it for you."
+/>
+
+### When software sets another clock
+
+PYNQ lets you change a clock with one line. It calculates the dividers itself, and it does not know what your design was built for:
+
+<GutCheck
+  id="c120-gut-214"
+  title="The closest possible value"
+  ask="Your design is timed for 200 MHz on pl_clk1, with a WNS of 0.250 ns. Somebody sets the clock from Python and sees this warning. He says: 214 is close to 200, and there is some slack. Is it fine?"
+  call="wrong"
+  callWhy={{
+    believe: "Turn both frequencies into periods, and compare the difference with the slack.",
+    check: "No measurement needed. One subtraction tells you whether the design was ever checked at this speed.",
+  }}
+  reasons={[
+    {text: "PYNQ cannot change pl_clk1", why: "It can, and it just did. The warning reports what it has set."},
+    "At 214.28 MHz a period is 4.667 ns, which is 0.333 ns shorter than 5 ns. The slack was 0.250 ns, so paths fail",
+    {text: "A clock must be a multiple of 100 MHz", why: "Any frequency will do, as long as it is not higher than the one the design was timed for."},
+  ]}
+  reason={1}
+  tell="Closest is not the same as safe. A divider only offers a few values, and if the nearest one is faster than your constraint, nobody has checked the design at that speed. It may run for weeks at room temperature. Ask for a frequency that exists, such as 187.5, and build for that one."
+>
+
+```text
+>>> Clocks.fclk1_mhz = 200
+UserWarning: Setting frequency to the closest possible value 214.28357MHz.
+```
+
+Worked out with the code of PYNQ's `ps.py`, which takes 33.333 MHz for the reference and rounds the divider 7.49993 to 7. The WNS is made up.
+
+</GutCheck>
+
+When PYNQ loads an overlay, this does not happen. Then it starts from the frequency that Vivado reports as **achieved**, and that one always has a divider.
+
+## Two clocks are strangers
+
+The preset gives you `pl_clk0`. Many designs add `pl_clk1` at 300 MHz for the data path. Both come from the same PLL, and one is exactly three times the other, so it is tempting to let a signal cross from one to the other as if they were one clock.
+
+AMD's reference manual says that the PL clocks are asynchronous to each other. Nobody controls the phase between them. Vivado does not know that. It sees two clocks, and as long as you say nothing it times the paths between them as if their edges were lined up. The result is either a timing failure that no effort can fix, or a pass that means nothing.
+
+Say it in the constraints, **and** build a real crossing. One without the other is a mistake:
+
+<CodeBlock language="tcl" title="labs/clk-meter-vivado/clk_meter.xdc">{meterXdc}</CodeBlock>
+
+`set_clock_groups` switches the check off. It does not make the crossing safe. [Module 8](./08-clocks-resets-and-xpm.mdx) shows AMD's ready-made crossings, and [module 13](./13-timing-and-cdc.mdx) how to find those you forgot.
+
+The reset from the processor, `pl_resetn0`, is a stranger to all of them. It is a bit of the processor's own GPIO that leads out into the logic, and it changes whenever software likes. That is why it goes through a Processor System Reset block, one for each clock.
+
+## Lab: measure the clock
+
+You now know three places that claim to know a clock: the block's settings, PYNQ, and the register. All three are calculations. A meter counts.
+
+The idea is simple. Open a gate for 10 ms, measured with the board's own 100 MHz clock, and count the edges of `pl_clk1` while it is open. The difficulty is in the details: three clocks meet in this block, and none of them may ever read a number that another one is just changing.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/clk-meter/rtl/clk_meter.vhd">{meterVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/clk-meter/rtl/clk_meter.sv">{meterSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/clk-meter
+make test                 # VHDL. Use HDL=sv for SystemVerilog
+```
+
+Look at how the count gets across. It is never sent. The counter puts it into `held`, where it then stands still for a whole gate time. Only **one bit** crosses, and it says "there is a new one". By the time the other side has seen that bit, the number has long stopped moving. This trick works for every value that changes rarely, and you will use it again.
+
+The classic mistake hides in one digit. When the gate flips, the edge that notices it is an edge too, so the next count starts at 1. Start at 0, and every result is one too small. The tests catch it with a clock for which the average should be 599.88, and a meter that loses an edge never shows more than 599.
+
+<NumericAnswer
+  id="c120-meter-reading"
+  title="Read the meter"
+  prompt="On the board, `status` reads 0x072DC6C0. Bits 23 to 0 are the edges counted in a gate of 1,000,000 clocks of 100 MHz. What is the frequency of pl_clk1, in MHz?"
+  answer={300}
+  tolerance={0.1}
+  unit="MHz"
+  traps={[
+    {value: 3, why: "That is the ratio of the two clocks: 3,000,000 edges in 1,000,000 clocks. Multiply it by 100 MHz."},
+    {value: 12044.05, why: "You took all 32 bits for the count. The upper 8 bits, 0x07, are the number of updates."},
+    {value: 30, why: "The gate lasts 10 ms, a hundredth of a second, so multiply the count by 100: 300 million edges in a second."},
+  ]}
+  explain="0x2DC6C0 = 3,000,000 edges. 3,000,000 / 1,000,000 × 100 MHz = 300 MHz. The upper byte says that this was the seventh measurement. Read twice: if that byte does not move, one of the clocks is dead, and the number is only a memory."
+/>
+
+What should it read exactly? At 300 MHz the meter counts three million edges, so one count is 0.33 parts per million (<Term>ppm</Term>). The edges do not line up with the gate, so the last digit may flicker by 1. And the processor's reference might be 33.33333 MHz or 33.333 MHz, which is 10 ppm apart. Nothing else should contribute:
+
+<Limits id="c120-pl-clock-error" />
+
+<GutCheck
+  id="c120-gut-hundred-ppm"
+  title="A hundred parts per million"
+  ask="The meter says 300.0300 MHz, where 300.0000 is expected. A colleague says: 100 ppm, that is an ordinary crystal, write it down and go on. Do you?"
+  call="check"
+  callWhy={{
+    believe: "For two boards with two crystals he would be right. How many crystals are there in this measurement?",
+    wrong: "It may turn out to be wrong. But with one reading you cannot say yet whether the clock or the meter is to blame.",
+  }}
+  reasons={[
+    "Both clocks come from the same clock chip, so its crystal error cancels. 100 ppm needs another explanation, and a dropped or doubled edge in the meter comes first",
+    {text: "300.03 MHz is above the limit of the chip", why: "The ports of the processor go up to 333 MHz on this part. And 30 kHz more would not harm anything."},
+    {text: "The divider is wrong", why: "The neighbours of 5 are 4 and 6, and they would give 375 or 250 MHz. A divider cannot be wrong by 100 ppm."},
+  ]}
+  reason={0}
+  tell="A ratio of two clocks from one source must come out exactly, apart from the last digit. So this is a better test of your meter than of your clock. Measure a clock against itself: connect the 100 MHz to both inputs, and the only right answer is 1,000,000. When a comparison should give exactly one and does not, doubt the instrument."
+>
+
+```text
+status   0x1F2DC7EC
+edges    3,000,300
+```
+
+Made up for this exercise. On the RFSoC 4x2, the 100 MHz clock and the processor's 33 MHz reference are two outputs of the same Si5395.
+
+</GutCheck>
+
+On the board you can then confront all opinions with the count:
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/clk-meter-vivado
+make test                       # build. PL1_MHZ=250 asks for another clock
+make board IP=192.168.3.1
+ssh xilinx@192.168.3.1          # then: sudo -E python3 clk_meter.py 250 200 307.2
+```
+
+<CodeBlock language="python" title="labs/clk-meter-vivado/sw/clk_meter.py">{meterPy}</CodeBlock>
+
+Before you run it, write down what you expect for each of the three numbers. For two of them PYNQ will warn you. This experiment is safe at 214 and 300 MHz, because the counter was built for 300 MHz. Do not try 333.333: PYNQ would set 375.
+
+## The ports, and their two names
+
+The settings of the block use one set of names, and its pins another. Keep this table near you:
+
+| Setting | Pin in the drawing | Direction | What for |
+| --- | --- | --- | --- |
+| `M_AXI_GP0` | `M_AXI_HPM0_FPD` | Processor to logic | Registers, from `0xA0000000` |
+| `M_AXI_GP1` | `M_AXI_HPM1_FPD` | Processor to logic | Registers, from `0xB0000000` |
+| `M_AXI_GP2` | `M_AXI_HPM0_LPD` | Processor to logic | Registers, from `0x80000000` |
+| `S_AXI_GP0`, `1` | `S_AXI_HPC0_FPD`, `HPC1` | Logic to memory | With cache coherency |
+| `S_AXI_GP2` to `5` | `S_AXI_HP0_FPD` to `HP3` | Logic to memory | DMA engines |
+| `S_AXI_GP6` | `S_AXI_LPD` | Logic to memory | Through the low-power side |
+
+So **HP0 is `S_AXI_GP2`**. If you switch on GP0 because you want HP0, you get a coherent port with another name, and the next line of your script stops because the pin does not exist. That is the harmless case, and it is the reason why `c120::bus` checks every name.
+
+How much fits through one HP port? 128 bits on a 300 MHz clock are 16 bytes × 300 million = 4.8 GB/s in each direction:
+
+<Limits id="c120-hp-throughput" />
+
+<NumericAnswer
+  id="c120-hp-ports"
+  title="How many ports for one receiver?"
+  prompt="One receiver channel delivers 2,457.6 million complex samples per second, each with 16 bits of I and 16 bits of Q. Everything must go to DDR without a gap. How many HP ports of 4.8 GB/s does it need at least?"
+  answer={3}
+  tolerance={0}
+  unit="ports"
+  traps={[
+    {value: 2, why: "2 × 4.8 = 9.6 GB/s, a little less than the 9.83 GB/s that arrive. A FIFO would fill up, slowly and surely."},
+    {value: 2.05, why: "The division is right. But there is no 0.05 of a port, and nothing may be lost, so round up."},
+    {value: 1, why: "You counted 2 bytes for each sample, or forgot the Q half. A complex sample has 4 bytes here."},
+  ]}
+  explain="2,457.6 million × 4 bytes = 9.83 GB/s. Divided by 4.8 that is 2.05, so 3 ports. And then look at the memory itself: the 64-bit DDR4-2400 of this board moves 2,400 million × 8 bytes = 19.2 GB/s at the very best. One channel at the full rate takes half of everything. This is why captures are short, why designs decimate first, and why RFSoC boards have a second memory for the logic."
+/>
+
+<GutCheck
+  id="c120-gut-quarter-speed"
+  title="1.19 GB/s"
+  ask="Your DMA moves data through HP0 on a 300 MHz clock. The transfer is correct, and you measure 1.19 GB/s. The explanation at the next desk: Linux keeps the memory busy, that is how it is. Do you accept that?"
+  call="wrong"
+  callWhy={{
+    believe: "A busy memory would give some odd number that changes from run to run. Divide this one by 300 million.",
+    check: "The next thing to do is a division, not another measurement. How many bytes is that in each clock?",
+  }}
+  reasons={[
+    {text: "HP0 is limited to 1.2 GB/s", why: "It carries 128 bits in each clock if it is set up that way, which is four times as much."},
+    {text: "Linux takes three quarters of the memory", why: "An idle Linux needs a small part of 19.2 GB/s. And three quarters exactly, every time?"},
+    "It is 4 bytes in each clock. Somewhere in the path the data is only 32 bits wide, probably at a default",
+  ]}
+  reason={2}
+  tell="Divide a data rate by the clock before you explain it. 3.97 bytes per clock is 32 bits at full speed, with one percent lost. Bottlenecks that come from a setting give round numbers, and bottlenecks that come from traffic give crooked ones that move. Find the one narrow place. The DMA's memory side has a width of its own, and 32 bits is a common default."
+>
+
+```text
+bytes         67,108,864
+time          56.4 ms
+rate          1.19 GB/s     (the same in five runs)
+```
+
+Made up for this exercise.
+
+</GutCheck>
+
+## The memory behind the ports
+
+The preset describes 4 GB of DDR4 behind a 64-bit bus. The logic sees it in two pieces, 2 GB from address 0 and 2 GB from `0x8_0000_0000`, and [module 6](./06-smartconnect-and-address-map.mdx) shows what happens when a DMA only knows the first.
+
+If you compare board files and published designs for this board, you find two descriptions of the same memory chips, which differ in the number of row address bits. [S2, module 7](../s2-vivado-vitis/07-board-files.mdx) explains how to find out which one you have. You can see now why it matters **when you build a boot image** and not when you load an overlay: memory settings only travel in psu_init.
+
+<FieldNote>When a processor setting seems to have no effect, do not change it again. Ask first who applies it. If the answer is psu_init, then the question is which boot image is on the SD card, and when it was built.</FieldNote>
+
+<Ask id="c120-ask-pl-clock" />
+
+## Check your work
+
+- [ ] For each of these you can say whether a new overlay is enough or a new boot image is needed: a third HP port, `pl_clk1` at 250 MHz, another DDR timing, a UART on other pins.
+- [ ] `make test` passes in `labs/clk-meter` with your own `clk_meter`.
+- [ ] You can decode `0x01010F00` and `0x00052000` by hand.
+- [ ] With Vivado: `make test` in `labs/clk-meter-vivado` ends with `GO: every check passed`, and the log shows what you asked for and what you got.
+- [ ] With a board: meter and PYNQ agree to about 10 ppm at 250 MHz, and you can explain what the meter shows when you ask for 200 and for 307.2.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The design works from PYNQ, and not when loaded over JTAG | Port widths and clock dividers were set for another design, or never | Load through PYNQ, or run the processor setup of this build first |
+| A changed processor setting has no effect | It belongs to psu_init, and the board still boots the old image | Build a new boot image from the new `.xsa` |
+| `updates` in the meter stands still | `pl_clk1` is off, or it was never switched on in the block | Look at bit 24 of PL1_REF_CTRL, and at `PSU__FPGA_PL1_ENABLE` |
+| The meter reads 33.3 MHz | The meter's two clock inputs are swapped in the top level: 100 MHz against 300 MHz is a third | Connect `ref_clk` to the board's 100 MHz clock |
+| Timing fails between `clk_pl_0` and `clk_pl_1` with a tiny requirement | Vivado times two clocks that have nothing to do with each other | A real crossing, and then `set_clock_groups` |
+| `no such interface: ps/S_AXI_HP0_FPD`, although you switched on a port | You switched on `S_AXI_GP0`, which is HPC0 | HP0 is `S_AXI_GP2` |
+
+<details>
+<summary>One good answer for the meter (try it yourself first)</summary>
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/clk-meter/solution/clk_meter.vhd">{doneVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/clk-meter/solution/clk_meter.sv">{doneSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+</details>
+
+## What to remember
+
+- A bitstream wires up the ports. It does not set up the processor. PLLs, memory and pins are set once, at boot, by psu_init.
+- A `pl_clk` is 1,500 MHz divided by a whole number on this board. 200 and 307.2 MHz are not on the list.
+- Slower than the constraint is safe, faster was never checked. "Closest possible" can be faster.
+- Two PL clocks are strangers, even if one is three times the other. Build a crossing and tell Vivado.
+- Divide a data rate by the clock. A round number of bytes points at a setting, a crooked one at traffic.
+
+<Sources
+  from={{}}
+  note={<>AMD PG201, <i>Zynq UltraScale+ MPSoC Processing System</i> (clock settings, port names); UG1085, <i>Technical Reference Manual</i> (PL clocks are asynchronous to each other, clock control register and its value after reset, address map, reset through EMIO); DS926 (limits of the PLLs and of the AXI ports); UG903, <i>Using Constraints</i> (clock groups). Board values: the preset and <code>psu_init</code> in <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a>, and the RFSoC 4x2 Reference Manual (Si5395 outputs). PYNQ's clock and port code: <code>pynq/ps.py</code>, <code>pynq/overlay.py</code> and <code>pynq/pl_server/embedded_device.py</code> in <a href="https://github.com/Xilinx/PYNQ">PYNQ</a>, and the package pynqmetadata. Names of the slave ports: the base design in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>.</>}
+/>

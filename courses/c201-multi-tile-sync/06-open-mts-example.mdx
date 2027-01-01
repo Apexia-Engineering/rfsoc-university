@@ -16,7 +16,7 @@ import CodeBlock from '@theme/CodeBlock';
 
 By the end of this module you can run an open multi-tile sync design on a ZCU208, measure it with your own tool instead of looking at a plot, and say exactly what its result proves. You will also know the design well enough to take its clocking into a project of your own.
 
-**You need:** to read along, only Python 3 with NumPy and a C compiler. Every step below also runs on a simulated board. For the real one: a ZCU208 that has passed [S7](../s7-zcu208-216-bringup), its CLK104 and XM655 cards, two Carlisle cables, eight DC blocks, eight female-to-female SMA adapters, and a PYNQ image of release 4.1.0 or newer. An RFSoC 4x2 works too, and its differences are marked.
+**You need:** to read along, only Python 3 with NumPy and a C compiler, because the measurements below also run on a simulated board. For the real one: a ZCU208 that has passed [S7](../s7-zcu208-216-bringup), its CLK104 and XM655 cards, two Carlisle cables, eight DC blocks, eight female-to-female SMA adapters, and a PYNQ image of release 4.1.0 or newer. An RFSoC 4x2 works too, and its differences are marked.
 
 ## Which example
 
@@ -109,7 +109,7 @@ The ZCU208 has only one pair of each, so you cannot choose wrongly, whatever the
 **Signals.** The baluns on the XM655 stay out of it. Each channel goes as a differential pair, straight from a DAC to an ADC:
 
 1. One Carlisle cable on **JHC1** (DAC tiles 228 and 229), the other on **JHC5** (ADC tiles 224 and 225).
-2. For each lead: DAC lead, DC block, female-to-female adapter, ADC lead.
+2. For each lead: DAC lead, DC block, female-to-female adapter, ADC lead. Never leave the block out. The DAC's pins sit at a DC level that can exceed what an ADC pin survives.
 3. P to P and N to N. Both leads of a pair go to the same ADC.
 4. DAC 228 channel 0 to ADC 224 channel 0, channel 2 to channel 2. The same from 229 to 225.
 
@@ -149,6 +149,7 @@ before sync: skew against channel 00
    22     -498.10 ps =  -2 samples   +1.90 ps   at 0 Hz    +0.0 deg
    30    -4506.52 ps = -18 samples   -6.52 ps   at 0 Hz    +0.0 deg
    32    -4498.52 ps = -18 samples   +1.48 ps   at 0 Hz    +0.0 deg
+  peaks -10.4 to -10.2 dBFS
 ADC sync: status 0, latency [96, 96, 96, 96], offset [8, 8, 0, 8], T1 codes [62, 59, 57, 54]
 after sync: skew against channel 00
    02       +1.79 ps =  +0 samples   +1.79 ps   at 0 Hz    +0.0 deg
@@ -158,12 +159,13 @@ after sync: skew against channel 00
    22       +1.92 ps =  +0 samples   +1.92 ps   at 0 Hz    +0.0 deg
    30       -6.58 ps =  +0 samples   -6.58 ps   at 0 Hz    -0.0 deg
    32       +1.47 ps =  +0 samples   +1.47 ps   at 0 Hz    +0.0 deg
+  peaks -10.4 to -10.2 dBFS
 ```
 
 Channel `12` is tile 1, converter 2. Read the table in this order, and make it a habit:
 
 1. **Same tile, before sync.** `00` against `02`, `10` against `12`: always the same whole number of samples. If not, the fault is not between tiles, and MTS will not help.
-2. **The status and the latencies.** Status 0 and one equal latency for every tile. In the simulation all four chose neighbouring codes, 54 to 62 out of a window spacing of about 41.
+2. **The status and the latencies.** Status 0 and one equal latency for every tile. The codes should lie close together too: 54 to 62 here, when the next window is about 41 codes away.
 3. **Whole samples, after sync.** All zero.
 4. **The rest.** A few picoseconds that did not change through the sync. Those are the cables, and here they are the ±15 ps of random cable length that we put into the simulation.
 5. **The value at 0 Hz.** 0, or 180 for an inverted input. Anything else is not a pure delay.
@@ -292,29 +294,29 @@ These lines are a claim about the board: PL SYSREF changes between 0 and 31 ps a
 
 <GutCheck
   id="c201-gut-same-codes"
-  title="The codes moved after a rebuild"
+  title="The codes moved the wrong way"
   call="believe"
   callWhy={{
-    check: "You can, and it takes a minute. But all four moved together by the same amount, and that is what a later SYSREF looks like.",
-    wrong: "The codes are not a property of the board. They place the delay against SYSREF's arrival, and a changed clock file moves that.",
+    check: "A shared tone would confirm it, and it takes a minute. But the codes already say it: the spread between tiles is exactly what it was.",
+    wrong: "A later SYSREF needs less delay, so smaller codes look right. Work out where the smaller ones would be, and then which window lies nearest to 64.",
   }}
   reasons={[
-    "All four codes moved by the same amount and their spread is unchanged, so every tile still uses the same window",
-    {text: "Codes are random, so nobody should look at them", why: "They are not. On one board with one clock file they repeat to within a step or two."},
+    "All four codes moved by the same 17 steps and their spread is still 8, so every tile uses the same window as the others",
+    {text: "Codes are random from start to start, so they say nothing", why: "They are not. With one clock file they repeat to within a step or two."},
     {text: "The latency is still 96, and that alone proves it", why: "A tile in the wrong window can report the right latency. The spread of the codes is the better sign."},
   ]}
   reason={0}
-  tell="I never read one code alone. I look at the spread between tiles, 8 here before and after, against the distance to the next window, about 41. The spread is the clock tree inside the chip, and that did not change. The common part is when SYSREF arrives, and we have just changed that on purpose."
+  tell="I never read one code alone. I look at the spread between tiles, 8 here before and after, against the distance to the next window, about 41. Then the direction makes sense too: 150 ps later is 25 steps less, so the old window sits at 32. The driver starts its search at 64, and the next window, at 74, is closer. All tiles followed it together, so they now catch SYSREF one sample clock later, together."
 >
 
-Example. After you delay SYSREF in the clock chip's file by 150 ps:
+Simulated. You delay the analog SYSREF by 150 ps, one step of the clock chip's analog delay, and synchronize again:
 
-| | Tile 0 | Tile 1 | Tile 2 | Tile 3 | Latency |
-| --- | --- | --- | --- | --- | --- |
-| T1 codes before | 62 | 59 | 57 | 54 | 96 |
-| T1 codes after | 38 | 35 | 33 | 30 | 96 |
+| | Tile 0 | Tile 1 | Tile 2 | Tile 3 | Latency | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| T1 codes before | 62 | 59 | 57 | 54 | 96 | 0 |
+| T1 codes after | 79 | 76 | 74 | 71 | 96 | 0 |
 
-"MTS still works. The codes moved because SYSREF moved."
+"The codes went up, which I did not expect, but the four tiles are still aligned with each other."
 
 </GutCheck>
 

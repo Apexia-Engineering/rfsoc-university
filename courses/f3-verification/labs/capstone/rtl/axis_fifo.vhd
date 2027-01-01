@@ -40,9 +40,9 @@ architecture rtl of axis_fifo is
 
   constant AW : positive := integer(ceil(log2(real(DEPTH))));
 
-  type mem_t is array (0 to DEPTH - 1) of std_logic_vector(WIDTH downto 0);
+  type mem_t is array(0 to DEPTH - 1) of std_logic_vector(WIDTH downto 0);
 
-  signal mem : mem_t;                 -- tlast & tdata
+  signal mem : mem_t;                     -- tlast & tdata
   signal wp  : unsigned(AW - 1 downto 0); -- where the next beat goes
   signal rp  : unsigned(AW - 1 downto 0); -- where the oldest one is
   signal put : std_logic;

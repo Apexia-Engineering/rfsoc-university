@@ -4,7 +4,7 @@
 """Read what a .bit file says about itself, before you load it.
 
     python bitinfo.py design.bit
-    python bitinfo.py design.bit --part xczu48dr-ffvg1517-1-e      compare with the chip on your board
+    python bitinfo.py design.bit --part xczu48dr-ffvg1517-2-e      compare with the chip on your board
     python bitinfo.py --times                                      how long a full load takes
 
 A .bit file is a short text header, then the configuration data. The header's

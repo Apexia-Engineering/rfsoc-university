@@ -112,6 +112,7 @@ class Pair:
     heard: list[Tone]                 # one per receiver channel, at GAIN
     half: Tone | None = None          # the cabled receiver again, at GAIN / 2
     rx: int | None = None             # receiver channel the tone reached, if any
+    settings: str | None = None       # board only: the converter settings that decide the level
     problems: list[str] = field(default_factory=list)
 
     @property
@@ -206,8 +207,21 @@ def run_board(n: int = N, gain: float = GAIN, pairs_min: int = PAIRS_MIN) -> Res
         rx_ch[0].transfer(count)      # one throwaway capture so the new setting has settled
         return [ch.transfer(count) for ch in rx_ch]
 
+    def settings(p: Pair) -> str:
+        dac = tx_ch[p.tx].dac_block
+        text = f"DAC current {dac.OutputCurr} uA, mixer scale {dac.MixerSettings['FineMixerScale']}"
+        if p.rx is not None:
+            text += f", ADC attenuation {rx_ch[p.rx].adc_block.DSA['Attenuation']:.0f} dB"
+        return text
+
     try:
-        return run(capture, len(tx_ch), "board", n, gain, pairs_min, fc)
+        result = run(capture, len(tx_ch), "board", n, gain, pairs_min, fc)
+        for p in result.pairs:
+            try:
+                p.settings = settings(p)
+            except Exception as err:      # never lose a finished measurement over a printout
+                p.settings = f"could not be read ({err})"
+        return result
     finally:
         for ch in tx_ch:
             ch.control.enable = False
@@ -260,6 +274,8 @@ def report(result: Result, n: int = N) -> str:
                  f"BIN {FS / n / 1e6:.3f} MHz")
     for p in result.pairs:
         lines.append(f"DAC channel {p.tx}: {p.expect_hz / 1e6:.1f} MHz")
+        if p.settings:
+            lines.append(f"  settings: {p.settings}")
         for j, t in enumerate(p.heard):
             mark = "  <- cabled" if j == p.rx else ""
             lines.append(f"  ADC channel {j}  {t.level_db:7.1f} dBFS at {t.peak_hz / 1e6:9.3f} MHz  "
@@ -281,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     where = ap.add_mutually_exclusive_group(required=True)
     where.add_argument("--board", action="store_true", help="measure the board this runs on")
     where.add_argument("--simulate", action="store_true", help="run the checks on simulated captures")
-    ap.add_argument("-n", type=int, default=N, help=f"samples per capture (default {N})")
+    ap.add_argument("-n", type=int, default=N, help=f"samples per capture (default {N}; above 16384 a capture can lose samples)")
     ap.add_argument("--pairs", type=int, default=PAIRS_MIN, help=f"loopback pairs expected (default {PAIRS_MIN})")
     args = ap.parse_args(argv)
     if not 16 <= args.n <= 32768:

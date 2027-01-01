@@ -92,7 +92,7 @@ export default function FloorExplorer({start}: {start?: Partial<FloorState>}): R
             <code>floor = −(6.02 · bits + 1.76) − 10 · log10(N / 2) + 1.76</code>. The first part is all the noise of the converter. The FFT shares it out over N/2 bins. The last 1.76 dB is the Hann window, whose bins are 1.5 wide; that it equals the other 1.76 is chance. Averaging does not lower the floor. It only makes it smoother.
           </p>
           <p>
-            The power in one noise bin follows an exponential distribution, so a single FFT scatters by 5.6 dB rms, and dips go deeper than peaks go high. The shaded strip holds 9 bins in 10. The noise is white here; the picture draws at most 1024 bins ({short(s.n / 2)} in this FFT). Real converters add spurs and noise that depends on the input.
+            The power in one noise bin follows an exponential distribution, so a single FFT scatters by 5.6 dB rms, and dips go deeper than peaks go high. The shaded strip holds 9 bins in 10. The noise is white here; the picture draws at most 1024 bins ({short(s.n / 2)} in this FFT). Real converters add spurs and noise that depends on the input. All of this is for real samples: in I/Q samples from the RF-ADC's mixer, a real tone and the floor both read 6 dB lower.
           </p>
         </>
       }

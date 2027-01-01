@@ -1,0 +1,284 @@
+---
+title: "Vitis Model Composer: blocks, rates and clock enables"
+sidebar_label: "4. Vitis Model Composer"
+sidebar_position: 4
+description: Build hardware from AMD's Simulink blocks, get the rates right, and find the timing failure that a clock enable and a constraint can hide.
+tools: [matlab, vivado, iverilog, python]
+weight: useful
+matters: Multirate designs fail in two ways that no simulation shows, a wrong sample time and a broken multicycle promise, and both are easy to find once you know where to look.
+tool_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [13]
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import cePuzzle from './exercises/ce-register.wave.json';
+import slowExercise from '!!raw-loader!./labs/rates/exercise/slow_sqmag.v';
+import cloud from '!!raw-loader!./labs/rates/rtl/sqmag_cloud.v';
+
+By the end of this module you can read a Model Composer design and say what runs at which rate. You can find a design that computes the right numbers at the wrong sample time. And you have repaired a circuit that passes simulation, meets timing in the report, and gives wrong numbers on the chip.
+
+**You need:** [module 1](./01-hdl-coder-fixed-point.mdx) and the free tools. Model Composer ([S6 module 3](../s6-matlab-setup/03-model-composer.mdx)) for building models. The main lab runs in Icarus, and what it teaches applies to HDL Coder and to hand-written RTL as well.
+
+## How it differs from HDL Coder
+
+Both turn Simulink drawings into hardware. They come from different sides:
+
+| | HDL Coder | Model Composer, HDL library |
+| --- | --- | --- |
+| Blocks | Simulink's own, and MATLAB code | AMD's own, one for each piece of AMD IP |
+| The result | Plain HDL for any vendor's chip | HDL plus AMD IP, for AMD chips only |
+| You think in | Algorithms | DSP slices, memories, FIR Compiler, FFT |
+| Types | `sfix16_En15`, set on signals | `Fix_16_15`, set at Gateway In and in each block |
+| Used by | Teams that start in MATLAB | Teams that start at the chip, and CASPER in radio astronomy |
+
+One model cannot use both inside the same DUT. MathWorks' IP core workflow does not accept AMD blocks inside the design. So you choose per subsystem, and join the results in Vivado.
+
+For an RFSoC, AMD's library has something that matters: **SSR** blocks, for *super sample rate*. A converter often delivers several samples in each clock. An SSR block takes a vector of them and builds the parallel hardware for you. You set the number, and the FIR or the FFT does the rest. Course [230](../c230-wideband-datapaths) is about why this is hard to do by hand.
+
+## Rates: the part that goes wrong
+
+Every block in a Simulink model has a **<Term>sample time</Term>**: how often it computes a new value. In ordinary simulation that is a detail. In a model that becomes hardware it is a circuit.
+
+Three numbers in the Hub block and the Gateways tie simulation to hardware:
+
+- The **Gateway In's sample period**: how often a sample arrives, in Simulink's time.
+- The **<Term>Simulink system period</Term>**: the time of the fastest step in the design. It must be the greatest common divisor of all sample periods.
+- The **FPGA clock period**: how long that step takes in the real chip, in nanoseconds.
+
+So if the system period is 1 and a block has a sample period of 8, its registers load once in 8 clocks. The clock itself does not change. There is one fast clock for everything, and each slower part gets a <Term>clock enable</Term>.
+
+<WaveDraw puzzle={cePuzzle} />
+
+<NumericAnswer
+  id="c160-gcd"
+  title="The system period"
+  prompt="A model has signals with sample periods 4, 6 and 10. You set the system period as AMD's guide asks. In the hardware, once in how many clocks do the registers of the slowest signal load?"
+  answer={5}
+  tolerance={0.01}
+  unit="clocks"
+  traps={[
+    {value: 10, why: "That counts Simulink time units. One clock is one system period, and that is 2, not 1."},
+    {value: 2.5, why: "You divided by 4, the fastest signal. But 6 is not a multiple of 4, so 4 cannot be the system period."},
+  ]}
+  hint="First the greatest common divisor of 4, 6 and 10."
+  explain="The greatest common divisor is 2, so one clock is 2 time units. 10 / 2 = 5 clocks. Notice the cost: nothing in this model runs at the full clock rate. The fastest signal uses every second clock only, because 4 and 6 do not divide each other."
+/>
+
+### Right numbers, wrong time
+
+Here is a mistake that every simulation forgives. The arithmetic is right, every sample is right, and the rate is not what you think. The result looks perfect with the wrong numbers on its axis.
+
+<GutCheck
+  id="c160-gut-wrong-axis"
+  title="A clean line in the wrong place"
+  ask="The NCO is at 1228.8 MHz and the input tone at 1237.7 MHz, so you expect a line 8.9 MHz above the centre. The model's spectrum scope shows it at 71.2 MHz. Do you believe the scope?"
+  call="wrong"
+  callWhy={{
+    believe: "Is 71.2 MHz possible at all at this point of the chain? Work out the rate after the decimator.",
+    check: "You could look further, and the numbers on the screen are enough. Divide one frequency by the other.",
+  }}
+  reasons={[
+    "71.2 is exactly 8 times 8.9: the data was decimated by 8 and the scope still uses the old rate",
+    {text: "The decimator aliases the tone to 71.2 MHz", why: "At 38.4 MSPS there is no 71.2 MHz. Everything after the decimator lies within 19.2 MHz of the centre."},
+    {text: "The NCO frequency is wrong by 62.3 MHz", why: "It could be, and then the ratio would not be a whole number. Look for the simple explanation first."},
+  ]}
+  reason={0}
+  tell="Take the ratio, not the difference. A whole number, and above all the decimation factor itself, means that the samples are right and the time axis is not. Another tell: 71.2 MHz cannot exist behind a decimator that leaves 38.4 MSPS. Open the timing legend and read the rate at the scope's input."
+>
+
+```text
+input tone                     1237.7 MHz
+chain                          307.2 MSPS, decimate by 8
+spectrum scope, set to         fs = 307.2 MHz
+scope shows                    one clean line at +71.2 MHz, no others
+expected                       +8.9 MHz
+```
+
+</GutCheck>
+
+The tool against this is free and hardly anybody uses it. Simulink can color every block and wire by its sample time. In the **Debug** tab open **Information Overlays** and switch on **Colors**, then open the **Timing Legend** with Ctrl+J. Each rate gets a color and a name such as D1 or D2, the fastest first. Which color means what has changed between releases, so read the legend and not your memory.
+
+What to look for:
+
+- **A filter after a decimator that has the color of the input.** It computes every result several times over, and its DSPs could do with a fraction of the work.
+- **One color too many.** A block runs at a rate that you never planned, often because a Constant block has an inherited sample time.
+- **Everything in one color, in a design that decimates.** Somebody changed the rate with a valid signal and not with a sample time. That is legal and common. Then the enable is part of your data path, and every register has to respect it.
+
+<Quiz
+  id="c160-colors"
+  title="Read the colors"
+  questions={[
+    {
+      prompt: "Behind a decimator by 8 there is a 64-tap filter. The timing legend shows that it runs at the input rate, not at the output rate. The output values are right. What does it cost you?",
+      choices: [
+        {text: "Nothing, since the values are right", why: "Values are half of the story. The hardware still does eight times the work."},
+        "Up to eight times the multipliers that are needed, and a filter whose cutoff is not where you think",
+        {text: "A delay of 8 samples", why: "A wrong rate is not a delay."},
+      ],
+      answer: 1,
+      explain: "At the slow rate, one multiplier could do 8 taps in turn. And a filter's cutoff is a fraction of its own sample rate: run it 8 times as fast with repeated samples, and its response is stretched by 8.",
+    },
+  ]}
+/>
+
+## The promise behind a clock enable
+
+Logic between registers that load once in 8 clocks has 8 clocks to settle. Vivado does not know that. It sees a 307.2 MHz clock and wants every path to fit into 3.26 ns. So you, or the tool for you, write a **multicycle constraint**:
+
+```tcl
+set_multicycle_path 8 -setup -to [get_cells p_reg*]
+set_multicycle_path 7 -hold  -to [get_cells p_reg*]
+```
+
+Model Composer writes such constraints for its slower parts. HDL Coder does it when you set `MulticyclePathConstraints` to `on`, and it is off unless you ask. Both are careful: their constraints name registers by the enable that drives them.
+
+A constraint is not a measurement. It is a **promise**, and Vivado takes your word for it. "Timing met" after a wrong promise means nothing. Here is the promise, in full:
+
+> The registers that *feed* this logic hold still for all 8 clocks.
+
+If they do not, the logic gets a new input every clock. It never settles, and after 8 clocks the output register loads a mixture of old and new.
+
+## The lab: a circuit that passes everything
+
+`labs/rates` computes the power of every 8th sample. Read it before you run it. The design itself has an enable, the constraints are in its header, and it simulates correctly.
+
+<CodeBlock language="verilog" title="labs/rates/exercise/slow_sqmag.v">{slowExercise}</CodeBlock>
+
+```bash
+cd courses/c160-model-based/labs/rates
+make test
+```
+
+The tests run the same design several times. First with ideal logic, as every RTL simulation does. Then the squaring logic gets a delay: 1.5, 6 and 7.5 clock periods, all within the 8 that the constraint allows.
+
+<CodeBlock language="verilog" title="labs/rates/rtl/sqmag_cloud.v">{cloud}</CodeBlock>
+
+<GutCheck
+  id="c160-gut-plausible"
+  title="Simulation passes, timing is met, the board disagrees"
+  ask="The board reads about 6 % high. Correct it with a factor and go on?"
+  call="wrong"
+  callWhy={{
+    believe: "A steady 6 % is tempting. Before you correct it with a factor, ask why digital logic should be off by a percentage.",
+    check: "Check the one thing both reports depend on: the multicycle constraint. Then you can call it wrong.",
+  }}
+  reasons={[
+    "The simulation has no delays and the timing report believed the constraint, so neither of them tested this path",
+    {text: "The ADC's gain is 6 % too high", why: "Then the logic would still square what it received, exactly. It does not: no input sample of this run has the power 369,626,322."},
+    {text: "Rounding in the squaring logic", why: "There is no rounding in it. Integers are squared and added exactly."},
+  ]}
+  reason={0}
+  tell="Two green reports that rest on the same assumption are one report. The RTL simulation assumes that logic takes no time. The timing report assumes that the inputs hold still for 8 clocks. Look at the registers in front of the logic: they load on every clock. The answer is a mixture, with low bits from one sample and high bits from another, and that is why it looks almost right. A wrong number of the right size is the most expensive kind."
+>
+
+The lab's circuit, simulated twice. "Board" is the simulation with 6 clocks of delay in the logic.
+
+```text
+                 RTL simulation     board
+answer 1            349,681,250     369,626,322
+answer 2            324,086,850     343,152,178
+answer 3            299,727,650     317,913,234
+timing report       all constraints met
+```
+
+</GutCheck>
+
+Now repair it. One condition is missing. When you have it, every test gives the same answers whatever the delay, up to 8 clocks. The last test uses 9 and must fail, because a test that cannot fail proves nothing.
+
+<GutCheck
+  id="c160-gut-older-answers"
+  title="Repaired, and later"
+  ask="After the repair there is one answer fewer, and each answer is 8 clocks old and not 1. Is the repaired circuit right?"
+  call="believe"
+  callWhy={{
+    check: "Follow one sample through the two registers, and count the enables it has to wait for.",
+    wrong: "Later is not wrong. Every answer is the exact power of a real sample, and they are still 8 samples apart.",
+  }}
+  reasons={[
+    "The input now waits for one enable and the output for the next, so the answer is one enable later, and the first enable has no answer yet",
+    {text: "The circuit lost a sample", why: "It uses every 8th sample, before and after. The first answer appears later, so one fewer fits into the same run."},
+    {text: "8 clocks old means that it is too slow", why: "It still delivers one answer every 8 clocks. Latency and rate are two different things."},
+  ]}
+  reason={0}
+  tell="When you give slow logic its full time, the answer comes later by exactly that time. This is the price, and it is the whole price. Be suspicious of a timing repair that costs no latency: then the time came from somewhere, and you should know from where."
+>
+
+The same run of 200 clocks in ideal simulation, before and after, summarized from the testbench's output:
+
+```text
+before    answers 24 wrong 0      each 1 clock old
+after     answers 23 wrong 0      each 8 clocks old
+```
+
+</GutCheck>
+
+<Limits id="c160-slow-path" />
+
+<Quiz
+  id="c160-mcp-check"
+  title="How do you find it in a large design?"
+  questions={[
+    {
+      prompt: "A design has 400 multicycle paths. How do you find those that break the promise?",
+      choices: [
+        {text: "Run a longer RTL simulation", why: "RTL simulation has no delays. It would pass for ever."},
+        "For each constraint, list the registers that launch the path and the ones that capture it, and compare their enables",
+        {text: "Lower the clock until the errors stop", why: "That shows that a path is too slow. It does not say which, and it ships a slower product."},
+        "Run a timing simulation of the routed design on the suspicious blocks",
+      ],
+      answer: [1, 3],
+      explain: "The first is a review that a script can do on Vivado's list of timing exceptions. The second is slow, and it is the simulation that contains the delays. Best of all is never to write these constraints by hand with a wildcard: let the tool derive them from the enables.",
+    },
+  ]}
+/>
+
+<FieldNote>There is a safer habit. If logic is too slow for one clock, add registers and let it take several, each of them short. That costs latency and needs no promise to anybody. HDL Coder has an option that does it for you, clock-rate pipelining. Keep multicycle constraints for paths that cannot be cut, such as a long feedback loop.</FieldNote>
+
+## Bring your own RTL
+
+A **Black Box** block puts an existing VHDL or Verilog module into a model. You point it at the file, a wizard reads the ports, and you fill in types and rates in a small MATLAB function. Simulink then runs the HDL in a simulator beside the model. Two uses:
+
+- Check a hand-written block against a Simulink model with the same input, without leaving the drawing.
+- Put the capstone's own core into a model of a whole receiver.
+
+The wizard knows only the ports. For a block with one clock it gives every port the same rate, so if your block decimates you have to set the output's rate yourself. Forget it, and you have the wrong-time mistake from above, in a file that nobody looks at twice. You also add every further source file by hand with `addFile`.
+
+## Look at the result before Vivado does
+
+The Hub block can run Vivado's synthesis on the design and bring the report back into the model. Under **Analysis**, choose *Post Synthesis* and then *Timing* or *Resource*. Select a row in the result table, and the blocks along that path, or the block with that cost, light up in the drawing. That is the strongest feature of the whole tool, because it closes the gap between "path from reg_417 to reg_92" and a thing that you drew.
+
+Use it for the two questions of this course: which block has the 28-bit multiplier, and which path is the slowest at my clock. And when you read its timing result, remember what you know now about constraints.
+
+<Ask id="c160-ask-multicycle" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/rates` with your repair, and you can say which condition was missing.
+- [ ] You can explain why the repaired circuit gives its answer one enable later.
+- [ ] You can say what a multicycle constraint of 8 tells Vivado, and what it does not check.
+- [ ] With Model Composer: you switched on sample time colors in one model and found the rate of every block in the legend.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| The Hub complains about the system period | It is not the greatest common divisor of the sample periods | Work it out from the legend; look for a block with an odd rate |
+| A line at a whole multiple of its frequency | A rate change that the scope does not know about | Timing legend; set the scope's rate from its input |
+| The first outputs are zero or unknown | Registers that have not loaded yet | Normal for the first enable periods. Compare from the first valid output |
+| `make test` still fails at 1.5 clocks | One of the two input registers still loads every clock | Both `i_r` and `q_r` need the enable |
+| Works at a lower clock, fails at the full one | A real timing failure, hidden by an exception | List the timing exceptions in Vivado and question each |
+
+## What to remember
+
+- HDL Coder gives plain HDL. Model Composer gives AMD's IP, and SSR blocks for several samples per clock.
+- A sample time is a circuit: it decides which clock enable a register gets.
+- A frequency that is wrong by a whole factor is a wrong rate, not a wrong filter. Use the colors and the legend.
+- A multicycle constraint is a promise that the inputs hold still. Nothing checks it.
+- RTL simulation has no delays. "Passes simulation and meets timing" can still be wrong if both trust the same promise.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1483: <a href="https://docs.amd.com/r/en-US/ug1483-model-composer-sys-gen-user-guide/Timing-and-Clocking">timing and clocking</a>, <a href="https://docs.amd.com/r/en-US/ug1483-model-composer-sys-gen-user-guide/Multicycle-Path-Constraints">multicycle path constraints</a>, <a href="https://docs.amd.com/r/en-US/ug1483-model-composer-sys-gen-user-guide/Using-Super-Sample-Rate-SSR-Blocks-in-Model-Composer">SSR blocks</a>, <a href="https://docs.amd.com/r/en-US/ug1483-model-composer-sys-gen-user-guide/Vitis-Model-Composer-Hub-Block-Parameters">Hub block parameters</a>, <a href="https://docs.amd.com/r/2022.1-English/ug1483-model-composer-sys-gen-user-guide/Configuration-Wizard-Fine-Points">Black Box wizard</a>. MathWorks: <a href="https://www.mathworks.com/help/hdlcoder/ug/enable-based-multicycle-constraints.html">enable-based multicycle constraints</a>, <a href="https://www.mathworks.com/help/hdlcoder/ref/enablebasedconstraints.html">MulticyclePathConstraints</a>, <a href="https://www.mathworks.com/help/simulink/ug/how-to-view-sample-time-information.html">sample time colors and the timing legend</a>. All numbers come from <code>labs/rates</code>.</>}
+/>

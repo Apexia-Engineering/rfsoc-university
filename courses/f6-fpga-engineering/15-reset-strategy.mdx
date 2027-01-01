@@ -1,0 +1,384 @@
+---
+title: "Power-on and reset: start the same way every time"
+sidebar_label: "15. Power-on and reset strategy"
+sidebar_position: 15
+description: Decide which registers need a reset, let it go on a clock edge in every clock domain, and recognize the fault that kills one start in twenty.
+tools: [vivado, ghdl, iverilog, cocotb, python]
+weight: core
+matters: A design that starts wrong one time in twenty passes every test on the day you build it. Reset questions come up in nearly every FPGA interview, because the answer shows whether someone has run hardware or only simulations.
+engineer_review: pending
+tool_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import syncVhd from '!!raw-loader!./labs/reset/rtl/reset_sync.vhd';
+import syncSv from '!!raw-loader!./labs/reset/rtl/reset_sync.sv';
+import chainPuzzle from './exercises/reset-chain.wave.json';
+
+By the end of this module you can give a design a start that is the same every time: a reset only where it is needed, released on a clock edge, and only after the clock is good. You will also recognize the faults that come from doing it any other way.
+
+**You need:** [module 9](./09-multiple-clocks.mdx) for synchronizers, [module 11](./11-timing-in-depth.mdx) for recovery and removal, and the lab `labs/reset`.
+
+## What you get for free
+
+An FPGA has a reset built in. While the bitstream loads, a signal called <Term>GSR</Term> holds every flip-flop at its starting value. The value is the one in your code, or 0 if you gave none:
+
+```vhdl
+signal phase : unsigned(3 downto 0) := "0000";
+```
+
+```systemverilog
+initial phase = 4'd0;
+```
+
+In a chip that is made once, such as an ASIC, this line does nothing. In an FPGA it is real hardware. So you do **not** need a reset just to have known values at power-on. You need one for two other reasons:
+
+1. **To start again** without loading the bitstream: after an error, after a change of settings, or when the clock was lost.
+2. **To start cleanly.** GSR gives the right values. It does not let all registers go in the same clock.
+
+The second reason is the one that people miss. At the end of configuration, a signal called GWE allows the registers to move. It follows the configuration clock, not yours, and it reaches the corners of the chip at different times. AMD says so and recommends a reset of your own for logic that must start together.
+
+## The fault: one start in twenty
+
+Take the smallest state machine there is. Four flip-flops hold a single 1, and on each clock it moves to the next one. It is the heart of every one-hot state machine.
+
+Now let an asynchronous reset go at a random moment. The reset net is a wire like any other, and it reaches the four flip-flops at slightly different times. Usually this does no harm. But if a clock edge falls **between** two of these arrivals, one flip-flop is already running and its neighbour is still held:
+
+```text
+reset at bit 0  ‾‾‾‾‾‾|________________      free before the edge: takes the 0 from bit 3
+reset at bit 1  ‾‾‾‾‾‾‾‾‾‾‾|___________      still held at 0: cannot take the 1
+clock           _________|‾‾‾‾‾‾|______
+```
+
+Bit 0 gives its 1 away. Bit 1 is not listening yet. The 1 is gone, and nothing in the circuit will ever make a new one.
+
+```bash
+cd courses/f6-fpga-engineering/labs/reset
+make test
+```
+
+```text
+50 of 1000 resets left the state machine with no state or two
+```
+
+How often does it happen? The edge must fall into the gap between the two arrivals. With a gap $g$ and a clock period $T$:
+
+$$
+P = \frac{g}{T} = \frac{0.6\ \text{ns}}{10\ \text{ns}} = 6\,\%
+$$
+
+That fits the simulation: 50 in 1000, where the sum expects 60 give or take about 8.
+
+<NumericAnswer
+  id="f6-dead-starts-month"
+  title="Ten boards, one month"
+  prompt="On your board the reset reaches the two critical flip-flops only 0.1 ns apart, and the clock has a period of 3.255 ns. Ten boards are switched on once a day for 30 days. How many starts do you expect to go wrong?"
+  answer={9.2}
+  tolerance={0.3}
+  unit="starts"
+  traps={[
+    {value: 0.92, why: "That is one board in 30 days. There are ten."},
+    {value: 30, why: "The gap is 0.1 ns, not 0.1 of a period. Divide by 3.255 ns."},
+    {value: 0.03, why: "That is the chance at a single start, 3.1 %. Multiply it by the 300 starts."},
+  ]}
+  explain="300 × 0.1 / 3.255 = 9.2. A tenth of a nanosecond is an excellent reset net, and the fault still shows up every few days in a small lab. It does not show up when you test one board five times."
+/>
+
+<GutCheck
+  id="f6-gut-swap-the-board"
+  title="Sometimes it just hangs"
+  ask="A board hangs after about one power-on in twenty. Pressing reset nearly always cures it. Timing is clean. A colleague thinks that the board is bad and wants to replace it. Would you?"
+  call="wrong"
+  callWhy={{
+    believe: "The second board does the same, at about the same rate. Two boards with the same fault share a design, not a bad solder joint.",
+    check: "You have the check in the table already: another board, same rate. And the rate fits a gap of 0.6 ns in a 10 ns clock.",
+  }}
+  reasonPrompt="What points to the design?"
+  reasons={[
+    {text: "Hardware faults never come and go", why: "They do: cold joints, weak supplies, a marginal oscillator. That alone proves nothing."},
+    {text: "Timing is clean, so the hardware must be good", why: "Clean timing says nothing about a reset that arrives at a random moment. Unless it is synchronized, nobody has checked its release."},
+    "The same rate on two boards, and a fresh start cures it: the fault depends on when the reset lets go",
+  ]}
+  reason={2}
+  tell="A fault with a fixed probability for each start, and none after a good start, is a race at the start. Look at who lets go of the reset, and on which clock. I ask for the number first: one in twenty of what? If it is starts and not hours, it is the reset or the order in which clocks come up."
+>
+
+| Observation | Value |
+| --- | --- |
+| Starts that hang, board 1 | 50 of 1000 |
+| Starts that hang, board 2 | about the same |
+| Hangs after a good start | none in a week |
+| WNS, WHS | both positive |
+| Reset of the state machine | straight from a push button |
+
+The first row is the lab's simulation with a 10 ns clock. The others complete the story for this exercise.
+
+</GutCheck>
+
+<Limits id="f6-dead-starts" />
+
+## The cure: in at once, out on an edge
+
+Going **into** reset may happen at any time. Coming **out** must happen just after a clock edge, so that every register has a whole period to see it. A few flip-flops do both. They are called a <Term>reset synchronizer</Term>:
+
+- The incoming reset sets all of them to 1, at once, without a clock.
+- When it lets go, a 0 walks down the chain, one flip-flop per clock.
+- The last flip-flop is your reset. It falls just after an edge.
+
+<WaveDraw puzzle={chainPuzzle} />
+
+Why several flip-flops? The incoming reset may let go right at a clock edge, and the first one can become metastable. It is the same problem as in module 9, with the same answer. AMD's ready-made version, `xpm_cdc_async_rst`, uses four by default.
+
+Writing it is the lab's exercise. The starter passes the reset straight through:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/reset/rtl/reset_sync.vhd">{syncVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/reset/rtl/reset_sync.sv">{syncSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Three rules go with it.
+
+**One synchronizer for each clock.** A reset that is released on a 100 MHz edge arrives at a random moment for a 307.2 MHz register. Take the raw reset to each clock domain and synchronize it there.
+
+**One synchronizer, not two, in one domain.** Two of them on the same clock may let go one clock apart, and then two halves of your design start at different times. `report_cdc` flags it as CDC-11.
+
+**Tell the timing analysis.** The way from the raw reset to the chain has no clock relation, so it gets a false path. The way from the last flip-flop to your logic is an ordinary path with a full period, and Vivado checks it. For asynchronous reset pins that check is called recovery.
+
+```tcl
+# only to the set pins of the chain; the released reset itself stays checked
+set_false_path -to [get_pins -hierarchical -filter {NAME =~ *reset_sync*/chain_reg*/PRE}]
+```
+
+<Quiz
+  id="f6-reset-domains"
+  title="Where does it go wrong?"
+  questions={[
+    {
+      prompt: "One reset synchronizer runs on the 100 MHz clock, and its output also resets logic on the 307.2 MHz clock. What happens?",
+      choices: [
+        {text: "It is safe, because the reset is now synchronous", why: "Synchronous to 100 MHz. For the other clock its release is a random moment."},
+        "The fast logic has the same race as before, and now and then it starts wrong",
+        {text: "The fast logic stays in reset for too long, and that is all", why: "A long reset does no harm. The moment of the release is the problem."},
+      ],
+      answer: 1,
+      explain: "\"Synchronous\" always needs a clock's name. Count your clocks and count your reset synchronizers: the numbers should agree.",
+    },
+    {
+      prompt: "You use synchronous resets only, and the raw reset goes straight to the R pins. Is the release safe?",
+      choices: [
+        {text: "Yes, a synchronous reset is only looked at on a clock edge", why: "Each register looks at its own edge, and the raw reset can change right then. Some see it still high, others already low."},
+        {text: "Yes, if the reset is long enough", why: "Length makes sure that it is seen. It does not decide when it ends."},
+        "No. Registers that see the change at their edge can disagree, just as with an asynchronous reset",
+      ],
+      answer: 2,
+      explain: "A synchronous reset is an input like any other. If it does not come from this clock, it needs a synchronizer: two ordinary flip-flops, as for any single bit.",
+    },
+  ]}
+/>
+
+## Synchronous or asynchronous?
+
+Inside your design, AMD's advice for its chips is clear: if a register needs a reset, make it **synchronous**. The reasons are practical:
+
+- DSP blocks and block RAMs have no asynchronous reset on their registers. If you write one, synthesis has to keep those registers outside, in ordinary flip-flops, and the speed is gone.
+- An asynchronous reset in front of a block RAM can change an address in the middle of a cycle and damage the contents.
+- A synchronous reset is an ordinary timing path. You read its slack like any other.
+
+There are two good uses for the asynchronous kind. One is the synchronizer above, which must react even when the clock is not running. The other is an output that must be safe at once, clock or no clock, such as the enable of a power amplifier.
+
+One thing to check with synchronous resets: the clock must run while the reset is on, and the reset must be long enough for the **slowest** clock to see it.
+
+<Limits id="f6-reset-length" />
+
+## Most registers need none
+
+Every reset is a wire to a register. With 50,000 registers that wire goes everywhere, it is hard to route at 300 MHz, and it blocks better resources. So ask for each register: **what goes wrong if it starts with an old value?**
+
+| Register | Reset? | Why |
+| --- | --- | --- |
+| State machines, counters that control something | Yes | They feed themselves. A bad state can stay for ever. |
+| `valid`, `ready`, `tvalid`, write enables | Yes | A false "valid" does something. |
+| FIFO pointers | Yes | Both sides together, see below. |
+| Accumulators, integrators, the integrators of a CIC filter | Yes | They feed themselves, so an old value stays in every result. |
+| Data in a pipeline | **No** | Nobody looks until `valid` is high, and by then new data has arrived. |
+| Delay lines | **No** | They flush themselves. Without a reset, 16 stages for one bit fit in one LUT. |
+| Synchronizer flip-flops | No | They must follow their input. |
+
+The pattern: **what feeds itself needs a reset, and so does what says "this counts". What only passes by needs none.**
+
+<GutCheck
+  id="f6-gut-xxxx-at-start"
+  title="Red lines in the waveform"
+  ask="You removed the reset from a three-stage data pipeline and kept it on valid. In the simulation the output is xxxx for the first four clocks. A colleague says that this is a bug and wants the data reset back. Is your version all right?"
+  call="believe"
+  callWhy={{
+    wrong: "x only says that the simulator does not know the value. Look at out_valid next to it: nobody is asked to use the data while it is x.",
+    check: "The check is in the table: does any line show x together with out_valid = 1? None does.",
+  }}
+  reasons={[
+    {text: "In hardware there is no x", why: "True, the registers hold some value. But that alone would also excuse real bugs. The reason must be that nobody uses it."},
+    "out_valid is 0 in every clock in which the data is x",
+    {text: "Simulators always show x at the start", why: "A register with a starting value does not. Here the code gives none, on purpose."},
+  ]}
+  reason={1}
+  tell="x on data with valid low is honest: it says 'nobody has written this yet'. I leave it in, because it protects me. If some logic uses data too early, the x spreads and I see it in simulation. A reset to zero would hide the same bug. x on valid, on a state or on an enable is another matter: that is a missing reset."
+>
+
+```text
+clock  rst  out_valid  out_data
+    0  1    0          xxxx
+    1  1    0          xxxx
+    2  0    0          xxxx
+    3  0    0          xxxx
+    4  0    1          1002
+    5  0    1          1003
+    6  0    1          1004
+```
+
+From `make wakeup` in the lab.
+
+</GutCheck>
+
+### Take it out the right way
+
+Here is a trap with a long history. Somebody wants to remove the reset from the data and comments out one line:
+
+```systemverilog
+always_ff @(posedge clk)
+  if (rst) begin
+    valid <= '0;
+    // data  <= '0;      no reset needed for data
+  end else begin
+    valid <= {valid[1:0], in_valid};
+    data  <= {data[1:0], in_data};
+  end
+```
+
+<GutCheck
+  id="f6-gut-commented-reset"
+  title="One line commented out"
+  ask="48 data registers have lost their reset with this edit, and simulation gives the same results as before. Is the reset net now smaller?"
+  call="wrong"
+  callWhy={{
+    believe: "The line is gone, and the reset is not. Read the code again: while rst is high, data must keep its value. That takes a wire.",
+    check: "The lab has counted it for you: 51 loads before and 51 loads after.",
+  }}
+  reasonPrompt="Where did the reset go?"
+  reasons={[
+    "It now drives the clock enable of the same 48 registers",
+    {text: "Synthesis ignored the comment", why: "It did what the code says. The code says: when rst is high, do nothing with data."},
+    {text: "The 48 registers were removed as unused", why: "All 51 registers are still there."},
+  ]}
+  reason={0}
+  tell="Inside if (rst) ... else, everything you do not mention is told to hold. That is a clock enable made of the reset: same net, same number of loads, and one more control signal for the placer. Give registers without a reset a process of their own."
+>
+
+```text
+                 registers   reset on R   reset on CE   loads of the reset
+all_reset               51           51             0                   51
+commented               51            3            48                   51
+split                   51            3             0                    3
+```
+
+From `make styles`: the same pipeline written in three ways and synthesized with Yosys for UltraScale+.
+
+</GutCheck>
+
+The third version has one process for `valid`, with a reset, and a second one for `data`, without. Its reset net has 3 loads instead of 51. And since the data has neither reset nor enable, synthesis may turn the three stages into shift registers: 3 flip-flops and 16 small LUT shift registers instead of 51 flip-flops.<FieldNote>In VHDL there is a second way: keep one process and write the reset as the last statement, if rst = '1' then valid is set to 0, after the normal assignments. Registers that it does not name are then not touched by the reset at all. Both ways are fine. Choose one for your team.</FieldNote>
+
+## Put the whole start together
+
+A real design has an MMCM, several clocks and FIFOs between them. The order is always the same: **first the clock, then the reset, then the data.**
+
+<Parsons
+  id="f6-start-order"
+  title="Bring it up"
+  prompt="Put the start of a design with one MMCM and two clock domains in order. One line does not belong."
+  lines={["configuration ends and the input clock runs", "the MMCM locks and its LOCKED output goes high", "in each domain, the reset synchronizer lets go on its own clock", "the FIFOs between the domains report that their reset is over", "the sender raises valid for the first time"]}
+  distractors={[
+    {text: "release the resets, then wait for LOCKED", why: "Before LOCKED the clock can be too fast, too slow or full of short pulses. Registers that run on it can end up anywhere, and their reset is already over."},
+  ]}
+/>
+
+In the circuit this takes one line of logic for each domain. Everything that says "not yet" goes into the asynchronous input of the synchronizer:
+
+```systemverilog
+// one per clock domain; locked comes from the MMCM, ext_rst from the processor or a pin
+reset_sync rs_fast (.clk(clk_fast), .arst(ext_rst | ~locked), .rst(rst_fast));
+reset_sync rs_ctrl (.clk(clk_ctrl), .arst(ext_rst | ~locked), .rst(rst_ctrl));
+```
+
+If the input clock fails later, LOCKED falls, and both domains go into reset without needing a clock.
+
+Three places deserve a second look:
+
+- **Resets from the processor are active low.** In a Zynq UltraScale+ they come as `pl_resetn0`. A forgotten inversion gives a design that runs exactly while it should be in reset. [F7 module 12](../f7-building-blocks/12-ps-pl-interfaces.mdx) has the details, and the AXI rule about the length.
+- **An asynchronous FIFO is one thing with two halves.** Reset both, and wait until `wr_rst_busy` and `rd_rst_busy` of `xpm_fifo_async` are low before the first write. A word written earlier is lost, and the stream is shifted by one from then on.
+- **RF data converters have their own start-up**, which can take far longer than your logic. Do not build your reset on "it should be ready by now". Use its status signal.
+
+<NumericAnswer
+  id="f6-reset-release-time"
+  title="How long does it take?"
+  prompt="A reset synchronizer with 4 stages runs at 307.2 MHz. The raw reset lets go at a random moment. How many nanoseconds later does the synchronized reset fall at the latest?"
+  answer={13.02}
+  tolerance={0.1}
+  unit="ns"
+  traps={[
+    {value: 9.77, why: "That is the shortest time: when the release comes just before an edge, three more edges follow."},
+    {value: 16.3, why: "There are four flip-flops, and each needs one edge. A fifth edge is not needed."},
+    {value: 3.26, why: "That is a single period. The 0 has to pass all four stages."},
+  ]}
+  explain="Four edges are needed. If the release comes right after an edge, nearly a whole period passes before the first one: 4 × 3.255 = 13.02 ns. In the best case it is 3 × 3.255 = 9.77 ns. So do not count on the exact clock in which two domains wake up."
+/>
+
+## Lab: write it, and count
+
+1. Finish `reset_sync`, in the language you use. The comments in the file say what it must do.
+2. Run `make test`. Three tests look at it: 1000 releases at random moments, the exact edge of the release, and the start without any reset from outside.
+3. Run `make styles` and `make wakeup`. Then look for the trap of the commented line in code of your own. It is more common than you would think.
+
+## Check your work
+
+- [ ] `make test` passes: 0 of 1000 resets leave the state machine dead.
+- [ ] You can explain the 6 % with a drawing of two reset arrivals and a clock edge.
+- [ ] For a design of yours, you can list which registers have a reset and say why for each group.
+- [ ] You can say what happens if your clock stops for a millisecond while the system runs.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `50 of 1000 resets left the state machine with no state or two` | The raw reset still reaches the state machine | `rst` must come from the last flip-flop of the chain |
+| `rst fell 1 edges after arst, at 10.0 ps past the edge` | The release is not delayed by the chain | Shift a 0 in at the front, and take the output at the end |
+| `no clock yet, and the reset did not get through` | The chain is set only on a clock edge | Put `arst` into the sensitivity list, and test it before the clock |
+| `rst should be high when the FPGA wakes up` | The chain has no starting value, or starts at 0 | Give it a starting value of all ones |
+| On a board, a hang at some starts, never later | A release without synchronizer, or one synchronizer for two clocks | `report_cdc`, rules CDC-7 and CDC-11 |
+| On a board, it works after a manual reset and not after power-on | The reset ends before the MMCM has locked | Put LOCKED into the reset |
+| On a board, a stream is shifted by one sample after some starts | A FIFO was written during its reset | Wait for both busy signals |
+| A DSP block is used without its internal registers | Asynchronous reset in the code of the pipeline | Make it synchronous, or leave it out |
+
+<Ask id="f6-ask-reset" />
+
+## What to remember
+
+- Starting values are real in an FPGA. What you do not get for free is a start in one clock.
+- A reset may come at any time. It must go just after an edge of the clock it serves. One synchronizer for each clock.
+- A chance of 3 % per start looks like a flaky board. Ask whether the fault counts starts or hours.
+- Reset what feeds itself and what says "valid". Let the data flush itself.
+- A reset that is only commented out becomes a clock enable.
+- Clock, then reset, then data. LOCKED belongs into every reset.
+
+<Sources
+  from={{}}
+  note={<>AMD UG949 (when to use a reset, synchronous against asynchronous, removing resets, start-up with MMCMs), WP272 by K. Chapman, <i>Get Smart About Reset</i> (which circuits need one), UG570 (GSR, GWE and the start-up sequence), UG974 (XPM reset and FIFO macros) and UG906 (crossing rules for resets). Results are from <code>labs/reset</code>. The constraint has not been run in Vivado.</>}
+/>

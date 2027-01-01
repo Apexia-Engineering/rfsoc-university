@@ -4,7 +4,8 @@
 """Run the generated 4096-point FFT on real numbers and compare it with NumPy.
 
 GHDL turns the 49 VHDL files into one Verilog netlist, and Verilator compiles that into a
-program. GHDL can also run the VHDL directly, hundreds of times more slowly.
+program. GHDL can also run the VHDL directly, hundreds of times more slowly. Times are processor
+time.
 """
 from __future__ import annotations
 

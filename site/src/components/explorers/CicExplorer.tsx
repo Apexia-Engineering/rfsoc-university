@@ -51,13 +51,13 @@ export default function CicExplorer({start}: {start?: Partial<CicState>}): React
             bands={[{x0: 0, x1: s.band, label: 'wanted'}]}
             traces={[{y: close, x0: 0, dx: 0.5 / 160, tone: 'main', thick: true}]}
             flags={c.droop < 12 ? [{x: s.band, y: -c.droop, label: `${num(-c.droop, 2)} dB`}] : []}
-            alt={`The wanted band droops ${num(c.droop, 2)} dB at its edge.`}
+            alt={c.droop > 100 ? 'The edge of the wanted band is at a zero of the filter.' : `The wanted band droops ${num(c.droop, 2)} dB at its edge.`}
           />
         </>
       }
       numbers={[
         {label: 'Worst alias', value: num(-c.alias, 1), unit: 'dB', main: true},
-        {label: 'Droop at the band edge', value: num(c.droop, 2), unit: 'dB', main: true},
+        {label: 'Droop at the band edge', value: c.droop > 100 ? 'at a zero' : num(c.droop, 2), unit: c.droop > 100 ? undefined : 'dB', main: true},
         {label: 'Gain, (R · M)^N', value: c.gain < 1e9 ? count(c.gain) : c.gain.toExponential(2).replace('e+', 'e')},
         {label: 'Word growth', value: `${c.growth}`, unit: 'bits'},
         {label: `Registers, ${CIC_IN_BITS}-bit input`, value: String(c.width), unit: 'bits', main: c.width > 48},
@@ -81,7 +81,7 @@ export default function CicExplorer({start}: {start?: Partial<CicState>}): React
       how={
         <>
           <p>
-            <code>|H(f)| = |sin(π R M f) / (R M sin(π f))|^N</code>, with f as a fraction of the input rate. The nulls sit on the multiples of the output rate, which are the frequencies that fold to 0 Hz. Away from the null the rejection gets worse, so the edge of your band decides, not its centre.
+            <code>|H(f)| = |sin(π R M f) / (R M sin(π f))|^N</code>, with f as a fraction of the input rate. The zeros sit on the multiples of the output rate, which are the frequencies that fold to 0 Hz. Away from the zero the rejection gets worse, so the edge of your band decides, not its centre. With M = 2 there is one more zero half way between two multiples, so a wide band can be worst somewhere inside.
           </p>
           <p>
             A constant input grows by (R · M)^N, so each register needs the input width plus <code>N · log2(R · M)</code> bits, rounded up. Integrators are allowed to wrap as long as they are that wide. Hogenauer's method trims the later stages; that is not done here.

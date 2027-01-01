@@ -1,0 +1,474 @@
+---
+title: "ap_fixed and hls::stream: numbers that round, queues that fill up"
+sidebar_label: "5. ap_fixed and hls::stream"
+sidebar_position: 5
+description: Choose ap_fixed types that do your rounding and clamping, see what the defaults do to a signal, and find out how deep a stream must be before the hardware stops for good.
+tools: [python, iverilog, vitis]
+weight: core
+matters: Two defaults, cutting bits and a depth of two, give you kernels that pass C simulation and fail on the board.
+engineer_review: pending
+tool_check: pending
+rfsoc_book:
+  chapters: [4]
+  notebooks: [B2]
+  note: Quantization from the signal side, in Python. This page is about the C++ types.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import cosineFig from './figures/a-cosine-wrap.json';
+import combFig from './figures/a-cosine-spectrum.json';
+import biasFig from './figures/a-acc-bias.json';
+import depthFig from './figures/a-stream-depth.json';
+import typesH from '!!raw-loader!./labs/fixed-types/src/types.h';
+import kernelsCpp from '!!raw-loader!./labs/fixed-types/src/kernels.cpp';
+import meanCpp from '!!raw-loader!./labs/stream-depth/src/remove_mean.cpp';
+
+By the end of this module you can write the number formats of a kernel as C++ types, so that the rounding and the clamping of [F4](../f4-dsp-for-fpgas/01-number-formats.mdx) happen by themselves. You can say what the defaults do to a signal and recognize it in a plot. And you can work out how deep a stream must be, and show that a design which passes C simulation will stop for ever in hardware.
+
+**You need:** F4's Q formats and rounding, [module 4](./04-pragmas.mdx), and Icarus Verilog from [S1](../s1-free-sim-tools) for one comparison. Work in `labs/fixed-types`, then in `labs/stream-depth`.
+
+## A Q format as a type
+
+`ap_fixed` is one of the <Term>arbitrary-precision types</Term> of Vitis HLS. You write
+
+```cpp
+ap_fixed<W, I, Q, O>
+```
+
+- **W**: all bits.
+- **I**: the bits before the point, **with the sign**.
+- **Q**: how to round, when bits at the bottom are dropped.
+- **O**: what to do when the value does not fit.
+
+The two you already know from F4 are only written differently:
+
+| Q format | C++ type | Range | One step |
+| --- | --- | --- | --- |
+| Q1.15 | `ap_fixed<16, 1>` | −1 to just under 1 | 2<sup>−15</sup> |
+| Q2.14 | `ap_fixed<16, 2>` | −2 to just under 2 | 2<sup>−14</sup> |
+| Q0.16, unsigned | `ap_ufixed<16, 0>` | 0 to just under 1 | 2<sup>−16</sup> |
+| Q3.15 | `ap_fixed<18, 3>` | −4 to just under 4 | 2<sup>−15</sup> |
+
+Watch the second number. In a Q format it counts the bits **after** the point. In `ap_fixed` it counts the bits **before** it. Mixing them up compiles without a word.
+
+<NumericAnswer
+  id="c140-choose-width"
+  title="Choose the width"
+  prompt="A value runs from −4 to just under +4, and one step may be at most 0.001. What is the smallest W in ap_fixed<W, I>?"
+  answer={13}
+  tolerance={0.1}
+  unit="bits"
+  traps={[
+    {value: 14, why: "You counted the sign twice. I = 3 already includes it: two bits and a sign reach from −4 to just under 4."},
+    {value: 12, why: "That leaves 9 bits after the point, and a step of 1/512, which is almost 0.002."},
+    {value: 10, why: "That is only the part after the point. The three bits in front count too."},
+  ]}
+  explain="I = 3 gives −4 to 4. 10 bits after the point give a step of 1/1024 = 0.00098. Together 13, so ap_fixed<13, 3>."
+/>
+
+## The defaults cut and wrap
+
+Leave Q and O out, and you get `AP_TRN` and `AP_WRAP`: cut off the low bits, drop the high bits. That is what the cheapest hardware does, and it is a reasonable default. You just have to know.
+
+`make modes` in `labs/fixed-types` pushes values through every mode. These are the results of the real types, not of a table in a book:
+
+```text
+rounding mode   +1.25 -1.25   0.5 1.5 -0.5   mean error (steps)
+AP_TRN           +1.0  -1.5    +0  +1  -1    -0.4688
+AP_TRN_ZERO      +1.0  -1.0    +0  +1  +0    +0.0000
+AP_RND           +1.5  -1.0    +1  +2  +0    +0.0312
+AP_RND_ZERO      +1.0  -1.0    +0  +1  +0    +0.0000
+AP_RND_MIN_INF   +1.0  -1.5    +0  +1  -1    -0.0312
+AP_RND_INF       +1.5  -1.5    +1  +2  -1    +0.0000
+AP_RND_CONV      +1.0  -1.0    +0  +2  +0    +0.0000
+
+overflow mode    +19  -19   +8   into 4 bits, -8 to 7
+AP_WRAP           +3   -3   -8
+AP_SAT            +7   -8   +7
+AP_SAT_SYM        +7   -7   +7
+AP_SAT_ZERO       +0   +0   +0
+```
+
+The first two columns go to steps of 0.5, the next three to whole numbers. The mean error is for four dropped bits, over every possible input. Three rows are worth remembering:
+
+- **`AP_TRN`** rounds down, always. The mean error is half a step, or exactly F4's $(1 - 2^{-4})/2 = 0.469$.
+- **`AP_RND`** is round half up. A small offset stays, from the exact halves.
+- **`AP_RND_CONV`** is rounding to even, the <Term>convergent rounding</Term> of F4. No offset.
+
+`AP_TRN_ZERO` looks perfect in that table and is not. It pulls every value toward zero, positive ones down and negative ones up. The errors cancel in the mean, and the signal gets slightly smaller. A mean of zero does not make a rounding mode good.
+
+### Plus one does not exist
+
+`ap_fixed<16, 1>` ends just below 1. Store exactly 1.0 in it, and with the default the value wraps to **−1**. One step too much, and the sign flips.
+
+It happens in every oscillator. A cosine starts at 1.0. Here is one of amplitude 1.0 with 64 samples in a cycle, stored with the default and with `AP_SAT`:
+
+<Plot data={cosineFig} alt="Two cosines over two cycles. They lie on top of each other, except that the one with the default overflow mode jumps down to minus 1 for a single sample at the top of each cycle." caption="One sample in 64 is wrong, and it is as wrong as it can be. Simulated." />
+
+<Plot data={combFig} alt="Spectra of the two cosines. Both have the tone at 1/64 of the sample rate. With wrapping there are lines at every multiple of it, all at minus 24 dBFS. With saturation the highest other line is near minus 100 dBFS." caption="The same two signals after a 4096-point FFT. A spike that repeats is a comb of equal lines. Simulated." />
+
+The level of the comb follows from the spike. Once in every $P$ samples there is an error of −2. A train of such spikes has lines of equal height at all multiples of $f_s/P$, each with an amplitude of $2 \cdot 2/P$ against a full scale of 1:
+
+$$
+20 \log_{10} \frac{4}{P} \;=\; 20 \log_{10} \frac{4}{64} \;=\; -24.1\ \text{dBFS}
+$$
+
+<NumericAnswer
+  id="c140-comb-level"
+  title="A slower tone"
+  prompt="The same oscillator makes a tone with 256 samples in each cycle, and +1.0 still wraps once in each cycle. At what level do you expect the comb, in dBFS?"
+  answer={-36.1}
+  tolerance={0.3}
+  unit="dBFS"
+  traps={[
+    {value: -42.1, tolerance: 0.3, why: "You left out the factor of two between a spike train's lines and a real tone's amplitude: positive and negative frequencies add up."},
+    {value: -24.1, tolerance: 0.3, why: "That is for 64 samples in a cycle. The spikes are four times rarer now."},
+    {value: -30.1, tolerance: 0.3, why: "The error is 2, not 1: the value jumps from +1 to −1."},
+  ]}
+  explain="20 log10(4 / 256) = −36.1 dBFS. The lines are lower, and there are four times as many of them."
+/>
+
+<GutCheck
+  id="c140-gut-minus-one"
+  title="One odd sample"
+  call="wrong"
+  callWhy={{
+    believe: "A cosine moves smoothly through its top. A jump from 0.995 to −1 and back is not in any cosine.",
+    check: "The value −1.000000 at the exact top of the cycle already names the cause.",
+  }}
+  reasons={[
+    "The top of the cosine is exactly +1.0, which this type cannot hold, so it wrapped to −1",
+    {text: "The phase accumulator skipped a step", why: "Then the sample would be a neighbour's value, such as 0.98. It would not have the opposite sign."},
+    {text: "Two samples were swapped", why: "No other sample is near −1 in this part of the cycle."},
+  ]}
+  reason={0}
+  tell="A single sample with the wrong sign, always at the peak, is an overflow by one step. Look at the amplitude constant: 1.0 should be 0.99997, or the type needs one more bit in front, or AP_SAT. In a spectrum it is a comb of lines that are all equally high. The harmonics of ordinary distortion usually get weaker with their number."
+>
+
+An oscillator of amplitude 1.0 writes to `ap_fixed<16,1>`. Five samples around sample 64, where the cosine has its maximum:
+
+```text
+sample         62        63        64        65        66
+value    0.980774  0.995178 -1.000000  0.995178  0.980774
+```
+
+</GutCheck>
+
+## Where bits get lost, and where not
+
+The modes belong to the type you **store into**. An expression itself loses nothing. `ap_fixed` makes the result of a product or a sum wide enough, by the rules of F4:
+
+```text
+what the expression gives                          bits  before the point  value
+ap_fixed<16,1> times ap_fixed<16,1>                  32                 2  0.375
+ap_fixed<16,1> plus ap_fixed<16,1>                   17                 2  1.25
+the same sum, stored in ap_fixed<16,1>               16                 1  -0.75
+```
+
+The sum 0.5 + 0.75 is right. Storing it is what goes wrong. So read a line of fixed-point C++ from the left: look at the type on the left side of `=` or `+=`, and ask what it drops.
+
+One operator does not follow that rule, and it catches people. **A shift keeps the width of what you shift:**
+
+```text
+ap_int<8>(100) << 1                                   8                 8  -56
+ap_int<9>(ap_int<8>(100)) << 1                        9                 9  200
+```
+
+The bit that leaves at the top is gone. Widen first, then shift.
+
+### The accumulator loop
+
+Now the case that matters most:
+
+```cpp
+acc_t acc = 0;
+for (int k = 0; k < 64; k++)
+  acc += x[k] * h[k];
+```
+
+The product has 30 bits after the point. If `acc_t` has 15, then **every one of the 64 additions** cuts 15 bits. Each loses half a step on average, always downward. They do not average out. They add up:
+
+<Plot data={biasFig} alt="Error of a running sum against the number of products added. The mean error falls in a straight line from 0 to minus 32 steps after 64 products. A single sum wanders closely along that line. With 30 bits after the point the error stays at zero." caption="Mean error of an accumulator with the default mode. Half a step for every addition. Simulated." />
+
+After 64 taps the result is 32 steps too low. That is a line at 0 Hz which no input produced, and it is 64 times larger than the half step of a single truncation. The cure costs a few bits: give the accumulator all the bits of the product and room to grow, and round **once**, when you leave the loop.
+
+```cpp
+typedef ap_fixed<38, 8> acc_t;                            // 32-bit products, 64 of them
+typedef ap_fixed<18, 3, AP_RND_CONV, AP_SAT> result_t;    // one rounding, one clamp
+```
+
+In a DSP slice this is free, since its adder has 48 bits anyway. <FieldNote>Do not put AP_SAT on an accumulator to be on the safe side. The clamp then sits inside the loop, between the adder and its register, where it slows the clock. It can also hide the error: a sum that overflows halfway and comes back would be right with wrapping and is wrong with clamping. Make it wide enough, and clamp the result.</FieldNote>
+
+<NumericAnswer
+  id="c140-acc-offset"
+  title="Predict the offset"
+  prompt="A filter with 256 taps adds its products into an accumulator with 14 bits after the point and default modes. The products have 30. What mean error do you expect at the end, in steps of the accumulator?"
+  answer={-128}
+  tolerance={0.6}
+  unit="steps"
+  traps={[
+    {value: -0.5, tolerance: 0.1, why: "That is one truncation. This loop does one for every tap."},
+    {value: -256, tolerance: 0.6, why: "Each truncation loses half a step on average, not a whole one."},
+    {value: -8, tolerance: 0.6, why: "Random errors would grow with the square root of 256. These all point the same way, so they add up in full."},
+  ]}
+  explain="256 × (−0.5) = −128 steps. Rounding in every addition would remove the offset, but 256 roundings still add noise. Keeping the bits costs less and loses nothing."
+/>
+
+<Limits id="c140-sum-bias" />
+
+## The same bits as hand-written RTL
+
+F4's first lab was a block that drops four bits, rounds to even and clamps. In SystemVerilog it takes an adder, a tie detector, a range check and a clamp, about twenty lines. Here is the same function in C++:
+
+```cpp
+typedef ap_fixed<12, 8> in_t;
+typedef ap_fixed<6, 6, AP_RND_CONV, AP_SAT> out_t;
+
+out_t round_sat(in_t x) { return x; }
+```
+
+The type does the work. The lab proves it. It runs F4's reference design in Icarus Verilog and this function in `g++`, for all 4096 inputs, and compares. They agree on every one.
+
+Two things the RTL has and the C++ does not: a flag that says *this sample was clamped*, and a fixed latency of one clock. The flag you would have to compute yourself. The latency is the tool's choice, and you read it in the report.
+
+### Lab: two types
+
+Two types in `src/types.h` are wrong. `make run` shows the damage:
+
+```text
+round_sat: 3512 of 4096 inputs wrong, mean error -0.469 of an output step
+dot:       2000 of 2000 results wrong, mean error -32.00 steps of 2^-15
+```
+
+Both numbers should look familiar now. Change the types until `make test` passes. The code in `kernels.cpp` stays as it is.
+
+<CodeBlock language="cpp" title="labs/fixed-types/src/types.h">{typesH}</CodeBlock>
+
+<Ask id="c140-ask-fixed-defaults" />
+
+## hls::stream: a queue between two blocks
+
+`hls::stream<T>` is a queue. One side writes, the other side reads, in order, each value once. Between two parts of a <Term>DATAFLOW region</Term> it becomes a <Term>FIFO</Term>. Three rules:
+
+- Pass it by reference, always: `hls::stream<T> &s`.
+- One writer and one reader.
+- `read()` waits if the stream is empty, and `write()` waits if it is full.
+
+And one trap. **In C simulation a stream has no limit.** In hardware it holds **two** values, unless you say more. So the C simulation never waits on a full stream, and it cannot tell you that the hardware will.
+
+### Two paths that meet again
+
+This design takes the mean off each block of 64 samples. The samples go two ways:
+
+```mermaid
+flowchart LR
+  in[in] --> S[split]
+  S -->|early| A["average<br/>needs all 64 samples"]
+  A -->|mean| D[subtract]
+  S -->|late| D
+  D --> out[out]
+```
+
+`subtract` needs the mean before it can take the first sample. The mean is ready when `average` has seen all 64. Until then the samples have to wait somewhere, and the only place is the stream `late`. If that holds two samples, `split` stops at the third. Then `average` gets no more samples and never finishes. And `subtract` waits for the mean. Each one waits for another, for ever. That is a <Term>deadlock</Term>.
+
+C simulation has nothing to say about it:
+
+<GutCheck
+  id="c140-gut-csim-stream"
+  title="C simulation is happy"
+  call="check"
+  callWhy={{
+    believe: "The values are right. But this run had queues without an end, and the hardware will not.",
+    wrong: "Nothing in this output is wrong. It answers the question it can answer, which is about values.",
+  }}
+  reasons={[
+    "Streams have no limit in C simulation, so a pass says nothing about whether the FIFOs are deep enough",
+    {text: "256 samples are too few to test the function", why: "More samples would pass too. The queue just grows with them."},
+    {text: "The mean should be subtracted in floating point", why: "The comparison is exact, and it passes."},
+  ]}
+  reason={0}
+  tell="Draw the streams. Wherever two paths split and come together again, ask what the longer one delays, and compare that with the depth of the shorter one. Here one path needs 64 samples before it says anything, and the other one holds 2. That takes a minute on paper. Co-simulation finds it too, if somebody runs it."
+>
+
+`make csim` in `labs/stream-depth`, with every stream at its default depth:
+
+```text
+256 samples out, 0 wrong
+```
+
+</GutCheck>
+
+The lab has a second way to run the **same C++ code**. Each process gets its own thread, and each stream is as deep as its FIFO in the hardware:
+
+```bash
+cd ~/rfsoc-university/courses/c140-hls/labs/stream-depth
+make fifo
+```
+
+```text
+late holds 2: DEADLOCK after 16 reads and writes: every process waits for another one
+  process average    waits on stream early      which is EMPTY
+  process sink       waits on stream out        which is EMPTY
+  process source     waits on stream in         which is FULL
+  process split      waits on stream late       which is FULL
+  process subtract   waits on stream mean       which is EMPTY
+```
+
+Read it as a circle. `subtract` waits for `mean`, which `average` makes. `average` waits for `early`, which `split` fills. `split` waits for room in `late`, which `subtract` empties. The `FULL` in the circle is the one to fix.
+
+Vitis HLS detects the same thing in co-simulation and prints a similar list, *(example from AMD UG1399, Cosim Deadlock Detection, shortened)*:
+
+```text
+// ERROR!!! DEADLOCK DETECTED at 132000 ns! SIMULATION WILL BE STOPPED! //
+// Dependence cycle 1:
+// (1): Process: example_example.proc_1_U0
+//      Channel: example_example.data_channel1_U, FULL
+// (2): Process: example_example.proc_2_U0
+//      Channel: example_example.data_array_U, EMPTY
+```
+
+### How deep?
+
+To say the depth, put it in the type, or use a pragma:
+
+```cpp
+hls::stream<sample_t, 128> late("late");
+#pragma HLS STREAM variable=late depth=128      // the same thing as a pragma
+```
+
+Two numbers matter, and they are different questions.
+
+**How deep so that it does not stop?** `late` must hold what `average` needs before it speaks: 64 samples. (In the lab's threads 63 are enough, because a thread writes `early` first and `late` after it. A pipeline does both in the same clock and needs room for both.)
+
+**How deep so that it never slows down?** When the 64th sample is in, `average` still needs some clocks to finish. During that time new samples arrive. `rate.py` counts it clock by clock, with 6 clocks for `average` and with 30:
+
+<Plot data={depthFig} alt="Samples per clock against the depth of the stream. Below 64 the rate is zero. At 64 it jumps to 0.90 if average needs 6 clocks, and to 0.67 if it needs 30. It then rises to 1.0, at a depth of 71 and of 95." caption="Below 64 the design stops. Just above, it runs and the input has to pause. Simulated with labs/stream-depth/rate.py." />
+
+At a depth of 64 it runs, at 90 % of the speed. Behind an RF-ADC, which cannot pause, that means losing one sample in ten. So take the block, add the latency of the slow path, and round up. Here 128 is a comfortable choice.
+
+<NumericAnswer
+  id="c140-min-depth"
+  title="A longer block"
+  prompt="You change the block length to 256 samples. What is the smallest depth of `late` at which the hardware does not stop for good? Both writes in `split` happen in the same clock."
+  answer={256}
+  tolerance={0.1}
+  unit="samples"
+  traps={[
+    {value: 2, why: "That is the default. It works only if the other path answers at once."},
+    {value: 255, why: "That is enough for the lab's threads, which write the two streams one after the other. In the pipeline the last sample needs room in both at the same time."},
+    {value: 512, why: "That works. The question asks for the smallest."},
+  ]}
+  explain="All 256 samples of a block must be able to wait, because the mean is known only after the last one. To keep full speed, add the latency of `average`."
+/>
+
+<Limits id="c140-wait-depth" />
+
+<GutCheck
+  id="c140-gut-fifo-peak"
+  title="70 out of 128"
+  call="believe"
+  callWhy={{
+    check: "You can explain the number from the design. What waits in this stream, and for how long?",
+    wrong: "An unused half does not make it wrong. Work out what the peak should be.",
+  }}
+  reasons={[
+    "64 samples wait for their mean, and 6 more arrive while it is finished",
+    {text: "The FIFO is twice as deep as it should be, so the count must be off", why: "The peak does not depend on the depth, as long as the depth is enough."},
+    {text: "The stream lost 58 samples", why: "All samples come out. The rest of the FIFO was simply never used."},
+  ]}
+  reason={0}
+  tell="Predict the peak before you look: block plus latency, 64 + 6. If it matches, you understand the design. If the peak equals the depth, the stream was full at some point, and you do not know how much it wanted. That is the case to worry about."
+>
+
+The depth of `late` is 128. `python3 rate.py --depth 128` reports the most samples that it ever held:
+
+```text
+depth 128    most held at once 70    samples per clock 1.000
+```
+
+</GutCheck>
+
+With Vitis there are two aids. `cosim.enable_dataflow_profiling=true` makes co-simulation report how full each stream got. And if a design stops and you do not know why, set `syn.dataflow.override_user_fifo_depth` to a very large number for one run. If it still stops, depth is not the cause.
+
+<Quiz
+  id="c140-stream-rules"
+  title="Streams in hardware"
+  questions={[
+    {
+      prompt: "A kernel reads two samples and writes three, for a resampler. It is in a DATAFLOW region with the default depth. What should you look at?",
+      choices: [
+        "Whether the three values come in a burst that the next block cannot take at once",
+        {text: "Nothing, the tool sizes streams by itself", why: "It sizes the buffers it creates for arrays. A stream you declare has the depth you give it, or 2."},
+        {text: "The order of the values", why: "A stream keeps the order. That part is safe."},
+      ],
+      answer: 0,
+      explain: "AMD's guide names exactly this case, a change of rate, as the reason to make a stream deeper than 2.",
+    },
+    {
+      prompt: "C simulation ends with a warning that a stream still holds data. What does it usually mean?",
+      choices: [
+        {text: "Nothing, the data is thrown away", why: "In hardware nobody throws it away. It sits in the FIFO and comes out first in the next run."},
+        "One side wrote more than the other side read, and the next run will start with old data or hang",
+        {text: "The stream is too shallow", why: "In C simulation it has no limit. This is about counts, not about depth."},
+      ],
+      answer: 1,
+      explain: "Writes and reads must match over a whole run. This warning is one of the few hints about hardware that C simulation gives you, so do not scroll past it.",
+    },
+  ]}
+/>
+
+### Lab: give it room
+
+Set `LATE_DEPTH` in `src/remove_mean.h`. Then:
+
+```bash
+make fifo          # must not deadlock
+make test          # must not slow down either
+python3 rate.py    # the table behind the plot
+```
+
+Try `make fifo DEPTH=62` and `DEPTH=63` too, and see the edge with your own eyes.
+
+<details>
+<summary>The three processes: <code>labs/stream-depth/src/remove_mean.cpp</code></summary>
+
+<CodeBlock language="cpp" title="labs/stream-depth/src/remove_mean.cpp">{meanCpp}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The two kernels of the first lab: <code>labs/fixed-types/src/kernels.cpp</code></summary>
+
+<CodeBlock language="cpp" title="labs/fixed-types/src/kernels.cpp">{kernelsCpp}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes in both labs.
+- [ ] You can predict the offset of an accumulator from the number of taps and the default mode.
+- [ ] You can draw the circle in the deadlock report and point at the stream to fix.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `dot` is right on average and still wrong in many results | The accumulator rounds in every addition | Keep 30 bits after the point, and round once |
+| `round_sat` differs from the RTL on exact halves only | `AP_RND` rounds halves up | Use `AP_RND_CONV` |
+| A constant such as `1.0` becomes −1 | The type ends just below it | One more bit in front, or a constant of 32767/32768 |
+| `make fifo` stops with another stream `FULL` | Two paths meet somewhere else too | Follow the circle from that stream |
+| `ERROR: read from empty stream` in C simulation | A process reads more than was written | Count reads and writes for one run |
+
+## What to remember
+
+- `ap_fixed<W, I>`: I counts the bits before the point, sign included.
+- The defaults cut and wrap. Cutting is an offset of half a step, each time.
+- Only storing loses bits. In a loop, that is once for every turn.
+- +1.0 in Q1.15 is −1. In a spectrum, that is a comb of equal lines.
+- Streams are endless in C simulation and two deep in hardware.
+- Where paths split and meet, the short one must hold what the long one delays.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1399: <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Overview-of-Arbitrary-Precision-Fixed-Point-Data-Types">Overview of Arbitrary Precision Fixed-Point Data Types</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Quantization-Modes">Quantization Modes</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Overflow-Modes">Overflow Modes</a> (the lab checks their examples), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/HLS-Stream-Library">HLS Stream Library</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/C-Modeling-and-RTL-Implementation">C Modeling and RTL Implementation</a> (the depth of 2), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Cosim-Deadlock-Detection">Cosim Deadlock Detection</a> (the report), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Dataflow-Configuration">Dataflow Configuration</a> and <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Co-Simulation-Configuration">Co-Simulation Configuration</a>.</>}
+/>

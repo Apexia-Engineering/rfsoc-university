@@ -23,10 +23,11 @@ void Xil_Assert(const char8 *File, s32 Line) {
 
 u32 XGetPlatform_Info(void) { return XPLAT_ZYNQ_ULTRA_MP; }
 
-// Time in this model only passes when somebody waits.
+// Time in this model only passes when somebody waits. A lab that builds AMD's xiltimer gets the real ones.
 double slept_us;
-int usleep(unsigned long us) { slept_us += us; return 0; }
-unsigned sleep(unsigned int s) { slept_us += 1e6 * s; return 0; }
+__attribute__((weak)) void usleep(unsigned long us) { slept_us += us; }
+__attribute__((weak)) void msleep(unsigned long ms) { slept_us += 1e3 * ms; }
+__attribute__((weak)) void sleep(unsigned int s) { slept_us += 1e6 * s; }
 
 u32 Xil_WaitForEvent(u32 RegAddr, u32 EventMask, u32 Event, u32 Timeout) {
     for (u32 i = 0; i < Timeout; i++)

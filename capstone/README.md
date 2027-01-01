@@ -46,7 +46,7 @@ RF-ADC 4915.2 MSPS -> mixer (NCO) -> decimate by 16 -> 307.2 MSPS I/Q, one sampl
 
 Rounding happens once after the window and once in each FFT stage, always half to even, from the full-length product. Nothing else loses a bit.
 
-**Why Q2.22 and not Q1.23.** A complex sample with I and Q both at full scale has size √2. A twiddle can turn it until all of it is in I, so one bit above 1.0 is needed. With it, and with every stage halving its result, overflow is impossible and the core has no saturation logic.
+**Why Q2.22 and not Q1.23.** A complex sample with I and Q both at full scale has size √2. A twiddle can turn it until all of it is in I, so the FFT needs one bit above 1.0. With it, and with every stage halving its result, overflow is impossible for any input and any window up to 1.0, and the core has no saturation logic. The periodic Hann window alone would allow Q1.23: w[n] + w[n + N/2] = 1, so the first stage already brings every value to 0.71 or less. That would buy 6 dB of arithmetic noise, and it would break the day somebody tries the FFT without a window.
 
 **Why the average needs no division in software.** Each power is shifted left by 16 − k before it is added. After 2^k frames the sum has grown by 2^k, so the word is always the mean times 2^16. Full scale is the same number for every averaging setting, and no bit is dropped.
 
@@ -74,15 +74,16 @@ AXI4-Lite, 32-bit registers, byte addresses.
 | `0x0000` | ID | R | `0x53504543`, "SPEC" |
 | `0x0004` | CTRL | W | Bit 0: start a run, ignored while busy. Bit 1: soft reset, which wins if both are set. Reads 0 |
 | `0x0008` | AVG_LOG2 | RW | k, 0 to 16. A larger number is stored as 16. A change during a run waits for the next one |
-| `0x000C` | STATUS | R | Bit 0 busy, bit 1 done, bit 2 input overflow seen, bit 3 input gap seen |
+| `0x000C` | STATUS | R | Bit 0 busy, bit 1 done, bit 2 overflow seen at this core's input, bit 3 input gap seen |
 | `0x0010` | FRAMES | R | Frames averaged so far in this run. Stays at 2^k when the run is done |
 | `0x0014` | PEAK_BIN | R | Bin with the most power in the last finished run; the lowest of them if there is a tie |
 | `0x1000` to `0x8FFF` | POWER | R | 4096 averaged powers of 64 bits, bin 0 first, low word first. Reads 0 unless done is 1 |
 
-Three rules that matter to software:
+Four rules that matter to software:
 
 - **Bits 2 and 3 are sticky.** Only a soft reset clears them, so one look after an hour of runs covers the hour.
 - **Input overflow** means a sample of a run was at the end of its range (I or Q at 0x7FFC or above, or at or below −0x7FFD, in the 14 bits the ADC fills), or `overflow_in` was high. **Input gap** means a clock inside a run had no sample. Waiting for the first sample is not a gap.
+- **Neither bit watches the converter.** One real tone reaches only half of full scale in I and Q, even when it clips the ADC, so bit 2 stays 0: watch the RF Data Converter's own `over_range` flag for that. Its output is asynchronous, so synchronize it before you connect it to `overflow_in`, and it stays high until it is cleared. And bit 3 sees only `tvalid`. If the converter's FIFO slips because its clocks do not match, the IP raises its FIFO interrupt, and PG269 does not say that `tvalid` drops.
 - **A soft reset** stops the run and clears done, FRAMES, PEAK_BIN and both sticky bits. It keeps AVG_LOG2.
 
 ```python
@@ -115,9 +116,15 @@ Written from AMD's documentation and not yet run in Vivado.
 1. Add every file in `rtl/`. Put `spectrum_core` in the block design with *Add Module*. The top level is a `.v` file on purpose: a module reference [does not accept SystemVerilog at its top level](https://docs.amd.com/r/en-US/ug994-vivado-ip-subsystems/Limitations-of-the-Module-Reference-Feature).
 2. Set the ADC in the RF Data Converter IP to real input, I/Q output, fine mixer, decimation 16 and one sample per AXI4-Stream cycle. Its stream clock is then 4915.2 / 16 = 307.2 MHz. I and Q arrive on two streams: join them into one 32-bit word with I in the low half. In AMD's base overlay for the RFSoC 4x2, the converter block for ADC_A (tile 226, block 1, receiver 3) has I on `m22_axis` and Q on `m23_axis`.
 3. Run `aclk` from the clock that reads those streams. Let a SmartConnect bring the processor's AXI4-Lite bus into that clock domain, and give the slave a 64 KB address range.
-4. The window and twiddle ROMs are computed at elaboration with `$cos` and `$sin`, which [UG901 lists as supported](https://docs.amd.com/r/en-US/ug901-vivado-synthesis/Verilog-System-Tasks-and-Functions). If a synthesizer refuses, run `make tables`, add `build/tables/*.mem` to the project and define `SPECTRUM_TABLE_FILES`. A test checks that both ways give the same results.
+4. The window and twiddle ROMs are computed at elaboration with `$cos` and `$sin` in an `initial` block. **Nobody has tried this in Vivado, and UG901 points both ways:** it [lists both functions and `$rtoi` as supported](https://docs.amd.com/r/en-US/ug901-vivado-synthesis/Verilog-System-Tasks-and-Functions), and its SystemVerilog chapter says that real numbers may only be used as parameter values and that operators with real operands are not supported. The safe way is the tables: run `make tables`, add `build/tables/*.mem` to the project and define `SPECTRUM_TABLE_FILES`. A test checks that both ways give the same results. Whichever you use, open the synthesized design and look at the contents of one ROM: a ROM that failed to fill reads zero, and so does every spectrum.
 
-Timing at 307.2 MHz leaves 3.26 ns per clock. To help a −1 part meet it, every multiplier has registers at its inputs, after the product and after the sum, every block RAM uses its output register, and no path in the data chain has more than one wide addition or comparison between registers. The two longest are the 64-bit sum and the 76-bit peak comparison in `averager.sv`. Look there first if timing fails.
+Timing at 307.2 MHz leaves 3.26 ns per clock. The board files of the RFSoC 4x2 target a −2 part. What the code does about it:
+
+- **Multipliers** have registers at their inputs, after the product and after the sum, so each fits a DSP slice with its pipeline registers in use. DS926 lets such a slice run at 775 MHz in a −2 and 645 MHz in a −1.
+- **Block RAMs** are read through two registers in a row, in the same module, and the first one drives nothing but the second. That is what UG949 asks for, so that Vivado can put the second register inside the RAM. In the Yosys netlist every used block RAM output drives exactly one flip-flop. A −2 block RAM then needs 0.29 ns to deliver its data, and 1.02 ns without that register.
+- **Carry chains:** in the Yosys netlist no path has more than one wide addition or comparison between registers. The longest are the 64-bit sum (eight CARRY8 in a row, `averager.sv`), the 48-bit power sum (six, `power_calc.sv`) and the 76-bit peak comparison (five, then the clock enables of 76 flip-flops, `averager.sv`). Look there first if timing fails, and at the fan-out of the last one.
+
+This is a count, not a timing result. Only Vivado can say that it closes.
 
 ## Resources
 
@@ -128,7 +135,7 @@ Timing at 307.2 MHz leaves 3.26 ns per clock. To help a −1 part meet it, every
 | Block RAM (36 Kb) | 20.5 | 1.9% | Average 8, window 2, FFT feedback 6.5, twiddles 4 |
 | DSP slices | 46 | 1.1% | Ten FFT stages × 4, window 2, power 4 |
 
-These are **Yosys estimates**, not Vivado results. They cover the core alone, without the RF Data Converter, SmartConnect or anything else in the design. Expect Vivado to report fewer flip-flops: Yosys leaves each block RAM's output register outside the RAM, and Vivado can move it in.
+These are **Yosys estimates**, not Vivado results. They cover the core alone, without the RF Data Converter, SmartConnect or anything else in the design. Expect Vivado to report far fewer flip-flops: Yosys leaves the output registers of the block RAMs and all the pipeline registers of the DSP slices outside them, and Vivado can move both in.
 
 The DSP and block RAM counts can be checked by hand, and it is worth doing once: 2048 × 50 bits of feedback memory is three RAMs, because a block RAM 2048 deep is 18 bits wide.
 
@@ -146,7 +153,7 @@ cap.identity(spec.bus.read(regs.ID))
 cap.tone(spec.measure(8), lab_101_dbfs=lab)
 # two tones, 1299.85 and 1300.15 MHz, through a combiner
 cap.two_tones(spec.measure(8), mhz=(1299.85, 1300.15))
-# transmitters off, 50 ohm terminator on ADC_A
+# transmitters off, 50 ohm terminator on ADC_A. Expect about -109 dBFS per bin: the page on the site says why
 cap.floor(spec.measure(0), spec.measure(8), known_spurs_mhz=(1228.8,))
 cap.soak(*spec.soak(60))
 cap.save('my-capture')
@@ -178,8 +185,8 @@ From C, `fwrite` the window to `tone.u64`, `two_tones.u64`, `floor_1.u64` and `f
 - Full-range noise, tones on both sides of the NCO, the largest inputs there are, all zeros, and a single last bit, at N = 64, 256 and 4096, compared with the model bit for bit.
 - Frames back to back, gaps of any length, a run that starts in a moving stream, runs one after another, and a soft reset at four points of a run.
 - 65536 frames of the largest possible power, in the averager alone.
-- Every register, byte strobes, write address and data in either order, and a slow master.
-- `make mutate` makes 32 separate changes to the RTL, one at a time, and the tests catch all of them. They did not at first: a start written during a run slipped through, because the test wrote it before the averager had begun.
+- Every register, byte strobes, write address and data in either order, a slow master, and the five bus channels each at a random pace with reads and writes at the same time.
+- `make mutate` makes 34 separate changes to the RTL, one at a time, and the tests catch all of them. They did not at first: a start written during a run slipped through, because the test wrote it before the averager had begun.
 
 **Testing your own RTL.** The tests in `tests/tb_core.py` touch only the ports of `spectrum_core`, so they work on anything with the same ports. Point them at another folder of Verilog or SystemVerilog with `RTL=path/to/your/rtl python3 -m pytest tests/test_rtl.py -k test_core`.
 

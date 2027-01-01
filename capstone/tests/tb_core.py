@@ -12,6 +12,7 @@ import os
 
 import cocotb
 import numpy as np
+from cocotb.triggers import FallingEdge, with_timeout
 
 import regs
 import spectrum_model as model
@@ -87,6 +88,80 @@ async def small_bus_handshakes(dut):
         await tb.write(regs.AVG_LOG2, k, order=order, bready_after=5)
         assert await tb.read(regs.AVG_LOG2, rready_after=5) == k, order
         assert await tb.read(regs.ID) == 0x53504543
+
+
+@cocotb.test()
+async def small_bus_random_traffic(dut):
+    """The five AXI4-Lite channels each at their own pace: writes queue up behind a slow BREADY, and
+    reads run at the same time. No answer comes early, none is lost, and a valid never falls unanswered."""
+    tb = Bench(dut, N)
+    await tb.start()
+    rng = np.random.default_rng(8)
+    pace = {c: np.random.default_rng(s) for s, c in enumerate("aw w b ar r".split())}
+    values = [int(v) for v in rng.integers(0, 17, 80)]
+    taken = {"aw": 0, "w": 0, "b": 0, "ar": 0, "r": 0}
+    asked: list[tuple[int, int]] = []               # address, and how many writes were answered by then
+
+    async def source(name: str, items, drive) -> None:
+        valid, ready = getattr(dut, f"s_axi_{name}valid"), getattr(dut, f"s_axi_{name}ready")
+        for item in items:
+            await tb.clocks(int(pace[name].integers(0, 4)))
+            drive(item)
+            valid.value = 1
+            while True:
+                go = int(ready.value)
+                await FallingEdge(dut.aclk)
+                if go:
+                    break
+            taken[name] += 1
+            valid.value = 0
+
+    async def sink(name: str, count: int, payload, check) -> None:
+        valid, ready = getattr(dut, f"s_axi_{name}valid"), getattr(dut, f"s_axi_{name}ready")
+        waiting = None
+        while taken[name] < count:
+            go = bool(pace[name].integers(0, 3) == 0)
+            ready.value = int(go)
+            if int(valid.value):
+                now = payload()
+                assert waiting in (None, now), f"{name.upper()} changed while it waited"
+                waiting = now
+                if go:
+                    check(now)
+                    taken[name] += 1
+                    waiting = None
+            else:
+                assert waiting is None, f"{name.upper()}VALID fell before {name.upper()}READY"
+            await FallingEdge(dut.aclk)
+        ready.value = 0
+
+    def write_data(v):
+        dut.s_axi_wdata.value, dut.s_axi_wstrb.value = v, 0xF
+
+    def read_address(a):
+        dut.s_axi_araddr.value = a
+        asked.append((a, taken["b"]))
+
+    def answered(resp):
+        assert resp == 0 and min(taken["aw"], taken["w"]) > taken["b"], "a write was answered before it was complete"
+
+    def data(got):
+        addr, before = asked[taken["r"]]
+        if addr == regs.ID:
+            assert got == regs.ID_VALUE
+        else:                                       # any value written since, or the last one before
+            assert got in ([0, *values])[before:taken["b"] + 3], f"AVG_LOG2 reads {got} after {before} writes"
+
+    dut.s_axi_awaddr.value = regs.AVG_LOG2
+    reads = [regs.ID if v else regs.AVG_LOG2 for v in rng.integers(0, 2, 80)]
+    jobs = [cocotb.start_soon(j) for j in (
+        source("aw", values, lambda v: None), source("w", values, write_data),
+        sink("b", len(values), lambda: int(dut.s_axi_bresp.value), answered),
+        source("ar", reads, read_address), sink("r", len(reads), lambda: int(dut.s_axi_rdata.value), data))]
+    for j in jobs:
+        await with_timeout(j, 200, "us")
+    assert await tb.read(regs.AVG_LOG2) == values[-1]
+    assert int(dut.s_axi_bvalid.value) == 0 and int(dut.s_axi_rvalid.value) == 0, "an answer nobody asked for"
 
 
 # ------------------------------------------------------------------ against the model

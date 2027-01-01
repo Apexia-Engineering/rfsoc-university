@@ -60,6 +60,8 @@ Values outside a slider's range are drawn, but the slider stops at its end, so s
 | Gen 3 RF-ADC full scale | +1 dBm | DS926 |
 | Gen 3 dual RF-ADC noise, small signals, typical | −154 dBFS/Hz | DS926, 5 GSPS tile |
 | Decimation filter | flat to 0.4 of the output rate, 89 dB stop band | PG269 |
+| RF-ADC stream | has a `tready` input and does not use it | PG269 |
+| Real tone and floor in I/Q samples | 6.02 dB lower than in real samples | PG269 mixer equations, arithmetic |
 | Global clock tree at 0.85 V | 775 MHz (-2), 667 MHz (-1) | DS926, BUFG |
 | PS-PL AXI port clock | 333 MHz | DS926 |
 | PS and PL DDR4 of the RFSoC 4x2 | 64 bits at 2400 MT/s | PYNQ base design of the board |

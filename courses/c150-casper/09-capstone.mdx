@@ -1,0 +1,317 @@
+---
+title: "Capstone: spectrum analyzer in CASPER"
+sidebar_label: "9. Capstone"
+sidebar_position: 9
+description: Build the Tier 1 spectrum analyzer from CASPER blocks, decide which parts of the common specification to follow and which to translate, and pass the same six acceptance tests as every other flow.
+tools: [casper, python]
+tool_check: pending
+board_check: pending
+weight: core
+matters: Meeting a specification with a tool that wants to do things its own way, and proving that the result is equivalent, is most of what engineers do with libraries.
+engineer_review: pending
+rfsoc_book:
+  chapters: [10]
+  note: "Complete receivers built with other tools, for comparison."
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import tones from './figures/capstone-two-tones.json';
+import lab from '!!raw-loader!./labs/capstone-casper/casper_spectrum.py';
+
+By the end of this module you have the design of a 307.2 MHz wide spectrum analyzer in CASPER blocks, its host code, and a verdict from the same six tests that every Tier 1 course on this site has to pass. Without a board the verdict is about a model with your bit widths. With one it is about your hardware.
+
+**You need:** modules [6](./06-rfdc-block.mdx) and [7](./07-spectrometer.mdx). The lab needs Python 3 with NumPy. Building needs the [S5](../s5-casper-setup) setup, and the board run needs a loopback cable, a combiner and a 50 Ω terminator.
+
+## Same instrument, other parts
+
+Every Tier 1 course builds this analyzer: [110](../c110-pynq), [120](../c120-vivado-rtl), 130, 140, this one and [160](../c160-model-based). The common specification and a finished core are on the [capstone page](/capstone). Most flows take the core as it is, or write one that matches it bit for bit.
+
+You will not do that. CASPER's strength is that the hard blocks exist already, and they have their own ways. So the first task is one you will meet in every job: go through a specification line by line, and sort it into *must be the same* and *may be different if we can prove that it is as good*.
+
+| The specification says | You do | Same? |
+| --- | --- | --- |
+| 4915.2 MSPS, decimate by 16, NCO at 1228.8 MHz | The same, with −1.2288 GHz in the block | Yes |
+| 4096 channels, 75 kHz apart | `pfb_fir` and `fft` of size 2¹² | Yes |
+| One sample per clock at 307.2 MHz | **Two per clock at 153.6 MHz** | No |
+| Hann window | **A 4-tap filter bank** | No |
+| The average, in a 64-bit word | **The sum**, in a 64-bit word. Python divides | No |
+| Start, busy, done | **It never stops.** A register freezes the result | No |
+| A sticky bit for a gap in the samples | **The converter's own FIFO flags** | No |
+| The six tests and their limits | The same, unchanged | Yes |
+
+The last row is the point. You may change the design. You may not change the test.<FieldNote>Write this table before you build, and have the person who owns the specification read it. Each No is a question that they will ask you in the end. In week one the answer is a conversation. In the last week it is a change request.</FieldNote>
+
+### Why two samples on each clock?
+
+Because CASPER's complex `fft` block refuses one. Its script stops with this text:
+
+```text
+Use fft_biplex for single input per stream
+```
+
+`fft_biplex` handles one sample per clock and always does two streams at once. That would fit if you wanted two inputs. For one input, two samples per clock are simpler, and 153.6 MHz is an easy clock for this chip. The data rate is the same.
+
+<NumericAnswer
+  id="c150-capstone-clocks"
+  title="Clocks per spectrum"
+  prompt="With 2 samples per clock, how many clocks does one spectrum of 4096 channels take? This is the vector length of each accumulator, and the depth of each BRAM."
+  answer={2048}
+  tolerance={0.5}
+  traps={[
+    {value: 4096, why: "That is for one sample per clock."},
+    {value: 8192, why: "More samples on each clock means fewer clocks, not more."},
+  ]}
+  explain="4096 / 2 = 2048. So there are two accumulators of 2048 channels each: one holds the even channels, the other the odd ones. At 153.6 MHz a spectrum takes 13.33 µs, as in every other flow."
+/>
+
+## Draw it
+
+Written from CASPER's models and scripts. Nobody has built it for this course yet.
+
+1. **Platform block:** User IP Clock Rate 153.6, RFPLL PL Clock Rate 122.88. The clock generator makes that exactly, by 10 and then by 8. Check it: `python3 rfdc_clock.py --fs 4915.2 --dec 16 --spc 2 --iq --center 1228.8` in `labs/rfdc-clock`.
+2. **RFDC block:** only tile 226, and in it only the second ADC, which is ADC_A. 4915.2 MSPS, PLL on, reference 491.52. I/Q, decimation 16x, 2 samples, fine mixer, Real → I/Q, −1.2288, Zone 1.
+3. **`bus_create`** joins `m22` and `m23`. **Munge**: four pieces of 16 bits, order `[1, 3, 0, 2]`. That gives I0, Q0, I1, Q1.
+4. **`pfb_fir`:** size 12, 4 taps, Hamming, 2¹ inputs, 16 bits in, 24 out, 18-bit coefficients, **bin width scaling 1.2**.
+5. **`fft`:** size 12, 2¹ inputs, 24 bits, rounding to even. `shift` gets 4095, twelve ones. Its output `of` goes to a sticky register.
+6. **Two `power` blocks**, 24 bits. **Two `simple_bram_vacc`**: length 2048, 64 bits, **46 fraction bits**.
+7. **`acc_cntrl`** with 11 channel bits. **`sync_gen`** for 4096 points, 2 inputs, 4 taps.
+8. **Registers** as below, and two shared BRAMs, 64 bits wide with 11 address bits.
+9. **`hold`.** A register block that takes the value of `hold` each time an accumulation ends. Its output, inverted, gates the write enable of the BRAMs and the count of `acc_cnt`.
+
+| Register | Direction | What it is for |
+| --- | --- | --- |
+| `spec_id` | read | The constant `0x53504543`. Test 1 |
+| `acc_len` | write | Spectra to add up, 1 to 65,536. Not its logarithm |
+| `hold` | write | 1 keeps the last finished result in the BRAMs |
+| `cnt_rst` | write | Clears counters and sticky bits |
+| `sync_cnt`, `acc_cnt` | read | Syncs and finished accumulations since the reset |
+| `sticky` | read | Bit 0: an FFT stage overflowed. Bit 1: an input sample was at full scale |
+| `q1`, `q2` | read | Even and odd channels. 64-bit sums, high word first |
+
+You choose names. CASPER chooses the addresses. That is another difference from the common register map, and a harmless one: in this flow nobody ever types an address.
+
+<Quiz
+  id="c150-why-hold"
+  title="Why freeze?"
+  questions={[
+    {
+      prompt: "Test 4 wants a result made of a single spectrum, `acc_len` = 1. A new one is ready every 13.3 µs. What happens if you read the BRAMs without `hold`?",
+      choices: [
+        {text: "You read one clean spectrum, because reading is fast", why: "Reading 32 kB over the network takes milliseconds. Hundreds of spectra go by in that time."},
+        {text: "`casperfpga` notices and raises an error", why: "It copies memory. It has no idea what the numbers mean."},
+        "You get a patchwork: each piece of the readout comes from a different spectrum",
+      ],
+      answer: 2,
+      explain: "For noise you would hardly see it, and that is what makes it nasty: the test would pass with data that never existed together. Comparing acc_cnt before and after, as in module 7, would fail every single time here. So the logic has to stand still.",
+    },
+  ]}
+/>
+
+## The knob that decides test 2
+
+Test 2 puts a tone at 1300 MHz and compares its level with what the [101](../c101-first-light/08-measuring.mdx) lab reads. They must agree within 1 dB. Now look where 1300 MHz falls:
+
+$$
+\frac{1300 - 1228.8}{0.075} = 949.33
+$$
+
+It is a third of a channel away from a centre. The 101 lab and the other flows use windows, which are forgiving there: a Hann window loses 0.6 dB. CASPER's filter bank with its normal setting loses 1.7 dB, because its channels are flat on top and then fall steeply.
+
+Let the lab try it:
+
+```bash
+cd courses/c150-casper/labs/capstone-casper
+python3 casper_spectrum.py --simulate build/narrow --fault narrow-channels
+```
+
+<GutCheck
+  id="c150-gut-add-a-constant"
+  title="Failed by 0.37 dB"
+  ask="Five tests pass and one misses its limit by a hair. Somebody suggests adding 1.4 dB to the calibration. Then all six pass. Do you agree?"
+  call="wrong"
+  callWhy={{
+    believe: "It would turn the line green. What would it do to a tone at 1299.975 MHz, which is on a channel's centre?",
+    check: "You know enough to decide. Is the error the same for every tone?",
+  }}
+  reasons={[
+    "The error depends on where the tone falls between two channels, so a constant only moves it to other tones",
+    {text: "Calibration constants are not allowed in an acceptance test", why: "They are, when they correct something constant, such as the loss of a cable."},
+    {text: "0.37 dB is within the accuracy of the measurement, so ignore the test", why: "Then it was not a limit. Besides, this is a simulation. Its error is not noise, it comes back every time."},
+  ]}
+  reason={0}
+  tell="Before you correct an error, ask what it depends on. Move the tone by 25 kHz and this one goes away by itself. Then the constant would make every centred tone 1.4 dB too strong, and you would have a passing test and a wrong instrument. The cure belongs where the cause is: in the shape of the channel."
+>
+
+```text
+FAIL    2. Tone: peak at 1299.975 MHz, -25 kHz from 1300.000; -13.78 dBFS, -1.37 dB from the 101 lab
+5 of 6 passed
+```
+
+</GutCheck>
+
+The cure is **bin width scaling**. At 1.2 each channel is 20% wider. At a third of a channel it loses 0.6 dB, as much as the Hann window, and two neighbours cross 3 dB down. That is what most people expect of a filter bank. You pay with a little overlap, which costs nothing here.
+
+<Limits id="c150-tone-vs-101" />
+
+## Run the six tests
+
+```bash
+python3 casper_spectrum.py --simulate build/demo
+```
+
+```text
+flow c150-casper, source: simulated
+PASS    1. ID: reads 0x53504543
+PASS    2. Tone: peak at 1299.975 MHz, -25 kHz from 1300.000; -12.63 dBFS, -0.23 dB from the 101 lab
+PASS    3. Resolution: peaks at 1299.825 and 1300.125 MHz, -18.7 and -18.6 dBFS, with a 66.5 dB dip between them
+PASS    4. Averaging: scatter 5.43 dB with 1 frame, 0.276 dB with 256: 16.1 times less in linear power; the mean floor moved -0.02 dB
+PASS    5. Floor: median -105.1 dBFS per bin, 0.34 dB from lowest to highest over 1106.0 to 1351.6 MHz
+PASS    6. No gaps: 17578 runs in 60.0 s, STATUS 0010: no gap seen
+6 of 6 passed
+```
+
+This is the real judge, `capstone/model/acceptance.py`, and it does not know that CASPER is involved. The class `CasperSpectrum` in the lab translates: it has the same methods as the driver of the other flows, it builds a STATUS word out of CASPER's pieces, and it turns sums into the common number format. So the judge, the plots and the dashboards of the other courses work on your design too.
+
+<GutCheck
+  id="c150-gut-sixty-six"
+  title="Six times better than asked"
+  ask="Test 3 wants a dip of 10 dB between two tones 300 kHz apart. The other flows get 22.8 dB with their Hann window. This one gets 66.5. Believe it?"
+  call="believe"
+  callWhy={{
+    check: "The plot has what you would check: how fast each curve falls on the outer side of the tones, where nothing disturbs it.",
+    wrong: "Very good results deserve suspicion. But ask what the depth of a dip depends on, and what is different here.",
+  }}
+  reasons={[
+    "The dip shows how steep the channels are, and steep channels are what a filter bank is for",
+    {text: "The filter bank has more channels between the tones", why: "Both have the same 75 kHz channels, four of them from one tone to the other."},
+    {text: "The accumulator hides the signal between the tones", why: "It keeps every bit here. And the floor in the plot is where it should be, 105 dB down."},
+  ]}
+  reason={0}
+  tell="Two channels from its centre, a Hann window is still on its skirt. This filter bank is down by more than 70 dB. So the number is good for a reason you can name, and it stops being good where it should: at the noise floor. A surprising result with a mechanism is a discovery. Without one it is a bug."
+>
+
+<Plot data={tones} alt="Two tones at 1299.85 and 1300.15 MHz. With the Hann window they are two wide humps and the valley between them is about 23 dB deep. With the filter bank they are two narrow spikes, and the valley between them reaches about minus 85 dBFS, 66 dB below the peaks" caption="Simulated: the same samples through this design's filter bank and through the golden model's Hann window, 64 spectra each." />
+
+</GutCheck>
+
+Now break it. `--list-faults` names seven mistakes, and each fails the test that is meant to catch it:
+
+| Fault | Fails | Why it looks that way |
+| --- | --- | --- |
+| `narrow-channels` | 2 | The tone is between channels |
+| `iq-swapped` | 2, 3 | Mirrored about 1228.8 MHz: 1300 reads 1157.6 |
+| `no-shift` | 2, 3 | The FFT overflows and false lines are stronger than the tone |
+| `words-swapped` | 2, 3 | Python put the halves of each 64-bit word together the wrong way |
+| `sum-not-mean` | 2, 4 | Everything is too strong by 10 log₁₀ of `acc_len` |
+| `short-accumulator` | 4, 5 | The published format with 34 fraction bits. The noise of a 75 kHz channel is so small that *nothing* is left of it |
+| `fifo` | 6 | The converter's FIFO ran over |
+
+Look at `short-accumulator` once more. In module 7 that format cost 8 dB of the floor. Here, with channels 13 times narrower, the floor reads exactly zero. A width that was nearly enough for one design is useless for the next.<FieldNote>When you copy a block with its settings from one design to another, recompute every width that depends on the channel spacing. Narrower channels hold less noise each, and nothing in the drawing turns red.</FieldNote>
+
+## Test 6, or how to prove that nothing is missing
+
+The common core watches a signal called *valid* and sets a bit if a sample fails to come. CASPER's RFDC block does not show you that signal. Its source says why: the converter cannot wait, and by the time a design is running its samples are valid anyway.
+
+So what can go wrong? Between the converter and the logic sits a small <Term>FIFO</Term>. If the two sides do not run at the same rate, it overflows or runs dry. The converter remembers that, and `casperfpga` can ask:
+
+```python
+flags = rfdc.get_intr_status(2, 1, rfdc.ADC_TILE)
+flags['IXR_FIFOUSRDAT_OF_MASK'], flags['IXR_FIFOUSRDAT_UF_MASK']       # overflow, underflow
+```
+
+`CasperSpectrum` turns either of them into bit 3 of STATUS. The second witness is the count. This design never stops between accumulations, so in 60 seconds it must finish as many as fit:
+
+<NumericAnswer
+  id="c150-soak-count"
+  title="How many in a minute?"
+  prompt="Each accumulation is 256 spectra of 4096 samples at 307.2 MSPS. How many does a design without any pause finish in 60 seconds?"
+  answer={17578}
+  tolerance={2}
+  traps={[
+    {value: 4500000, why: "That is the number of spectra. Divide by 256."},
+    {value: 35156, why: "You used 2048 samples. The transform takes 4096 samples, two on each clock."},
+  ]}
+  explain="256 × 4096 / 307.2 MHz = 3.413 ms, and 60 s / 3.413 ms = 17,578. The other flows stop to hand over each result and finish fewer. Here acc_cnt counts for free. If it is low by more than a few, the fabric clock is not what you think."
+/>
+
+<GutCheck
+  id="c150-gut-cannot-fail"
+  title="A clean bill of health"
+  ask="A colleague runs the 60-second test on a board and sends you this. Do you sign it off?"
+  call="check"
+  callWhy={{
+    believe: "The result may well be true. But look at how the object was made, and ask whether this run could have said anything else.",
+    wrong: "Nothing shows that there was a gap. What is missing is a way for the test to see one.",
+  }}
+  reasons={[
+    "The RFDC object was not passed in, so the gap bit cannot be set, whatever happens",
+    {text: "60 seconds are too short", why: "The specification says 60 seconds. Longer is better, but that is not the flaw."},
+    {text: "17,725 runs are more than the 17,578 that fit", why: "They measured for 60.5 seconds. 60.5 s / 3.413 ms is 17,725."},
+  ]}
+  reason={0}
+  tell="Ask of every green line: could it have been red? Here the second argument is missing, and the code quietly treats 'no witness' as 'nothing happened'. Pass in fpga.adcs['rfdc'] and run it again. Then make it fail once on purpose, for example by setting the tile's PLL to a slightly different sample rate. A test that you have never seen fail is a decoration."
+>
+
+```text
+>>> spec = CasperSpectrum(fpga)
+>>> spec.soak(60.5)
+(17725, 60.5, 2)
+```
+
+An example, worked out from the code in the lab. `2` is the STATUS word: done, no overflow, no gap.
+
+</GutCheck>
+
+## On the board
+
+Load the design, bring the converters to state 15 as in module 6, and run:
+
+```bash
+python3 casper_spectrum.py --board 192.168.2.140 --out my-capture --lab101 -19.7
+```
+
+`--lab101` is what the 101 module 8 lab read on *your* board with the same cable: use your number. It was taken with the PYNQ card, this runs with the CASPER card, so do not touch the cable in between. The script tells you what to connect, and judges the folder at the end. Expect one line in the floor: 1228.8 MHz, the offset spur in the centre channel. The script names it as known, as the rules allow.
+
+Then write down what the tests do not ask. How long did the build take? How much of the chip is used? How many lines did you write yourself? With the same numbers from another flow, you can answer the question that this whole tier is about: [which one would you use next time?](../c101-first-light/09-choosing-a-flow.mdx)
+
+<Ask id="c150-ask-same-tests" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/capstone-casper`, and `make accept` says `6 of 6 passed`.
+- [ ] You can give the reason for each *No* in the first table.
+- [ ] You ran two of the faults and predicted which tests would fail.
+- [ ] If you have licenses: the design builds with positive slack at 153.6 MHz.
+- [ ] If you have a board: a folder with your capture, and the judge's verdict on it.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `spec_id reads 0x00000000` | Another design is loaded, or the constant is not wired to the register | `fpga.listdev()` |
+| `Use fft_biplex for single input per stream` | The number of simultaneous inputs is 2⁰ | Set it to 1, which means 2¹ |
+| Test 2: right level, wrong frequency, 142 MHz too low | I and Q are swapped | The munge order, and `m22` against `m23` |
+| Test 2: 24 dB too strong | The sum was not divided by `acc_len` | It was 256 when you read it, or the script thinks it was 1 |
+| Test 4: the scatter does not improve | You read the same accumulation twice | Look at `hold`. It must go back to 0 |
+| Tests 4 and 5: `the floor reads zero` | Too few fraction bits in the accumulator | 46, not 34 |
+| Nothing for seven seconds after loading | The first sync pulse: 2³⁰ clocks at 153.6 MHz | Wait |
+
+<details>
+<summary>The lab: <code>labs/capstone-casper/casper_spectrum.py</code></summary>
+
+<CodeBlock language="python" title="labs/capstone-casper/casper_spectrum.py">{lab}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- You may change the design. You may not change the test.
+- Sort a specification into what must be the same and what must be shown to be as good.
+- A tone between channels costs a filter bank more than a window. Bin width scaling is the knob.
+- Before you correct an error with a constant, check that it is constant.
+- Ask of every passed test whether it could have failed.
+
+<Sources
+  from={{}}
+  note={<>The Tier 1 capstone's specification, golden model and judge: <code>capstone/</code> in this repository. CASPER's <a href="https://github.com/casper-astro/mlib_devel">mlib_devel</a>, branch m2021a at commit 0b8150e: <code>fft_init.m</code> (the message about one input), <code>pfb_fir_init.m</code>, <code>pfb_coeff_gen_calc.m</code>, <code>sync_gen_init.m</code>, <code>rfdc_mask.m</code> (why there is no valid signal). <a href="https://github.com/casper-astro/casperfpga">casperfpga</a>, branch py38 at f083e0b: <code>rfdc.py</code> (interrupt flags). The structure follows <code>rfsoc4x2_tut_spec_cx.slx</code> in <a href="https://github.com/casper-astro/tutorials_devel">tutorials_devel</a>. All results on this page are from the model. The design has not been drawn in Simulink, built or run on a board for this course yet.</>}
+/>

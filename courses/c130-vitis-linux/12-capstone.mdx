@@ -1,0 +1,326 @@
+---
+title: "Capstone: headless networked spectrum analyzer"
+sidebar_label: "12. Capstone"
+sidebar_position: 12
+description: Put the clocks, the driver and the network together into a spectrum analyzer that starts at power-on, serves many users at once, and passes the six acceptance tests, first simulated and then on the board.
+tools: [python, pytest, petalinux, vitis]
+weight: core
+matters: A server that owns a piece of hardware, serves several clients and survives all of them is what most embedded Linux jobs ask you to build, whatever the hardware is.
+board_check: pending
+tool_check: pending
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/spectrumd/app/publisher.py';
+import protocol from '!!raw-loader!./labs/spectrumd/server/protocol.py';
+import service from '!!raw-loader!./labs/spectrumd/board/spectrumd.service';
+
+By the end of this module you have a spectrum analyzer with no screen and no keyboard. Switch on the board, open a web page on any computer in the network, and see the spectrum. You can change its settings while others are watching, and a script runs the same six acceptance tests as in every other course of this tier, through the network.
+
+**You need:** Python with NumPy. Everything runs on your computer, with the [golden model](/capstone) in place of the board. For the board: the design with `spectrum_core` from [course 120](../c120-vivado-rtl), and modules 7 to 11.
+
+## What you build
+
+```mermaid
+flowchart LR
+  subgraph board ["RFSoC 4x2"]
+    A["RF-ADC, mixer, decimate by 16"] --> B["spectrum_core<br/>window, FFT, average"]
+    B -->|"registers and irq, through UIO"| C["C driver<br/>module 9"]
+    C --> D["publisher<br/>one thread"]
+    D --> E["web server<br/>one thread for each client"]
+  end
+  E --> F["web page"]
+  E --> G["Python client"]
+  E --> H["acceptance tests"]
+```
+
+The logic is the same core as in the other courses: 4096 bins of 75 kHz, 307.2 MHz wide, and an average of 1 to 65536 frames. What is new is everything to the right of it, from the <Term>UIO</Term> driver to the browser.
+
+Start it now, before you read on:
+
+```bash
+cd courses/c130-vitis-linux/labs/spectrumd
+make run            # then open http://localhost:8080
+```
+
+The page says **SIMULATED** in the corner, and the client prints it too. Whatever your instrument shows when there is no hardware behind it, it must say so. Somebody will take a screenshot.
+
+## The sums first
+
+**Time.** One frame takes 13.33 µs. With 256 averages a run lasts 3.41 ms, and then the program copies 32,768 bytes out of the register window: 8192 reads of 32 bits. If one read takes 200 ns, that is 1.6 ms. Measure it on your board, because it decides how long the analyzer is blind between two runs.
+
+**Network.** One spectrum is a block of 32,832 bytes, so a client that gets 20 a second needs 5.3 Mb/s. Compare that with the 9.83 Gb/s of the samples it was made from. The PL did the work of throwing away what nobody can look at.
+
+<NumericAnswer
+  id="c130-clients"
+  title="How many viewers?"
+  prompt="Each viewer fetches 20 blocks of 32,832 bytes a second over TCP. How many viewers fill a gigabit link that carries 941 Mb/s?"
+  answer={179}
+  tolerance={1.5}
+  traps={[
+    {value: 1433, why: "You counted bytes as bits. 32,832 bytes are 262,656 bits."},
+    {value: 22, why: "You counted the 8 twice. 941 Mb/s is already in bits."},
+    {value: 3583, why: "That is for one block a second each."},
+  ]}
+  explain="32,832 × 8 × 20 = 5.25 Mb/s for each viewer, and 941 / 5.25 = 179. The processor will give up long before the link does. That is a good place to be: you know which part to measure."
+/>
+
+<Limits id="c130-spectrum-rate" />
+
+## One owner, many readers
+
+Here is the design decision of the whole project. Three people open the page. Who starts the core?
+
+The obvious answer is that each request makes a run and returns the result. It is ten lines, it works on your desk, and it breaks in three ways as soon as there is a second client:
+
+- **Two requests start the same core.** The second start is ignored while the core is busy, or its settings replace the first one's in the middle.
+- **A slow client slows the instrument.** While one thread waits for a phone on bad Wi-Fi, nobody measures.
+- **Nobody knows what they got.** You set 256 averages, somebody else sets 1, and your answer has one of the two.
+
+The other answer: **one thread owns the instrument.** It measures back to back, whether anybody is listening or not, and keeps the newest result. Every client takes the newest when it is ready for it. Changes of settings are handed to that thread, which makes them between two runs.
+
+A client that is too slow misses spectra. That is right. Nobody wants to see all the spectra, late. People want the newest one, now.
+
+Two numbers in each block make this honest:
+
+- **`seq`** counts the runs. If a client has seen 120 and gets 135, it knows that it missed 14. The web page shows it.
+- **`settings_id`** grows with each change. The answer to a change is the new number, and the client then asks for a spectrum with that number or a later one.
+
+<GutCheck
+  id="c130-gut-not-shown"
+  title="Four not shown"
+  call="believe"
+  callWhy={{
+    check: "Compare the two speeds: how long is one run, and how often can a browser draw?",
+    wrong: "Is there any spectrum that the user needed and did not get? What would the page look like if it showed all of them?",
+  }}
+  reasons={[
+    "The instrument is faster than the browser. The page shows the newest result and says how many it skipped, as it should",
+    {text: "The network loses packets", why: "HTTP runs over TCP, so nothing is lost on the way. Those spectra were never asked for."},
+    {text: "The server drops results because its queue is full", why: "There is no queue. That is the point of the design: nothing can fill up."},
+  ]}
+  reason={0}
+  tell="Skipping is only a fault if nobody can see it. A display needs the newest picture. A recorder needs every one, and then I would look at this number with other eyes and give the recorder its own file on the board. Know which of the two you are building."
+>
+
+The line at the top of the web page, with the simulated core, after the averages were set to 8:
+
+```text
+peak 1299.975 MHz  -12.7 dBFS     run 593, 4 not shown
+```
+
+</GutCheck>
+
+<GutCheck
+  id="c130-gut-old-settings"
+  title="Averaging makes no difference"
+  call="wrong"
+  callWhy={{
+    believe: "256 averages must cut the scatter 16 times, in any spectrum analyzer and any weather. It was not the averaging that failed.",
+    check: "The theory has already told you what this should be: 5.6 dB belongs to one frame and 0.27 dB to 256.",
+  }}
+  reasons={[
+    "The second spectrum was finished before the new setting took effect: seq went up by 1, and its run had already begun when the client asked for 256",
+    {text: "The noise floor should have dropped by 24 dB", why: "Averaging power does not lower the floor. It makes it smoother."},
+    {text: "Both spectra show the tone at the same level", why: "They should. A tone does not change with averaging."},
+  ]}
+  reason={0}
+  tell="A setting travels through a queue, and results that were already on the way arrive after it. Every instrument has this, also the expensive ones in the rack. I ask for a result that carries the number of my settings. If an instrument cannot do that, I throw the first result after a change away."
+>
+
+A script sets 256 averages and reads the next spectrum. It works out the scatter of the noise floor in dB:
+
+```text
+seq 4410   1 average     scatter 5.58 dB
+PUT avg_log2 = 8
+seq 4411                 scatter 5.61 dB
+```
+
+An example for this page. The first number is what one frame gives: see [the capstone page](/capstone).
+
+</GutCheck>
+
+## The protocol
+
+Write down what goes over the network before you write the code that sends it. Here it is, and it fits on a page:
+
+| Request | Answer |
+| --- | --- |
+| `GET /api/info` | what this is: ID, sample rate, NCO, simulated or not (JSON) |
+| `GET /api/spectrum?after=N&settings=S` | waits until there is a spectrum newer than N, measured with settings S or later, and sends it as a block |
+| `PUT /api/settings` | `{"avg_log2": 8}` → `{"settings": 5}`, or an error with a sentence in it |
+| `GET /api/health` | runs, the two sticky bits, the last error (JSON) |
+| `POST /api/reset` | clears the sticky bits |
+
+<details>
+<summary>The block: <code>server/protocol.py</code></summary>
+
+<CodeBlock language="python" title="labs/spectrumd/server/protocol.py">{protocol}</CodeBlock>
+
+</details>
+
+Four choices in it are worth copying:
+
+- **HTTP.** It is not the fastest way. But a browser, `curl`, Python and MATLAB speak it, and so does the engineer who has to find a fault at a customer's site with nothing but a laptop.
+- **Binary for the spectrum, JSON for the rest.** The core's powers have 64 bits. JavaScript reads every number in a JSON text as floating point, with 53, and drops the rest without a word.
+- **The powers are sent as the core wrote them,** in linear units, and not as dB. The client makes the dB. So a recorded block can go straight into the acceptance tests, and averaging two of them later gives the right answer.
+- **The client asks, and the server never pushes.** A slow client then asks less often, all by itself, and no queue grows anywhere.
+
+Try it without the page:
+
+```bash
+curl -s localhost:8080/api/info
+curl -s localhost:8080/api/health
+curl -s -X PUT -d '{"avg_log2": 99}' localhost:8080/api/settings
+```
+
+The last one answers `{"error": "avg_log2 is a whole number from 0 to 16"}`, and the server goes on. Check every number that comes from a network before it reaches a register.
+
+## The lab
+
+`app/publisher.py` is yours. The starter is the ten-line version:
+
+<CodeBlock language="python" title="labs/spectrumd/app/publisher.py">{starter}</CodeBlock>
+
+```bash
+SRC=app make run    # try it. One browser works. Open two
+make test
+```
+
+The tests put six readers on an instrument that notices when two threads touch it at once. They stop reading for a while, change settings in the middle of runs, and make the instrument fail and come back. Then they start the whole server and run the acceptance tests through its socket.
+
+<Parsons
+  id="c130-owner-loop"
+  title="The loop of the owner"
+  prompt="Put the body of the measuring thread's loop in order. One line does not belong."
+  lines={[
+    "while jobs are waiting: do them, and answer whoever asked",
+    "power, status = instrument.run(avg_log2)",
+    "make a Block with the next seq and the settings_id of this run",
+    "with changed: newest = block",
+    "with changed: notify_all()",
+  ]}
+  distractors={[{text: "wait until the slowest client has read the last block", why: "Then the slowest client sets the speed for everybody. A phone in a pocket would stop the instrument."}]}
+/>
+
+<FieldNote>Why a queue for the settings, and not a lock around the hardware? We tried the lock first. The measuring thread gives it back for a microsecond between two runs and takes it again at once, and in Python the waiting thread hardly ever gets in between. A change of settings then takes seconds, or never happens. If one thread does nearly all the work, let the others leave it a note.</FieldNote>
+
+## The acceptance tests
+
+They are the same six for every flow. The client in `server/client.py` runs them through the network and hands the data to the judge in `capstone/model/acceptance.py`:
+
+```bash
+make accept
+```
+
+```text
+flow c130-vitis-linux, source: simulated
+PASS    1. ID: reads 0x53504543
+PASS    2. Tone: peak at 1299.975 MHz, -25 kHz from 1300.000; -12.67 dBFS, -0.26 dB from the 101 lab
+PASS    3. Resolution: peaks at 1299.825 and 1300.125 MHz, -18.7 and -18.7 dBFS, with a 21.0 dB dip between them
+PASS    4. Averaging: scatter 5.41 dB with 1 frame, 0.263 dB with 256: 17.2 times less in linear power; the mean floor moved +0.18 dB
+PASS    5. Floor: median -103.4 dBFS per bin, 0.44 dB from lowest to highest over 1106.0 to 1351.6 MHz
+PASS    6. No gaps: 1177 runs in 64.3 s, STATUS 0010: no gap seen
+6 of 6 passed
+```
+
+Read the first line again. These numbers come from the <Term>golden model</Term> with made-up noise. They prove that your software handles the data correctly. They say nothing about a converter.
+
+<GutCheck
+  id="c130-gut-17-times"
+  title="17.2 is not 16"
+  call="believe"
+  callWhy={{
+    check: "Run it again and you get 16.5, or 15.4. What kind of number moves like that?",
+    wrong: "The square root of 256 is 16 exactly. The scatter that you measure from a few thousand bins is not exact at all.",
+  }}
+  reasons={[
+    "Both scatters are estimates from about 3000 noisy bins, so their ratio moves by several percent from run to run. 17.2 is inside that",
+    {text: "The averaging is better than in theory, because the FFT is scaled", why: "Scaling changes the level and not the ratio. Nothing averages better than the square root of N."},
+    {text: "The simulated noise is not quite random", why: "It is random, and that is the reason for the spread."},
+  ]}
+  reason={0}
+  tell="I expect 16, give or take one or so. We ran the model with 16 different noises and got 15.4 to 17.1. I would worry about 16.00 three times in a row. What would stop me is 8 or 30. Half the effect means that only 64 of the frames were different ones. Twice the effect means that somebody averaged more than they said."
+>
+
+Two runs of the acceptance tests, minutes apart, with nothing changed. The ends of the lines are cut off:
+
+```text
+PASS    4. Averaging: scatter 5.37 dB with 1 frame, 0.267 dB with 256: 16.5 times less in linear power
+PASS    4. Averaging: scatter 5.41 dB with 1 frame, 0.263 dB with 256: 17.2 times less in linear power
+```
+
+</GutCheck>
+
+## On the board
+
+Build the C driver as a library and install what the board needs. It is seven files, and Python's standard library does the rest:
+
+```bash
+make install DESTDIR=/opt/spectrumd
+groupadd --system uio
+cp board/99-spectrum.rules /etc/udev/rules.d/
+cp board/*.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now rf-up spectrumd
+```
+
+<CodeBlock language="ini" title="labs/spectrumd/board/spectrumd.service">{service}</CodeBlock>
+
+Look at what the service does not do. It does not run as root, because a rule gives the group `uio` the one device it needs. It does not wait for the network. And it does not start without `rf-up`, so you never get a page full of noise from a board whose clocks are dead.
+
+We checked both service files with `systemd-analyze verify`, and the driver behind the library against a simulated core. Nobody has run this on a board yet.
+
+Then pull the network cable, switch the board off and on, wait, and put the cable in. If the page comes up, it is headless.
+
+For the acceptance tests on hardware, run the client on your computer. It asks you to connect things and waits:
+
+```bash
+python3 server/client.py http://<board>:8080 --accept captures --lab-101-dbfs <level from 101 module 8>
+```
+
+Test 2 needs the level that the 101 lab reads for the same tone with the same cable. Test 3 needs two tones: combine the two DACs, or use a generator. Test 5 needs a 50 Ω terminator, and the names of the lines you can explain, such as `--spur 1228.8`.
+
+<FieldNote>This server has no password and no encryption, and it listens on every network that the board is on. That is fine on a bench and wrong anywhere else. The usual cure is not to write a login yourself. Bind it to localhost and put a proper web server with TLS and accounts in front of it.</FieldNote>
+
+<Ask id="c130-ask-many-clients" />
+
+## Make it yours
+
+- **Tune it from the page.** The board refuses a new NCO frequency now, with a sentence that says why. Add `rf_tune` from [module 6](./06-rfdc-driver-libmetal.mdx) to the library.
+- **Two instruments.** A second core on another receiver, and `/api/spectrum?rx=1`.
+- **Record.** Save one block a second for a week, and draw a waterfall. 32,832 bytes a second are 19.9 GB in a week, so look at the card first.
+- **Close the blind time.** Give the core a second result memory, so that one run fills it while the program reads the other.
+
+## Check your work
+
+- [ ] `make test` passes, with six of six acceptance tests, simulated.
+- [ ] Two browsers on one server, with different window sizes, both stay live.
+- [ ] You can explain what happens to a client that is asleep for a minute.
+- [ ] On a board: it comes back after a power cycle without the network, and after you kill the process.
+- [ ] On a board: six of six, with your own numbers in `captures/capture.json`.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The page says *no data: no spectrum in 10 s* | No run finishes. `/api/health` has the last error | `Connection timed out` is the interrupt: module 8 |
+| It works as root and not as a service | The udev rule is not active, or the group does not exist | `ls -l /dev/uio0`, `udevadm trigger` |
+| The first spectrum after a change looks like the old one | The client did not ask for the new settings number | `settings=` in the request |
+| The gap badge turns red and stays | A clock without a sample, once. The bit is sticky | Clear it and watch. If it comes back, compare the sample clock with the converter's output rate |
+| The page is mirrored: a tone moves the wrong way | I and Q are exchanged in front of the core | Swap them in the block design. Test 2 catches it |
+| `rf-up` has failed, and nothing else started | As it should be | `journalctl -u rf-up`, then module 7 |
+
+## What to remember
+
+- One thread owns the hardware. Everybody else gets its newest result.
+- Number your results and number your settings, or nobody knows what they are looking at.
+- A slow reader must never slow the instrument.
+- Say *simulated* wherever a simulated number can be seen.
+- Headless means tested without the network, without a login and with the power switch.
+
+<Sources
+  from={{}}
+  note={<>The <a href="https://github.com/Apexia-Engineering/rfsoc-university/tree/main/capstone">capstone core, golden model and acceptance tests</a> of this course. Python's documentation for <a href="https://docs.python.org/3/library/http.server.html">http.server</a> and <a href="https://docs.python.org/3/library/threading.html#condition-objects">threading.Condition</a>. <a href="https://www.rfc-editor.org/rfc/rfc9110">RFC 9110</a> (HTTP). The systemd manual: <a href="https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html">systemd.exec</a> and <a href="https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html">systemd.service</a>. The acceptance reports were printed by the lab.</>}
+/>

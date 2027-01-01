@@ -40,4 +40,4 @@ check: solution pipe
 	else echo "check: the design in rtl/ fails, as it should"; fi
 
 clean:
-	@rm -rf build __pycache__ tests/__pycache__
+	@rm -rf build vunit_out __pycache__ */__pycache__ ../__pycache__

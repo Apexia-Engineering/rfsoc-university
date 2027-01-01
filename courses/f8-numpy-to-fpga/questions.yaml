@@ -1,0 +1,71 @@
+- id: f8-ask-port-plan
+  level: new-grad
+  question: "Here is a NumPy script that filters a recording. How would you go about moving it into an FPGA?"
+  answer: "First I would check that it needs to move: taps times sample rate against what the processor can do. Then I would make the Python stream: take one sample at a time, with every bit of memory written down as state, and prove that version matches the original. Next I would turn it into integers with chosen widths, and freeze its inputs and outputs as test vectors. Only then would I write RTL, and check it against those vectors in simulation, with gaps in the input. Timing and resources come last, in Vivado."
+  weak: "Starts with the HDL, or says 'use HLS'. Leaves out that the whole-array version has to become a streaming version first, or never says how the result would be proved equal to the original."
+  follow: "Which lines of the script would worry you most?"
+  lesson: f8-numpy-to-fpga/what-changes
+
+- id: f8-ask-golden-model
+  level: engineer
+  question: "What is a golden model, and how do you know it is right?"
+  answer: "It is a software model that gives exactly the bits the hardware should give, with the rounding, the widths and the overflow rule written into it. The hardware has to match it with zero differences. I check the model itself two ways. Against floating point, to see that the error is as small as I planned. And against a separate calculation of the same integers, done another way, on inputs that reach the corners: full scale, both clamps, exact halves. Then I freeze its inputs and outputs in files with a checksum, so it cannot drift."
+  weak: "Calls the floating-point script the golden model and compares with a tolerance. Or has no answer to the second half, which is what the question is really about."
+  follow: "The RTL and the model agree on a million samples. How could both still be wrong?"
+  lesson: f8-numpy-to-fpga/golden-model
+
+- id: f8-ask-word-length
+  level: engineer
+  question: "How do you choose the word lengths in a fixed-point filter?"
+  answer: "From both ends. For the top I work out the worst case: the sum of the absolute taps times the largest input, then log2 rounded up plus a sign bit. I check it against real data, but I do not size it from data. For the bottom I start from the noise I can accept. Rounding leaves 0.289 LSB rms, so the required SNR and the signal level give me the output width at 6 dB a bit. Then I make everything in front of the output rounding about 10 dB quieter, so that it does not matter. Last I check that the multiplier fits the DSP slice."
+  weak: "'I ran it with real data and added two bits for safety.' That finds the widths that data needed, not the ones the next signal will need, and it says nothing about noise."
+  follow: "The output is right for months, and then one customer reports clicks. Where do you look first?"
+  lesson: f8-numpy-to-fpga/fixed-point
+
+- id: f8-ask-math-or-stream
+  level: new-grad
+  question: "An RTL filter does not match its Python model. Without opening a waveform, how do you tell whether the arithmetic or the handshake is wrong?"
+  answer: "I send a few samples I can work out by hand, back to back, with both full-scale ends and a negative sum that does not divide evenly. If that fails, the arithmetic is wrong, and the size of the error says how: one step is rounding, a large power of two is a missing bit. If it passes, I send the same samples with one empty clock in the middle and junk on the bus. The numbers must not change. If they do, and the damage lasts as long as the filter's memory, the delay line moved when no sample was accepted."
+  weak: "'I would look at the waveforms.' That works, slowly, and it does not separate the two cases. Or sends random data with random gaps first, where both bugs show at once."
+  follow: "Your gap test passes. What would you check about the testbench before you believe it?"
+  lesson: f8-numpy-to-fpga/two-bugs
+
+- id: f8-ask-trust-a-pass
+  level: engineer
+  question: "Your cocotb test says the RTL matches the NumPy model. Why should I believe it?"
+  answer: "Three reasons I can show you. It compared as many outputs as samples went in, and the log prints that number. The vectors reach the corners: full scale in both directions, both clamps, exact halves, and random gaps with junk on the bus. And I have seen it fail: I planted bugs one at a time, a missing tap, a narrow sum, a wrong rounding, a valid that never comes, and it caught each of them. The model was checked separately, against exact integers."
+  weak: "'It passed with a million random samples.' That says how long it ran. It does not say how many outputs were compared, or whether the input was ever loud, and nobody has seen it fail."
+  follow: "The test finds that every output is wrong. What do you try first?"
+  lesson: f8-numpy-to-fpga/verify-with-cocotb
+
+- id: f8-ask-four-per-clock
+  level: engineer
+  question: "Your filter runs at one sample per clock and the ADC delivers four. What do you change?"
+  answer: "I cannot run the clock four times faster, so I build four lanes. They are not four separate filters: each output still needs consecutive samples, and those are spread across the lanes. So all four share one delay line, N + 3 samples long, which moves by four on every clock, and each lane reads its window from a different starting point. That costs four times the multipliers, fewer if the taps are symmetric. The same test vectors have to pass, packed four to a word, oldest in the low bits."
+  weak: "'I would put down four copies of the filter.' That gives every copy every fourth sample, and a response that repeats at a quarter of the sample rate."
+  follow: "How would the same change look for a filter with feedback?"
+  lesson: f8-numpy-to-fpga/parallelize
+
+- id: f8-ask-how-much-faster
+  level: engineer
+  question: "You moved a filter from Python to an FPGA. How much faster is it?"
+  answer: "It depends on what you compare it with, so I give you the parts. The FPGA does 1200 million samples per second: four per clock, counted in simulation, at a 300 MHz clock that I still have to confirm with a timing report. Optimized C on one core does 126 million, so the ratio is about ten. Against the original Python loop it is 2,500, but most of that is Python. If the samples start in the processor's memory, the transfer has to be added, and below a few thousand samples per block it does not pay at all. The stronger argument is latency: 27 nanoseconds, always."
+  weak: "Gives one large number with no baseline, no block length and no word about transfers. Or calls a computed number measured."
+  follow: "What would you have to measure on the board before you put that number in a report?"
+  lesson: f8-numpy-to-fpga/benchmark
+
+- id: f8-ask-rtl-or-hls
+  level: engineer
+  question: "Would you write this DSP block in RTL or in HLS?"
+  answer: "I ask three things. Who will change it next year: if they read C++ and not HDL, that counts. What is hard about it: long arithmetic that we will rearrange suits HLS, while interfaces, clock crossings and exact timing suit RTL. And does it exist as an IP core, because then I write neither. Whichever it is, I start with an integer golden model and a testbench that only sees the ports. That way the choice can be undone, and I can hold the HLS result and the RTL to the same vectors."
+  weak: "Gives a preference with no reason attached, such as 'HLS is for people who cannot write RTL' or 'nobody writes RTL any more'."
+  follow: "C simulation passes and the board gives wrong results. What could be different?"
+  lesson: f8-numpy-to-fpga/pick-a-route
+
+- id: f8-ask-walk-me-through
+  level: new-grad
+  question: "Walk me through a DSP design you took from an algorithm to RTL."
+  answer: "An FM receiver. I started from a NumPy version and turned it into an integer model, with a width and a rounding rule for every signal, and checked that against floating point: half a step of error rms. Then I froze inputs and outputs for each block. The samples are slow, 1.92 million per second, so I folded: one multiplier per filter, and a clock at least 16 times the sample rate. I wrote the blocks one at a time, each with its own cocotb test, full-scale corners and random gaps. The bug I remember is the phase difference: I gave it an extra bit to be safe, and that broke it, because a phase has to wrap. The chain matched the model on all 1920 audio samples."
+  weak: "Lists the tools and the blocks, and cannot say how they know that it works, why the widths are what they are, or what went wrong on the way."
+  follow: "What would you change to receive ten stations at once?"
+  lesson: f8-numpy-to-fpga/capstone-fm-receiver

@@ -3,8 +3,11 @@
 # SPDX-License-Identifier: MIT
 """Use the module 3 design from PYNQ. On the board:
 
-    sudo -E python3 bram_share.py          (from a shell where the PYNQ environment is active)
+    sudo -E python3 bram_share.py            (from a shell where the PYNQ environment is active)
+    sudo -E python3 bram_share.py --loaded   the same without loading the design again, which would
+                                             disarm an ILA that waits for this run (module 4)
 """
+import sys
 import time
 
 import numpy as np
@@ -37,7 +40,7 @@ class BramShare:
 def main() -> None:
     from pynq import MMIO, Overlay
 
-    Overlay("bram_share_top.bit")
+    Overlay("bram_share_top.bit", download="--loaded" not in sys.argv)
     design = BramShare(MMIO(GPIO, 0x1000), MMIO(BRAM, 0x2000))
     x = 0.5 * np.exp(2j * np.pi * 100 * np.arange(WORDS) / WORDS)
     y, clocks = design.conjugate(x)

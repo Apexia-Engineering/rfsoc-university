@@ -1,0 +1,373 @@
+---
+title: Clocks and MTS from software
+sidebar_label: "7. Clocks and MTS"
+sidebar_position: 7
+description: Start the clock chips of the RFSoC 4x2 from your own C program, prove that they answer and lock, restart the converter tiles and run multi-tile sync, in the only order that works.
+tools: [python, pytest, vitis, petalinux]
+weight: core
+matters: Every RFSoC product needs a program that brings up the clocks at power-on with nobody watching, and most of the mornings when a board does not start end in this program.
+board_check: pending
+tool_check: pending
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import clockup from '!!raw-loader!./labs/clock-up/app/clockup.c';
+import rfup from '!!raw-loader!./labs/clock-up/board/rf_up.c';
+
+By the end of this module you can write the program that runs before everything else on an RFSoC: it starts the clock chips over SPI, checks that each one answers and has locked, restarts the converter tiles, aligns them, and names the part that failed if one did.
+
+**You need:** a C compiler and Python for the lab, which runs on a simulated board. [110 module 8](../c110-pynq/08-xrfclk.mdx) explains the frequencies inside the register files, and [201 module 3](../c201-multi-tile-sync/03-mts-ip-and-driver.mdx) explains what multi-tile sync does. This module is about the software around them.
+
+## Why PYNQ's three lines are not enough
+
+In a notebook you call `init_rf_clks()`, look at a plot, and call it again if the plot is empty. You are the error handling. A product has nobody in that seat. Its start-up program must do four things that the notebook left to you:
+
+1. Talk to the right chips, in the right order, with the pauses they need.
+2. Find out whether it worked, without a plot.
+3. Say which part failed, in a log that somebody reads next week.
+4. Leave the board in the same state every time.
+
+Here is the order, and the reason for each arrow:
+
+```mermaid
+flowchart TD
+  A["LMK04828: program, wait for lock"] -->|"245.76 MHz must be there before the synthesizers calibrate"| B["Two LMX2594: program, wait 10 ms, calibrate, wait for lock"]
+  B -->|"the tiles start only on a clean clock"| C["Converter tiles: restart, wait for state 15"]
+  C -->|"tiles, PL clock and SYSREF all running"| D["Multi-tile sync, if the design needs it"]
+  D -->|"a change of clocks undoes the sync"| E["Your application"]
+```
+
+Nothing in this chain survives a step back. Reprogram the LMK, and the synthesizers, the tiles and the sync are all void, whatever their status registers still say.
+
+<Parsons
+  id="c130-clock-order"
+  title="Start-up, in order"
+  prompt="Put the calls of a start-up program in order. Two lines do not belong."
+  lines={[
+    "program the LMK04828, wait for its lock",
+    "program both LMX2594, wait for their lock",
+    "XRFdc_StartUp(&rf, XRFDC_ADC_TILE, -1);",
+    "wait until every enabled tile is in state 15",
+    "XRFdc_MultiConverter_Sync(&rf, XRFDC_ADC_TILE, &cfg);",
+    "start the capture",
+  ]}
+  distractors={[
+    {text: "program the LMX2594 again, to be safe", why: "Between the sync and the capture, this throws the alignment away. The tiles may even show state 15 afterwards."},
+    {text: "sleep(5), then start the capture", why: "A fixed sleep hides a failure and wastes the time when there is none. Wait for a condition, with a limit."},
+  ]}
+/>
+
+## Reaching a chip: spidev
+
+On the 4x2 all three chips hang on SPI controller 0 of the processor system, with one chip select each. Linux can give a user program an SPI bus as a file through its **<Term>spidev</Term>** driver: `/dev/spidev1.0` is bus 1, chip select 0. One call sends and receives at the same time:
+
+```c
+struct spi_ioc_transfer t = {
+    .tx_buf = (uintptr_t)out, .rx_buf = (uintptr_t)in, .len = 3, .bits_per_word = 8,
+};
+ioctl(fd, SPI_IOC_MESSAGE(1), &t);      /* speed and mode come from the device tree */
+```
+
+There is one hurdle. Linux attaches `spidev` only to device tree nodes whose `compatible` it knows, and `ti,lmk04828` is not on its list. PYNQ solves it at run time, and so can you, as root:
+
+```bash
+cd /sys/bus/spi/devices
+grep -l lmk */of_node/compatible        # which one is the LMK? For example spi1.0
+echo spidev > spi1.0/driver_override
+echo spi1.0 > /sys/bus/spi/drivers/spidev/bind
+```
+
+Both chips take 24-bit words, and the fields differ:
+
+| | Read bit | Address | Data | Order of a file |
+| --- | --- | --- | --- | --- |
+| LMK04828 | bit 23 | bits 20 to 8 | 8 bits | rising addresses |
+| LMX2594 | bit 23 | bits 22 to 16 | 16 bits | **falling** addresses, R112 to R0 |
+
+By the board's schematic, chip select 0 is the LMK, 1 is the synthesizer for the ADC tiles and 2 the one for the DAC tiles. PYNQ's device tree names the last two the other way round. As long as both get the same file, nobody can tell. On the day you give them different ones, check with the lock LEDs which chip you reached.
+
+<NumericAnswer
+  id="c130-spi-word"
+  title="Read one register"
+  prompt="You want to read register 36 of an LMX2594, the N divider. Work out the 24-bit word in hexadecimal, and enter it as a decimal number."
+  answer={10747904}
+  tolerance={0}
+  hint="Set bit 23, put 36 into bits 22 to 16, and leave the data at zero."
+  traps={[
+    {value: 2359296, why: "That is 0x240000, the write of a zero to register 36. You have just stopped the synthesizer. Reads need bit 23."},
+    {value: 8397824, why: "That puts 36 into bits 15 to 8, where the LMK04828 keeps the low part of its address."},
+  ]}
+  explain="0x80 | 36 = 0xA4 in the first byte, then two bytes of zeros: 0xA40000, which is 10,747,904. One wrong bit turns a read into a write, so build these words in one function and test that function."
+/>
+
+## Does anybody answer?
+
+The data that comes back is where start-up programs fool themselves. Look at how the 4x2 is wired. According to its schematic, the line that carries answers has a 10 kΩ pull-up. Each chip drives that line through a small gate, which opens while the chip is selected. And each chip has only one pin for it, which shows *either* the answer to a read *or* the chip's lock signal:
+
+| Chip | Pin | Set by | In the register files that PYNQ loads |
+| --- | --- | --- | --- |
+| LMK04828 | Status_LD2 | register `0x16E`, bits 7 to 3 | 2: lock of PLL2 |
+| LMX2594 | MUXout | R0, bit 2 | 1: lock detect |
+
+The same pins drive the lock LEDs, which is why the files choose lock. So with PYNQ's files loaded, **every read returns the lock signal**, once for each bit: all ones if the chip is locked, all zeros if not.
+
+That is a gift, because you can test for lock without changing a register. It is also a trap:
+
+<GutCheck
+  id="c130-gut-all-ones"
+  title="Locked, says the program"
+  call="check"
+  callWhy={{
+    believe: "It may be true. But what would this program print if the cable to the chip were cut?",
+    wrong: "The chip may well be locked. The reading just does not prove it.",
+  }}
+  reasons={[
+    "All ones is also what an empty bus reads, because of the pull-up: no chip, no power and the wrong chip select look the same",
+    {text: "A lock bit is a single bit, so 0xFF cannot be right", why: "With the pin set to lock detect, 0xFF is exactly what a locked chip gives. The value is fine. It is not enough."},
+    {text: "The LMK cannot be read on this board", why: "It can, once its pin is switched to readback."},
+  ]}
+  reason={0}
+  tell="All ones and all zeros are what wires say when nobody is talking. Before I believe a status bit, I read something that can only come from the right chip: an ID. The LMK04828 has one, 6, 208, 91 in registers 3 to 5. A chip without an ID gets a write, a read back and a compare."
+>
+
+A start-up program on a board whose power supply was repaired this morning. It reads the lock bit, and nothing else:
+
+```text
+LMK: status 0xFF, PLL2 locked
+LMX: status 0xFFFF, locked
+LMX: status 0xFFFF, locked
+```
+
+</GutCheck>
+
+So the program asks for identity first:
+
+1. Set `0x16E` to `0x3B`: the pin now shows read-back data.
+2. Read registers `0x003`, `0x004` and `0x005`. They must be 6, 208 and 91.
+3. Put `0x16E` back to what the file says. The LED works again, and a read means lock again.
+
+The synthesizer has no ID register. Write R0 with bit 2 cleared, read the N divider back, and compare it with the file. Clear bit 3, FCAL_EN, in that same write. That bit starts a calibration each time it is written as 1, and you do not want one now.
+
+<Limits id="c130-spi-status" />
+
+<FieldNote>The schematic shows 12 kΩ in series with each SPI wire. With 10 pF of pin and trace behind it, such a resistor makes a time constant of 120 ns. That is nothing at the device tree's 500 kHz, and it ruins the bus at 10 MHz. If you raise the speed because start-up seems slow, this is what you will meet.</FieldNote>
+
+## The wait that fails one morning in three
+
+TI's data sheet asks for this sequence at every power-up of an LMX2594: reset, release the reset, write all registers from the highest to the lowest, **wait 10 ms**, then write R0 once more with FCAL_EN set. The chip's oscillator covers 7.5 to 15 GHz in bands, and the calibration picks the band. It picks it once, with whatever is on its input at that moment.
+
+Two mistakes follow from that, and both pass a quick test at the bench:
+
+- **Too early.** The LMK is not stable yet when the synthesizer calibrates. It settles on a band for a frequency that is no longer there.
+- **No pause.** The last R0 goes out right behind the others. Most starts are fine.
+
+A fault of this kind has a signature: it depends on the start and not on the board. The lab's simulated synthesizer fails on one start in three when the pause is missing, and the test starts it nine times.
+
+<NumericAnswer
+  id="c130-start-runs"
+  title="How many starts prove it?"
+  prompt="A start-up program fails on 1 start in 20. You test it with 10 power cycles. What is the chance, in %, that you see no failure at all?"
+  answer={59.9}
+  tolerance={0.3}
+  unit="%"
+  traps={[
+    {value: 50, why: "10 × 5% = 50% is the expected number of failures times 100, not a probability."},
+    {value: 40.1, why: "That is the chance to see at least one. The question is about seeing none."},
+    {value: 95, why: "That is one start."},
+  ]}
+  explain="0.95 to the power of 10 is 0.599. Six times out of ten, a tester who is careful enough to do ten power cycles calls this program good. To be 95% sure of catching it you need 59 cycles, because 0.95^59 is 4.8%. So let a script do it overnight, and let the program count its own failures in the log."
+/>
+
+## PLL1 and PLL2 are different promises
+
+The LMK04828 has two loops. **PLL2** multiplies the board's 160 MHz oscillator up to 2457.6 MHz, and everything else is divided from that. **PLL1** steers that oscillator so that it follows the 10 MHz reference.
+
+If the 10 MHz is missing, PLL2 still locks. Every clock is there, every tile starts, every loopback looks perfect. The board now runs on a free oscillator, which can be tens of parts per million off and drifts with temperature. For a single board on a bench it does not matter. For two boards that should agree, it is the whole point.
+
+So the lab's program reports it and carries on:
+
+```text
+all three chips are programmed, answering and locked
+waited 44 ms for lock; the LMK does NOT follow the 10 MHz reference: it runs on its own crystal
+```
+
+A missing reference is a warning or an error depending on your product. What it must never be is silent.
+
+## The lab
+
+`labs/clock-up` has a model of the SPI bus with its pull-up, the LMK and both synthesizers. Your file does what many start-up scripts do. It sends every word once and reports success:
+
+```bash
+cd courses/c130-vitis-linux/labs/clock-up
+make test
+```
+
+Make it pass. `make demo` shows what the finished program says about six boards, five of them broken. Part of it:
+
+```text
+--- nobody
+LMK04828: nothing answers as an LMK04828
+--- lmk-dead
+LMK04828: the LMK04828 does not lock
+--- dac-lmx-dead
+LMX2594 for the DAC tiles: a synthesizer does not lock
+```
+
+Compare that with *"no signal"*, which is what the user of a spectrum analyzer would otherwise report.
+
+On a board, `make clockup` builds the same program with the real bus. Give it the register files of the PYNQ installation, as in 110 module 8. The lab's own files hold only the fields that the model needs, so never send those to a chip.
+
+```bash
+sudo ./build/clockup /dev/spidev1 LMK04828_245.76.txt LMX2594_491.52.txt
+```
+
+<details>
+<summary>The starter: <code>labs/clock-up/app/clockup.c</code></summary>
+
+<CodeBlock language="c" title="labs/clock-up/app/clockup.c">{clockup}</CodeBlock>
+
+</details>
+
+## Then the tiles
+
+The converter's tiles began their start-up sequence when the bitstream was loaded, and at that moment the synthesizers were silent. PG269 is clear about it: start the IP only when all external clocks run and are stable. You have two ways to keep to that. Load the bitstream after the clocks, or restart the tiles from software once the clocks are up. On a board that loads its bitstream from BOOT.BIN, only the second is possible, because Linux, and with it your program, comes later.
+
+`XRFdc_StartUp(&rf, XRFDC_ADC_TILE, -1)` restarts every ADC tile, keeps its settings, and waits up to a second for it. If it returns an error, `XRFdc_GetIPStatus` tells you in which state each tile stopped, and [module 6](./06-rfdc-driver-libmetal.mdx) has the table that says what each state is waiting for. After a clock problem it is nearly always 6 to 10, and the question is which of the two synthesizers feeds that tile. On the 4x2 there is one for both ADC tiles and one for both DAC tiles.
+
+An ADC tile of this generation calibrates itself on the way, in states 11 to 13, and PG269 gives about 63 ms for that. It is a lower limit you can use:
+
+<Limits id="c130-tile-start" />
+
+<GutCheck
+  id="c130-gut-instant-tiles"
+  title="The tiles are quick today"
+  call="wrong"
+  callWhy={{
+    believe: "Look at the time. What does an ADC tile have to do between state 1 and state 15?",
+    check: "You have the number you need already. The calibration alone takes longer than this.",
+  }}
+  reasons={[
+    "An ADC tile calibrates for about 63 ms, so it cannot be back in state 15 after 2 ms: this is the state from before the restart",
+    {text: "State 15 is not the last state", why: "It is. 15 means done."},
+    {text: "The DAC tiles should be slower than the ADC tiles", why: "The other way round. Only the ADC tiles calibrate."},
+  ]}
+  reason={0}
+  tell="When something finishes faster than it can, you are looking at the past. Here the restart call returned an error at once, for example because it named a tile that this design does not have. Nobody looked at the return value, and the program read a state that was already 15 from the first start. I check return values, and I keep one number for how long each step takes at least."
+>
+
+```text
+restarting all tiles
+tiles ready after 2 ms: ADC 224 state 15, ADC 226 state 15, DAC 228 state 15, DAC 230 state 15
+```
+
+An example of the format, not a capture.
+
+</GutCheck>
+
+## Multi-tile sync from C
+
+If your design needs all four converters to sample at the same instant, the last step is <Term>MTS</Term>. Course 201 takes the call apart. Around it, the program needs four habits, all from PG269 and the driver's source:
+
+```c
+XRFdc_MultiConverter_Sync_Config cfg;
+
+XRFdc_MultiConverter_Init(&cfg, NULL, NULL, REF_TILE);   /* fresh, every time */
+cfg.Tiles = 0x5;                                         /* tiles 0 and 2: 224 and 226 */
+cfg.Target_Latency = -1;                                 /* or a measured value plus a margin */
+if (XRFdc_MultiConverter_Sync(&rf, XRFDC_ADC_TILE, &cfg) != XRFDC_MTS_OK)
+    /* the code is a sum of bits: 201 module 3 */
+```
+
+- **Everything first.** Sample clocks, PL clock and both SYSREFs run and are stable before the call.
+- **Nothing afterwards.** A change to a clock, to a decimation factor or to the FIFO width, and any restart of a tile, means doing it again. PG269 says so for each of them.
+- **The NCOs are not included.** Set the mixers with SYSREF as their event source after the sync.
+- **Log the result,** latency and offset of each tile, at every start. A table of 200 starts tells you more than any single one, and it is how you choose a target latency.
+
+`board/rf_up.c` in the lab does the restart, the wait and the sync. We compiled it against AMD's headers and have not run it on a board. It needs the `rfdc` driver and libmetal from [module 6](./06-rfdc-driver-libmetal.mdx).
+
+<details>
+<summary><code>labs/clock-up/board/rf_up.c</code></summary>
+
+<CodeBlock language="c" title="labs/clock-up/board/rf_up.c">{rfup}</CodeBlock>
+
+</details>
+
+<GutCheck
+  id="c130-gut-relock"
+  title="Synchronized at 08:00"
+  call="wrong"
+  callWhy={{
+    believe: "Each line is true. Read the times and ask what the second program did to the first one's work.",
+    check: "There is nothing to measure. The order of the lines is the proof.",
+  }}
+  reasons={[
+    "The clock chips were programmed again after the sync, so the dividers restarted and the alignment is gone, whatever the code said at 08:00",
+    {text: "A sync code of 0 is suspicious in itself", why: "0 is XRFDC_MTS_OK. At 08:00:02 it was right."},
+    {text: "Both tiles report the same latency", why: "That is what a good sync looks like."},
+  ]}
+  reason={0}
+  tell="Status is a statement about one moment. I look for the last thing that touched the clocks, and everything older than that is history. In practice it is a second program, or a notebook, that calls its own clock set-up because its author did not know that somebody else already had. One program owns the clocks. Nobody else gets to open that SPI bus."
+>
+
+Two services on one board, from the same log:
+
+```text
+08:00:01  rf-up       all three chips are programmed, answering and locked
+08:00:02  rf-up       ADC sync: code 0
+08:00:02  rf-up         tile 0: latency 112, offset 0
+08:00:02  rf-up         tile 2: latency 112, offset 4
+08:00:09  recorder    setting reference clocks to 245.76 / 491.52 MHz
+08:00:10  recorder    recording 4 channels, phase coherent
+```
+
+An example, written for this page.
+
+</GutCheck>
+
+## One owner, at boot
+
+Put both programs into one systemd service that runs once, and let everything else depend on it. `labs/spectrumd/board/rf-up.service` is such a service:
+
+```ini
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/rf-up/clockup /dev/spidev1 /opt/rf-up/LMK04828_245.76.txt /opt/rf-up/LMX2594_491.52.txt
+ExecStart=/opt/rf-up/rf_up
+```
+
+If `clockup` fails, systemd does not run the next line, the unit is marked failed, and no service that requires it starts. `systemctl status rf-up` then shows the sentence your program printed. [Module 12](./12-capstone.mdx) builds on it.
+
+<Ask id="c130-ask-clock-bringup" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/clock-up`.
+- [ ] You can say what your program prints if the LMK has no power, and why it is not "locked".
+- [ ] You can explain why PLL2's lock says nothing about the 10 MHz reference.
+- [ ] On a board: `clockup` reports three locked chips, `rf_up` reports state 15 on all four tiles, and the time it took was more than 60 ms.
+- [ ] On a board: twenty power cycles, twenty times the same log.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `/dev/spidev1.0: No such file or directory` | No driver is bound to the SPI device, or the bus has another number | Bind it as above. Look in `/sys/bus/spi/devices` |
+| `nothing answers as an LMK04828` | Wrong chip select, the chip held in reset, or no power | Check the order of the chip selects. On the 4x2 the LMK's reset is MIO 7 |
+| The LMK locks, a synthesizer does not | It was calibrated before its input was stable, or the file is for another input frequency | Keep the order and the 10 ms. Decode the file (110 module 8) |
+| A tile stops in state 6 | No clock arrives at that tile | Which synthesizer feeds it? One for the ADC tiles, one for the DAC tiles |
+| It works after `reboot` and fails after a power cycle | The clock chips kept their settings over the reboot, so a missing step did not show | Test with the power switch, never with `reboot` |
+
+## What to remember
+
+- LMK, then synthesizers, then tiles, then sync. A step back voids everything behind it.
+- Identity before status. All ones and all zeros are what an empty bus says.
+- Wait for conditions with a limit, and keep the pauses that the data sheet asks for.
+- PLL2 locked means that there is a clock. PLL1 locked means that it follows your reference.
+- One program owns the clocks, and a cold start is the only test that counts.
+
+<Sources
+  from={{}}
+  note={<>TI LMK04828 data sheet SNAS605, sections 9.5 (programming) and 9.7 (registers 0x003 to 0x006, 0x15F, 0x16E, 0x182, 0x183), and TI LMX2594 data sheet SNAS696, sections 7.3.5 (MUXout, lock detect) and 7.5 (power-up sequence). Real Digital's RFSoC 4x2 schematic (sheets 16 to 18) and Reference Manual for the SPI wiring. AMD PG269: Power-up Sequence, Power-on Sequence Steps, MTS Sequencing. AMD's driver, <code>xrfdc.c</code> and <code>xrfdc_mts.c</code>, in <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a>. PYNQ's <a href="https://github.com/Xilinx/PYNQ/tree/master/sdbuild/packages/xrfclk">xrfclk package</a> (driver_override), and the clock files of <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>. The kernel's <a href="https://docs.kernel.org/spi/spidev.html">spidev documentation</a> and <code>drivers/spi/spidev.c</code>. The program's output is from the lab's model.</>}
+/>

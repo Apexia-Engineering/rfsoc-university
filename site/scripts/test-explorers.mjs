@@ -81,6 +81,7 @@ const same = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want
     'alias verdicts',
   );
   ok(/Harmonic 3 lands on top/.test(alias.judgeAlias({...base, tone: 1228.8}).why), 'fs/4 puts the third harmonic on the tone');
+  ok(!/zone edge/.test(alias.judgeAlias({...base, tone: 50, nco: 0}).why), 'a low tone is far from the next zone: 0 Hz is not a zone edge');
   ok(/removes the tone/.test(alias.judgeAlias({...base, tone: 1900, decim: 8}).why), 'a tone outside the decimated band is gone');
 }
 
@@ -117,6 +118,7 @@ const same = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want
     ['right', 'wrong', 'suspicious', 'wrong', 'suspicious', 'right'],
     'window verdicts',
   );
+  ok(/second tone falls between/.test(win.judgeWindow({win: 'rect', offset: 0, spacing: 20.5, level2: -5}).why), 'scalloping of the second tone is named too');
 }
 
 // ---------- quantization
@@ -152,6 +154,10 @@ const same = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want
     ['right', 'wrong', 'suspicious', 'wrong', 'suspicious', 'suspicious'],
     'quantization verdicts',
   );
+  // Below a step, the three ways of rounding differ: nearest and toward zero give silence, floor a square wave of -1 and 0.
+  const tiny = (amp, rounding) => quant.quantizeSine({bits: 12, level: 20 * Math.log10(amp / 2048), rounding});
+  same([tiny(0.45, 'nearest'), tiny(0.55, 'nearest'), tiny(0.95, 'zero'), tiny(1.05, 'zero'), tiny(0.01, 'floor')].map((r) => r.silent), [true, false, true, false, false], 'where each rounding goes silent');
+  near(tiny(0.01, 'floor').dcLsb, -0.5, 0.01, 'a tiny sine with its bits dropped is a square wave of -1 and 0');
 }
 
 // ---------- FIR (scipy.signal.firwin with a Kaiser window, beta 8)
@@ -194,6 +200,13 @@ const same = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want
   near(cic.cicDb(0.25 / 8, {r: 8, n: 4, m: 1}), -3.5926, 1e-3, 'CIC R=8 N=4 against its polynomial, passband');
   near(cic.cicDb(0.75 / 8, {r: 8, n: 4, m: 1}), -41.3143, 1e-3, 'CIC R=8 N=4 against its polynomial, alias band');
   same([cic.cicNumbers({r: 8, n: 4, m: 1, band: 0.1}).growth, cic.cicNumbers({r: 10, n: 3, m: 1, band: 0.1}).growth, cic.cicNumbers({r: 8, n: 5, m: 2, band: 0.1}).growth], [12, 10, 20], 'CIC word growth');
+  // The worst alias anywhere in the band, by brute force. With M = 2 it is not always at the edge.
+  for (const s of [{r: 92, n: 3, m: 2, band: 0.41}, {r: 16, n: 5, m: 1, band: 0.3}, {r: 7, n: 2, m: 2, band: 0.3}]) {
+    let worst = Infinity;
+    for (let k = 1; k <= s.r / 2; k++) for (let d = -s.band; d <= s.band; d += 0.0005) if ((k + d) / s.r <= 0.5) worst = Math.min(worst, -cic.cicDb((k + d) / s.r, s));
+    near(cic.cicNumbers(s).alias, worst, 0.1, `CIC worst alias for ${JSON.stringify(s)}`);
+  }
+  ok(/zero of the filter/.test(cic.judgeCic({r: 16, n: 6, m: 2, band: 0.5}).why), 'a band that ends at a zero is called out');
   // Brute force: a full-scale constant must settle at the gain.
   let acc = [0, 0, 0];
   let comb = [0, 0, 0];
@@ -251,6 +264,7 @@ const same = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want
   near(cascade.chain({...s, stages: [pad(3), pad(4)]}).nf, 7, 1e-9, 'noise figure of a pad is its loss');
   const alone = cascade.chain({...s, stages: []});
   near(alone.system, 20.975, 0.001, 'the ADC alone sets the noise figure without a front end');
+  ok(/No part at room temperature/.test(cascade.judgeChain({...s, stages: [{name: 'Filter', gain: -3, nf: 1, iip3: 60}, ...stages.slice(1)]}).why), 'a loss without its noise figure is impossible');
   const hot = {...s, input: -28};
   same([s, {...s, input: -20}, hot, {...s, stages: stages.slice(0, 1)}, {...s, stages: [pad(10), ...stages.slice(1)]}].map((x) => cascade.judgeChain(x).verdict), ['right', 'wrong', 'wrong', 'suspicious', 'suspicious'], 'chain verdicts');
 }
@@ -266,7 +280,7 @@ const same = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want
   const m = {fclk: 500, fdata: 100, tau: 100, t0: 100, stages: 2, lost: 0.3};
   near(timing.mtbfLog10(m), Math.log10(Math.exp(17) / (100e-12 * 500e6 * 100e6)), 1e-9, 'MTBF against the formula');
   near(timing.mtbfLog10({...m, stages: 3}) - timing.mtbfLog10(m), 17 / Math.LN10, 1e-9, 'a third stage multiplies it by exp(17)');
-  same([timing.timeWords(0), timing.timeWords(Math.log10(7200)), timing.timeWords(Math.log10(timing.YEAR_S * 5000)), timing.timeWords(40)], ['1 s', '2 hours', '5 thousand years', '10^33 years'], 'times in words');
+  same([timing.timeWords(0), timing.timeWords(Math.log10(7200)), timing.timeWords(Math.log10(timing.YEAR_S * 5000)), timing.timeWords(Math.log10(timing.YEAR_S) + 20), timing.timeWords(60), timing.timeWords(Math.log10(timing.YEAR_S * 1.2))], ['1 s', '2 hours', '5 thousand years', '10^20 years', 'over 10^30 years', '1 year'], 'times in words');
   same([m, {...m, stages: 1}, {...m, stages: 3, fdata: 1}, {...m, stages: 4}].map((s) => timing.judgeMtbf(s).verdict), ['wrong', 'wrong', 'suspicious', 'right'], 'MTBF verdicts');
 }
 
@@ -319,6 +333,7 @@ const same = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want
   near(rate.ETH_PAYLOAD, 99.2, 0.05, 'payload share of 100G Ethernet');
   near(t.links[2].peak, 39.3216, 1e-9, 'one 128-bit PS port at 307.2 MHz');
   same([s, {...s, path: 'ps'}, {...s, channels: 2, width: 512, path: 'pl'}, {...s, path: 'eth'}, {...s, channels: 4, width: 1024, path: 'pl'}].map((x) => rate.judgeThroughput(x).verdict), ['right', 'wrong', 'wrong', 'right', 'wrong'], 'throughput verdicts');
+  same(['ps', 'pl'].map((path) => rate.judgeThroughput({...s, rate: 4400, decim: path === 'ps' ? 4 : 1, bits: path === 'ps' ? 16 : 14, width: 1024, path}).verdict), ['suspicious', 'suspicious'], 'a link above its planning share, but below its peak');
 }
 
 // ---------- channelizer (same prototype evaluated with NumPy)
@@ -375,7 +390,7 @@ const same = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want
     near(inside, 0.9, 0.03, `${averages} averages: share of bins inside the 90 % range`);
   }
   const at = (d) => floor.judgeFloorReading(s, f.floor + d).verdict;
-  same([0, -2.5, 3, -6, 33.1, -10, 9, 25].map(at), ['right', 'suspicious', 'suspicious', 'wrong', 'wrong', 'wrong', 'suspicious', 'wrong'], 'floor reading verdicts');
+  same([0, -2.5, 3, -6, 33.1, -10, 9, 25, 45].map(at), ['right', 'suspicious', 'suspicious', 'suspicious', 'wrong', 'wrong', 'suspicious', 'suspicious', 'wrong'], 'floor reading verdicts');
 }
 
 // ---------- every sentence, over a wide sweep of settings

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -66,6 +68,19 @@ def test_build_script(tmp_path):
     assert (tmp_path / "bram_share_top.ltx").exists(), "without the .ltx file the logic analyzer has no names"
     gate = c120lab.python(LAB.parent / "first-build" / "solution", "gate.py")
     assert not gate.judge(r.numbers, json.loads((LAB / "expect.json").read_text()))
+
+
+@pytest.mark.skipif(not dryrun.TCLSH, reason="needs tclsh (Ubuntu package tcl)")
+@pytest.mark.parametrize("state, code, says", [
+    ("Full", 0, "wrote out.csv"),
+    ("Waiting for Trigger", 1, "no trigger in time"),
+    ("none", 1, "no ILA found"),
+])
+def test_capture_script(tmp_path, state, code, says):
+    (tmp_path / "a.ltx").touch()
+    cmd = [dryrun.TCLSH, str(LAB / "tests" / "mock_hardware.tcl"), str(VIVADO / "capture.tcl"), "a.ltx", "out.csv"]
+    r = subprocess.run(cmd, cwd=tmp_path, env={**os.environ, "MOCK_STATE": state}, capture_output=True, text=True, check=False)
+    assert r.returncode == code and says in r.stdout, r.stdout + r.stderr
 
 
 def test_the_ila_script_matches_the_hdl():

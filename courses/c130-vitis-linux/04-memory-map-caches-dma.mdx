@@ -1,0 +1,356 @@
+---
+title: "The memory map, caches and DMA coherency"
+sidebar_label: "4. Memory map, caches, DMA"
+sidebar_position: 4
+description: Say what answers at any address, read a bus fault, and exchange buffers with a DMA engine so that neither side ever works with old data.
+tools: [vitis, vivado, python, pytest]
+weight: core
+matters: A missing cache call gives you data that is right the first time and old afterwards, which costs more hours than any fault that is wrong from the start.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import dmaC from '!!raw-loader!./labs/dma-coherency/app/stream_dma.c';
+import mainC from '!!raw-loader!./labs/dma-coherency/app/main.c';
+import addrPy from '!!raw-loader!./labs/addr-check/addr_check.py';
+import hiddenFig from './figures/m04-hidden.json';
+
+By the end of this module you can say what sits at an address and whether the processor may cache it, read the address out of a bus fault, and write the code around a DMA transfer so that the buffer is right the first time and every time after.
+
+**You need:** [module 3](./03-platforms-bsps-drivers.mdx), and [F7 module 10](../f7-building-blocks/10-dma.mdx), which explains what a DMA engine does and how it is started. The labs run on your computer. To try the code on a board you need Vivado as well: `labs/dma-loop-vivado` builds a design in which the DMA's output goes straight back to its input, so no converter and no clock chip is involved.
+
+## Three kinds of address
+
+To the processor everything is an address: memory, a register in the serial port, your block in the PL. Before an access leaves an A53 core it goes through a <Term>translation table</Term>, which says for each range what kind of place it is. The BSP comes with such a table. It knows three kinds:
+
+| Kind | Ranges that matter to you | What the core does |
+| --- | --- | --- |
+| Memory, cached | `0x00000000` to `0x7FFFFFFF` (DDR), `0x8_0000_0000` and up (more DDR), `0xFFFC0000` (on-chip memory) | Keeps copies, fetches ahead, writes back later |
+| Device, not cached | `0x80000000` to `0xBFFFFFFF` (the PL), `0xFD000000` and up (registers), `0x4_0000_0000` and up (the PL again) | Does each access exactly once, in order, at the size you wrote |
+| Nothing | `0xF0000000` to `0xF7FFFFFF`, everything between 4 GB and 16 GB, DDR that your board does not have | Refuses: a translation fault |
+
+The distinction is not about speed. A register has to be read each time you ask, because reading can change it. Memory may be read from a copy, because nothing happens to memory when you are not looking. That last sentence is the one that a DMA engine makes false.
+
+`addr_check.py` has the table, and it can read an XSA to say which block answers:
+
+```bash
+cd courses/c130-vitis-linux/labs/addr-check
+python3 addr_check.py where 0xA0020008 --xsa design_1_wrapper.xsa
+```
+
+```text
+0xA0020008: PL through M_AXI_HPM0_FPD. A53 program: device, not cached. In this design: axi_gpio_2
+```
+
+An R5F core sees the same map up to 4 GB, with one large exception: at address 0 it has its own fast memory, the <Term>TCM</Term>, and not the DDR. [Module 5](./05-interrupts-timers-r5f.mdx) comes back to that.
+
+## When an access goes wrong
+
+The BSP's default exception handlers loop in silence. Build the BSP with `-DDEBUG` and they talk. Then a read from an address without a block ends like this:
+
+```text
+Sync Error with ESR = 0x96000010, EC = 0x25, ISS = 0x10
+Exception Type based on Exception Class (EC val) : Data Abort
+Exception Details based on Instruction Specific Syndrome (ISS val) : Synchronous External Abort, not on translation table walk or hw update of translation table
+Data abort caused by instruction reading from a memory location.
+Address of Memory whose access caused the Sync Error is: 0xA0050000
+```
+
+These are AMD's words, printed by the handler's own code, which was run on a laptop with the register values of this example. Two things in them decide everything: the address, and whether the table or the bus refused.
+
+| The details say | Who refused | So |
+| --- | --- | --- |
+| Translation fault | The table, before the access left the core | The address is nonsense, or the board has less DDR than you think |
+| Synchronous external abort | The bus or the block | The address is in the PL's range, and no block lives there, or the block answered with an error |
+| Alignment fault | The core | An access to a device address that is not aligned. Usually `memcpy` or `memset` on a PL address |
+| `Asynchronous SError`, and no address | The bus, some time ago | A **write** went wrong |
+
+The last row needs a word. A load waits for its data, so the core knows which instruction failed. A store to a device is sent off, and the core moves on. When the error comes back, there is no instruction to blame and no address to print. So if you suspect a write, read from the same address on purpose. Then the fault is exact.
+
+<GutCheck
+  id="c130-gut-fault-address"
+  title="The DMA that crashed"
+  ask="A program worked yesterday. Today it ends with the message below, right after the first line that reads a DMA register. The design was rebuilt last night, and its DMA is at 0xA0040000. The author suspects the DMA's reset. Does the message fit that?"
+  call="wrong"
+  callWhy={{
+    believe: "A block in reset does not answer at all. Here somebody answered, at once. And look at the address again.",
+    check: "Compare one number in the message with one number in the question. That is the whole check.",
+  }}
+  reasons={[
+    "The program reads 0xA0050000, and the DMA is at 0xA0040000: the program was built for another address map, and the bus itself returned the error",
+    {text: "EC 0x25 means that the DMA signalled an error", why: "0x25 is a data abort of any kind. An error that the DMA reports is a bit in its status register, and no exception."},
+    {text: "The cache holds an old copy of the register", why: "The PL's addresses are not cached. Each read goes out."},
+  ]}
+  reason={0}
+  tell="An abort with an address is a gift. I read the address first and ask who should live there. Nobody, in this design. So the program and the bitstream are from different evenings, and I rebuild the platform from today's XSA. If the block were in reset or had no clock, there would be no message at all, because nobody would have answered."
+>
+
+```text
+Sync Error with ESR = 0x96000010, EC = 0x25, ISS = 0x10
+...
+Address of Memory whose access caused the Sync Error is: 0xA0050000
+```
+
+Printed by AMD's handler code with the register values of this exercise.
+
+</GutCheck>
+
+<Ask id="c130-ask-abort-or-hang" />
+
+## Two copies of the truth
+
+A cache holds copies of memory in pieces of 64 bytes, called <Term>cache lines</Term>. When your program writes to DDR, it changes the copy. The line is marked as changed and goes to the DDR later, when the cache needs the space. When your program reads, it gets the copy if there is one.
+
+For one processor that is invisible. But the DMA engine writes to the DDR itself, through a port that does not look into the caches. From then on there are two versions of the same address, and each side is happy with its own:
+
+```mermaid
+flowchart LR
+  P[program] <--> C["cache<br/>(copies, 64 bytes each)"]
+  C <-->|"sometimes"| M[DDR]
+  D[DMA engine] <--> M
+  S[samples from the PL] --> D
+```
+
+There are exactly two operations to bring them together, and each is for one direction:
+
+- **<Term>flush</Term>**: write my changes to the DDR. Needed before a device **reads** a buffer that the program has filled.
+- **<Term>invalidate</Term>**: forget my copy. Needed before the program **reads** a buffer that a device has filled.
+
+### What each mistake looks like
+
+The lab has a model of the cache, the DDR and the DMA, and it runs AMD's real DMA driver on top. The test receives two blocks. Before each, the program fills the buffer with `0xDEADBEEF`, and the PL sends a counter: the first block starts at `0x00010000` and the second at `0x00020000`.
+
+```bash
+cd courses/c130-vitis-linux/labs/dma-coherency
+python3 show.py
+```
+
+| Cache calls (A53) | First block reads | Second block reads |
+| --- | --- | --- |
+| None | `0xDEADBEEF`, all 256 words | `0xDEADBEEF`, all 256 words |
+| Only before the transfer | `0xDEADBEEF` | **The first block** |
+| Only after the transfer | `0xDEADBEEF` | Right |
+| Before and after | Right | Right |
+| None, and the program never wrote to the buffer | **Right** | **The first block** |
+
+Simulated: this model is strict and lets every cache effect that may happen, happen. A real chip shows the same patterns, but not every time.
+
+Learn the patterns, because each has its own fingerprint. `0xDEADBEEF` is what the **program** wrote, so you look at the cache's copy. Data that is one block behind means that the copy is from the last time you read. And the last row is the trap: a program that only reads gets the first block right, because there was no copy yet.
+
+<GutCheck
+  id="c130-gut-one-behind"
+  title="Right once"
+  ask="A capture program is tested with a signal generator. The first capture shows the tone at the right place. Then the generator's frequency is changed, and the second capture still shows the old tone. A third one, after another change, as well. The author thinks that the generator does not take the new setting. Right?"
+  call="wrong"
+  callWhy={{
+    believe: "A second instrument would settle it. But the software side has a well-known way to produce exactly this. What does a cache do on the second read of an address?",
+    check: "Good instinct, and the evidence is already in: the first was right, and everything after it is a repetition of the first.",
+  }}
+  reasons={[
+    "The first capture was right because nothing was in the cache yet. Since then the program reads its own old copy",
+    {text: "The DMA failed on the second transfer and left the buffer alone", why: "Possible, so look at its status. But here it reports success, and a DMA that always fails from the second time on would be a rare thing."},
+    {text: "The generator needs time to settle", why: "Milliseconds. It would be right at the third capture."},
+  ]}
+  reason={0}
+  tell="Right the first time and then frozen: I do not even open the lab door for that one. It is a missing invalidate after the transfer. The quick proof is to fill the buffer with a pattern before each capture. If I then see my own pattern instead of samples, no generator in the world is to blame."
+>
+
+```text
+block 1       0 of 256 words wrong
+block 2     256 of 256 words wrong, from word 0 to 255. Word 0 is 0x00010000, should be 0x00020000
+```
+
+Simulated by the lab: no cache calls, and a program that only reads.
+
+</GutCheck>
+
+### Why two calls, and not one
+
+To receive, you need the call after the transfer: forget the old copy. So why one before as well? Because of changed lines. If the program has written to the buffer, those lines are waiting to go to the DDR. They may go at any moment, also in the middle of the transfer, and then they overwrite samples that have just arrived. The call before the transfer gets them out of the way.
+
+And why does the one before not suffice? Because the A53 fetches ahead. It notices that you walk through memory and loads the next lines on its own, while the DMA is still writing. Those lines are old the moment they arrive.
+
+So the rule for receiving is: **flush or invalidate before, invalidate after.** For sending, one flush before is enough.
+
+<Parsons
+  id="c130-receive-order"
+  title="Receive a block"
+  prompt="Put the steps in order, for a buffer that is filled by the DMA. One line does not belong."
+  lines={[
+    "if ((UINTPTR)buffer % 64 || bytes % 64) return DMA_BAD_BUFFER;",
+    "Xil_DCacheFlushRange((INTPTR)buffer, bytes);",
+    "XAxiDma_SimpleTransfer(&dma, (UINTPTR)buffer, bytes, XAXIDMA_DEVICE_TO_DMA);",
+    "while (!idle(&dma)) { }",
+    "Xil_DCacheInvalidateRange((INTPTR)buffer, bytes);",
+    "use(buffer);",
+  ]}
+  distractors={[{text: "buffer[0] = 0;   // mark it as empty, after the start", why: "From the start to the end of the transfer the buffer belongs to the DMA. A write now creates a changed line that lands on top of the samples later."}]}
+  explain="While the transfer runs, the program must not touch the buffer at all, not even to look. A look brings a line into the cache, and half of it may be old."
+/>
+
+<GutCheck
+  id="c130-gut-same-function"
+  title="Flush that does not flush"
+  ask="A developer reads AMD's header for the A53 and finds the line below. So Xil_DCacheFlushRange is only another name for invalidate! Changed data would be thrown away instead of written back, they say, and the BSP has a serious bug. Is the BSP safe to use?"
+  call="believe"
+  callWhy={{
+    wrong: "If flush really threw data away, no program that sends with a DMA would ever have worked. What might the function do besides its name?",
+    check: "Yes, one look at the function that is called settles it. The evidence below has the instruction.",
+  }}
+  reasons={[
+    "The function cleans and invalidates: changed lines go to memory first, and then the copy is dropped. That is safe for both uses",
+    {text: "The A53 keeps its caches coherent with a DMA by itself", why: "Only through a port that takes part in coherency, and only when it is set up. The usual ports do not."},
+    {text: "It is a bug, but the compiler corrects it", why: "A compiler does not know what a cache is."},
+  ]}
+  reason={0}
+  tell="Names lie, instructions do not. CIVAC is clean and invalidate: write back what has changed, then forget. It does a little more than either name promises, and that is the safe side. I would still write flush before and invalidate after in my code, because the next processor, the R5F on the same chip for example, has two different functions."
+>
+
+```text
+xil_cache.h (A53)   #define Xil_DCacheFlushRange Xil_DCacheInvalidateRange
+xil_cache.c (A53)   Xil_DCacheInvalidateRange: one "dc CIVAC" for each 64-byte line
+```
+
+From AMD's BSP source.
+
+</GutCheck>
+
+## The edges of a buffer
+
+A cache call works on whole lines. If the buffer starts in the middle of a line, the front half belongs to some other variable. If that variable is written while the DMA works, the whole line becomes a changed line, and it goes back to the DDR with old samples in it. The buffer's first and last few words are destroyed, by code that never touched the buffer.
+
+`python3 show.py a53 shared 16` has both cache calls in place, and a buffer that starts 16 bytes into a line:
+
+```text
+block 1      16 of 256 words wrong, from word 0 to 255. Word 0 is 0x00000000, should be 0x00010000
+wrong words: 0 1 2 3 4 5 6 7 8 9 10 11 252 253 254 255
+```
+
+Twelve words at the front and four at the end: together one line of 16 words. Start 32 bytes in, and it is 8 and 8. An R5F has lines of 32 bytes, so the same buffer loses 4 and 4.
+
+The cure has two halves, and the second one is often forgotten. The buffer must **start** on a line, and it must also **end** on one:
+
+```c
+u32 samples[1008] __attribute__((aligned(64)));      // 1000 are used: 4032 bytes, 63 whole lines
+```
+
+<NumericAnswer
+  id="c130-pad-buffer"
+  title="Room for 1000 words"
+  prompt="You need a DMA buffer for 1000 words of 32 bits on the A53. How many bytes must the buffer have, so that nothing else shares its last line?"
+  answer={4032}
+  tolerance={0.5}
+  unit="bytes"
+  traps={[
+    {value: 4000, why: "That is the data. 4000 / 64 = 62.5, so the last line is half empty, and the linker will put another variable there."},
+    {value: 4096, why: "That works, and it is a habit worth having. The smallest answer is less: the next multiple of 64."},
+    {value: 1024, why: "That is in words, and a round number. Count in bytes and lines."},
+  ]}
+  explain="4000 / 64 = 62.5, so 63 lines: 63 × 64 = 4032 bytes. The attribute aligned(64) takes care of the start and does nothing about the end."
+/>
+
+`addr_check.py elf app.elf --buffers in,out` reads your finished program and tells you where its buffers really are.
+
+<Limits id="c130-stale-share" />
+
+## Why it goes away when you look
+
+The worst property of a missing invalidate is that it heals itself. Old copies leave the cache when something else needs the space. Add a `printf` with a few tables, a copy of the buffer or a second test, and the data is suddenly right:
+
+<Plot data={hiddenFig} alt="The share of a 64 KB buffer that is still old data against the amount of other memory the program touches in between. It is 100 % up to 960 KB and falls to 0 at 1 MB." caption="Simulated with a cache of the size and shape of the A53 cluster's L2. Until about 1 MB of other memory has been touched the whole buffer is old, and after that none of it is. A real cache replaces lines less regularly, so its edge is softer." />
+
+So a program with a small data set fails, and the same program with large data works. That sounds backwards, and it is a good sign that a cache is involved.
+
+Is there a quick way to be certain? Yes, and it takes ten seconds. Stop the program and read the buffer twice with the debugger, once with the A53 selected and once with the `PSU` target. AMD documents that the first shows what the core sees, with its caches, and the second shows physical memory. If the two differ, you have found it.
+
+<FieldNote>Do not test a DMA with zeros, and do not test it once. Fill the buffer with 0xDEADBEEF before each transfer, send a counter from the PL, start it at a different value every time, and run twenty rounds. Each kind of mistake then has its own face. With a sine wave they all look like a sine wave.</FieldNote>
+
+### Lab: stream_dma.c
+
+Write the two functions. The starter drives the DMA correctly, and knows nothing about caches, about shared lines or about trouble:
+
+<CodeBlock language="c" title="labs/dma-coherency/app/stream_dma.c (the starter)">{dmaC}</CodeBlock>
+
+```bash
+make test
+```
+
+The same file then goes to the board. `labs/vitis-apps` builds it with a main program that runs twenty good rounds and afterwards makes each mistake on purpose and counts:
+
+```bash
+cd ../dma-loop-vivado && make test            # Vivado: the loopback design
+cd ../vitis-apps && make dma && make run PROGRAM=dma BIT=../dma-loop-vivado/build/dma_loop_wrapper.bit
+```
+
+Write down what the real chip does with "before only" and "none". Nobody can tell you the exact counts in advance, and that is the lesson: these mistakes are possible at every transfer and certain at none.
+
+<Ask id="c130-ask-dma-stale" />
+
+## Ways around the cache
+
+| Way | Cost | Good for |
+| --- | --- | --- |
+| Flush and invalidate | Some time for each line | Nearly everything |
+| A coherent port, `S_AXI_HPC0_FPD` | The port, the DMA's cache signals and the shareability settings all have to be right, or it is silently not coherent | Many small transfers |
+| A region that is not cached: `Xil_SetTlbAttributes(address, NORM_NONCACHE)` | Every access of the program is slow. It works in steps of 2 MB below 4 GB, and 1 GB above | Descriptors and mailboxes |
+| Caches off | Everything is slow | One experiment: if the error is gone, it was the cache |
+
+Linux does the same work inside its drivers (module 9), and with the same traps when a driver is missing.
+
+## Two programs, one memory
+
+A last look at addresses. Vitis gives every program all the DDR that its processor can see, and every program believes it is alone. With one program for the A53 and one for an R5F their ranges can overlap, and then the second download overwrites part of the first. Give each its own range in its linker script, and check the result:
+
+```bash
+python3 addr_check.py elf a53.elf r5.elf
+```
+
+It prints the ranges, and a line such as `r5.elf and big.elf both use 0x100000 to 0x103FFF` when two of them meet.
+
+## Check your work
+
+- [ ] `make test` passes in `labs/dma-coherency` and in `labs/addr-check`.
+- [ ] You can name the missing call from the first wrong word: the program's own pattern, or the last block.
+- [ ] You can say how many words are damaged when a buffer starts 48 bytes into a line, at each end. (4 and 12.)
+- [ ] With a board: `stream_dma: 20 rounds, no wrong word`.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Your own fill pattern in a buffer that should hold samples | A changed line covers the new data, or an old copy is read | Both calls, and nothing touches the buffer in between |
+| Data that is one transfer behind | No invalidate after the transfer | Add it |
+| The first and last few words are wrong | The buffer shares lines with its neighbours | Align the start, and round the size up |
+| It works with a `printf` and not without | The print pushed the old copy out of the cache | The calls, and not the print |
+| The DMA sends old or half-written data | No flush before the send | Add it |
+| `XAxiDma_SimpleTransfer` returns an error | The address is not aligned to the width of the stream, or the length is larger than its register | Align to 64. See [120 module 7](../c120-vivado-rtl/07-dma-bram-and-stream-fifos.mdx) for the length |
+| A hang in the wait for idle | The channel stopped with an error, and it will never be idle | Check the error bits in the same loop, as the solution does |
+
+## What to remember
+
+- An address is memory, a device or nothing. The translation table says which, and the PL is a device.
+- A fault with an address is a gift. Who should live there? A failed write has no address.
+- Flush before a device reads. Flush before and invalidate after when a device writes.
+- Mistakes come in whole lines: 16 words on the A53, 8 on the R5F.
+- Right the first time proves nothing. Fill with a pattern and run twenty rounds.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1085, <i>Zynq UltraScale+ Device TRM</i> (address map, coherency, L2 cache); UG1137, <i>Software Developer Guide</i>; UG1400 and AMD's embedded design tutorials (what the debugger's targets show, linker scripts). AMD PG021, <i>AXI DMA</i>. ARM DDI 0500, <i>Cortex-A53 TRM</i> (fault codes, which accesses abort synchronously, prefetching, DC IVAC on changed lines) and DDI 0460, <i>Cortex-R5 TRM</i>. The translation table, the cache functions and the exception messages: <code>lib/bsp/standalone</code> in <a href="https://github.com/Xilinx/embeddedsw">Xilinx/embeddedsw</a>.</>}
+/>
+
+<details>
+<summary>The board's program: <code>labs/dma-coherency/app/main.c</code></summary>
+
+<CodeBlock language="c" title="labs/dma-coherency/app/main.c">{mainC}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The address checker: <code>labs/addr-check/addr_check.py</code></summary>
+
+<CodeBlock language="python" title="labs/addr-check/addr_check.py">{addrPy}</CodeBlock>
+
+</details>

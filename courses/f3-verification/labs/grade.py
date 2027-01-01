@@ -66,7 +66,7 @@ def grade(lab: Path, spec: dict, hdl: str, args) -> bool:
             print("  warning: no time passed in the simulation, so nothing can have been checked")
         if not r.passed:
             print(f"  log: {r.log}")
-            print("  A test that fails the good design is checking the wrong thing. Fix that first.")
+            print("  Your test does not pass the good design. Put that right before you count bugs.")
             return False
         if args.good:
             return True
@@ -81,7 +81,7 @@ def grade(lab: Path, spec: dict, hdl: str, args) -> bool:
             return False
         if args.bug:
             print(f"\n  {bug['says']}\n  The design says:\n{indent(bug[hdl]['old'])}\n  The broken copy says:\n{indent(bug[hdl]['new'])}\n  log: {r.log}")
-            return not r.passed
+            return True                        # a look, not a grade
     ok = good_ok and caught == len(bugs)
     print(f"  grade: {'PASS' if ok else 'FAIL'}, {caught} of {len(bugs)} planted bugs caught\n")
     return ok

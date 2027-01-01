@@ -1,0 +1,388 @@
+---
+title: "casperfpga: program and control"
+sidebar_label: "3. casperfpga"
+sidebar_position: 3
+description: Load a design, use its registers by name and by field, start a spectrometer so that its first answer can be trusted, and measure its clock to a few parts per million with nothing but a counter.
+tools: [casper, python]
+board_check: pending
+weight: core
+matters: Most wrong results in the first week come from the start-up sequence and not from the hardware. Getting control software right is half of every instrument.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/sim-spec/starter/control.py';
+import fpg from '!!raw-loader!./labs/sim-spec/fpg.py';
+
+By the end of this module you can load a CASPER design and use every register in it, start a spectrometer in the right order, explain why the first spectrum is a bad one, and measure the fabric clock to a few parts per million.
+
+**You need:** [S5 module 6](../s5-casper-setup/06-casperfpga.mdx), where you installed `casperfpga` and read your first registers, and Python 3 with NumPy for the lab in `labs/sim-spec`. No board: the lab simulates an RFSoC 4x2 that runs CASPER's published 2048-channel spectrometer. Its counters follow the wiring of the published model. On a machine without `casperfpga`, a small stand-in with the same calls takes over.
+
+## Three layers, one bus
+
+`casperfpga` gives you three ways to the same 32 bits:
+
+```python
+fpga.read_uint('acc_len')                       # 1. by name: one word
+fpga.registers.acc_len.read()['data']           # 2. as an object: fields, as numbers
+fpga.read('acc_len', 4)                         # 3. raw: bytes, highest byte first
+```
+
+The first is for quick looks. The second knows the fields and binary points from your drawing. The third is for memories, where you want many words at once ([module 5](./05-snapshots-bram-ethernet.mdx)).
+
+How does the library know the names? From the `.fpg`. Its header lists every register with its address, and every yellow and green block with its settings. Let the lab's reader show you CASPER's own file:
+
+```bash
+cd courses/c150-casper/labs/sim-spec
+python3 fpg.py ~/casper/tutorials_devel/rfsoc/tut_spec/prebuilt/rfsoc4x2/rfsoc4x2_tut_spec_cx.fpg
+```
+
+```text
+board      rfsoc4x2:xczu48dr, fabric clock 245.76 MHz from 122.88 MHz
+registers  13: acc_cnt, acc_len, adc_chan_sel, bitfield_snapshot1_ss_ctrl, ...
+memories   10, 540,672 bytes: bitfield_snapshot1_ss_bram 128 x 2^14, ..., q1 64 x 2^8, ...
+fft        fftsize=11, n_inputs=3, input_bit_width=24, overflow=Wrap, hardcode_shifts=off
+pfb_fir    pfbsize=11, n_inputs=3, totaltaps=4, windowtype=hamming, bitwidthout=24
+```
+
+(Shortened.) That is a whole design review in five lines, from a file that somebody sent you. Before you ask a colleague what a design does, ask the file.
+
+### Loading, or joining
+
+There are two ways to start a session, and the difference catches everybody once:
+
+```python
+fpga.upload_to_ram_and_program('spec.fpg')      # loads the FPGA. What was running is gone
+fpga.get_system_information('spec.fpg')         # only reads the names. The design goes on
+```
+
+<GutCheck
+  id="c150-gut-empty-registers"
+  title="Nobody home"
+  ask="A design has been running on the board since this morning. You open a second Python session and look in. Is the design still running?"
+  call="believe"
+  callWhy={{
+    check: "Two of the four answers come from the board itself. What do they say?",
+    wrong: "If the FPGA were empty, the first and the second line could not look like that.",
+  }}
+  reasons={[
+    "The board lists its registers and returns a length. Only this Python session has not been told the names",
+    {text: "The register acc_len was removed from the design", why: "The last line reads it by name, and gets a sensible number."},
+    {text: "Two sessions cannot use one board", why: "They can. That is exactly how you watch an experiment from a second window, and also how two people disturb each other."},
+  ]}
+  reason={0}
+  tell="Separate what the board says from what the library knows. listdev() and read_uint() ask the board. fpga.registers is a list that the library builds from an .fpg, and nobody has shown it one. One call repairs it: get_system_information() with the file, or without it, and then it asks the board."
+>
+
+Real output of `casperfpga`, on the simulated board:
+
+```text
+>>> fpga.is_running()
+True
+>>> fpga.listdev()[:3]
+['bitfield_snapshot_ss_bram', 'bitfield_snapshot1_ss_bram', 'q1']
+>>> fpga.registers.acc_len
+AttributeError: 'AttributeContainer' object has no attribute 'acc_len'
+>>> fpga.read_uint('acc_len')
+262144
+```
+
+</GutCheck>
+
+Take the file that was *loaded*, and not just one with the same name. Yesterday's file with today's design gives you right names with wrong addresses, and no error.
+
+## Registers as objects
+
+Take the register `ctrl` from [module 2](./02-registers-and-first-compile.mdx), with a signed `gain` of 18 bits and a Boolean `start`:
+
+```python
+fpga.registers.ctrl.write(gain=0.5, start=1)    # the word is 131073, as you worked out
+fpga.registers.ctrl.write(gain=-0.25)           # start keeps its value
+fpga.registers.ctrl.read()['data']              # {'start': 1, 'gain': -0.25}
+fpga.registers.ctrl.write(start='pulse')        # flips it and flips it back
+```
+
+The second line is the reason to use this layer. The library reads the register first, changes one field, and writes it back. With `write_int` you would have to remember the other field yourself.
+
+Two things it does are less obvious. We tried them on the library itself:
+
+| You write | You get |
+| --- | --- |
+| `write(gain=1.5)`, where the field ends just below 1 | 0.99999, **with no message** |
+| `write(gain=-0.25)` into an *unsigned* field | `ValueError: Cannot represent negative number` |
+| A name that does not exist | `ValueError: Field len not found in register acc_len` |
+| `write_int` to a `To Processor` register | `ValueError: Verification of write to sync_cnt at offset 0 failed` |
+
+The first row is the dangerous one. A value that does not fit is quietly limited to the largest one that does. So read back what you set, and compare *numbers*.
+
+And two shortcuts that you may find in examples do not work in the version we tested (branch `py38`, commit `f083e0b`):
+
+| Call | Result | Use this |
+| --- | --- | --- |
+| `fpga.registers.acc_len = 1024` | `TypeError: 'dict_keys' object is not subscriptable` | `fpga.registers.acc_len.write(reg=1024)` |
+| `fpga.sbrams.q1.read()`, for a 64-bit memory | `struct.error: unpack requires a buffer of 1024 bytes` | `fpga.read('q1', 2048)`, and unpack it yourself |
+
+Neither is your fault.<FieldNote>When an error message comes from deep inside a library, read the last line of your own code in the traceback first, and then the line where it failed. Here that line turns the register's field names into a list in a way that stopped working in Python 3. Two minutes of reading, and you can report it, work around it, and stop doubting yourself.</FieldNote>
+
+<Quiz
+  id="c150-silent-limit"
+  title="Nine is not nine"
+  questions={[
+    {
+      prompt: "adc_chan_sel is an unsigned field of 2 bits. You call fpga.registers.adc_chan_sel.write(reg=9). What does read() return?",
+      choices: [
+        {text: "9", why: "Two bits can hold 0 to 3."},
+        {text: "1, because only the lowest two bits of 9 are kept", why: "That is what a wire would do. The library limits the number before it packs it."},
+        "3, and nothing told you",
+        {text: "A ValueError", why: "It raises one for a negative number in an unsigned field. Too large is not an error here."},
+      ],
+      answer: 2,
+      explain: "The library limits to the largest value that fits. With write_int the result would be different again: all 32 bits are sent, the circuit sees the lowest two, and input 1 is selected.",
+    },
+  ]}
+/>
+
+## Starting a spectrometer
+
+CASPER's spectrometer has a few control registers. What they do is easy to say. What happens *when* is where people lose a day. This is the control logic, as it is wired in the published model:
+
+```mermaid
+flowchart LR
+  S["sync_gen<br/>one pulse every 2³⁰ clocks"] --> F["filter bank, FFT"]
+  F -- "sync, delayed with the data" --> C["acc_cntrl<br/>counts clocks"]
+  L["acc_len"] --> C
+  R["cnt_rst"] --> C
+  C -- "new_acc" --> V["accumulators"] --> B["q1 to q8"]
+  C -- "new_acc" --> N["acc_cnt"]
+  S --> SC["sync_cnt"]
+```
+
+`acc_cntrl` is a plain counter of clocks. Each spectrum takes 256 clocks, because 2048 channels leave the FFT eight at a time. When the counter *equals* `acc_len` × 256, it sends `new_acc` and starts again at 1. The first <Term>sync pulse</Term> after a reset also starts it again, and that puts it in step with the spectra.
+
+See what that does, second by second:
+
+```bash
+python3 watch.py
+```
+
+```text
+time since the reset
+   0.00 s   sync_cnt 0   acc_cnt 0     spectra in the BRAMs 0
+   2.87 s   sync_cnt 1   acc_cnt 0     spectra in the BRAMs 0
+   3.15 s   sync_cnt 1   acc_cnt 1     spectra in the BRAMs 4,456,448
+   3.42 s   sync_cnt 1   acc_cnt 2     spectra in the BRAMs 262,144
+   3.69 s   sync_cnt 1   acc_cnt 3     spectra in the BRAMs 262,144
+```
+
+Two surprises. First, **nothing happens for almost three seconds**. A sync comes only every $2^{30}$ clocks, which is 4.37 s, and you have to wait for the next one.
+
+Second, **the first accumulation holds 17 times too many spectra**. Look at why. `cnt_rst` clears the counters. It does *not* clear the accumulators. Only `new_acc` does that, and there had been none since the design was loaded. So the first spectrum contains everything since then. It is 12.3 dB too high, and from it you would calibrate your instrument wrongly.
+
+<NumericAnswer
+  id="c150-sync-wait"
+  title="How long could it take?"
+  prompt="You pulse cnt_rst at a bad moment. What is the longest time, in seconds, until acc_cnt shows 2, with acc_len = 262,144 and a 245.76 MHz clock?"
+  answer={4.915}
+  tolerance={0.03}
+  unit="s"
+  traps={[
+    {value: 4.369, why: "That is the wait for the sync alone. Then two accumulations of 0.273 s must finish."},
+    {value: 4.642, why: "That is when acc_cnt shows 1. The first accumulation is the one you throw away."},
+    {value: 0.546, why: "That forgets the sync. Two accumulations after which moment?"},
+  ]}
+  explain="2^30 / 245.76 MHz = 4.369 s for the sync, and 2 × 262,144 × 256 / 245.76 MHz = 0.546 s. Together 4.915 s."
+/>
+
+So the start-up sequence is:
+
+<Parsons
+  id="c150-start-order"
+  title="Start it properly"
+  prompt="Put the steps in order. Two do not belong."
+  lines={[
+    "fpga.write_int('acc_len', 262144)",
+    "fpga.write_int('cnt_rst', 1)",
+    "fpga.write_int('cnt_rst', 0)",
+    "wait until sync_cnt is at least 1",
+    "wait until acc_cnt has changed twice",
+    "read the spectrum",
+  ]}
+  distractors={[
+    {text: "time.sleep(1)", why: "A fixed wait is right on your desk and wrong after the next change of acc_len. Wait for what you need."},
+    {text: "fpga.write_int('acc_cnt', 0)", why: "acc_cnt goes to the processor. A write to it fails its check. cnt_rst is what clears it."},
+  ]}
+/>
+
+CASPER's own script writes the registers in this order, and then plots at once. For a demonstration that is fine, because the plot refreshes every second. In a script that stores what it reads, it is not.
+
+Now a trap that looks like a crash. You change `acc_len` while the design runs.
+
+<GutCheck
+  id="c150-gut-frozen-counter"
+  title="It does not like 4096"
+  ask="The accumulation length is reduced while the design runs. acc_cnt stops. After ten seconds your colleague says that the design has crashed, and wants to reload it. Is he right?"
+  call="wrong"
+  callWhy={{
+    believe: "A crashed design does not recover by itself. Read the last line.",
+    check: "Compare the waiting time with 2³² clocks. Then you know what it was waiting for.",
+  }}
+  reasons={[
+    "The counter had already passed the new, smaller target, and it tests for equal, so it must go round once",
+    {text: "4096 is too short for this design", why: "It works with 4096, once it gets there. An accumulation then takes 4.3 ms."},
+    {text: "The write to acc_len got lost", why: "write_int reads back and would have raised an error."},
+  ]}
+  reason={0}
+  tell="Seventeen and a half seconds is 2³² clocks at 245.76 MHz. Learn that number, because it turns up wherever a 32-bit counter compares for equal and has missed its target. In your own logic, compare with greater-or-equal and this cannot happen. In somebody else's, pulse the reset after every change of a length."
+>
+
+Output of the lab, `python3 watch.py --then 4096`:
+
+```text
+   3.15 s   sync_cnt 1   acc_cnt 1     spectra in the BRAMs 4,456,448
+   3.21 s   acc_len is now 4096, no reset
+  20.62 s   acc_cnt moves again
+```
+
+</GutCheck>
+
+## A counter is a clock meter
+
+`estimate_fpga_clock()` is good to about one per cent, because it waits a fixed two seconds and ignores the network's delay. `acc_cnt` can do far better, without any new hardware.
+
+Each step of `acc_cnt` means exactly `acc_len` × 256 clocks. There is no rounding and no drift in that. So if it makes $\Delta N$ steps in $\Delta t$ seconds:
+
+$$
+f = \frac{\Delta N \times \text{acc\_len} \times 256}{\Delta t}
+$$
+
+The count is exact. All of the error is in $\Delta t$. So the trick is to note the time when the counter *changes*, and not at some random moment in between: poll until the value is a new one, and take the time then. You know that moment to within one read, about a millisecond. A random read can be wrong by a whole step, 273 ms.
+
+Both methods, on the simulated board, whose clock was set 12 parts per million too fast:
+
+| Waiting time | Read at a change | Read at any moment |
+| --- | --- | --- |
+| 1 s | 245.800 MHz, +161 ppm | 201.3 MHz, −18 % |
+| 10 s | 245.7630 MHz, +12 ppm | 241.6 MHz, −1.7 % |
+| 100 s | 245.7632 MHz, +13 ppm | 245.62 MHz, −0.06 % |
+
+Ten seconds are enough to see the 12 ppm. Two reads, one division.
+
+<NumericAnswer
+  id="c150-count-the-clock"
+  title="What is the clock?"
+  prompt="acc_len is 262,144. acc_cnt changed to 40 at t = 10.000 s and to 480 at t = 130.149 s by your computer's clock. What is the fabric clock, in MHz?"
+  answer={245.76}
+  tolerance={0.01}
+  unit="MHz"
+  traps={[
+    {value: 268.1, why: "You divided 480 steps by the gap. The counter began at 40."},
+    {value: 0.96, why: "That is the rate of spectra, in millions a second. Each takes 256 clocks."},
+    {value: 226.9, why: "You divided by 130.149. Take the difference of the two times."},
+    {value: 1966.1, why: "You multiplied by the 2048 channels. Eight of them come on each clock, so a spectrum takes 256."},
+  ]}
+  explain="440 × 262,144 × 256 / 120.149 s = 245.76 MHz."
+/>
+
+<Limits id="c150-clock-from-counts" />
+
+What are you comparing with? Your computer's own clock. If it follows a time server, it is good to a few ppm over minutes. If not, it has a crystal as ordinary as the one on the board. A difference of 20 ppm tells you that *one of the two* is off, and not which.
+
+This measurement has a second use. The answer depends on the clock, the sync, the FFT's length and the accumulation logic, all at once. When it comes out right, all of those are right. Few tests cost so little and cover so much.
+
+## When it will not talk to you
+
+The board answers a ping, and Python says no. Climb the ladder, one step at a time, and stop at the first step that fails:
+
+| Step | Command | If it fails |
+| --- | --- | --- |
+| 1 | `ping 192.168.2.140` | Cable, address, power |
+| 2 | `nc -zv 192.168.2.140 7147` | The machine runs, and no CASPER server does. *Refused* is often the PYNQ card in the slot |
+| 3 | `fpga.is_connected()` | Something answers on that port, and it is not KATCP |
+| 4 | `fpga.is_running()` | The server runs, and **the FPGA is empty** |
+| 5 | `fpga.read_uint('sys_board_id')` | Names or byte order: another design than you think |
+| 6 | `fpga.estimate_fpga_clock()` | Zero: the design is there, and it has no clock |
+
+[S5 module 7](../s5-casper-setup/07-platform-image.mdx) has the story of step 2. This one is about step 4.
+
+<GutCheck
+  id="c150-gut-before-lunch"
+  title="It worked before lunch"
+  ask="Ping is perfect, the connection is up, and every read fails. Your colleague suspects the new network switch. Would you look at the switch first?"
+  call="wrong"
+  callWhy={{
+    believe: "The replies below travelled through that switch. What do they say?",
+    check: "You can answer this from the screen. Which of the calls succeeded, and what did it need?",
+  }}
+  reasons={[
+    "The server on the board answers every request, and what it says is fail. The FPGA has nothing loaded",
+    {text: "The read timed out", why: "A timeout would say so, after ten seconds or more. Here a reply came back."},
+    {text: "The register map is from another design", why: "Then some names would work. Even the list of names fails."},
+  ]}
+  reason={0}
+  tell="Reply: !read fail is an answer, and a broken network cannot answer. is_connected is about the server, is_running is about the FPGA, and only the second one is False. An FPGA forgets its design when it loses power. So ask who switched something off at lunch, load the design again, and set up the clock chip again, because that has forgotten too."
+>
+
+Real output of `casperfpga`, on a simulated board with nothing loaded:
+
+```text
+>>> fpga.is_connected(), fpga.is_running()
+(True, False)
+>>> fpga.listdev()
+KatcpRequestFail: Request listdev on host 127.0.0.1 failed.
+        Request: ?listdev
+        Reply: !listdev fail
+>>> fpga.read_uint('sys_board_id')
+KatcpRequestFail: Request read on host 127.0.0.1 failed.
+        Request: ?read sys_board_id 0 4
+        Reply: !read fail
+```
+
+</GutCheck>
+
+<Ask id="c150-ask-start-up" />
+
+## The exercise
+
+`starter/control.py` wants two functions: `start()`, which does not return before the spectrum in the memories can be trusted, and `clock_mhz()`. The tests try three accumulation lengths, a change to a shorter one, and a board without a clock.
+
+```bash
+make test
+```
+
+## Check your work
+
+- [ ] `make test` passes with your own `control.py`.
+- [ ] You can say why the first accumulation is 12 dB too high, and what would cure it in the drawing.
+- [ ] On a board: the clock from `acc_cnt`, and how far it is from 245.76 MHz in ppm.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `AttributeError` for a register that `listdev()` shows | The library has no `.fpg` for this session | `fpga.get_system_information('the_loaded_file.fpg')` |
+| `acc_cnt` stays at 0 | No sync yet, or no clock | Watch `sync_cnt` for five seconds, and then `sys_clkcounter` |
+| The frequency of a tone changes after a reset | You read before the first sync | Wait for `sync_cnt`, as in the sequence |
+| `struct.error` from `sbrams` | The library, and a memory wider than 32 bits | `fpga.read()` and your own unpacking |
+| `start()` never comes back | There is no clock, and you wait without a limit | Every loop that waits for hardware needs a timeout |
+
+<details>
+<summary>The exercise and the reader: <code>labs/sim-spec</code></summary>
+
+<CodeBlock language="python" title="labs/sim-spec/starter/control.py">{starter}</CodeBlock>
+
+<CodeBlock language="python" title="labs/sim-spec/fpg.py">{fpg}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- The `.fpg` is the map. Load it, or join a running design with it, but have the right one.
+- A field that is too small limits your value without a word. Read back what you set.
+- Length, reset, first sync, two changes of the counter. Then read.
+- 17.5 seconds of silence is a 32-bit counter going round.
+- A counter that is exact, and a long enough wait, make a clock meter.
+
+<Sources
+  from={{}}
+  note={<>The source of <a href="https://github.com/casper-astro/casperfpga">casperfpga</a>, branch py38, commit f083e0b (<code>casperfpga.py</code>, <code>register.py</code>, <code>memory.py</code>, <code>sbram.py</code>, <code>utils.py</code>, <code>transport_katcp.py</code>). Every behaviour and message quoted from it was seen by running that version on the simulated boards of this lab and of S5. CASPER's <a href="https://github.com/casper-astro/tutorials_devel">tutorials_devel</a>, commit d14b793: <code>rfsoc4x2_tut_spec_cx.slx</code> (the wiring of <code>acc_cntrl</code>, <code>sync_gen</code> and the accumulators), its <code>.fpg</code> and <code>rfsoc4x2_tut_spec.py</code>.</>}
+/>

@@ -26,7 +26,9 @@ import first_capture as fc  # noqa: E402
 FS_DAC = 4915.2                     # RF-DAC sample rate, MSPS
 GAINS = [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
 TOL_DB = 0.5                        # a step this far from 20 log10 counts as off the line
-ADC_NEAR_FULL_DB = -3.0             # a capture this loud may be clipping in the ADC, not the DAC
+# A real tone that fills the ADC reads -6.0 dBFS in complex samples, and a clipped one never reads
+# higher than -3.9. So a capture this loud may be clipping in the ADC, not the DAC.
+ADC_NEAR_FULL_DB = -7.0
 
 
 # ---------------------------------------------------------------- what the driver and the DAC do

@@ -1,0 +1,457 @@
+---
+title: "From C++ to RTL: schedules, intervals and sharing"
+sidebar_label: "2. From C++ to RTL"
+sidebar_position: 2
+description: Work out by hand in which clock each operation of a loop happens, how often the loop can take a new sample, and why the tool gave you an interval of 4 when you asked for 1.
+tools: [python]
+weight: core
+matters: Once you can predict the initiation interval of a loop from its code, HLS stops being a box that you poke with pragmas.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import rtl from '!!raw-loader!./labs/cosim/rtl/energy.v';
+import bounds from '!!raw-loader!./labs/scheduler/src/bounds.py';
+
+By the end of this module you can take a loop in C++ and say, before any tool runs, in which clock each operation happens, how often the loop can take a new sample, how many clocks the whole loop takes, and how many multipliers it needs. When the tool gives you another number, you know where to look.
+
+**You need:** [module 1](./01-setup.mdx), and the idea of a <Term>pipeline</Term> from [F4](../f4-dsp-for-fpgas/09-pipelining.mdx). Work in `labs/scheduler`. It needs only Python.
+
+## Three decisions
+
+C++ says what to compute and in which order the results depend on each other. It says nothing about time. C synthesis adds that in three steps:
+
+1. **<Term>Scheduling</Term>**: in which clock does each operation happen?
+2. **<Term>Binding</Term>**: which piece of hardware does it, and do two operations share one?
+3. **Control**: a small state machine that walks through the clocks, and a handshake so that the outside world can start the block and see when it is done.
+
+Before the first step the compiler cleans up. It works out constants, and it removes everything whose result nobody uses. Keep that in mind. It will fool you once.
+
+The lab has a small scheduler that does these steps on a loop and prints the result, `sched.py`. It is about 400 lines of Python, and you can read all of it. Its operation delays are round numbers chosen for this course:
+
+| Operation | Result is ready | Logic delay |
+| --- | --- | --- |
+| Read from a memory | one clock later | 1.0 ns |
+| Multiply, in a DSP slice | two clocks later | 0.3 ns |
+| Add | in the same clock | 0.9 ns |
+| Write to a memory | visible to a read one clock later | none |
+
+Vitis HLS has measured tables for every part and speed grade, so its schedules are a clock longer or shorter here and there. The reasoning is the same. At the end of this page, our scheduler reproduces three results that AMD prints in its guide.
+
+## A schedule by hand
+
+Take one turn of the loop from module 1, `sum += i*i + q*q`, at 307.2 MHz. The clock is 3.255 ns long, and after the 27 % for the wires, 2.376 ns are left for logic.
+
+- **Clock 0**: put the address on both memories.
+- **Clock 1**: the samples arrive. Start both multiplications.
+- **Clock 2**: the multipliers are still busy.
+- **Clock 3**: both products come out, after 0.3 ns. Adding them takes 0.9 ns, and adding the result to the sum another 0.9 ns. That makes 2.1 ns, which fits in 2.376 ns. So both additions happen in the same clock.
+
+Two operations in a row in one clock are called **chained**. Chaining is why a slower clock gives a shorter schedule, and a faster one a longer one. Now let the program do it:
+
+```bash
+cd ~/rfsoc-university/courses/c140-hls/labs/scheduler
+python3 sched.py energy
+```
+
+```text
+energy: sum += i[n]*i[n] + q[n]*q[n], the kernel of module 1
+clock 3.255 ns, of which 2.376 ns may hold logic
+
+operation  kind     0    1    2    3
+i[n]       load   ###    .    .    .
+q[n]       load   ###    .    .    .
+i*i        mul      .  ###  ###    .
+q*q        mul      .  ###  ###    .
+i*i + q*q  add      .    .    .  ###
+sum        add      .    .    .  ###
+
+II the memory ports allow       1
+II the loop's own results allow 1
+II                              1
+clocks for one iteration        4
+clocks for the loop             (1024 - 1) x 1 + 4 = 1027, or 3.343 us
+iterations per second           307.2 million
+operations in one iteration     6
+multipliers 2, adders 2, values waiting between clocks 42 bits
+```
+
+One turn takes 4 clocks. That is the <Term>iteration latency</Term>. Ask for 400 MHz with `--clock 400` and the second addition moves to a clock of its own, because only 1.825 ns are left for logic.
+
+<NumericAnswer
+  id="c140-chain-clock"
+  title="How fast before the additions split?"
+  prompt="The two chained additions end 2.1 ns into the clock. The tool may use 73 % of each clock period. Up to which clock frequency do both still fit in one clock?"
+  answer={347.6}
+  tolerance={0.5}
+  unit="MHz"
+  traps={[
+    {value: 476.2, tolerance: 0.5, why: "That gives the logic the whole period. Only 73 % of it is for logic."},
+    {value: 652.1, tolerance: 1, why: "You took the 73 % the wrong way round. The period must be longer than 2.1 ns, not shorter."},
+  ]}
+  explain="The period must be at least 2.1 / 0.73 = 2.877 ns, which is 347.6 MHz. Above that, the schedule grows by a clock. Nothing breaks: the results stay the same and come one clock later."
+/>
+
+## Pipelining: start before you finish
+
+If each turn had to end before the next one begins, 1024 turns of 4 clocks would take 4096 clocks. But in clock 1 the memories are free again. So start the next turn then:
+
+```bash
+python3 sched.py energy --show 4
+```
+
+```text
+clock         0  1  2  3  4  5  6
+iteration 0   0  1  2  3  .  .  .
+iteration 1   .  0  1  2  3  .  .
+iteration 2   .  .  0  1  2  3  .
+iteration 3   .  .  .  0  1  2  3
+```
+
+From clock 3 on, four turns are in flight, each at another stage. The number of clocks between two starts is the <Term>initiation interval</Term>, or **II**. Here it is 1: one new sample on every clock.
+
+The last of $N$ turns starts $(N-1)$ intervals after the first, and then needs its whole depth $D$:
+
+$$
+\text{clocks} = (N - 1) \cdot \text{II} + D
+$$
+
+For our loop that is $1023 \times 1 + 4 = 1027$. In practice a report shows a clock or two more, for entering and leaving the loop.
+
+Read the formula once more. With many turns, only the II matters. Doubling the depth from 4 to 8 costs 4 clocks in a thousand. Going from an II of 1 to an II of 2 costs a thousand.
+
+<NumericAnswer
+  id="c140-loop-clocks-q"
+  title="How long does this loop take?"
+  prompt="A loop has 4096 turns, an II of 2 and a depth of 9. How many clocks from the first operation to the last?"
+  answer={8199}
+  tolerance={0.5}
+  unit="clocks"
+  traps={[
+    {value: 8201, why: "The last turn starts after 4095 intervals, not 4096. Count the gaps, not the turns."},
+    {value: 4104, why: "That is an II of 1."},
+    {value: 36864, why: "That is a loop without a pipeline: every turn waits for the one before."},
+  ]}
+  explain="4095 × 2 + 9 = 8199. Within a few clocks, the answer is just 4096 × 2, and that is the estimate to do in your head."
+/>
+
+<Limits id="c140-loop-clocks" />
+
+## What stops an II of 1
+
+Nearly always it is one of two things, and each comes with a small sum you can do in advance.
+
+### Too few memory ports
+
+An array becomes a memory, and a <Term>BRAM</Term> has two ports. Each port does one read or one write per clock. This loop adds up three neighbours, so each turn reads three words:
+
+```cpp
+SUM_LOOP:
+for (int i = 2; i < N; i++) {
+#pragma HLS PIPELINE II=1
+  sum += mem[i] + mem[i-1] + mem[i-2];
+}
+```
+
+Three reads do not fit on two ports. In general, with $A$ accesses to one memory in each turn and $P$ ports,
+
+$$
+\text{II} \ge \left\lceil \frac{A}{P} \right\rceil
+$$
+
+so this loop gets 2. AMD's guide has the same loop and shows what the tool says about it:
+
+```text
+WARNING: [SCHED 204-69] Unable to schedule 'load' operation ('mem_load_2', bottleneck.c:62)
+on array 'mem' due to limited memory ports.
+INFO: [SCHED 204-61] Pipelining result: Target II: 1, Final II: 2, Depth: 3.
+```
+
+*(Example from AMD UG1399, Array Partitioning. Shortened.)* Learn to read it from the end. *Target II: 1, Final II: 2* is the result. The line above gives the reason and names the array.
+
+<NumericAnswer
+  id="c140-port-bound"
+  title="Count the accesses"
+  prompt="In each turn a loop reads six words from a dual-port memory and writes one word to the same memory. What is the smallest II?"
+  answer={4}
+  tolerance={0.1}
+  unit="clocks"
+  traps={[
+    {value: 3, why: "You counted the reads only. The write needs a port too."},
+    {value: 3.5, why: "7 accesses on 2 ports is 3.5, and a clock cannot be half used. Round up."},
+    {value: 7, why: "That is a memory with one port."},
+  ]}
+  explain="6 + 1 = 7 accesses on 2 ports is 3.5, rounded up to 4."
+/>
+
+The best cure is often not more memory, but fewer reads. In the next turn, `mem[i]` becomes `mem[i-1]`. So why read it again? Keep it in a register:
+
+<Parsons
+  id="c140-window-registers"
+  title="One read for each turn"
+  prompt="Put the lines in order, so that the loop computes the same sum and reads the memory once in each turn. One line does not belong."
+  lines={[
+    "int older = mem[0];",
+    "int old = mem[1];",
+    "for (int i = 2; i < N; i++) {",
+    "#pragma HLS PIPELINE II=1",
+    "  int now = mem[i];",
+    "  sum += now + old + older;",
+    "  older = old;",
+    "  old = now;",
+    "}",
+  ]}
+  distractors={[{text: "  sum += mem[i] + mem[i-1] + mem[i-2];", why: "That reads three words in one turn, which is what you want to get rid of."}]}
+  swappable={[[0, 1]]}
+  explain="The two registers move the samples along, like the delay line of a filter. Shift `older` before `old`, or both end up with the same value."
+/>
+
+`python3 sched.py window` and `python3 sched.py window2` show both versions: II 2, and II 1 with one read.
+
+### A result that comes back too late
+
+Some loops need the result of one turn in the next one. An addition is no problem, because it fits in one clock. This is:
+
+```cpp
+L1:
+for (int i = 0; i <= 254; i++) {
+#pragma HLS PIPELINE II=1
+  r = mem[i];          // read what the last turn wrote
+  mem[i+1] = r * a;    // and write for the next one
+}
+```
+
+Follow the value round: read, 1 clock. Multiply, 2 clocks. Write, 1 clock. Only then can the next turn read it. That is 4 clocks, so the next turn can start 4 clocks later and no sooner. Ports have nothing to do with it. This is a <Term>loop-carried dependence</Term>, and the rule is
+
+$$
+\text{II} \ge \left\lceil \frac{\text{clocks round the loop}}{\text{turns the value skips}} \right\rceil
+$$
+
+Usually the value goes to the very next turn and the lower number is 1.
+
+```bash
+python3 sched.py feedback --show 3
+```
+
+```text
+clock         0  1  2  3  4  5  6  7  8  9 10 11
+iteration 0   0  1  2  3  .  .  .  .  .  .  .  .
+iteration 1   .  .  .  .  0  1  2  3  .  .  .  .
+iteration 2   .  .  .  .  .  .  .  .  0  1  2  3
+```
+
+Nothing overlaps any more. It is a pipeline in name only. AMD's guide reports *Final II: 4, Depth: 4* for this loop, with the words *Unable to enforce a carried dependency constraint*.
+
+More clock speed does not help much either. A faster clock needs more stages in the multiplier, and every stage is inside the loop:
+
+<NumericAnswer
+  id="c140-faster-clock"
+  title="What does a faster clock buy?"
+  prompt="At 307.2 MHz the loop above takes 4 clocks for each turn: 76.8 million turns a second. At 500 MHz the multiplier needs 4 clocks instead of 2. How many million turns a second now?"
+  answer={83.3}
+  tolerance={0.2}
+  unit="million/s"
+  traps={[
+    {value: 125, why: "That keeps the II at 4. The two extra multiplier clocks are inside the loop, so the II becomes 6."},
+    {value: 500, why: "That would be an II of 1, which this loop cannot have."},
+  ]}
+  explain="1 + 4 + 1 = 6 clocks round the loop. 500 / 6 = 83.3 million. The clock went up by 63 % and the speed by 8 %. In a loop that waits for itself, the delay in nanoseconds counts, and that hardly changes."
+/>
+
+The same thing happens when you add up floating-point numbers, because a floating-point adder takes several clocks. Module 4 shows the standard way out. With integers and fixed point, the addition fits in one clock and the problem never appears. That is one more reason to use them. <FieldNote>Before you fight a carried dependence, ask whether the algorithm really has it. A running sum does. A filter with feedback does. A histogram does only when two neighbours fall in the same bin. And many loops have it only because somebody reused a variable.</FieldNote>
+
+## Sharing
+
+An II of 2 is not always a failure. If samples arrive every second clock, the hardware would be idle half the time, and one multiplier can do the work of two:
+
+```bash
+python3 sched.py energy --ii 2
+```
+
+```text
+operation  kind     0    1    2    3    4
+i[n]       load   ###    .    .    .    .
+q[n]       load   ###    .    .    .    .
+i*i        mul      .  ###  ###    .    .
+q*q        mul      .    .  ###  ###    .
+i*i + q*q  add      .    .    .    .  ###
+sum        add      .    .    .    .  ###
+```
+
+The second multiplication starts one clock after the first. The multiplier has two stages, so both are in it at once, and it is never asked for two things in the same clock. The report now says one multiplier. This is <Term>folding</Term> from F4, done by the tool.
+
+So decide the II from the data rate, not from ambition. At 307.2 MHz and 307.2 <Term>MSPS</Term> you need an II of 1. After a <Term>decimation</Term> by 8 you have 8 clocks for each sample, and an II of 1 would use up to eight times the multipliers for nothing.
+
+<Quiz
+  id="c140-what-limits"
+  title="What limits this loop?"
+  questions={[
+    {
+      prompt: "`acc += x[i] * h[i]` with 16-bit integers, `x` and `h` in separate memories. What II do you expect?",
+      choices: [
+        "1",
+        {text: "2, because there are two reads", why: "They go to two memories. Each has its own ports."},
+        {text: "3, because the multiplier takes 2 clocks and the adder comes after it", why: "The multiplier is not inside the loop. Only `acc` goes round, through one addition."},
+      ],
+      answer: 0,
+      explain: "One read for each memory, and only an addition goes round the loop.",
+    },
+    {
+      prompt: "`y = 0.9f * y + x[i]` in floating point. What limits it?",
+      choices: [
+        {text: "The memory ports", why: "There is one read in each turn."},
+        "The time `y` needs to go through a multiplier and an adder and come back",
+        {text: "Nothing, if you write `PIPELINE II=1`", why: "The pragma is a request. The next turn needs `y`, and `y` is not ready."},
+      ],
+      answer: 1,
+      explain: "Both operations are inside the loop. Recursive filters are hard in any hardware, whatever the language.",
+    },
+  ]}
+/>
+
+## Two reports that fool people
+
+<GutCheck
+  id="c140-gut-vanished"
+  title="The fastest version yet"
+  call="wrong"
+  callWhy={{
+    believe: "An II of 1 with no multiplier, in a kernel that exists to multiply, is not a fast design. It is an empty one.",
+    check: "The report already holds the proof. How many operations are left?",
+  }}
+  reasons={[
+    "There are no operations left: the sum goes into a parameter passed by value, so nobody can see it, and the compiler removed the whole loop",
+    {text: "The multiplications moved into LUTs", why: "Then there would still be operations in the schedule and clocks in the loop."},
+    {text: "The loop was unrolled, so it finishes at once", why: "Unrolling makes more hardware, not none. 2048 multiplications would show up somewhere."},
+  ]}
+  reason={0}
+  tell="Speed and size should trade against each other. When both improve at once by a lot, something is missing. Look at the DSP count first: you know how many products the code has. Here `energy_t result` must be `energy_t &result`. C simulation would have caught it, if the test bench had looked at the result."
+>
+
+Somebody changed the kernel so that it writes its sum to an argument, and the scheduler says:
+
+```cpp
+void energy(const sample_t i_in[N], const sample_t q_in[N], energy_t result);
+```
+
+```text
+II the memory ports allow       1
+II the loop's own results allow 1
+II                              1
+clocks for one iteration        0
+clocks for the loop             0
+iterations per second           307.2 million
+operations in one iteration     0
+multipliers 0, adders 0, values waiting between clocks 0 bits
+```
+
+</GutCheck>
+
+This is <Term>dead code</Term>, and it is not special to HLS. `python3 lost.py` gives `g++` the same loop twice. One version returns the sum and the other forgets to:
+
+```text
+kept: 14 instructions, 2 of them multiply
+lost: 2 instructions, 0 of them multiply
+      endbr64; ret
+```
+
+The second program does nothing and returns.
+
+The other report that worries people is this one:
+
+<GutCheck
+  id="c140-gut-question-mark"
+  title="A question mark for a latency"
+  call="believe"
+  callWhy={{
+    wrong: "The tool is being honest. What would it need to know to print a number?",
+    check: "You can settle it from the code: where does the number of turns come from?",
+  }}
+  reasons={[
+    "The number of turns comes from an input, so nobody can know the latency when the hardware is built",
+    {text: "Synthesis failed and the block has no schedule", why: "It has one. The report knows how long one turn takes, and the RTL is there."},
+    {text: "The loop never ends", why: "It ends after `width` turns. The tool just cannot know `width`."},
+  ]}
+  reason={0}
+  tell="A question mark means that the clocks depend on the data. Look at the numbers that are known, the II and the iteration latency, and do the multiplication yourself for the largest input. To see numbers in the report, add LOOP_TRIPCOUNT with the least and the most turns. It changes the report and nothing else. It does become a real problem when such a loop sits inside a loop you want to pipeline, because the tool cannot make copies of a loop with an unknown number of turns."
+>
+
+The code is `LOOP_X: for (x = 0; x < width; x++) out_accum += A[x];`, where `width` is an argument of the kernel. From the synthesis report *(example from AMD UG1399, Working with Variable Loop Bounds)*:
+
+```text
++ Summary of overall latency (clock cycles):
+    * Best-case latency:    ?
+    * Worst-case latency:   ?
++ Summary of loop latency (clock cycles):
+    + LOOP_X:
+        * Trip count: ?
+        * Latency:    ?
+```
+
+</GutCheck>
+
+## What the RTL looks like
+
+Here is the energy kernel as RTL. We wrote it by hand, with the ports and the handshake that Vitis HLS gives such a function, and it follows the schedule above clock for clock. What the tool writes does the same job and is harder to read.
+
+<details>
+<summary><code>labs/cosim/rtl/energy.v</code>, by hand</summary>
+
+<CodeBlock language="verilog" title="labs/cosim/rtl/energy.v">{rtl}</CodeBlock>
+
+</details>
+
+Ten lines of C++ against about seventy of Verilog. Look at what the extra lines are for:
+
+| In the Verilog | In the C++ |
+| --- | --- |
+| A counter and a state machine | the `for` loop |
+| `v1`, `v2`, `v3`: which samples are real | nothing, the tool keeps track |
+| Registers between the multiplier and the adder | nothing, they follow from the clock you asked for |
+| `ap_start`, `ap_done`, `ap_idle`, `ap_ready` | nothing, they come with the function |
+| The 42 bits of the sum | the 42 bits of the sum |
+
+The last row is the one to remember. Alignment bugs, where a valid bit is one clock off, cannot happen in the C++. Width bugs can, in exactly the same way. And if you ask for another clock, the C++ stays as it is, while the Verilog needs new registers and new valid bits.
+
+What you give up is control. In the Verilog you decide which register sits where. In C++ you ask, and sometimes the answer is no.
+
+## Lab: the three bounds
+
+`src/bounds.py` has three functions to finish: the II from the ports, the II from a loop-carried result, and the clocks of a whole loop. The tests compare your answers with what the scheduler finds by trying, in a dozen cases.
+
+```bash
+make test
+```
+
+They also check the scheduler itself: no value is used before it is ready, no port is used twice in one clock, and the II and the depth agree with three examples in AMD's guide.
+
+<Ask id="c140-ask-ii-of-4" />
+
+## Check your work
+
+- [ ] You can write down the schedule of `sum += i*i + q*q` without looking.
+- [ ] `make test` passes, and each of your three functions is one line.
+- [ ] You can say, for any loop you meet, which of the two bounds decides its II.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `test_ii_from_ports[15-4-2]` fails | You divided without rounding up | 4 reads on 2 ports are 2 clocks, and so are 3 |
+| `test_ii_from_loop` fails only on its second check | You ignored the distance | A value that skips a turn has twice the time |
+| `sched.py` says that an addition `needs 0.9 ns` and the clock has less | One addition is longer than your clock leaves | A real tool would split the adder over two clocks. This one gives up |
+| Vitis HLS reports another depth than `sched.py` | Its delays are measured, ours are round numbers | Compare the II. If that differs, read the log for the reason |
+
+## What to remember
+
+- The tool decides when and with what. Dependences and ports decide how fast.
+- Clocks for a loop are about turns times II. The depth hardly matters.
+- II is at least accesses divided by ports, and at least the clocks a value needs to come round.
+- Read fewer words before you add more memory.
+- Choose the II from the data rate. More clocks for each sample means fewer multipliers.
+- Fast and small at the same time means that something was removed.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1399: <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Understanding-High-Level-Synthesis-Scheduling-and-Binding">Understanding High-Level Synthesis Scheduling and Binding</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Pipelining-Loops">Pipelining Loops</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Managing-Pipeline-Dependencies">Managing Pipeline Dependencies</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Array-Accesses-and-Performance">Array Accesses and Performance</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Array-Partitioning">Array Partitioning</a> and <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Working-with-Variable-Loop-Bounds">Working with Variable Loop Bounds</a> (the log and report lines). The two lower bounds on the interval are standard in compilers for pipelined loops: B. R. Rau, "Iterative modulo scheduling: an algorithm for software pipelining loops", MICRO-27, 1994.</>}
+/>

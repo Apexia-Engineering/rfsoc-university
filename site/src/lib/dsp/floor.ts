@@ -120,9 +120,10 @@ export function judgeFloorReading(s: FloorState, reading: number): Call {
   if (near(3, 0.6)) return say('suspicious', '3 dB high is often the missing factor of two between a one-sided and a two-sided spectrum. Check how your code scales a real signal.');
   if (near(-3, 0.6)) return say('suspicious', '3 dB low is often a factor of two counted twice, in a one-sided spectrum. Put a full-scale sine in: its peak must read 0 dBFS.');
   if (near(6, 0.6)) return say('suspicious', '6 dB high is one bit. Look for a lost bit: a shift too many, a sign bit counted as data, or a signal scaled by half.');
-  if (near(-6, 0.6)) return say('wrong', '6 dB low means one bit better than the converter is. More likely the spectrum is scaled by half. Check where a full-scale sine lands.');
+  if (near(-6, 0.6)) return say('suspicious', '6 dB low is what I/Q samples from a mixer read: the mixer halves a real tone, and the floor in dBFS drops with it. In real samples it means a spectrum scaled by half. Check where a full-scale sine lands.');
   if (near(f.gain, 1.5)) return say('wrong', `${num(d, 0)} dB high is the FFT gain for this length. That is the total noise, not the noise in one bin.`);
   if (near(-f.gain, 1.5)) return say('wrong', `${num(-d, 0)} dB low is the FFT gain for this length, taken off twice. Divide by the window sum once, and by nothing else.`);
   if (d < 0) return say(d < -3 ? 'wrong' : 'suspicious', `${num(-d, 1)} dB lower than ${num(s.bits, 1)} bits can give. Too good is also wrong. Check the scaling, the window sum, and whether the FFT is as long as you think.`);
-  return say(d > 15 ? 'wrong' : 'suspicious', `${num(d, 1)} dB higher than it should be. ${d > 15 ? 'That is not noise. Look for leakage without a window, clipping, or a wrong sample format.' : 'Look for noise before the ADC, clock jitter at a high input, or a window with no correction.'}`);
+  if (d > 30) return say('wrong', `${num(d, 0)} dB higher than it should be. Few front ends make that much noise. Look for leakage without a window, clipping, or a wrong sample format.`);
+  return say('suspicious', `${num(d, 1)} dB higher than the converter alone. ${d > 15 ? 'An amplifier in front can do that. Terminate the input and look again: if it stays, look for leakage without a window or clipping.' : 'Look for noise before the ADC, clock jitter at a high input, or a window with no correction.'}`);
 }

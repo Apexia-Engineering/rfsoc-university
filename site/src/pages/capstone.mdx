@@ -67,7 +67,7 @@ Decimation by 16 is what makes this a first instrument. The stream then carries 
 
 Every rounding is half to even. Plain "add half and drop" rounds each tie up, which adds a small constant to the data, and an FFT turns a constant into a line in bin 0.
 
-The FFT data has two bits above the point, not one. A complex sample with I and Q both at full scale has size √2, and a twiddle can turn it until all of it is in I.
+The FFT data has two bits above the point, not one. A complex sample with I and Q both at full scale has size √2, and a twiddle can turn it until all of it is in I. This Hann window would forgive a single bit: its two halves add up to 1, so after the first stage nothing is larger than 0.71. An FFT that overflows as soon as somebody changes the window is a trap, so the format does not rely on it.
 
 The [Python golden model](https://github.com/Apexia-Engineering/rfsoc-university/blob/main/capstone/model/spectrum_model.py) is the definition. Its arithmetic is about a hundred lines of NumPy, and an implementation is right when it returns the same integers.
 
@@ -80,7 +80,7 @@ AXI4-Lite, 32-bit registers.
 | `0x0000` | ID | read | `0x53504543`, which is "SPEC" in ASCII |
 | `0x0004` | CTRL | write | Bit 0 starts a run, bit 1 is a soft reset |
 | `0x0008` | AVG_LOG2 | read, write | k, 0 to 16: a run averages 2^k frames |
-| `0x000C` | STATUS | read | Bit 0 busy, bit 1 done, bit 2 input overflow seen, bit 3 input gap seen |
+| `0x000C` | STATUS | read | Bit 0 busy, bit 1 done, bit 2 overflow seen at the core's input, bit 3 input gap seen |
 | `0x0010` | FRAMES | read | Frames averaged so far |
 | `0x0014` | PEAK_BIN | read | The bin with the most power in the last finished run |
 | `0x1000` to `0x8FFF` | POWER | read | 4096 averaged powers of 64 bits, bin 0 first, low word first |
@@ -117,7 +117,7 @@ One frame gives each bin a single guess at the noise power, and single guesses s
 
 On the RFSoC 4x2, DAC_A is transmitter 1 and ADC_A is receiver 3. The two DACs can make the two tones of test 3 if you join them with a power combiner.
 
-`capstone/model/acceptance.py` runs all six on a folder of captured data, from any flow, and prints pass or fail with the numbers. It can also make its own data, so you can see a good run before you have hardware:
+`capstone/model/acceptance.py` runs all six on a folder of captured data, from any flow, and prints pass or fail with the numbers. It can also make its own data, so you can see a good run before you have hardware. This is what it prints:
 
 ```bash
 cd capstone
@@ -135,7 +135,9 @@ PASS    6. No gaps: 17578 runs in 60.0 s, STATUS 0010: no gap seen
 6 of 6 passed
 ```
 
-(Test 6 in a simulated folder is filled in, not run: 17578 is how many 256-frame runs fit in 60 s with no time between them. A real one is lower.)
+(Test 6 in a simulated folder is filled in, not run: 17578 is how many 256-frame runs fit in 60 s with no time between them. A real one is lower. The floor is made up as well: the simulation uses the same noise as the 101 labs, about 6 dB more than you should see from the converter. The limits below say why.)
+
+**What test 6 cannot see.** Bit 3 reports a clock on which the converter's `tvalid` was low. The converter's own FIFO can also repeat or drop samples when its two clocks do not match, and PG269 describes an interrupt for that. It does not say that `tvalid` drops. After the 60 s, read the FIFO interrupt status of the RF Data Converter too.
 
 The −0.26 dB in test 2 is real and you can predict it. 1300 MHz falls a third of a bin away from the nearest bin in both instruments. That costs 0.63 dB with this Hann window and 0.37 dB with the wider Blackman-Harris window in the 101 lab.
 
@@ -151,17 +153,27 @@ What an experienced engineer has in mind before looking at the screen. The condi
 
 | You read | Normal | Look closer | Something is wrong |
 | --- | --- | --- | --- |
-| Floor per bin, input terminated | −110 to −99 dBFS | −125 to −110: quieter than the ADC. Are bits lost before the core? −99 to −85: is something still connected or transmitting? | Below −125: quieter than the arithmetic. The samples are stuck or zero |
+| Floor per bin, input terminated | −112 to −106 dBFS | −127 to −112: quieter than the ADC. Are bits lost before the core? −106 to −85: is something still connected or transmitting? | Below −127: quieter than the arithmetic and the 16-bit words. The samples are stuck or zero |
+| One real tone, as strong as you can make it | Up to −6.0 dBFS | From −6.0 to −3.9: the ADC is clipping, and bit 2 of STATUS does not show it | Above −3.9: no single real tone gets there. Is the scale wrong? |
 | Scatter of the floor, 256 averages | 0.25 to 0.3 dB | 0.3 to 1 dB: a slope or spurs counted as scatter | Above 1 dB: the frames are not 256 different ones. Below 0.2 dB: that is not noise |
 | The mean floor, 1 average against 256 | The same within 0.5 dB | | 24 dB apart: a sum is being read as a mean |
 | Peak frequency of a tone you set | Within 37.5 kHz | One or two bins off: do the DAC and the ADC share a clock? | Mirrored about 1228.8 MHz: I and Q are exchanged, or the NCO has the wrong sign |
 | Level against the 101 lab | −0.3 dB at 1300 MHz. At other frequencies the two windows alone differ by −1.2 to +0.8 dB | 1 to 3 dB: different gain, attenuator or cable | 6.0 dB: a factor of two in the scaling |
-| The bin at exactly 1228.8 MHz | A small line is common | Stronger than every other spur: has the ADC's offset calibration run? | Stronger than the tone you send: something adds a constant to I or Q after the mixer |
+| The bin at exactly 1228.8 MHz | A line near −92 dBFS, some 17 dB out of the floor | Above −83: has the ADC's offset calibration run? | Stronger than the tone you send: something adds a constant to I or Q after the mixer |
 | Time for 256 averages | 3.43 ms | | Less than 3.41 ms: 256 frames of samples had not arrived yet |
 
-Where the floor comes from: AMD's data sheet (DS926) gives −154 dBFS/Hz as the typical noise of this kind of ADC tile with a small input at 1.9 GHz, and −150.4 as the most it allows. A 112.5 kHz filter collects 50.5 dB more than a 1 Hz one, so expect about −103.5 dBFS per bin, and 6 dB less if the converter's datapath halves a real tone. The −125 dBFS at the bottom is the sum of three things no setting can remove: the rounding in the 24-bit FFT (−128.9), the 16-bit input words (−132.5) and the quantization of an ideal 14-bit ADC (−129.4).
+**Where the floor comes from.** AMD's data sheet (DS926) gives −154 dBFS/Hz as the typical noise of this kind of ADC tile with a small input. A 112.5 kHz filter collects 50.5 dB more than a 1 Hz one, which makes −103.5 dBFS per bin in the ADC's real samples. The core does not see those. It sees I and Q, and there every level is 6.02 dB lower:
 
-The line at 1228.8 MHz: each ADC on this board is eight slower ones taking turns (PG269), and the small differences in their offsets make spurs at multiples of an eighth of the sample rate, 614.4 MHz. The second of those is exactly where the NCO sits, in bin 0. Move the NCO to 1200 MHz and the line moves to bin 384 but stays at 1228.8 MHz.
+- **The tone.** A real tone is two halves, one at +f and one at −f. The mixer moves both, and the filter keeps one. By PG269's mixer equations nothing makes up for the other, so the amplitude is halved. A tone that fills the ADC reads −6.02 dBFS here.
+- **The noise.** Its density in dBFS per Hz falls by the same 6.02 dB: 3 dB because the noise is now spread over both signs of frequency, and 3 dB because a full-scale complex tone has twice the power of a full-scale real one.
+
+So expect about **−109.5 dBFS per bin**. Tone and noise move together, so the distance between them is the same as before. With a strong tone at 1.9 GHz the ADC itself gets noisier, −151 dBFS/Hz with its own PLL, which is about −106.5 here. This is arithmetic from two AMD documents. Nobody has measured it with this core yet.
+
+The −127 dBFS at the bottom is the sum of three things no setting can remove: the rounding in the 24-bit window and FFT (−130.3), the 16-bit input words (−132.5) and the quantization of an ideal 14-bit ADC (−135.5).
+
+**Where the top comes from.** A tone that clips the ADC so hard that it becomes a square wave still has a fundamental only 4/π times full scale, which is −3.9 dBFS in I and Q. I and Q never come near the ends of their range, so bit 2 of STATUS stays 0 while the ADC clips. The converter has its own flag for this, `over_range`, and that is the one to watch.
+
+**The line at 1228.8 MHz.** Each ADC on this board is eight slower ones taking turns (PG269), and the small differences in their offsets make spurs at multiples of an eighth of the sample rate, 614.4 MHz. DS926 gives −86 dBFS as typical and −77 as the limit for a low input frequency, which is −92 and −83 here. The second of those spurs is exactly where the NCO sits, in bin 0. Move the NCO to 1200 MHz and the line moves to bin 384 but stays at 1228.8 MHz.
 
 <GutCheck
   id="capstone-gut-minus-inf"
@@ -177,10 +189,10 @@ The line at 1228.8 MHz: each ADC on this board is eight slower ones taking turns
     {text: "The FFT overflowed", why: "An overflow makes large wrong values, and this FFT cannot overflow."},
   ]}
   reason={0}
-  tell="Zero in a single frame is a rounded small number. The mean power here is about 209 in units of its last bit, so I and Q are each about 10 last bits in size, and one frame in this simulation holds 13 such bins on average. The check takes one line: average 256 frames. If bins are still zero, the hardware is skipping them."
+  tell="Zero in a single frame is a rounded small number. The mean power here is about 203 in units of its last bit, so I and Q are each about 10 last bits in size, and one frame in this simulation holds 13 such bins on average. The check takes one line: average 256 frames. If bins are still zero, the hardware is skipping them. A real converter should be 6 dB quieter than this simulation, and then about 50 bins of every frame read zero."
 >
 
-The input is terminated. You print two measurements of the floor:
+Simulated, with the input terminated. You print two measurements of the floor:
 
 ```text
   1 frame:    lowest -inf dBFS (11 bins)   median -104.8   highest  -92.9
@@ -206,6 +218,8 @@ The input is terminated. You print two measurements of the floor:
   tell="Reflect the answer about the NCO before anything else: 2 × 1228.8 − 1300 = 1157.6. A perfect mirror means I and Q are exchanged, one of them is negated, or the NCO frequency has the wrong sign. All three are one-line fixes, and noise looks the same either way, so only a tone off centre can show it."
 >
 
+Three of the six lines, from a simulated run with a fault put in:
+
 ```text
 PASS    1. ID: reads 0x53504543
 FAIL    2. Tone: peak at 1157.625 MHz, -142375 kHz from 1300.000; -12.67 dBFS, -0.26 dB from the 101 lab
@@ -230,6 +244,8 @@ PASS    5. Floor: median -103.4 dBFS per bin, 0.45 dB from lowest to highest ove
   reason={0}
   tell="10 log10(256) = 24.08 dB. When two readings differ by exactly a factor you chose yourself, look for the place where you forgot to divide by it. The scatter fell 17 times, so the averaging works. Only the scale is wrong."
 >
+
+One of the six lines, from another simulated run with a fault:
 
 ```text
 FAIL    4. Averaging: scatter 5.39 dB with 1 frame, 0.258 dB with 256: 17.0 times less in linear power; the mean floor moved +23.90 dB
@@ -268,7 +284,7 @@ The whole instrument is small:
 | Block RAM (36 Kb) | 20.5 | 1.9% | Average 8, window 2, FFT feedback 6.5, twiddles 4 |
 | DSP slices | 46 | 1.1% | Ten FFT stages × 4, window 2, power 4 |
 
-These are **Yosys estimates**, not Vivado results. They cover the core alone, without the RF Data Converter, SmartConnect or anything else in the design. Expect Vivado to report fewer flip-flops: Yosys leaves each block RAM's output register outside the RAM, and Vivado can move it in.
+These are **Yosys estimates**, not Vivado results. They cover the core alone, without the RF Data Converter, SmartConnect or anything else in the design. Expect Vivado to report far fewer flip-flops: Yosys leaves the output registers of the block RAMs and all the pipeline registers of the DSP slices outside them, and Vivado can move both in.
 
 Read the [core's README](https://github.com/Apexia-Engineering/rfsoc-university/blob/main/capstone/README.md) for the ports, the run times, notes on Vivado and what the tests cover. To run everything on your own computer, with the tools from [S1](/courses/s1-free-sim-tools):
 
@@ -283,8 +299,10 @@ make test
 | --- | --- | --- |
 | The ID reads 0, or the read never returns | Wrong base address, or no clock at the core | Compare the address with the Vivado address map. Check that the converter tile is running, because its clock drives the core |
 | Busy stays 1 and FRAMES stays 0 | No samples arrive | Check `tvalid` with an ILA, the tile's state, and that I and Q streams are both connected |
-| STATUS bit 3 comes back after every soft reset | The fabric clock is faster than the sample rate | The clock must be 307.2 MHz from the converter's own clock, not from a separate oscillator |
-| STATUS bit 2 is set | The input reaches full scale | Lower the DAC gain or raise the ADC's attenuation, then reset and look again |
+| STATUS bit 3 comes back after every soft reset | `tvalid` drops between samples: something in front of the core, such as a FIFO between two clocks, runs dry | The core's clock must be the one that reads the converter's streams, 307.2 MHz from the converter's own clock and not from a separate oscillator |
+| Bit 3 is 0, but a clean tone has skirts or jumps | The converter's FIFO repeats or drops samples because its clocks do not match | Read the FIFO interrupt status of the RF Data Converter |
+| STATUS bit 2 is set | I or Q reached the end of its range at the core. One real tone into the ADC cannot do that, so look for a wrong word format, or several strong signals at once | Check how I and Q are joined, then lower the level, reset and look again |
+| A strong tone stops rising near −6 dBFS, and harmonics appear | The ADC clips. Bit 2 stays 0 | Lower the DAC gain or raise the ADC's attenuation, and watch the converter's `over_range` flag |
 | The power window reads all zeros | It was read before done was 1 | Wait for done. It reads 0 during a run on purpose |
 | The peak is right but everything else is strange | The 32-bit words are in the wrong order | The low word comes first |
 | A tone has skirts many bins wide | A gap in the samples, or the window is missing | Check bit 3 first, then compare with the golden model's window |
@@ -300,7 +318,7 @@ Each of these is a change to a working instrument, with the golden model to tell
 
 ## Sources
 
-- AMD [PG269](https://docs.amd.com/r/en-US/pg269-rf-data-converter): mixer, decimation filters and their passband, sub-ADCs and offset calibration.
-- AMD [DS926](https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc): noise spectral density of the dual RF-ADC tile in ZU4xDR devices.
+- AMD [PG269](https://docs.amd.com/r/en-US/pg269-rf-data-converter): mixer, decimation filters and their passband, mixer scaling, sub-ADCs and offset calibration, over range, and the interface FIFO's interrupt.
+- AMD [DS926](https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc): noise spectral density and offset interleaving spur of the dual RF-ADC tile in ZU4xDR devices.
 - AMD [UG994](https://docs.amd.com/r/en-US/ug994-vivado-ip-subsystems/Limitations-of-the-Module-Reference-Feature) and [UG901](https://docs.amd.com/r/en-US/ug901-vivado-synthesis/Verilog-System-Tasks-and-Functions): what a block design accepts as a module, and what synthesis can compute.
 - Everything else on this page is worked out on it, or comes from running the code in `capstone/`.

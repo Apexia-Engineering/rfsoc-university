@@ -4,7 +4,9 @@
 // Runs the instrument: takes exactly N * 2^k consecutive samples after a start,
 // numbers them, and watches for the two things that spoil a run, a clock with
 // no sample (gap) and a sample that hit the end of its range or was lost
-// upstream (overflow).
+// upstream (overflow). This looks at I and Q only. One real tone that clips the
+// ADC reaches half of their range, so the converter's own over-range flag is the
+// one that reports it.
 //
 //   IDLE  -> start ->  FILL  -> last sample of the last frame ->  FLUSH  -> run_done -> IDLE
 //

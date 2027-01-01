@@ -17,6 +17,10 @@ export const Q_CYCLES = 401;
  * it solves t (1 - t) = 1/6 for t = 2 * NUDGE, where the two errors are uncorrelated.
  */
 const NUDGE = (1 - Math.sqrt(1 / 3)) / 4;
+/** A sine of a step or two has no noise floor to spread, and the offset alone could push it over a threshold. */
+const nudgeFor = (amp: number): number => (amp < 2 ? 0 : NUDGE);
+/** Peak, in steps, below which every code is 0. Dropping bits has no such level: a hair below zero is already -1. */
+const SILENT: Record<Rounding, number> = {nearest: 0.5, floor: 0, zero: 1};
 
 /** Signal-to-noise ratio of an ideal converter for a full-scale sine, in dB. */
 export const idealSnr = (bits: number): number => 20 * Math.log10(2) * bits + 10 * Math.log10(1.5);
@@ -30,16 +34,17 @@ export function quantize(lsb: number, bits: number, mode: Rounding): number {
 export const quantizeSine = last(({bits, level, rounding}: QuantState) => {
   const top = 2 ** (bits - 1);
   const amp = fromDb20(level) * top; // peak, in LSB
+  const nudge = nudgeFor(amp);
   const re = new Float64Array(Q_N);
   const im = new Float64Array(Q_N);
   let clipped = 0;
   let used = 0;
   for (let i = 0; i < Q_N; i++) {
-    const x = amp * Math.sin((2 * Math.PI * ((i * Q_CYCLES) % Q_N)) / Q_N + 0.3) + NUDGE;
+    const x = amp * Math.sin((2 * Math.PI * ((i * Q_CYCLES) % Q_N)) / Q_N + 0.3) + nudge;
     const q = quantize(x, bits, rounding);
-    if (x - NUDGE > top - 1 + (rounding === 'nearest' ? 0.5 : 1) || x - NUDGE < -top - 0.5) clipped++;
+    if (x - nudge > top - 1 + (rounding === 'nearest' ? 0.5 : 1) || x - nudge < -top - 0.5) clipped++;
     if (q !== 0) used++;
-    re[i] = (q - NUDGE) / top;
+    re[i] = (q - nudge) / top;
   }
   fft(re, im);
   // One-sided power, 0 dB is a full-scale sine.
@@ -58,7 +63,7 @@ export const quantizeSine = last(({bits, level, rounding}: QuantState) => {
     expected: idealSnr(bits) + level,
     dcLsb: dc * top,
     clipped: clipped / Q_N,
-    silent: used === 0,
+    silent: amp < SILENT[rounding],
     spectrum,
     spur,
     /** Level each noise bin should have on average. */
@@ -79,8 +84,9 @@ export function judgeQuantize(s: QuantState): Call {
   const r = quantizeSine(s);
   const top = 2 ** (s.bits - 1);
   if (r.amp > top + 0.5) return {verdict: 'wrong', why: `The sine is larger than the converter's range and ${num(r.clipped * 100, 1)} % of the samples clip. That makes harmonics, and the SNR formula no longer applies.`};
-  if (r.silent) return {verdict: 'wrong', why: `The signal is smaller than half a step, so every code is 0. The signal is gone, not small. Real converters are saved by their own noise; this ideal one has none.`};
+  if (r.silent) return {verdict: 'wrong', why: `The signal is smaller than ${s.rounding === 'zero' ? 'one step' : 'half a step'}, so every code is 0. The signal is gone, not small. Real converters are saved by their own noise; this ideal one has none.`};
   if (r.amp > top - 0.5) return {verdict: 'suspicious', why: `Full scale is one step too much: two's complement stops at +${top - 1}, so the positive peak is cut by one step. Back off by 1 dB and it is clean.`};
+  if (r.amp < 1 && s.rounding === 'floor') return {verdict: 'suspicious', why: `${r.amp < 0.1 ? 'Less than a tenth of a step' : `Only ${num(r.amp, 1)} steps`} of swing. Dropping bits turns it into a square wave between −1 and 0. You still see its frequency, but its level now says nothing about the input.`};
   if (r.amp < 4) return {verdict: 'suspicious', why: `Only ${num(r.amp, 1)} steps of swing. The error now follows the signal, so it shows up as spurs and not as flat noise. The formula assumes a busy signal.`};
   if (s.rounding === 'floor') return {verdict: 'suspicious', why: `The noise is as expected, but dropping bits rounds everything down: an offset of ${num(r.dcLsb, 2)} steps, seen as a line at 0 Hz. Round instead, or know it is there.`};
   if (s.rounding === 'zero') return {verdict: 'suspicious', why: `Rounding toward zero makes an error that flips sign with the signal: odd harmonics, and about 2 dB less SNR. This is what a plain cast to int does in C.`};

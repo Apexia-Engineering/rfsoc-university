@@ -13,4 +13,4 @@ spurs image delay:
 	@H140_SRC=$(or $(SRC),solution) $(PYTHON) measure.py $@
 
 vectors:
-	$(PYTHON) model.py --vectors build/vectors
+	$(PYTHON) tuner_model.py --vectors build/vectors

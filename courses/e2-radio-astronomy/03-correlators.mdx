@@ -1,0 +1,429 @@
+---
+title: "Correlators: delay, fringes, closure and the price of few bits"
+sidebar_label: "3. Correlators"
+sidebar_position: 3
+description: Turn the direction of a source into a delay and a phase, keep two antennas in step while the Earth turns, calibrate them, and decide how many bits and which architecture a correlator needs.
+tools: [python, pytest]
+weight: core
+matters: Correlating two channels is how antenna arrays, synchronization tests and cable measurements all work. The mistakes are the same in every one of them, and most are a sign, a delay or a wrong denominator.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import phase from './figures/m3-phase.json';
+import bits from './figures/m3-bits.json';
+import work from '!!raw-loader!./labs/fx-correlator/work/correlate.py';
+
+By the end of this module you can predict the phase between two antennas, read a delay from a slope, keep the phase still while the source moves, and calibrate the result. You can also say what 4 bits cost, and why every large correlator makes channels first.
+
+**You need:** [module 1](./01-instruments.mdx), and complex numbers. The coherence module of [210](../c210-coherence) is a good companion. The lab is in `labs/fx-correlator` and runs in Python.
+
+## One wave front, two antennas
+
+Antenna 2 stands $b$ metres east of antenna 1. A source in the west sends a flat wave front. It reaches antenna 1 first and has to travel a little further to antenna 2. That extra time is the **<Term>geometric delay</Term>**. For an east-west pair it is
+
+$$
+\tau_g = \frac{b}{c} \cos\delta \sin H
+$$
+
+$\delta$ is the source's declination, its latitude on the sky. $H$ is the hour angle: how far the sky has turned since the source was due south, 15 degrees for each hour. At $H = 0$ the wave front arrives at both antennas together. With 150 m and a source near the horizon in the west, the delay comes close to 500 ns.
+
+A delay of $\tau$ turns a wave of frequency $f$ by $f\tau$ turns. So the product of one signal and the complex conjugate of the other has the phase
+
+$$
+\varphi = 2\pi f \tau
+$$
+
+Averaged over many samples, this product is the **<Term>visibility</Term>**, $V = \langle X_1 X_2^* \rangle$. It is a complex number for each channel and each pair of antennas, and it is all that a correlator measures.
+
+Keep one convention and write it down. Here: first input times conjugate of the second, and a *later* second input gives a *positive* slope. Half of the world does it the other way round.<FieldNote>A wrong conjugate does not look wrong. You get clean phases, clean slopes, and a picture of the sky that is turned by 180 degrees. Test the sign with a cable: make one input later on purpose and see which way the slope goes.</FieldNote>
+
+### Reading a delay from a slope
+
+One phase at one frequency tells you little, because whole turns are invisible. But you have many channels. Across the band, the phase is a straight line, and its <Term>phase slope</Term> is the delay:
+
+$$
+\tau = \frac{1}{360}\,\frac{\Delta\varphi\,[\text{degrees}]}{\Delta f}
+$$
+
+Put in one degree and 1 GHz, and you get a number worth remembering: **1 degree across 1 GHz is 2.78 ps**. The same degree across 1 MHz is 2.78 ns.
+
+<NumericAnswer
+  id="e2-slope-to-delay"
+  title="From slope to picoseconds"
+  prompt="Between 1000 and 2000 MHz the phase of a visibility rises by 129.6 degrees, in a straight line. What is the delay, in ps?"
+  answer={360}
+  tolerance={1}
+  unit="ps"
+  traps={[
+    {value: 180, why: "That divides by 2000 MHz. The slope is the change of phase over the change of frequency, which is 1000 MHz."},
+    {value: 20626, why: "That divides degrees by 2π. Either use 360 degrees, or turn 129.6 degrees into 2.262 rad first."},
+    {value: 46656, why: "That multiplies by 360 instead of dividing."},
+  ]}
+  explain="129.6 / 360 = 0.36 turns over 10⁹ Hz = 0.36 ns = 360 ps. Or 129.6 × 2.78 ps. In a cable with a velocity factor of 0.70, that is 75.5 mm."
+/>
+
+<GutCheck
+  id="e2-gut-phase-all-over"
+  title="The phase is all over the place"
+  ask="Two antennas look at a bright source. Someone looks at the raw phase, sees values from −180 to +180 degrees, and says that the antennas are not coherent. Would you keep these data?"
+  call="believe"
+  callWhy={{
+    check: "Everything you need is in the plot. Put your finger on one point and follow its neighbours.",
+    wrong: "Incoherent noise makes points at random heights. Look at how far each point is from the next: always the same step.",
+  }}
+  reasons={[
+    "The points lie on a straight line that wraps around at 180 degrees. The slope is a plain delay of 127 ns, and removing it leaves a flat line",
+    {text: "The phase is within ±180 degrees, as it should be", why: "Every phase is, even that of pure noise. This tells you nothing."},
+    {text: "The source is bright, so the data must be good", why: "A bright source with a broken correlator gives bad data."},
+  ]}
+  reason={0}
+  tell="Random is when neighbours have nothing to do with each other. Here every channel is 14 degrees below the one before it. That is the healthiest sign there is: both inputs hear the same thing, and one of them hears it 127 ns earlier. Geometry says 162 ns for this source, so 35 ns are in my cables. I take the slope out and go on."
+>
+
+<Plot data={phase} alt="Phase against frequency from 1412 to 1428 MHz. The measured points fall in a straight line, wrap from −180 to +180 twice, and after removing the delay lie flat at −37 degrees." caption="Raw phase of a bright source on a 150 m baseline, and the same after taking out a delay. Simulated." />
+
+</GutCheck>
+
+## From products to a coefficient
+
+The size of $V$ depends on the gain of both receivers. Divide that out with the two powers, and you have the correlation coefficient:
+
+$$
+\rho = \frac{\langle X_1 X_2^* \rangle}{\sqrt{\langle|X_1|^2\rangle\,\langle|X_2|^2\rangle}}
+$$
+
+If the source gives each receiver a power $S$ and each receiver adds noise $N$ of its own, then only $S$ is common, and $|\rho| = S/(S+N)$. For a source that raises the power by 2 %, that is 0.0196. Two rules follow, and you should test every correlator against both:
+
+- **Noise.** Unrelated inputs do not give 0. Averaged over $K$ independent samples they give about $1/\sqrt K$, with a random phase. 20,000 frames: 0.007.
+- **The ceiling.** $|\rho|$ cannot be larger than 1. This is not engineering, it is the Cauchy-Schwarz inequality, and it holds for any data at all, noise, tones or nonsense.
+
+<GutCheck
+  id="e2-gut-over-one"
+  title="Better than perfect"
+  ask="A splitter feeds the same noise to both inputs, with some receiver noise on top. Near the edge of the receiver's filter, the correlation looks excellent. Do you take the values above 1 as rounding errors?"
+  call="wrong"
+  callWhy={{
+    believe: "Rounding cannot do it. With the same samples on both sides of the fraction line, the result stays at or below 1, however coarse they are.",
+    check: "You will have to look for the reason. But the numbers themselves are already impossible.",
+  }}
+  reasons={[
+    "|ρ| above 1 is impossible if the product and the two powers come from the same samples. So they do not",
+    {text: "0.9 would be the right value for a splitter, so 1.03 is a small error", why: "The truth here is 0.90 in every channel. But even if you did not know that, 1.0 is a hard wall and not a typical value."},
+    {text: "The receiver noise of the two inputs is correlated", why: "Then the coefficient would come closer to 1. It would never pass it."},
+  ]}
+  reason={0}
+  tell="Above 1, I stop looking at the signal and look at the denominator. The usual suspects: the powers were added up over a different time, they come from a different accumulation, they overflowed, or they belong to another channel. Here the error starts where the filter begins to fall, and there is the answer: the powers were read one channel further on, where the gain is already lower. In the flat part of the band nobody would have noticed."
+>
+
+```text
+channel        1005   1006   1007   1008   1009   1010   1011   1012
+coefficient   0.946  0.981  1.028  1.058  1.093  1.120  1.103  1.121
+```
+
+(20,000 frames. Simulated, with a correlator that has one mistake.)
+
+</GutCheck>
+
+## Keep the two in step
+
+A visibility is an average, over bandwidth and over time. If its phase changes while you average, the arrows point in different directions and the sum gets short. There are three ways to lose signal like this.
+
+**1. Across the band.** With a delay error $\tau$, the phase runs through $B\tau$ turns from one edge of a band $B$ to the other. Average a turning arrow, and you get
+
+$$
+\frac{|V|}{|V_0|} = \left|\frac{1}{B}\int_{-B/2}^{B/2} e^{j2\pi f\tau}\,df\right| = \left|\frac{\sin \pi B\tau}{\pi B\tau}\right|
+$$
+
+**2. In one FFT frame.** Each channel is narrow, so the loss above is small. But the two frames of $N$ samples, cut at the same moment, do not contain the same piece of the source's signal. A share $|\tau| f_s / N$ of each frame has no partner in the other. That part is noise, and what is left is
+
+$$
+\frac{|V|}{|V_0|} = 1 - \frac{|\tau| f_s}{N}
+$$
+
+| Delay error | 1 GHz averaged to one number | 20 MHz averaged | One 480 kHz channel | Frame of 4096 at 1966.08 MSPS |
+| --- | --- | --- | --- | --- |
+| 10 ps | 0.9998 | 1.0000 | 1.0000 | 1.0000 |
+| 100 ps | 0.984 | 1.0000 | 1.0000 | 1.0000 |
+| 500 ps | 0.637 | 0.9998 | 1.0000 | 0.9998 |
+| 1 ns | 0 | 0.9993 | 1.0000 | 0.9995 |
+| 10 ns | 0 | 0.936 | 1.0000 | 0.995 |
+| 100 ns | 0 | 0 | 0.996 | 0.952 |
+
+(`python3 theory.py --delay` in the lab.) Read it as a design rule. For a broadband sum you need tens of picoseconds. If you keep the channels apart and correct their phases first, a whole sample of error costs next to nothing.
+
+<NumericAnswer
+  id="e2-frame-loss"
+  title="No delay line"
+  prompt="Somebody leaves out the delay correction: 'we have narrow channels, we fix the phase later'. The baseline is 150 m, so the delay reaches 500 ns. The FFT frames have 4096 samples at 1966.08 MSPS. What share of the visibility is lost in the worst case, in percent?"
+  answer={24}
+  tolerance={0.3}
+  unit="%"
+  traps={[
+    {value: 9.2, why: "That is the loss from turning inside a channel, by sinc(480 kHz × 500 ns). The larger loss is the part of the frame that has no partner."},
+    {value: 76, why: "That is what is left."},
+    {value: 12, why: "Each frame loses the same share, and there is no factor of a half: 500 ns of a 2083 ns frame have no partner."},
+  ]}
+  explain="4096 / 1966.08 MSPS = 2083 ns, and 500 / 2083 = 24 %. It cannot be repaired afterwards, because the matching samples are in different frames. Shift one input by 983 whole samples before the FFT, and the loss is gone. Strictly, a polyphase filter weights the middle of its frames more, so it loses at a slightly different rate, but the cure is the same."
+/>
+
+**3. While the Earth turns.** $H$ changes by 15 degrees an hour, so $\tau_g$ never stands still, and the phase turns with it. Take the derivative of $f \tau_g$:
+
+$$
+\nu_F = f\,\frac{d\tau_g}{dt} = \frac{b f}{c}\,\omega_E \cos\delta \cos H, \qquad \omega_E = 7.292\times10^{-5}\ \text{rad/s}
+$$
+
+$bf/c$ is the baseline in wavelengths. This turning is called **<Term>fringe rotation</Term>**.
+
+<NumericAnswer
+  id="e2-fringe-period"
+  title="One turn"
+  prompt="A 150 m east-west baseline at 1420 MHz. A source on the celestial equator (δ = 0) is due south (H = 0). How long does the phase of the visibility take for one full turn, in seconds?"
+  answer={19.3}
+  tolerance={0.1}
+  unit="s"
+  traps={[
+    {value: 3.07, why: "You divided by 2π as well. The formula gives turns per second already, because ω × b/λ is a length in wavelengths per second."},
+    {value: 25.2, why: "That is for a source at 40 degrees declination."},
+    {value: 121.3, why: "That multiplies by 2π. One turn is one wavelength of extra path."},
+  ]}
+  explain="b f / c = 150 × 1.42×10⁹ / 2.998×10⁸ = 710.5 wavelengths. Times 7.292×10⁻⁵ gives 0.0518 turns per second, so 19.3 s for one turn. Over a minute the phase goes round three times."
+/>
+
+<GutCheck
+  id="e2-gut-averages-to-zero"
+  title="The source is gone"
+  ask="A bright source, seen in every one-second average with a coefficient of 0.32. Averaged over 27 seconds it is 0.010. Someone concludes that the source switched off in between. What do you say?"
+  call="wrong"
+  callWhy={{
+    believe: "The one-second values never got smaller. So where did the signal go in the sum?",
+    check: "The third column is the check. Follow it down.",
+  }}
+  reasons={[
+    "Its phase turns by 52 degrees every 4 seconds, one turn in 27 seconds, and a full turn of arrows adds up to zero",
+    {text: "The receivers lost their lock on the clock", why: "A lost lock gives phases without any pattern. This one moves like the hand of a clock, and exactly as fast as the Earth makes it."},
+    {text: "27 seconds are longer than the Allan time", why: "Gain drift would change the amplitude by percents, not remove the signal."},
+  ]}
+  reason={0}
+  tell="Amplitude good in every second and nothing in the sum: that is always phase. I divide. 52 degrees in 4 seconds is 0.036 turns a second. 150 m at 1420 MHz with the source at this place should turn by 0.036 turns a second. The correlator is fine. It was told to average without being told that the sky moves."
+>
+
+| Time | Amplitude of a one-second average | Phase |
+| --- | --- | --- |
+| 0 s | 0.316 | +2.2° |
+| 4 s | 0.315 | +53.8° |
+| 8 s | 0.317 | +107.2° |
+| 12 s | 0.320 | +158.7° |
+| 16 s | 0.322 | −150.5° |
+| 20 s | 0.315 | −100.0° |
+| 24 s | 0.322 | −47.1° |
+| all 27 s averaged | **0.010** | |
+
+(150 m, 1420 MHz, source at δ = 40°, H = −25°. Simulated.)
+
+</GutCheck>
+
+The cure for all three is called **<Term>fringe stopping</Term>**, or delay tracking. You know where the source is, so you know $\tau_g(t)$. Correct it in two steps:
+
+1. **Whole samples, before the F-engine.** A delay line shifts one input by the nearest whole number of samples. That keeps the frames matched.
+2. **The rest, after it.** Multiply each channel by $e^{-j2\pi f \tau}$ with what is left. Recompute it often enough that the phase never moves by more than a few degrees in between.
+
+There is a trap in step 1 for everyone with an NCO. The shift happens *after* the mixer. It repairs the slope across the band, but the phase $2\pi f_\text{LO}\tau$ stays, and that is the part that turns fastest. In step 2, always use the frequency *on the sky*, and count how much of the delay the samples have taken out of it.<FieldNote>If the phase still turns after you switched on delay tracking, but the slope across the band is gone, you have corrected the delay at baseband and forgotten the LO. If the phase turns twice as fast as before, you have the right formula and the wrong sign.</FieldNote>
+
+## Calibrate, and check with a triangle
+
+After that, each antenna still has an unknown phase, cable and gain of its own. Look at a bright point source whose position is known, and every phase that remains belongs to your hardware. Store it, and take it out of everything that follows. The lab does this:
+
+```bash
+cd courses/e2-radio-astronomy/labs/fx-correlator
+make solution
+E2_SRC=solution python3 observe.py
+```
+
+```text
+bright source: geometry says -161.98 ns, the phase slope says -127.09 ns
+left for the receivers: +34.89 ns and -40.0 degrees at mid band
+weak source, averaged over the middle of the band (simulated)
+  time averaged     amplitude      phase   expected noise
+         1 s         0.0213      -0.4        0.0062
+        10 s         0.0194      +1.5        0.0020
+        27 s         0.0201      +2.2        0.0012
+        60 s         0.0195      +0.2        0.0008
+       120 s         0.0187      +0.8        0.0006
+put in: amplitude 0.0196, phase 0 after calibration
+```
+
+(Each "second" here is a short capture of 1.6 ms, so that the simulation stays quick. A real correlator would use all of it.)
+
+The cable was 35 ns long, and the correlator found it. A source that adds 2 % to the noise stands at 30 times the error after two minutes, and its phase is zero, which means that it is exactly where you thought it was. One detail: the last amplitude is 5 % low. That is the frame loss from above, 166 ns of a 3200 ns frame, because this simple correlator has no delay line. You can now see it, name it and compute it.
+
+<Limits id="e2-amplitude-ratio" />
+
+### Three antennas know more than three pairs
+
+Suppose the phase of antenna $i$ is wrong by $\theta_i$. Then every pair measures the true phase plus the difference of two errors, $\varphi_{12} = \psi_{12} + \theta_1 - \theta_2$. Now go around a triangle:
+
+$$
+\varphi_{12} + \varphi_{23} + \varphi_{31} = \psi_{12} + \psi_{23} + \psi_{31} + (\theta_1 - \theta_2) + (\theta_2 - \theta_3) + (\theta_3 - \theta_1)
+$$
+
+All the errors cancel. This **<Term>closure phase</Term>** belongs to the sky alone, however bad the cables, the clocks and the air above each antenna are. For a single point source it is zero, wherever the source is.
+
+That makes it the best health check of a correlator. If a bright point source does not close, the error is *not* in an antenna. It is in a pair: crosstalk, a wrong conjugate, a multiplexer that connects the wrong channels.
+
+<NumericAnswer
+  id="e2-closure-count"
+  title="How many triangles?"
+  prompt="With n antennas, (n − 1)(n − 2)/2 closure phases are independent of each other. How many is that for 27 antennas?"
+  answer={325}
+  tolerance={0}
+  traps={[
+    {value: 351, why: "That is the number of baselines, n(n − 1)/2."},
+    {value: 2925, why: "That counts every possible triangle. Most of them are sums of others."},
+    {value: 1, why: "One triangle needs three antennas. 27 antennas make many."},
+  ]}
+  explain="26 × 25 / 2 = 325. There are 351 baselines and 26 unknown antenna phases (one antenna serves as the reference), and 351 − 26 = 325. So of everything that the phases of such an array can tell you, 93 % survive without any calibration. With only two antennas there is no triangle, and calibration is all you have."
+/>
+
+<Limits id="e2-closure" />
+
+## Four bits are enough
+
+Between the F-engine and the X-engine, real correlators round each sample to 4 bits for the real and 4 for the imaginary part. CHIME does, and CASPER's correlator tutorials do. From an 18-bit FFT output! Here is why that is no crime.
+
+A quantizer $q(x)$ acts, on average, like a gain plus some added noise. The gain is $g = \langle x\,q \rangle / \sigma^2$. The part that two weakly correlated inputs share passes both gains, $g^2\rho\sigma^2$. The noise of the product has the size of the output power, $\langle q^2\rangle$. Compare with the ideal correlator, $\rho\sigma^2$ over $\sigma^2$, and the signal-to-noise ratio is multiplied by
+
+$$
+\eta_Q = \frac{\langle x\,q(x) \rangle^2}{\sigma^2\,\langle q(x)^2\rangle}
+$$
+
+Try it for one bit, where $q = \pm1$. Then $\langle x q \rangle = \langle|x|\rangle = \sigma\sqrt{2/\pi}$, $\langle q^2\rangle = 1$, and $\eta_Q = 2/\pi = 0.637$. With nothing but signs, you keep 64 % of the sensitivity. The rest of the table takes a short program:
+
+| Bits | Levels | Best step, in units of σ | Efficiency | Extra time to make up for it |
+| --- | --- | --- | --- | --- |
+| 1 | 2 | | 0.637 | 147 % |
+| 2 | 4 | 0.996 | 0.881 | 28.8 % |
+| 3 | 8 | 0.586 | 0.963 | 7.9 % |
+| 4 | 16 | 0.335 | 0.988 | 2.3 % |
+| 4 | 15 (−7 to +7) | 0.354 | 0.987 | 2.6 % |
+| 8 | 256 | 0.031 | 0.9999 | 0.02 % |
+
+These are the **<Term>quantization efficiency</Term>** values that you find in the textbooks, and one of the lab's tests measures three of them with noise.
+
+Each bit costs hardware: 4-bit multipliers fit in lookup tables, and the network between F and X carries half of what it would with 8. That is worth 2 % to anyone. The condition is the *level*:
+
+<Plot data={bits} alt="Quantization efficiency against input level on a logarithmic axis, for 2, 3 and 4 bits. Each curve rises from 0.64, peaks (0.88 at a level of 1, 0.96 at 1.7, 0.99 at 3) and falls again. The 4-bit curve is flat near its top from about 2 to 4 steps." caption="Efficiency against the level in front of the quantizer (computed). Too low, and you are back at one bit. Too high, and the samples clip." />
+
+With 4 bits, keep the rms of the real and the imaginary part at 2 to 4 steps, in *every channel*. Since the bandpass is not flat, the F-engine multiplies each channel by its own coefficient before it rounds. CASPER's tutorial design has a memory for exactly that.<FieldNote>Textbook efficiencies are for the ideal case. The VLA's guide for observers gives 0.78 to 0.83 for its 3-bit samplers as a complete system, where the table says 0.96. Real converters, levels and filters take their share. Use the table to choose a design, and a measurement to state its sensitivity.</FieldNote>
+
+<Quiz
+  id="e2-bits-quiz"
+  title="Where the bits matter"
+  questions={[
+    {
+      prompt: "Four bits are fine after the F-engine. So why do modern telescopes use 8 to 14 bits in the ADC itself?",
+      choices: [
+        {text: "For the same efficiency, a wide band needs more bits", why: "The efficiency does not depend on the bandwidth."},
+        "Because in front of the filter bank one transmitter shares the converter with the whole band, and there must be room for it",
+        {text: "Because FFTs do not work with 4-bit inputs", why: "They do. Early correlators fed 1 or 2 bits into much simpler machines and made fine maps."},
+      ],
+      answer: 1,
+      explain: "Bits before the filter bank are for strong interference. Bits after it are only for noise: a loud channel can be thrown away without hurting its neighbours.",
+    },
+    {
+      prompt: "A correlator with 4-bit samples reports 0.01974 for a weak source, where a perfect one would give 0.02000. What is going on?",
+      choices: [
+        "Nothing: 15 levels at the best step give 0.987 times the true coefficient",
+        {text: "The source is 1.3 % weaker than expected", why: "It could be, but 0.987 is precisely the known effect of the quantizer. Correct for it first."},
+        {text: "The accumulator lost bits", why: "That would not give the textbook number."},
+      ],
+      answer: 0,
+      explain: "For weak signals the measured coefficient is lower by the efficiency itself, and you divide by it. For strong correlations the relation is not a simple factor, and the exact correction is called the Van Vleck correction.",
+    },
+  ]}
+/>
+
+## Channels first, or products first?
+
+There are two ways to get a cross-power spectrum, and they give nearly the same answer. (Not exactly: short frames give long delays less weight, which is the frame loss you have met.)
+
+- **XF.** Multiply the two sample streams at many different lags, add up, and transform the result once at the end. Early correlators did this, because with 1- and 2-bit samples a multiplier is a few gates.
+- **FX.** Transform each stream into channels, continuously, and multiply channel by channel. An **<Term>F-engine</Term>** for each antenna, then X-engines.
+
+Count the real multiplications per second, for 1 GHz of complex bandwidth:
+
+| Inputs | Channels | F part | X part | FX together | XF | XF / FX |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2 | 2048 | 6.0×10¹⁰ | 1.2×10¹⁰ | 7.2×10¹⁰ | 2.5×10¹³ | 341 |
+| 8 | 2048 | 2.4×10¹¹ | 1.4×10¹¹ | 3.8×10¹¹ | 2.9×10¹⁴ | 768 |
+| 64 | 4096 | 2.0×10¹² | 8.3×10¹² | 1.0×10¹³ | 3.4×10¹⁶ | 3287 |
+| 2048 | 1024 | 5.7×10¹³ | 8.4×10¹⁵ | 8.4×10¹⁵ | 8.6×10¹⁸ | 1017 |
+
+(`python3 theory.py --cost`. F: 2 per tap and 4 for each butterfly. X: 4 for each complex product, every pair and every antenna with itself. XF: as many lags as channels.)
+
+For many channels FX wins by a factor of hundreds or thousands, and that is why new correlators with many channels are built this way. Look also at how the two parts grow. F grows with the number of antennas, X with its square. For a handful of inputs the FFT is the expensive part. Beyond some tens, it is all X.
+
+And then there is the part that the table does not show. Each F-engine has *all channels of one antenna*. Each X-engine needs *one channel of all antennas*. Swapping the two is a giant matrix transpose, the <Term>corner turn</Term>, and for a large array it is a network of 10 or 100 Gb/s switches. It is often the hardest part to build, and the last to work.
+
+In CASPER's library you find the pieces as blocks: `pfb_fir`, `fft`, delay lines, and a streaming `win_x_engine` that takes the antennas one after the other and produces every pair. Its correlator tutorials are written for the older SNAP and ROACH2 boards. There is none for an RFSoC in that repository yet, so for the 4x2 you take the idea, and in [module 5](./05-two-input-lab.mdx) you build the X-engine yourself.
+
+## The lab
+
+Complete five short functions in `labs/fx-correlator/work/correlate.py`. The signs are the hard part.
+
+```bash
+make test
+python3 observe.py
+python3 observe.py --no-stop
+python3 theory.py
+```
+
+With `--no-stop`, the weak source is at most noise from the first second on. Two of the three losses are at work. Which ones?
+
+<details>
+<summary>Answer</summary>
+
+The band average (131 ns of geometric delay times 16 MHz is two full turns), and the fringe rotation (one turn in 27 seconds). The frame loss is there in both runs, and it is only 5 %.
+
+</details>
+
+<details>
+<summary><code>labs/fx-correlator/work/correlate.py</code> (starter)</summary>
+
+<CodeBlock language="python" title="labs/fx-correlator/work/correlate.py">{work}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes in `labs/fx-correlator`.
+- [ ] You can convert a slope in degrees per gigahertz to picoseconds without paper.
+- [ ] You can name three ways to lose a visibility by averaging, and the cure for each.
+- [ ] You know why $|\rho| > 1$ is never good news.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The delay has the right size and the wrong sign | The wrong input is conjugated | `a * conj(b)`. Write the convention into the code |
+| The delay is wrong by 1/(channel spacing) | The slope was unwrapped the wrong way: it is ambiguous by exactly that much | Use finer channels, or give the fit a first guess from the geometry |
+| The phase is flat across the band, but turns with time | The delay was corrected at baseband, and the LO phase forgotten | Use the sky frequency in the phase |
+| The coefficient is 1 in every channel | The average was taken after dividing, or there is only one frame | Average the product and both powers first, then divide |
+| The edges of the band do not fit the line | Filters fall there, and the other edge folds in | Leave out the outer 10 % on each side |
+| The amplitude is a few percent low, and depends on where the source is | Frame loss | Shift by whole samples before the F-engine |
+
+## What to remember
+
+- Delay is a slope. 1 degree over 1 GHz is 2.78 ps.
+- The coefficient is $S/(S+N)$. It is never above 1, and it never averages to less than $1/\sqrt K$.
+- Delay errors and fringe rotation turn the phase while you average. Whole samples before the FFT, phase after it, with the sky frequency.
+- Closure phase does not see the antennas. If a point source does not close, the correlator is at fault.
+- Four bits keep 98.7 % at a level of about 3 steps rms. The level matters more than the bits.
+- FX beats XF as soon as you want many channels. For large arrays the X part and the network are the cost.
+
+<Ask id="e2-ask-fx" />
+
+<Sources
+  from={{}}
+  note={<>A. R. Thompson, J. M. Moran and G. W. Swenson, <a href="https://link.springer.com/book/10.1007/978-3-319-44431-4"><i>Interferometry and Synthesis in Radio Astronomy</i></a>, 3rd edition, 2017, open access (geometric delay, fringe frequency, delay tracking, closure, quantization, FX and XF). D. C. Price, <a href="https://arxiv.org/abs/1607.03579">Spectrometers and polyphase filterbanks in radio astronomy</a>, 2016, table 1 (the efficiencies computed here agree with it to four digits). CHIME Collaboration, <a href="https://arxiv.org/abs/2201.07869">An overview of CHIME</a>, 2022 (4-bit samples, FX). NRAO, <a href="https://science.nrao.edu/facilities/vla/docs/manuals/oss/referencemanual-all-pages">VLA Observational Status Summary</a> (efficiency of the 3-bit samplers). The <a href="https://github.com/casper-astro/mlib_devel">CASPER library</a> (<code>win_x_engine</code>, <code>delay_wideband_prog</code>) and the SNAP correlator in <a href="https://github.com/casper-astro/tutorials_devel">tutorials_devel</a> (4-bit quantizer with a coefficient for each channel).</>}
+/>

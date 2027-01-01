@@ -102,6 +102,14 @@ FILES = {
         "93299b5611d0d64435b2d33cc25c7586fa3185b78f01d6debaab0cc0a5bb9bb1",
     "lib/bsp/standalone/src/common/xil_printf.h":
         "b8fffafda3537c6d950d4e8f50fdf09b1b01045d9e386b2bf469ae2640ec01ca",
+    "lib/sw_services/xiltimer/src/xiltimer.c":
+        "429990e8f644e0a3b1b1616815cec7c10687bbddfaa459ec74c6fcf4cfbd6a0a",
+    "lib/sw_services/xiltimer/src/xiltimer.h":
+        "1d0c05077c0588a84ae6af597dee139704d99288f1d6964383df2873a474ec1e",
+    "lib/sw_services/xiltimer/src/core/default_timer/globaltimer_sleep.c":
+        "500f33d9358d1817906b339fd25568b683050ba1b646d2a76f5f93932e4bee77",
+    "lib/sw_services/xiltimer/src/core/default_timer/cortexr5_sleep.c":
+        "3303d1f41c1fc39c46cc3a063b050903fe4cdbbee0557490a3062319d9d7aa44",
 }
 
 

@@ -4,7 +4,7 @@
 #include "bus.h"
 #include "xparameters.h"
 
-static u16 reg[XRFDC_REGION_SIZE / 4];      // the driver uses the low 16 bits of each 32-bit word
+static u32 reg[XRFDC_REGION_SIZE / 4];
 static s64 nco_used[2][4][4];               // the frequency word each mixer is running with
 TileWorld world[2][4];
 
@@ -19,8 +19,8 @@ static void restart(u32 type, u32 tile) {
     if (state > 6 && !w->clock) state = 6;
     else if (state > 7 && !w->pll_locks) state = 7;
     else if (state > 14 && w->stream_reset) state = 14;
-    R(ctrl + XRFDC_CURRENT_STATE_OFFSET) = (u16)state;
-    R(ctrl + XRFDC_STATUS_OFFSET) = (u16)((state == 15 ? XRFDC_PWR_UP_STAT_MASK : 0) | (state > 7 ? XRFDC_PLL_LOCKED_MASK : 0));
+    R(ctrl + XRFDC_CURRENT_STATE_OFFSET) = state;
+    R(ctrl + XRFDC_STATUS_OFFSET) = (state == 15 ? XRFDC_PWR_UP_STAT_MASK : 0) | (state > 7 ? XRFDC_PLL_LOCKED_MASK : 0);
     R(ctrl + XRFDC_RESTART_OFFSET) = state == end ? 0 : 1;   // the bit clears when the sequence is done
 }
 
@@ -38,7 +38,7 @@ static uint64_t model_read(BusBlock *bus, uint32_t o, int bytes) {
 
 static void model_write(BusBlock *bus, uint32_t o, int bytes, uint64_t v) {
     (void)bus; (void)bytes;
-    R(o) = (u16)v;
+    R(o) = (u32)v;
     for (u32 type = 0; type < 2; type++)
         for (u32 tile = 0; tile < 4; tile++) {
             if (o == XRFDC_CTRL_STS_BASE(type, tile) + XRFDC_RESTART_OFFSET && (v & 1)) restart(type, tile);
@@ -53,13 +53,17 @@ static void model_write(BusBlock *bus, uint32_t o, int bytes, uint64_t v) {
         }
 }
 
+// Four bits per tile: the analog paths in the low half of the word, the digital ones in the high half.
+static u32 paths(u32 tile, u32 mask) { return mask << 4 * tile | mask << (XRFDC_DIGITAL_PATH_ENABLED_SHIFT + 4 * tile); }
+
 static BusBlock rfdc = {"rfdc", XPAR_XRFDC_0_BASEADDR, XRFDC_REGION_SIZE, model_read, model_write, NULL};
 
 void rfdc_model_attach(void) {
     bus_attach(&rfdc);
     // These three say what the IP was built with. They never change, whatever state a tile is in.
     R(XRFDC_TILES_ENABLED_OFFSET) = 1u << 2 | 1u << (2 + XRFDC_DAC_TILES_ENABLED_SHIFT);
-    reg[XRFDC_ADC_PATHS_ENABLED_OFFSET / 4] = 0;
+    R(XRFDC_ADC_PATHS_ENABLED_OFFSET) = paths(2, 0x5);   // a fast ADC is made of two halves: 0 and 1, 2 and 3
+    R(XRFDC_DAC_PATHS_ENABLED_OFFSET) = paths(2, 0x1);
     for (u32 type = 0; type < 2; type++) {
         world[type][2] = (TileWorld){.clock = 1, .pll_locks = 1, .stream_reset = 0};
         R(XRFDC_DRP_BASE(type, 2) + XRFDC_HSCOM_ADDR + XRFDC_PLL_DIVIDER0) = XRFDC_PLL_DIVIDER0_MODE_MASK;  // PLL in use

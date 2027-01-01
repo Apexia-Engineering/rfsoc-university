@@ -102,7 +102,7 @@ make test
 3000.0 MHz at 4915.2 MSPS: zone 2, appears at 1915.2 MHz (spectrum flipped), calibration mode 2
 ```
 
-`make test` runs 26 checks, including every worked example on this page.
+`make test` runs 33 checks, including every worked example on this page.
 
 ## Images from the DAC
 
@@ -216,7 +216,55 @@ tx.control.enable = False
 
 Compare the measured levels with each other, not with the predicted numbers: cables, the baluns and the converters add their own frequency response. Did your inverse-sinc setting from module 3 read 0? If it was on, the NRZ droop is already corrected.
 
-Do not expect the levels to follow the NRZ column closely either. As the quiz above showed, the image at $f_s - f$ folds onto the tone itself. It adds to the tone or takes away from it, depending on the delay around the loop. At 300 MHz the image is 24 dB below the tone and hardly matters. At 2200 MHz it is only 1.8 dB below, so your reading can come out a few decibels above the column or far below it, and change when you change the cable.<FieldNote>So do not measure a DAC's frequency response through an ADC that runs at the same rate. Use a spectrum analyzer, or change one of the two sample rates so that the image lands beside the tone.</FieldNote>
+Do not expect the levels to follow the NRZ column closely either. As the quiz above showed, the image at $f_s - f$ folds onto the tone itself. It adds to the tone or takes away from it, depending on the delay around the loop. At 300 MHz the image is 24 dB below the tone and hardly matters. At 2200 MHz it is only 1.8 dB below.
+
+There is an easier way to see the sum of all the images. The DAC draws a staircase, one step per sample, and the ADC looks at it once per step, because both run at the same rate. Where on the step does it look?
+
+- **On the flat part.** It reads the DAC's own sample, exactly. All the images together have put back what the NRZ shape took away, so there is no droop at all.
+- **On the edge between two steps.** It reads the average of two neighbouring samples. For a tone that average is smaller by $\cos(\pi f / f_s)$, which is 1.9 dB at 1000 MHz and 15.7 dB at 2200 MHz.
+
+Your board sits somewhere between the two, and the cable decides where. One step lasts 203 ps, which is about 4 cm of coax. The calculator works out both ends:
+
+```bash
+python3 nyquist.py --loopback
+```
+
+```text
+ DAC tone  NRZ alone   highest    lowest
+  300.0 MHz   -0.05 dB   -0.0 dB   -0.2 dB
+ 1000.0 MHz   -0.60 dB   -0.0 dB   -1.9 dB
+ 1800.0 MHz   -2.01 dB   -0.1 dB   -7.8 dB
+ 2200.0 MHz   -3.08 dB   -0.1 dB  -15.7 dB
+ 2400.0 MHz   -3.72 dB   -0.1 dB  -28.5 dB
+```
+
+It leaves out the baluns, the cable's own loss and the receive filter. It takes the delay as unknown, and so should you: the clocks inside each tile may also start half a step apart from one loading of the overlay to the next.<FieldNote>So do not measure a DAC's frequency response through an ADC that runs at the same rate. Use a spectrum analyzer, or change one of the two sample rates so that the image lands beside the tone.</FieldNote>
+
+<GutCheck
+  id="c101-gut-two-cables"
+  title="2 cm of cable, 15 dB of level"
+  ask="The same sweep through two good cables. The second is 2 cm longer. Can both results be right?"
+  call="believe"
+  callWhy={{check: "You can settle it at the desk. How long does one DAC step last, and how far does a signal travel in half of that?", wrong: "2 cm of cable cannot lose 15 dB, that is true. What else does a longer cable change?"}}
+  reasons={[
+    "2 cm is half a DAC step of delay, which moves the ADC from the flat part of the steps to their edges",
+    {text: "The longer cable has a bad connector that gets worse with frequency", why: "A bad connector can do that, and it is worth a look. But the calculator predicts these numbers for two perfect cables."},
+    {text: "The DAC's inverse-sinc filter was on for one of the runs", why: "That filter adds about 3 dB at 2200 MHz. It cannot explain 15."},
+  ]}
+  reason={0}
+  tell="Ask what the test can see before you blame a part. Here one clock drives both ends, so the ADC always looks at the same point of every step, and near fs/2 that point is worth 15 dB. Low frequencies hardly care, which is why the two columns agree at 300 MHz. This is how a good cable gets thrown away. If you must compare cables this way, do it at 300 MHz."
+>
+
+| DAC tone | Cable 1 | Cable 2, 2 cm longer |
+| --- | --- | --- |
+| 300 MHz | 0.0 dB | −0.2 dB |
+| 1000 MHz | −0.2 dB | −1.9 dB |
+| 1800 MHz | −0.4 dB | −7.8 dB |
+| 2200 MHz | −0.5 dB | −15.7 dB |
+
+Computed with the calculator for two delays half a DAC step apart, without cable loss.
+
+</GutCheck>
 
 At 2400 MHz the tone is outside the filter's passband, and two things happen. From the coefficients in PG269, the filter takes off 2.3 dB, which is less than you may have expected. And it leaves something behind:
 
@@ -252,7 +300,7 @@ At 2400 MHz the tone is outside the filter's passband, and two things happen. Fr
 | What you see | Cause | Fix |
 | --- | --- | --- |
 | `python3: command not found` on Windows | Python is installed as `py` | Run `py nyquist.py 3000` |
-| The 2400 MHz tone is as strong as the others | The DAC's image is adding to it, which is normal here, or the capture is measuring a different bin | Try another cable length. Check that the frequency you passed to `measure()` is in Hz: `f * 1e6` |
+| The 2200 or 2400 MHz tone is as strong as the others, or almost gone | The DAC's image is adding to it or cancelling it, which is normal here | Try another cable length. If nothing changes, check that the frequency you passed to `measure()` is in Hz: `f * 1e6` |
 | Every level reads the same, low value | Wrong receiver channel for ADC_A | ADC_A is channel 3. Check it against your module 1 map |
 
 <details>
@@ -264,5 +312,5 @@ At 2400 MHz the tone is outside the filter's passband, and two things happen. Fr
 
 <Sources
   from={{}}
-  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269 v2.6</a>: RF-DAC features (mixed-mode output, decimation and interpolation passband), decimation filter details (the coefficients behind the 2400 MHz figures), datapath modes, inverse sinc modes, XRFdc_SetCalibrationMode (values and tile restart). AMD support articles 76018 (AutoCal at run time) and the NCO frequency-hopping article (calibration mode by aliased frequency). The calibration-mode rule as stated on AMD's support forum and in RFSoC papers: mode 1 within 10% of fs around fs/2.</>}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269 v2.6</a>: RF-DAC features (mixed-mode output, decimation and interpolation passband), decimation filter details (the coefficients behind the 2400 MHz figures), multi-tile synchronization (clock dividers that start on their own). AMD DS926 (analog bandwidth of both converters), datapath modes, inverse sinc modes, XRFdc_SetCalibrationMode (values and tile restart). AMD support articles 76018 (AutoCal at run time) and the NCO frequency-hopping article (calibration mode by aliased frequency). The calibration-mode rule as stated on AMD's support forum and in RFSoC papers: mode 1 within 10% of fs around fs/2.</>}
 />

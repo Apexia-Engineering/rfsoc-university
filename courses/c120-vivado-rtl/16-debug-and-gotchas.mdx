@@ -1,0 +1,309 @@
+---
+title: "Debug and gotchas"
+sidebar_label: "16. Debug and gotchas"
+sidebar_position: 16
+description: A catalogue of what goes wrong in RFSoC designs, ordered by what you see, with the quickest check for each, and a tool that tests whether a capture is healthy before you believe its spectrum.
+tools: [python, vivado, vivado_lab]
+weight: core
+matters: The difference between a new engineer and an experienced one is mostly here. Both make mistakes. One of them finds them in ten minutes.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import health from '!!raw-loader!./labs/health/health.py';
+import laneLate from './figures/m16-lane-late.json';
+
+By the end of this module you have a routine for a design that does not work, a program that checks a capture in nine ways before you look at its spectrum, and a catalogue to look things up in. Keep the page open while you build.
+
+**You need:** the lab runs on any machine with Python and NumPy. The catalogue covers modules 1 to 15.
+
+## Split the chain in half
+
+A design is a chain, and a symptom shows up at its end. Guessing at a cause takes you through the whole chain in random order. Cutting it in half takes you to the fault in a few steps. This design has places to cut, because we built them in:
+
+| Cut here | With | It answers |
+| --- | --- | --- |
+| The bitstream | `build_info`: ID, commit | Is this the design I think it is? |
+| The clocks | `build_info`: the two measured frequencies | Is there a clock, and is it the right one? |
+| The samples | A capture, and `health.py` | Is the converter alive, and are the words in order? |
+| The analyzer | The same samples through the golden model | Does the core agree with the model on data from the board? |
+| The analog side | A signal from outside, then a terminator | Is it my logic or my cable? |
+
+The order is not a matter of taste. Each line trusts the ones above it. A spectrum, and its <Term>noise floor</Term> most of all, cannot tell you anything as long as you do not know that the clock is right.
+
+<Parsons
+  id="c120-bring-up-order"
+  title="First light on a new board"
+  prompt="Put the steps in order, so that each one relies only on what came before. One does not belong."
+  lines={[
+    "Program the clock chips",
+    "Load the bitstream",
+    "Read the build id, on the PS clock",
+    "Read the measured fabric clock",
+    "Read the state of the converter tiles",
+    "Capture, and check the samples",
+    "Look at the spectrum",
+  ]}
+  distractors={[{text: "Adjust the gain until the spectrum looks right", why: "That hides the fault behind a knob. Find out first why the level is not what you calculated."}]}
+  explain="Clock chips, design, identity, clocks, tiles, samples, and only then the spectrum. If you skip a step, every later answer has an if in it."
+/>
+
+## Is this capture healthy?
+
+An experienced engineer looks at raw samples before looking at a spectrum, and does it so fast that nobody notices. `health.py` does the same nine checks. On a good capture of a loopback tone:
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/health
+python3 health.py --demo none
+```
+
+```text
+ok   alive       3131 different I codes, 3108 different Q codes
+ok   alignment   largest code 8211, 0 low bits always 0
+ok   clipping    0 codes at the rails
+ok   offset      mean I +0.0000, Q +0.0001 of full scale
+ok   wrapping    0 steps larger than 1.5 x full scale
+ok   repeats     0.0 % of samples equal the one before, longest run 1
+ok   I and Q     image of the strongest line -88 dB below it
+ok   lanes       strongest line at the tone + m x fs/8: -84 dBc
+ok   continuity  phase runs on evenly
+```
+
+It knows eleven ways to break a capture, and you should look at each of them once. Before you run one, predict which lines will change:
+
+```bash
+python3 health.py --list
+python3 health.py --demo lane-late
+```
+
+Use it on real data as well. Save the samples with `numpy.save` and pass the file name. A tone in the capture helps, because four of the checks need one and say so when it is missing.
+
+<Limits id="c120-different-codes" />
+
+<NumericAnswer
+  id="c120-noise-codes"
+  title="How many codes can noise have?"
+  prompt="A terminated input gives noise with a standard deviation of 8 codes. In a few thousand samples, noise reaches about ±3.5 standard deviations. About how many different I codes do you expect to see?"
+  answer={57}
+  tolerance={8}
+  traps={[
+    {value: 16, why: "That counts one standard deviation on each side. Noise goes further out than that, now and then."},
+    {value: 28, why: "That counts one side only."},
+    {value: 65536, why: "That is how many codes exist. The noise uses only the ones near zero."},
+  ]}
+  explain="From −28 to +28 is 57 codes. So a terminated input shows some fifty codes, and a dead one shows one or two. That is the quickest test there is, and it needs no FFT."
+/>
+
+## By symptom
+
+### Nothing happens, or everything hangs
+
+| What you see | First suspect | Ten-second check |
+| --- | --- | --- |
+| The board freezes at the first read of a register | The block has no clock | Read `build_info`. Is `ADC_KHZ` 0? |
+| The freeze comes only after the clocks were reprogrammed | The tile restarted, and its clock went away under the bus | Do all clock work before you touch those blocks |
+| Every register reads 0xFFFFFFFF or 0 | Wrong address, or the block is held in reset | Read an ID. Does a write to `SCRATCH` come back? |
+| A register returns another block's ID | `.bit` and `.hwh` from different builds | Compare the build id with git |
+| The DMA never ends | No TLAST, or no data | `DMASR` and `CAP_STATUS`, then an ILA on the stream |
+| The tile's state stops short of the end | No reference, no PLL lock, or a DC level on the input | The state number says which (module 10) |
+| The ILA does not show up in the Hardware Manager | Its clock is not running | The debug hub needs a clock as well. Use one from the PS |
+
+### The samples are wrong
+
+| What you see | First suspect | Ten-second check |
+| --- | --- | --- |
+| One or two different codes in the whole capture | The stream is not connected, or the tile sends a constant | `health.py`: alive |
+| Every code is a multiple of 4 | Nothing. 14 bits at the top of 16, without decimation | Divide by 4 and go on |
+| All codes are below 64 | A weak signal, or a shift to the right that should not be there | Turn the level up 20 dB. Do the codes follow? |
+| Jumps from one end of the range to the other | A wrap, or a lost sign bit | Plot 50 samples. A sine with its halves swapped is a lost sign |
+| Values that make no sense, and the length is right | The bytes are swapped | Print four words in hex beside what you expect |
+| Every sample comes twice | TVALID is ignored somewhere | The stream runs at half the clock: who takes it on every clock? |
+| A tone looks right, and a phase step sits somewhere in the record | Lost samples | Module 11 |
+
+### The spectrum is wrong
+
+| What you see | First suspect | Ten-second check |
+| --- | --- | --- |
+| The tone is mirrored about the NCO | I and Q are swapped, or the NCO's sign | Move the tone up by 1 MHz. Does the line go down? |
+| The tone is there twice, at plus and minus the offset, equally strong | I or Q is missing, or both are the same | `health.py`: I and Q |
+| Lines at the tone ± fs/8, ± fs/4 ... | The order of samples in a word | `health.py`: lanes |
+| Equal spacing, and it is the loop rate | The waveform does not close (module 12) | Divide the sample rate by the loop length |
+| Equal spacing, and it is the difference of two clocks | A FIFO that overflows regularly (module 11) | Subtract the clocks |
+| A line at exactly the NCO frequency | The DC offset of the ADC, or a player that stopped on a word that is not zero | Does it vanish when the transmitter is off? |
+| A line that does not move when you move the NCO | It is real, and it comes from outside | Put the terminator on |
+| A line that moves with the NCO | It was born behind the mixer | It is digital. Look at the logic |
+| All levels are 6.02 dB lower than somebody else's | They look at real samples, you look at complex ones | A real tone keeps half its amplitude in I/Q. Say which you mean |
+| Everything is right, and the floor is far too good | No signal reaches the input, or bits are lost | See below |
+
+### It works, but not always
+
+| What you see | First suspect | Ten-second check |
+| --- | --- | --- |
+| Short captures are good, long ones are not | A FIFO that fills up | Do the sum in bytes per second |
+| One build works, the next does not, and nothing important changed | An unconstrained path, or a clock crossing | `report_cdc`, and the list of exceptions |
+| It works cold and fails warm | Timing, or a crossing | The same. Then the timing summary of the build that is loaded, not of the last one |
+| It works with the ILA and fails without it, or the reverse | The ILA changed the placement | You have a marginal path. The ILA is innocent |
+| The phase of a loopback differs after every restart | Nothing. See the gut check below | Is it constant until the next restart? |
+
+### The tools surprise you
+
+| What you see | First suspect | Ten-second check |
+| --- | --- | --- |
+| A change in the RTL has no effect | An old output product, or an old bitstream on the board | The build id |
+| A block is missing from the utilization report | Its outputs go nowhere, so it was removed | Search the synthesis log for the instance |
+| Far more LUTs than you thought | A RAM was built from registers | Is there a reset on the memory, or a read without a clock? |
+| Slack of most of a period | The clock has the wrong constraint | The period, in the clock table of the report |
+
+## Four results to practise on
+
+<GutCheck
+  id="c120-gut-too-quiet"
+  title="The best floor in the building"
+  ask="A student terminates the input and runs the two noise tests of the capstone. Both pass, and the floor is beautifully flat. He wants to put the number on a poster. Would you?"
+  call="wrong"
+  callWhy={{
+    believe: "Flat and well averaged, yes. Now compare the level with what the converter's data sheet allows.",
+    check: "You can finish the check in your head: take the converter's noise density, and add 10 log10 of the resolution bandwidth.",
+  }}
+  reasons={[
+    "−127 dBFS per bin is more than 15 dB below the noise that the ADC makes by itself, so this is not the ADC's noise",
+    {text: "0.425 dB of scatter is too much for 256 averages", why: "It is a little high, and the ratio of 15.8 is what it should be. The level is the clue."},
+    {text: "The terminator lowers the noise", why: "It removes signals from outside. The ADC's own noise stays."},
+  ]}
+  reason={0}
+  tell="I carry one sum with me: this ADC makes about −154 dBFS in each hertz, and a bin of 112.5 kHz is 50.5 dB wider than a hertz. That gives −103.5 dBFS for each bin, and 6 dB less if the reading is for complex samples of a real signal. At −127 something has been thrown away. Here it was a shift by 8 bits too many. The samples were only 0 and −1, and a coin toss is flat and averages perfectly well. Too good is a fault."
+>
+
+```text
+PASS    4. Averaging: scatter 2.70 dB with 1 frame, 0.425 dB with 256: 15.8 times less in linear power; the mean floor moved -0.13 dB
+PASS    5. Floor: median -127.1 dBFS per bin, 1.00 dB from lowest to highest over 1106.0 to 1351.6 MHz
+```
+
+Produced with the capstone's golden model and acceptance tests, from simulated noise that was shifted right by 8 bits.
+
+</GutCheck>
+
+<Limits id="c120-floor-per-bin" />
+
+<NumericAnswer
+  id="c120-floor-sum"
+  title="The sum to carry with you"
+  prompt="The samples you look at have a noise density of −154 dBFS/Hz. What floor do you expect in a bin with a resolution bandwidth of 112.5 kHz, in dBFS?"
+  answer={-103.5}
+  tolerance={0.1}
+  unit="dBFS"
+  traps={[
+    {value: -204.5, why: "You subtracted the bandwidth. A wider filter collects more noise, so the floor goes up."},
+    {value: -52.98, why: "That uses 20 log10. Noise power grows with the bandwidth, so it is 10 log10."},
+    {value: -105.2, why: "That uses the bin spacing of 75 kHz. The Hann window makes each bin 1.5 times as wide for noise."},
+  ]}
+  explain="10 log10(112,500) = 50.5 dB, and −154 + 50.5 = −103.5 dBFS."
+/>
+
+<GutCheck
+  id="c120-gut-lane-late"
+  title="Perfect in simulation"
+  ask="A receiver takes four complex samples per clock. In simulation its output matched in every bit. On the board, a clean 1300 MHz tone gives the spectrum below. A colleague suspects the signal generator. Do you?"
+  call="wrong"
+  callWhy={{
+    believe: "What kind of fault in a generator would put three lines exactly a quarter of your sample rate apart?",
+    check: "Measure the distance between the lines. 76.8 MHz is not a number that a generator knows.",
+  }}
+  reasons={[
+    "The lines are fs/4 apart, the rate of a word of four samples: in every word, one sample is wrong in the same way",
+    {text: "The samples of a word are in reverse order", why: "A good guess, and that gives lines at the same places. But then the strongest line is no longer the tone: for this one it moves to 1146.4 MHz, and the other three are 15 to 19 dB below it, each at its own height. Here the tone is where it should be, with three equal lines around it. One lane of four is off."},
+    {text: "Some beats are lost in the FIFO", why: "Lost beats give skirts or a comb at a strange spacing. These three lines sit exactly at a quarter, a half and three quarters."},
+  ]}
+  reason={0}
+  tell="Three equal lines at fs/4, fs/2 and 3fs/4 say one lane in four. The level says how: it is what you get when that lane carries the sample of the word before. So one lane has a register more than the others. And why was simulation right? Because the model of the memory in that lane answered after one clock, and the real block RAM answers after two. I would not trust the test bench before I had compared every latency in it with the real block."
+>
+
+<Plot data={laneLate} alt="Spectrum from 1076 to 1382 MHz with a tone at 1300 MHz at minus 12.6 dBFS and three lines of equal height, minus 31.3 dBFS, at 1146.4, 1223.2 and 1376.8 MHz, over a floor near minus 100 dBFS." caption="Simulated: lane 1 of 4 carries the sample of the beat before." />
+
+</GutCheck>
+
+<GutCheck
+  id="c120-gut-new-phase"
+  title="A phase that will not stay"
+  ask="Somebody plays a tone from DAC_A to ADC_A and measures its phase, with captures that the waveform itself triggers. After each restart of the board the phase is different. He thinks that a clock is unstable. Is something broken?"
+  call="believe"
+  callWhy={{
+    wrong: "Compare the numbers inside one row before you compare the rows. Would an unstable clock give you three equal readings?",
+    check: "The table already has the check in it: three captures in a row agree within half a degree.",
+  }}
+  reasons={[
+    "Within one power-up the phase is constant. The tiles and their NCOs start at a new point each time, and nobody has asked them not to",
+    {text: "The cable changes its length with temperature", why: "Over minutes that would be a slow drift of a degree or so. These are jumps, and only at restarts."},
+    {text: "The trigger is off by some samples", why: "Then the phase would change from capture to capture as well."},
+  ]}
+  reason={0}
+  tell="I read a table like this by rows and then by columns. Steady along the row: same clock, no lost samples, good trigger. Different from row to row: the delay through the converters is set when they start, and it comes out differently each time. That is normal, and every RFSoC does it until you use multi-tile synchronization and reset the NCO phases together. It only matters if your measurement needs the absolute phase, and then it matters a lot."
+>
+
+```text
+              capture 1    capture 2    capture 3
+power-up 1      41.3°        41.1°        41.4°
+power-up 2    -118.9°      -118.8°      -119.1°
+power-up 3      87.6°        87.9°        87.7°
+```
+
+Made-up numbers, to show the pattern. [Course 201](../c201-multi-tile-sync) explains where it comes from and how to stop it.
+
+</GutCheck>
+
+<Quiz
+  id="c120-mixer-side"
+  title="Before or behind the mixer?"
+  questions={[
+    {
+      prompt: "A line of −70 dBFS stands 20 MHz above the centre of your spectrum. You move the NCO up by 5 MHz. The line is still 20 MHz above the new centre. Where does it come from?",
+      choices: [
+        {text: "From outside, through the antenna", why: "An outside signal keeps its RF frequency. It would now stand 15 MHz above the centre."},
+        "From somewhere behind the mixer, in the digital part",
+        {text: "From the ADC's own spurs", why: "Those arise in front of the mixer, at fixed frequencies, so they would move against the centre as well."},
+      ],
+      answer: 1,
+      explain: "Moving the NCO moves everything that came in front of it, and nothing that came behind it. It takes five seconds and cuts the chain in half. That is why it is the first thing to try on any unknown line.",
+    },
+  ]}
+/>
+
+## When you need the ILA
+
+Most faults above show up in a register or in a capture. When they do not, you want to see the signals, and that is what an <Term>ILA</Term> is for (module 4). Two habits save time:
+
+- **Trigger on what must never happen.** TVALID high and TREADY low in front of the FIFO, or `overflow`. Arm it, walk away, and come back to the moment of the crime.
+- **Put the trigger near the end of the window.** What you need is the history before the fault, not what came after it.
+
+And one warning. An ILA uses block RAM and wires, so the placement changes. If a fault disappears when you add one, it was a timing problem, and it is still there.<FieldNote>Write down what you tried and what it ruled out, in a file next to the code. After two hours nobody remembers whether the terminator was on for the third capture. The list also becomes the best part of the bug report, if it turns out to be somebody else's fault after all.</FieldNote>
+
+<details>
+<summary>The checker: <code>labs/health/health.py</code></summary>
+
+<CodeBlock language="python" title="labs/health/health.py">{health}</CodeBlock>
+
+</details>
+
+<Ask id="c120-ask-debug" />
+
+## Check your work
+
+- [ ] `make check` passes in `labs/health`.
+- [ ] You ran all eleven faults, and for at least eight of them you predicted which checks would fail.
+- [ ] You can do the floor sum in your head: −154 plus 50.5.
+- [ ] You know for your own design where you can cut the chain, and which register or capture shows each place.
+
+## What to remember
+
+- Cut the chain in half. Identity, clock, tile, samples, spectrum, in this order.
+- Look at raw samples before you look at a spectrum. Count the codes.
+- Move the NCO: what stays with the centre was made behind the mixer.
+- A spacing is a fingerprint. Loop rate, word rate, difference of two clocks: divide first, then guess.
+- Too good is a fault. Know what the converter can do, and be suspicious of anything better.
+
+<Sources
+  from={{}}
+  note={<>AMD PG269 v2.6, <i>Zynq UltraScale+ RFSoC RF Data Converter</i> (data alignment, mixer, tile start-up, latency between tiles). AMD DS926 (noise spectral density of the RF-ADC). AMD UG908, <i>Programming and Debugging</i> (ILA, debug hub). AMD UG906, <i>Design Analysis and Closure Techniques</i> (CDC report). The capstone's golden model and acceptance tests in <a href="https://github.com/Apexia-Engineering/rfsoc-university/tree/main/capstone">capstone/</a>.</>}
+/>

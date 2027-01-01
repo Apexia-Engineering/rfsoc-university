@@ -1,0 +1,324 @@
+---
+title: "Smoke test: HDL from a fixed-point FIR"
+sidebar_label: "5. Smoke test"
+sidebar_position: 5
+description: Write one fixed-point FIR as a MATLAB function, generate Verilog from it, simulate that in Icarus, and hold all of it against a Python model to the last bit.
+tools: [matlab, python, iverilog]
+weight: core
+matters: This is the smallest complete model-based flow, and the habit of comparing integers from two independent sources is what makes the large ones trustworthy.
+tool_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [4, 13]
+  notebooks: [B2, B4]
+  note: Quantisation and filter design with runnable notebooks.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import firCore from '!!raw-loader!./labs/fir-smoke/matlab/fir_core.m';
+import firModel from '!!raw-loader!./labs/fir-smoke/fir_model.py';
+import firRtl from '!!raw-loader!./labs/fir-smoke/rtl/fir_core.v';
+import runSmoke from '!!raw-loader!./labs/fir-smoke/matlab/run_smoke.m';
+
+By the end of this module the same filter exists three times: as a Python model, as a MATLAB function, and as Verilog. All three return the same 641 integers, and when one of them does not, you can say what kind of mistake it is from the numbers alone.
+
+**You need:** the free tools from [S1](../s1-free-sim-tools). For the MATLAB part also HDL Coder ([module 1](./01-licenses-and-toolboxes.mdx)); no Vivado. Without MATLAB, do everything except the section "Generate the HDL".
+
+## The filter and its types
+
+Sixteen coefficients, one sample per clock, a low-pass. What makes it a hardware filter is that every number in it has a type:
+
+| Number | Type in MATLAB | Meaning |
+| --- | --- | --- |
+| Input `x` | `sfix16_En15` | Signed, 16 bits, 15 after the binary point: −1 to just under +1 |
+| Coefficients `h` | `sfix16_En15` | The same |
+| Each product | `sfix32_En30` | 16 + 16 bits, 15 + 15 after the point |
+| The sum | `sfix36_En30` | 4 bits more, because 16 products can add up to 16 times one |
+| Output `y` | `sfix16_En15` | Rounded <Term>round half to even</Term>, then saturated |
+
+Nothing is lost until the last line. There, 36 bits become 16 in two steps: the 15 lowest bits are rounded away, and a value that is still too large is held at the end of the range. Both steps have several possible rules. Bit-true means that every version uses the same ones.
+
+<NumericAnswer
+  id="s6-growth-bits"
+  title="Bits for the sum"
+  prompt="A 64-tap filter has 16-bit samples and 18-bit coefficients. How wide must the sum be so that it can never overflow, whatever the coefficients are?"
+  answer={40}
+  tolerance={0.1}
+  unit="bits"
+  traps={[
+    {value: 34, why: "That is one product. Adding 64 of them needs more room."},
+    {value: 98, why: "You added one bit per tap. Each doubling of the number of terms needs one bit, so 64 terms need 6."},
+    {value: 41, why: "log2(64) is 6, not 7."},
+  ]}
+  hint="Product width plus log2 of the number of products."
+  explain="16 + 18 = 34 bits for a product, plus log2(64) = 6 for the sum: 40. It is a safe upper limit. With known coefficients you usually need less, and course 160 module 1 works out how much."
+/>
+
+## The input is half the test
+
+Random data finds large mistakes. It misses the small ones, because the special cases are rare. So the 641 input samples are chosen, and each part has a job:
+
+| Samples | What they are | What they prove |
+| --- | --- | --- |
+| An impulse of 32767 | One full-scale sample, then zeros | The coefficients come out one by one, in order, with the right sign |
+| An impulse of 16384 | Exactly one half | Every odd coefficient lands **exactly halfway** between two outputs: the rounding rule |
+| 24 samples at 32767, 24 at −32768 | Steps to both ends | The gain for a constant input, and both ends of the range |
+| A pattern of signs | Each sample has the sign of its coefficient | The **largest sum possible**, so the output must saturate |
+| A sine and noise | 495 ordinary samples | Everything else, in a mixture nobody chose |
+
+<NumericAnswer
+  id="s6-half-impulse"
+  title="Exactly halfway"
+  prompt="One of the middle coefficients is 9325 (out of 32768). The input is a single sample of 16384. What does the output show for it, with round half to even?"
+  answer={4662}
+  tolerance={0.1}
+  traps={[
+    {value: 4663, why: "9325 × 16384 / 32768 is 4662.5, exactly halfway. Rounding half up gives 4663. Half to even picks the even neighbour, and that is 4662."},
+    {value: 9325, why: "That is the answer for an input of 1.0. This impulse is one half."},
+    {value: 4662.5, why: "The output is an integer. The question is which way the half goes."},
+  ]}
+  hint="Multiply, divide by 32768, and look at the fraction."
+  explain="4662.5 lies between 4662 and 4663. The even one is 4662. MATLAB's default, Nearest, gives 4663, so this one sample tells the two rules apart."
+/>
+
+Now the part that most people find surprising. Look at the other odd coefficients: −817, −273, 2259 and 6231. Half to even and half up give the *same* answer for all four. Only 9325 shows the difference, in 2 samples out of 641. And in the version of this lab without the half impulse, the two rules passed the test side by side: 624 samples, all identical.<FieldNote>A passing comparison proves only what the input exercised. When someone says bit-true, ask which cases are in the vectors: exact halves of both signs, the largest and the smallest sum, and a run long enough to fill every register. If nobody knows, the word means "no difference found so far".</FieldNote>
+
+## Step 1: the model in Python
+
+```bash
+cd courses/s6-matlab-setup/labs/fir-smoke
+make vectors        # writes vectors/x.txt and vectors/y_expected.txt
+python3 fir_model.py
+```
+
+<GutCheck
+  id="s6-gut-clipping"
+  title="Eighteen clipped samples"
+  ask="18 of 641 outputs sit at the very end of the range. The filter has a gain of 1. Is the model right?"
+  call="believe"
+  callWhy={{
+    check: "You have what you need in the first line. Compare 1.18 with the largest input.",
+    wrong: "A gain of 1 is the gain for a constant input. This stimulus is not constant.",
+  }}
+  reasons={[
+    "The sum of |h| is 1.18, and the stimulus contains the sign pattern that reaches it, so clipping has to happen",
+    {text: "18 out of 641 is only 3 %, which is acceptable", why: "For a signal you care about, 3 % clipping would be terrible. Here it is there on purpose."},
+    {text: "The saturation logic is switched on by mistake", why: "It belongs to the design. Without it these 18 samples would wrap to the other end of the range."},
+  ]}
+  reason={0}
+  tell="Clipping is right or wrong depending on the input. This test feeds steps and the worst-case pattern at full scale, so the output must hit the rails. If it did not, the test would be too gentle. On a real signal the same line would be an alarm."
+>
+
+What `fir_model.py` prints:
+
+```text
+16 taps, DC gain 0.99994, sum of |h| 1.18427
+641 samples in, 18 outputs at the limit of 16 bits
+```
+
+</GutCheck>
+
+The whole filter is two lines of NumPy: a convolution of integers, then round and saturate. It is short on purpose. A reference has to be simpler than the thing it checks, and it must not share code with it.
+
+## Step 2: the same filter in Verilog
+
+Before you trust a generator, see what you are asking it for. This is the filter by hand, with the port names that HDL Coder uses:
+
+```bash
+make rtl
+```
+
+```text
+641 samples in, 641 samples out
+PASS: 641 samples, identical
+```
+
+The testbench leaves one clock in eight without a sample, and writes a line for each `validOut`. It never counts clocks, so it does not care how many registers the filter has. That matters in the next step.
+
+<Limits id="s6-step-level" />
+
+## Step 3: generate the HDL
+
+Here is the MATLAB version. It is an ordinary function with two habits that turn it into hardware:
+
+<CodeBlock language="matlab" title="labs/fir-smoke/matlab/fir_core.m">{firCore}</CodeBlock>
+
+- **One call is one clock.** The function takes one sample and returns one.
+- **A <Term>persistent variable</Term> is a register.** It keeps its value between calls. Read it before you write it, as the code does with `yReg`, and the value you read is the one from the last clock.
+
+Two details are easy to get wrong, and both change the type of a number without a word:
+
+- `acc(:) = acc + ...` writes *into* the 36-bit variable. Without `(:)`, MATLAB would give `acc` a new, wider type on every pass of the loop.
+- The rules for rounding and overflow sit in `F`, a `fimath` object. Without it you get MATLAB's defaults, which are not these.
+
+<Quiz
+  id="s6-persistent-order"
+  title="Registers in MATLAB"
+  questions={[
+    {
+      prompt: "You move the line `y = removefimath(yReg);` from the top of the function to the bottom, after `yReg(:) = acc;`. What changes?",
+      choices: [
+        {text: "Nothing: it is the same variable", why: "It is the same variable at a different moment. At the bottom it already holds the new value."},
+        "The output comes one clock earlier, and there is no register in the output path any more",
+        {text: "The output comes one clock later", why: "The other way round. You now read the value that was written in this call."},
+      ],
+      answer: 1,
+      explain: "Reading before writing makes a register. Reading after writing makes a wire. In simulation both look fine. In hardware the second one has sixteen multiplications and sixteen additions between the input pin and the output pin.",
+    },
+  ]}
+/>
+
+Run the MATLAB side:
+
+<CodeBlock language="matlab" title="labs/fir-smoke/matlab/run_smoke.m">{runSmoke}</CodeBlock>
+
+It does two things. First it runs the testbench `fir_tb.m`, which reads the same `x.txt`, calls the function 642 times and writes `y_matlab.txt`. Then `codegen` turns the function into Verilog, in `codegen/fir_core/hdlsrc`. The testbench tells HDL Coder which types go in.
+
+Back in the shell, judge both with the same judge:
+
+```bash
+make matlab                                                   # MATLAB's numbers against Python's
+make rtl DUT=matlab/codegen/fir_core/hdlsrc/fir_core.v        # the generated Verilog, in Icarus
+```
+
+Both must print the same `PASS` line as before. Now look into the generated file. You will find your variable names, a comment with the type behind every signal, one `always` block for each register, and a `clk_enable` input that you did not ask for. It is long and plain. Course 160 module 2 goes through a large one.
+
+<Limits id="s6-vector-latency" />
+
+:::note[Not run by us]
+The MATLAB files are written from MathWorks' documentation. We have no license, so they have never been run. The Python model, the Verilog, the testbench and the comparison run in CI on every change. If you run the MATLAB part, [tell us](https://github.com/Apexia-Engineering/rfsoc-university/issues/new) what happened, also if it simply worked.
+:::
+
+## Learn to read a mismatch
+
+This is the part to spend time on. Two versions of a design will disagree, in every project, and "they are different" is where the work starts. `compare.py` prints one line on the *kind* of difference. Here is what it says for five faults that we put into the Verilog on purpose:
+
+| Fault | Samples that differ | By how much | Verdict of `compare.py` |
+| --- | --- | --- | --- |
+| Output one sample late | nearly all | up to full scale | identical once shifted |
+| Kept the sum one bit too high | nearly all | up to half | one is 0.5000 times the other |
+| Bits dropped, no rounding | 300 of 641 | 1 | never more than 1 LSB apart |
+| Half up in place of half to even | 2 of 641 | 1 | never more than 1 LSB apart |
+| Wrap in place of saturate | 9 of 641 | about 2¹⁶ | samples jump by about 2^16 |
+
+Read the table by its columns. **How many** samples differ and **how large** the difference is point to the fault together. A delay makes everything wrong by a lot, and yet it is the mildest fault in the list: all the arithmetic is right. Two samples out of 641 look harmless, and they are a wrong rule.
+
+<Limits id="s6-differ-share" />
+
+<GutCheck
+  id="s6-gut-late"
+  title="Everything is wrong"
+  ask="Nearly every sample differs. What is your call on the filter?"
+  call="check"
+  callWhy={{
+    believe: "The comparison failed, and a failed comparison is never nothing. But look for a pattern before you open the source.",
+    wrong: "The values in the right-hand column are all in the left-hand column. That is not what broken arithmetic looks like.",
+  }}
+  reasons={[
+    "Each value appears one line later on the right: the filter is fine and one sample late",
+    {text: "The differences are large, so the coefficients must be wrong", why: "A wrong coefficient gives values that appear nowhere in the other column. Here every value does."},
+    {text: "The rounding is wrong", why: "Rounding errors are 1 LSB. Here the numbers jump by hundreds."},
+  ]}
+  reason={0}
+  tell="Do not look at the differences at all. Look down one column and ask whether you have seen these numbers in the other. 78, −30, −390: there they are, one row lower. The size of an error says nothing about how serious it is. Then ask which side has the extra register, and whether valid moves with the data."
+>
+
+The first lines of a comparison:
+
+```text
+  sample 0: expected 78, got 0
+  sample 1: expected -30, got 78
+  sample 2: expected -390, got -30
+  sample 3: expected -817, got -390
+```
+
+</GutCheck>
+
+The next one happened to us. We wanted to add the "one bit too high" fault to the Verilog, so we changed the slice that keeps the upper bits of the sum: `acc[35:15]` became `acc[35:16]`. Half the value, we thought.
+
+<GutCheck
+  id="s6-gut-unsigned-slice"
+  title="Half of everything?"
+  ask="Is this just a scale factor of one half?"
+  call="wrong"
+  callWhy={{
+    believe: "The first line is half, and the other three are not. One ratio has to explain all of them.",
+    check: "Four samples are enough here. Compare the signs of the expected values with what came out.",
+  }}
+  reasons={[
+    "Positive values are halved and negative ones hit the positive rail: the sign was lost",
+    {text: "The filter overflows, because the input is at full scale", why: "The expected values are tiny. −30 does not overflow in 16 bits."},
+    {text: "Three coefficients have the wrong sign", why: "Then you would see +15, +195 and +409. You see 32767 three times."},
+  ]}
+  reason={0}
+  tell="Sort by sign. Everything positive is right up to a factor, and everything negative is at plus full scale. In Verilog a part-select is unsigned, even when the signal it comes from is signed. Put into a wider signed wire, it is filled with zeros instead of sign bits, and a small negative number becomes a huge positive one. The cure is $signed(acc[35:16])."
+>
+
+```text
+FAIL: 641 samples, 636 of 641 samples differ, by up to 65535: not a delay, a scale or a rounding
+  sample 0: expected 78, got 39
+  sample 1: expected -30, got 32767
+  sample 2: expected -390, got 32767
+  sample 3: expected -817, got 32767
+```
+
+</GutCheck>
+
+There is one more number that costs nothing: the **mean** of the differences. Rounding to nearest has a mean of zero. Truncation has a mean of about −0.5 LSB, and that is a small DC offset in everything downstream. In the run above with the bits dropped, the mean was −0.468. It falls short of −0.5 because some outputs were exact already and some were at the rail.
+
+<Limits id="s6-mean-error" />
+
+<Ask id="s6-ask-prove-toolchain" />
+
+## Check your work
+
+- [ ] `make test` passes: 13 tests, of which six put a fault into the Verilog and check that it is named.
+- [ ] `make rtl` prints `PASS: 641 samples, identical`.
+- [ ] With MATLAB: `make matlab` and `make rtl DUT=...` print the same line.
+- [ ] You broke the filter yourself once, and predicted what `compare.py` would say before you ran it.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `cannot open the vector files` | The vectors are not there | `make vectors`, from the lab folder |
+| `make matlab` cannot find `y_matlab.txt` | `run_smoke` has not finished | Run it in MATLAB, from the `matlab` folder |
+| MATLAB: 2 samples differ from the Python model | The `fimath` is missing somewhere, so MATLAB's default rounding was used | Compare with `F` in `fir_core.m`; look at samples 24 and 25 |
+| `codegen` says a variable changes its type or size | An assignment without `(:)` | Write into the variable: `acc(:) = ...` |
+| `codegen` reports a license error | HDL Coder is not available now | [Module 1](./01-licenses-and-toolboxes.mdx) |
+| The generated Verilog gives `x` in Icarus | The reset never went high, or `clk_enable` is not connected | The testbench does both; check that you used `tb/tb_fir.v` |
+
+<details>
+<summary>The Python model and the hand-written Verilog</summary>
+
+<Tabs>
+<TabItem value="py" label="fir_model.py" default>
+
+<CodeBlock language="python" title="labs/fir-smoke/fir_model.py">{firModel}</CodeBlock>
+
+</TabItem>
+<TabItem value="v" label="rtl/fir_core.v">
+
+<CodeBlock language="verilog" title="labs/fir-smoke/rtl/fir_core.v">{firRtl}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+</details>
+
+## What to remember
+
+- Prove a toolchain on something so small that you know every answer.
+- Choose the input: an impulse, exact halves, both ends of the range, the worst case. Random data comes last.
+- In MATLAB code for hardware, one call is one clock and a persistent variable is a register.
+- Count how many samples differ and by how much. Nearly all and large: suspect a delay or a scale. Few: suspect a rare case.
+- Two sources that share no code are worth more than ten runs of one.
+
+You are ready for [course 160](../c160-model-based).
+
+<Sources
+  from={{}}
+  note={<>MathWorks, <a href="https://www.mathworks.com/help/hdlcoder/ref/codegen.html">codegen for HDL</a>, <a href="https://www.mathworks.com/help/hdlcoder/ref/coder.hdlconfig.html">coder.HdlConfig</a>, <a href="https://www.mathworks.com/help/hdlcoder/gs/generate-hdl-code-from-matlab-code-using-the-command-line-interface.html">generate HDL from MATLAB at the command line</a>, <a href="https://www.mathworks.com/help/fixedpoint/ug/fimath-object-properties.html">fimath properties</a> and <a href="https://www.mathworks.com/help/hdlcoder/ref/makehdl.html">makehdl</a> (default port names). IEEE Std 1364-2005, clause 5 (a part-select is unsigned). All results on this page come from <code>labs/fir-smoke</code>.</>}
+/>

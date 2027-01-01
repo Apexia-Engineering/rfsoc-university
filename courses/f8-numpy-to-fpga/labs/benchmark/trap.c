@@ -10,7 +10,7 @@
 #include <string.h>
 #include <time.h>
 
-#define N (1 << 20)
+#define N (1 << 14)
 static int16_t x[N], h[31];
 
 static double now(void) {
@@ -24,7 +24,7 @@ int main(void) {
   for (int k = 0; k < 31; k++) h[k] = (int16_t)(100 * (k + 1));
   double best = 1e9;
   int64_t sink = 0;
-  for (int rep = 0; rep < 20; rep++) {
+  for (int rep = 0; rep < 2000; rep++) {
     double t0 = now();
     for (int i = 30; i < N; i++) {
       int64_t acc = 0;

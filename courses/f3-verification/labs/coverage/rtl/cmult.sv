@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Apexia LLC
 // SPDX-License-Identifier: MIT
 //
-// cmult: a complex multiplier, the heart of every digital mixer. RFSoC University, F3 module 4.
+// cmult: a complex multiplier, the heart of a digital mixer. RFSoC University, F3 module 4.
 //
 //   p = (ar + j ai) (br + j bi), all numbers Q1.15
 //   pr = ar br - ai bi     pi = ar bi + ai br

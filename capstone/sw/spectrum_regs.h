@@ -22,7 +22,7 @@
 
 #define SPEC_STATUS_BUSY     (1u << 0)
 #define SPEC_STATUS_DONE     (1u << 1)
-#define SPEC_STATUS_OVERFLOW (1u << 2) /* sticky until reset */
+#define SPEC_STATUS_OVERFLOW (1u << 2) /* I or Q at the end of its range here, not in the ADC. Sticky until reset */
 #define SPEC_STATUS_GAP      (1u << 3) /* sticky until reset */
 
 #define SPEC_NFFT          4096u

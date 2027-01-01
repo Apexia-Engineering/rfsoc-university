@@ -60,12 +60,15 @@ class Analyzer:
         return s.mhz, s.dbfs, words
 
     def health(self) -> list[str]:
-        """What STATUS has to say since the last soft reset. Empty means nothing."""
+        """What STATUS has to say since the last soft reset. Empty means nothing.
+
+        Empty does not mean that the ADC is not clipping. One real tone that fills the ADC leaves I and
+        Q at half scale, so the core cannot see it. The RF-ADC's own thresholds can (module 7)."""
         st, out = self.core.status(), []
         if st & regs.STATUS_GAP:
             out.append("GAP: a clock inside a run had no sample, so the spectrum is not of one signal")
         if st & regs.STATUS_OVERFLOW:
-            out.append("OVERFLOW: a sample reached full scale. Lower the input or raise the DSA")
+            out.append("OVERFLOW: I or Q reached full scale at the core. Lower the input or raise the DSA")
         return out
 
 

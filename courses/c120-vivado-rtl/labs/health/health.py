@@ -185,7 +185,7 @@ FAULTS = {
     "lane-late": ("one lane of 4 is a clock late: a register on one path and not on the others", _shift_lane),
     "gap": ("20 samples are missing", lambda c: np.concatenate([c[:2000], c[2020:]])),
     "held": ("every sample is taken twice: a valid bit is ignored", lambda c: np.repeat(c[:len(c) // 2], 2, axis=0)),
-    "clipped": ("the signal is 12 dB too strong", lambda c: np.clip(c * 6, -32768, 32764)),
+    "clipped": ("the signal is 3.5 dB larger than full scale", lambda c: np.clip(c * 6, -32768, 32764)),
 }
 
 

@@ -80,6 +80,49 @@ def test_set_adc_nco_negates_and_fires_the_event():
     assert b.events == [1]
 
 
+@pytest.mark.parametrize("rf, nco", [(1000, 1228.8), (1500, 1228.8), (1500, 1600)])
+def test_a_whole_capture_is_steady(rf, nco):
+    deg, where = fc.steadiness(fc.simulate(rf, n=32768, nco=nco), rf, nco)
+    assert deg < 1.0 and where is None
+
+
+@pytest.mark.parametrize("lost, jump", [(8, 92), (16, 176), (64, 15)])
+def test_lost_beats_show_as_a_jump_at_the_right_place(lost, jump):
+    # Each lost sample turns a 1000 MHz tone by 360 x 228.8 / 2457.6 = 33.5 degrees.
+    x = fc.simulate(1000, n=32768 + lost)
+    x = np.delete(x, slice(20000, 20000 + lost))
+    deg, where = fc.steadiness(x, 1000)
+    assert deg == pytest.approx(jump, abs=4)
+    assert abs(where - 20000) <= 32
+
+
+def test_i_and_q_slipping_apart_is_caught():
+    x = fc.simulate(1000, n=4096 + 8)
+    q = np.delete(x.imag, slice(2000, 2008))
+    deg, where = fc.steadiness(x.real[:4096] + 1j * q, 1000)
+    assert deg > 20 and abs(where - 2000) <= 32
+
+
+def test_wrong_frequency_is_not_called_steady():
+    assert fc.steadiness(fc.simulate(1000), 1001)[1] is not None
+
+
+class FakeDma:
+    def __init__(self, got):
+        self.recvchannel = type("R", (), {"transferred": got})()
+
+
+@pytest.mark.parametrize("n, re, im, short", [(4096, 8192, 8192, 0), (4096, 8192, 8176, 16), (20, 48, 48, 0)])
+def test_missing_bytes(n, re, im, short):
+    ch = type("C", (), {"axi_dma_real": FakeDma(re), "axi_dma_imag": FakeDma(im)})()
+    assert fc.missing_bytes(ch, n) == short
+
+
+def test_cli_lose(capsys):
+    assert fc.main(["--simulate", "--n", "32768", "--lose", "8"]) == 0
+    assert "up to 92 degrees, from about sample 24576: samples were lost" in capsys.readouterr().out
+
+
 def test_cli(capsys):
     assert fc.main(["--simulate"]) == 0
     out = capsys.readouterr().out

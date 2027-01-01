@@ -33,14 +33,12 @@ architecture sim of tb_packet_sum is
 
   constant PERIOD : time := 10 ns;
 
-  constant SOURCE : axi_stream_master_t := new_axi_stream_master(
-                                                                 data_length  => 16,
-                                                                 stall_config => new_stall_config(real(GAP_PERCENT) / 100.0, 1, 3)
-                                                               );
-  constant SINK   : axi_stream_slave_t  := new_axi_stream_slave(
-                                                                data_length  => 24,
-                                                                stall_config => new_stall_config(real(STALL_PERCENT) / 100.0, 1, 8)
-                                                              );
+  -- How often each side pauses, and for how many clocks at least and at most.
+  constant GAPS   : stall_config_t := new_stall_config(real(GAP_PERCENT) / 100.0, 1, 3);
+  constant STALLS : stall_config_t := new_stall_config(real(STALL_PERCENT) / 100.0, 1, 8);
+
+  constant SOURCE : axi_stream_master_t := new_axi_stream_master(data_length => 16, stall_config => GAPS);
+  constant SINK   : axi_stream_slave_t  := new_axi_stream_slave(data_length => 24, stall_config => STALLS);
 
   signal clk     : std_logic := '0';
   signal rst     : std_logic := '1';
@@ -178,7 +176,8 @@ begin
 
         while not IsCovered(cov) loop
 
-          length  := GetRandPoint(cov);           -- a random choice among the bins that still need hits
+          -- a random choice among the bins that still need hits
+          length  := GetRandPoint(cov);
           send(length, 0, 100);
           ICover(cov, length);
           packets := packets + 1;

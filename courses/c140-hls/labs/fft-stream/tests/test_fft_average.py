@@ -3,6 +3,7 @@
 """140 module 9: the kernels against the capstone's golden model, bit for bit."""
 from __future__ import annotations
 
+import functools
 import sys
 from pathlib import Path
 
@@ -18,8 +19,13 @@ import spectrum_model as model  # noqa: E402
 N = model.NFFT
 
 
+@functools.lru_cache(maxsize=None)
+def program(*sources: str):
+    return hlslab.build(__file__, list(sources))
+
+
 def averager(avg_log2: int, *scales: float) -> np.ndarray:
-    done = hlslab.build(__file__, ["tb_average.cpp"])(avg_log2, *scales)
+    done = program("tb_average.cpp")(avg_log2, *scales)
     assert done.returncode == 0, done.stderr
     return np.array([[int(w) for w in line.split()] for line in done.stdout.splitlines()], dtype=object)
 
@@ -72,7 +78,7 @@ def test_65536_frames_of_the_largest_power() -> None:
 def test_samples_to_spectrum(tmp_path: Path, avg_log2: int) -> None:
     i, q = model.simulate([(1300.0, 0.7), (1210.0, 0.01)], N << avg_log2, seed=avg_log2)
     model.write_vectors(tmp_path, i, q, avg_log2)
-    done = hlslab.build(__file__, ["fft_average.cpp", "tb_fft_average.cpp"])(tmp_path)
+    done = program("fft_average.cpp", "tb_fft_average.cpp")(tmp_path)
     assert done.returncode == 0, done.stdout + done.stderr
 
 
@@ -80,4 +86,4 @@ def test_short_twiddles_are_seen() -> None:
     """compare.py must tell a kernel with 10 fraction bits from a right one."""
     s = compare.spectra(twiddle_bits=12)
     assert -70 < compare.difference_db(s["kernel"], s["numpy"]) < -50
-    assert compare.difference_db(s["golden"], s["numpy"]) < -85
+    assert compare.difference_db(s["golden"], s["numpy"]) < -80

@@ -102,3 +102,11 @@ def test_ii_from_loop() -> None:
 def test_loop_clocks(make) -> None:
     res = sched.schedule(make())
     assert bounds.loop_clocks(make().trip, res.ii, res.depth) == res.latency
+
+
+def test_gxx_removes_the_same_loop() -> None:
+    import lost
+
+    code = lost.instructions()
+    assert any("mul" in line or "madd" in line for line in code["kept"])
+    assert not any("mul" in line or "madd" in line for line in code["lost"])

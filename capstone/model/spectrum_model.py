@@ -211,7 +211,8 @@ def simulate(tones: list[tuple[float, float]], count: int, noise_dbfs: float | N
     `noise_dbfs` of total power in the 307.2 MHz span, rounded to 16-bit words.
 
     -69 dBFS is the 101 labs' simulated noise, -60 dBFS over 2457.6 MHz, seen through a span
-    one eighth as wide. It is a made-up level, not a measurement of a converter."""
+    one eighth as wide. It is a made-up level, not a measurement of a converter: AMD's data sheet
+    figure of -154 dBFS/Hz comes to about -75 dBFS here."""
     rng = np.random.default_rng(seed)
     t = np.arange(count) / fs
     x = np.zeros(count, dtype=complex)

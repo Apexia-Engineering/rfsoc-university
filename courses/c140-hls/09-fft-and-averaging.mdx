@@ -1,0 +1,360 @@
+---
+title: "FFT magnitude and averaging"
+sidebar_label: "9. FFT and averaging"
+sidebar_position: 9
+description: Write a streaming FFT in portable HLS C++ that matches a golden model bit for bit, add power and averaging that cannot overflow, and know when AMD's FFT library is the better choice.
+tools: [python, vitis]
+weight: core
+matters: A spectrum is how most RF designs are judged, and a fixed-point FFT that is almost right is the most convincing wrong instrument there is.
+engineer_review: pending
+tool_check: pending
+rfsoc_book:
+  chapters: [5]
+  notebooks: [C5]
+  note: The FFT, windows and averaged spectra from the signal side.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import fftSrc from '!!raw-loader!./labs/fft-stream/src/fft_stream.h';
+import averageSrc from '!!raw-loader!./labs/fft-stream/src/average.h';
+import topSrc from '!!raw-loader!./labs/fft-stream/src/fft_average.cpp';
+import compareSrc from '!!raw-loader!./labs/fft-stream/compare.py';
+
+By the end of this module you have a 4096-point <Term>FFT</Term> in C++ that takes a sample and gives a <Term>bin</Term> on every clock, and behind it the power of each bin, averaged over up to 65,536 frames. Every bit agrees with the capstone's <Term>golden model</Term>. You also know how well an FFT has to match, in decibels, and what a worse number tells you.
+
+**You need:** modules [8](./08-fir-mixer-nco.mdx) and [4](./04-pragmas.mdx) (the `DATAFLOW` and `DEPENDENCE` pragmas), and the FFT lesson of [F4](../f4-dsp-for-fpgas), which explains the <Term>butterfly</Term> and the delay line of a streaming stage. Work in `labs/fft-stream`.
+
+## The model comes first
+
+A spectrum has no obvious right answer that you could check by eye. So before the first line of C++ there is a Python model that defines the result down to the last bit: [`capstone/model/spectrum_model.py`](https://github.com/Apexia-Engineering/rfsoc-university/blob/main/capstone/model/spectrum_model.py). These are its formats, and the kernel's:
+
+| Point | Format | HLS type |
+| --- | --- | --- |
+| Sample | Q1.15 | `ap_fixed<16, 1>` |
+| Window | Q0.16, unsigned | `ap_ufixed<16, 0, AP_RND, AP_SAT>` |
+| FFT data | Q2.22 | `ap_fixed<24, 2, AP_RND_CONV>` |
+| <Term>Twiddle factor</Term> | Q2.16 | `ap_fixed<18, 2, AP_RND>` |
+| Power | 48 bits, exact | `ap_uint<48>` |
+| Average | Q48.16 | `ap_uint<64>` |
+
+Every stage of the FFT divides by two and rounds once, half to even. That is `AP_RND_CONV`. The whole transform then divides by 4096 and cannot overflow.
+
+## One stage is one loop
+
+<CodeBlock language="cpp" title="labs/fft-stream/src/fft_stream.h">{fftSrc}</CodeBlock>
+
+Read `fft_stage` first. While the second half of a block arrives, each sample meets its partner from the first half. The sum goes out at once. The difference goes into the delay line, and comes out while the next first half arrives, turned by its twiddle factor. This is the structure from F4. What is new is how HLS sees it. Four places deserve a second look.
+
+### The loop runs for the whole call
+
+The obvious way is one call per frame: read 4096 samples, write 4096 bins, return. But a stage with a delay line of $D$ needs $D$ more turns after its last sample, to empty the line. The first stage has $D = 2048$. So it would take 6144 clocks for 4096 samples, and the converter does not wait.
+
+Here the loop runs over all $4096 \cdot 2^k$ samples of a run, and the extra $D$ turns come once, at the very end. Inside the run, each turn reads one sample and writes one.
+
+<NumericAnswer
+  id="c140-fft-per-frame"
+  title="What one call per frame would cost"
+  prompt="The first stage is written with one call per frame: N + D turns with N = 4096 and D = 2048, at an II of 1 and 307.2 MHz. Each call waits for the one before. What sample rate can the FFT keep up with, in MSPS?"
+  answer={204.8}
+  tolerance={0.2}
+  unit="MSPS"
+  traps={[
+    {value: 307.2, why: "That is the rate inside the loop. The 2048 turns without input count as well."},
+    {value: 153.6, why: "The extra turns are half of N, not as many as N."},
+    {value: 102.4, why: "That is the part that is lost, 307.2 − 204.8."},
+  ]}
+  explain="4096 samples take 6144 clocks, so the rate is 307.2 × 4096 / 6144 = 204.8 MSPS. A third of the samples would be lost, although every report says II = 1."
+/>
+
+### The promise about the delay line
+
+Each turn reads a word of `delay`, computes, and writes the same place. In a block RAM that takes several clocks. If the next turn needed the word that this turn is still computing, the loop could not start one turn per clock. That is a <Term>loop-carried dependence</Term>.
+
+Here the same address comes round again only after $D$ turns. Vitis HLS cannot always prove that, so the code says it:
+
+```cpp
+#pragma HLS dependence variable=delay type=inter distance=D true
+```
+
+This is a promise and not a request. The tool builds the pipeline so that a result may take up to $D$ clocks to arrive. For $D = 2048$ that is easy. For $D = 1$, in the last stage, it means the very next clock, which no block RAM can do. So for $D \le 8$ the delay line is partitioned into registers.
+
+<Quiz
+  id="c140-fft-distance"
+  title="A promise that is not true"
+  questions={[
+    {
+      prompt: "Somebody replaces the pragma by `dependence variable=delay type=inter false`, to help the tool reach II = 1. The results in C simulation do not change. What can go wrong?",
+      choices: [
+        "In the short stages, a turn can read the old word before the new one is written. The hardware gives wrong bins and C simulation never shows it",
+        {text: "Nothing, because C simulation has proved that the values are right", why: "C simulation runs one turn after the other. The pragma only matters when turns overlap."},
+        {text: "The tool refuses, because it can see that the dependence is real", why: "The pragma exists to overrule the tool. It believes you."},
+      ],
+      answer: 0,
+      explain: "`false` says that no turn ever needs a result of another one. For D = 2048 that is harmless. For D = 1, 2 or 4 it is a lie. Say the true distance, and the tool can do its job.",
+    },
+  ]}
+/>
+
+### Halving without losing a bit
+
+To divide by two you would write `x >> 1`. With `ap_fixed` the result has the same type as `x`, so the last bit falls off **before** anything is rounded, and every value is a little too small. `halve()` keeps all the bits and only moves the binary point: the same 25 bits, read as a number with one integer bit less. The rounding happens once, when the result becomes a `data_t`.
+
+### Twelve processes, eleven FIFOs
+
+`fft4096` is a `DATAFLOW` region with one process per stage. The streams between them have the default depth of 2, and that is enough: the stages form a chain, and each one takes a value on every clock. [Module 5](./05-fixed-point-and-streams.mdx) showed when it is not enough, which is when a path splits and joins again.
+
+The two last stages need no multiplier. Their twiddles are 1 and −j, and multiplying by −j is an exchange and a sign. The other ten have a full complex multiplication each.
+
+## How well must it match?
+
+"Close to NumPy" is not a test. Work out what to expect.
+
+Each rounding leaves an error of 1/12 in units of the last bit squared, on I and on Q: 1/6 per stage. The next stage adds two such values and halves the result, which leaves half of it. So the errors of all stages sum up to $\tfrac16 (1 + \tfrac12 + \tfrac14 + \dots) = \tfrac13$. Over all 4096 bins that is 1365.
+
+A tone of amplitude 0.25 behind a Hann window has the energy $(0.25 \cdot 2^{22})^2 \cdot \tfrac38 = 4.1 \times 10^{11}$ in the same units. The ratio is −84.8 dB. The twiddles have errors too, so the truth is a little worse. Measure it, three ways:
+
+```bash
+cd courses/c140-hls/labs/fft-stream
+make compare
+```
+
+```text
+golden against numpy     -83.7 dB, as if 13.9 bits
+kernel against numpy     -83.7 dB, as if 13.9 bits
+kernel against golden  identical
+```
+
+The two fixed-point results agree in every bit. Both differ from NumPy by −83.7 dB, and **that is right**. An FFT of 24-bit words that agreed better with double precision would be suspicious.
+
+<Limits id="c140-fft-vs-numpy" />
+
+<GutCheck
+  id="c140-gut-sixty"
+  title="Minus sixty is not minus ninety"
+  ask="A teammate has written another version of the kernel. Its spectrum looks perfect on the screen. Compared with NumPy it reads −61.9 dB. He says: fixed point is fixed point, and the golden model is not exact either. Which of the three is wrong?"
+  call="wrong"
+  callWhy={{
+    believe: "Then the golden model and his kernel should be equally far from the truth. Are they?",
+    check: "Three numbers are enough to find out which one is the odd one out. What would a fourth add?",
+  }}
+  reasons={[
+    "The kernel: it is 22 dB further from NumPy than the golden model is, although both should have the same word lengths",
+    {text: "NumPy, because it uses floating point and the hardware does not", why: "Double precision is right to about −300 dB. It is the ruler here."},
+    {text: "The golden model, because it does not match NumPy to −90 dB", why: "−83.7 dB is what 24 bits and 18-bit twiddles give for this signal. You can derive it."},
+  ]}
+  reason={0}
+  tell="Compare three ways, always. Two numbers tell you that somebody is wrong, three tell you who. Then divide by 6: 61.9 dB is 10.3 bits. So I do not search for a mistake in the algorithm, I search for a word with about ten bits. Here it is the twiddles. Somebody declared ap_fixed<12, 2>, and two integer bits leave ten for the fraction."
+>
+
+```text
+golden against numpy     -83.7 dB, as if 13.9 bits
+kernel against numpy     -61.9 dB, as if 10.3 bits
+kernel against golden    -61.9 dB, as if 10.3 bits
+```
+
+From `make compare TWIDDLES=12`.
+
+</GutCheck>
+
+On a screen with 100 dB of range, an error at −62 dB is there and nobody sees it, because it follows the tone like a shadow. It comes out the day somebody looks for a weak signal next to a strong one.
+
+<GutCheck
+  id="c140-gut-weaker"
+  title="It gets worse"
+  ask="The bit-exact kernel, compared with NumPy for four levels of the tone. For the weakest one the match is only −44 dB, and that would fail the limit of −80 dB in the test plan. Is something wrong with small signals?"
+  call="believe"
+  callWhy={{
+    wrong: "By how much does the match change when the tone drops by 20 dB? What does that say about the error itself?",
+    check: "Add the two columns for each row, and you have checked it.",
+  }}
+  reasons={[
+    "The error itself stays the same in every row. Only the signal that it is compared with gets smaller",
+    {text: "Small signals lose bits at every stage", why: "Each rounding has the same size, whatever the signal. Nothing extra is lost."},
+    {text: "The window is not accurate enough", why: "An error of the window scales with the signal, and the ratio would stay the same."},
+  ]}
+  reason={0}
+  tell="Ten decibels less signal, ten decibels less match: so the error is a constant, and it is the rounding. (At 0 dBFS the twiddles' own error shows as well, which costs 2 dB.) Then the limit in the test plan is what is wrong, because it names no level. I would write it as an absolute level, in dBFS per bin, and it would hold for all four rows."
+>
+
+```text
+tone           golden model against NumPy
+  0 dBFS            -93.6 dB
+-12 dBFS            -83.7 dB
+-32 dBFS            -63.8 dB
+-52 dBFS            -44.0 dB
+```
+
+A tone in noise of −69 dBFS. The kernel has the same values as the golden model.
+
+</GutCheck>
+
+<NumericAnswer
+  id="c140-fft-level"
+  title="Set the limit for a test"
+  prompt="You test the same FFT with a tone at −40 dBFS in the same noise. What should the kernel read against NumPy, in dB?"
+  answer={-55.7}
+  tolerance={0.6}
+  unit="dB"
+  traps={[
+    {value: -83.7, why: "That is the value for −12 dBFS. The error stays, and the signal is 28 dB weaker."},
+    {value: -111.7, why: "Wrong direction. A weaker signal makes the match worse."},
+    {value: -43.7, why: "You moved by 40 dB. The reference value belongs to a tone at −12 dBFS, so the change is 28 dB."},
+  ]}
+  explain="−83.7 + (40 − 12) = −55.7 dB. This works as long as the tone is well above the noise, which has −69 dBFS in total here."
+/>
+
+## Power, and an average that cannot overflow
+
+The power of a bin is $re^2 + im^2$. There is no square root: it would cost a lot of logic and buy nothing, because decibels are computed from the power anyway. Two squares of 24 bits make 48, and the largest possible sum, $2^{47}$, fits.
+
+Then average. Each of these rules prevents a fault that real designs have:
+
+- **Shift left by $16 - k$ before you add.** After $2^k$ frames the word is the mean times $2^{16}$, whatever $k$ was. Software needs no division and no table.
+- **The first frame is written, not added.** Then nobody has to clear the memory between runs.
+- **The address is the bin, not the order of arrival.** The FFT sends its bins in <Term>bit-reversed order</Term>. `bin.reverse()` costs no logic at all, only wires.
+- **64 bits**, because $48 + 16 = 64$.
+
+<GutCheck
+  id="c140-gut-overflow-15"
+  title="Good up to 16,384"
+  ask="A design adds up the plain powers in a 56-bit word, and software divides by the number of frames. A tone at −0.9 dBFS is measured with every averaging setting. The team says: fine for 15 of 17 settings, and nobody needs the last two. Ship it?"
+  call="wrong"
+  callWhy={{
+    believe: "What happens with 16,384 averages when the tone is 1 dB stronger?",
+    check: "You have what you need: a level, a number of frames, and a word of 56 bits. Multiply.",
+  }}
+  reasons={[
+    "The sum wraps at 2^56. How many averages are safe depends on the signal, so every setting is only good until somebody connects something stronger",
+    {text: "The tone is too close to full scale for a fair test", why: "Full scale is exactly where you must test. That is where sums are largest."},
+    {text: "The ADC clips at −0.9 dBFS", why: "It does not, and clipping would show at every averaging setting."},
+  ]}
+  reason={0}
+  tell="A level that depends on the averaging setting is impossible. The mean of a constant is that constant. So the sum has lost its top bit. I always test the corner that nobody uses, the largest input with the largest count, because that corner needs the most bits. And then I count them on paper: 48 and 16 are 64."
+>
+
+```text
+averages    1 ... 8,192    16,384    32,768    65,536
+reads          -0.9          -0.9      -5.1     -12.2    dBFS
+```
+
+Computed with the golden model's power for this tone and a 56-bit sum.
+
+</GutCheck>
+
+<Limits id="c140-accumulator-bits" />
+
+<NumericAnswer
+  id="c140-safe-averages"
+  title="Count the bits"
+  prompt="A full-scale tone that sits exactly on a bin has a power of 2^42. A 56-bit accumulator adds up 2^k of them. What is the largest k that is safe?"
+  answer={13}
+  tolerance={0.1}
+  traps={[
+    {value: 14, why: "2^42 × 2^14 = 2^56. The largest number in 56 bits is 2^56 − 1, so this wraps to exactly 0."},
+    {value: 8, why: "That assumes the largest value of a 48-bit type. This tone is smaller, and the question is about this tone."},
+  ]}
+  explain="2^42 × 2^13 = 2^55 fits, and one doubling more does not. With a word that reads 0 for a full-scale signal, you can search for a long time."
+/>
+
+### Your part of the lab
+
+`src/average.h` compiles, runs, and is wrong in four ways, one for each rule above. The FFT in front of it is right.
+
+```bash
+make test
+```
+
+The tests name the symptom and not the cause. The first failure of the starter looks like this:
+
+```text
+AssertionError: the power rises with the bin number, so the 16 words must rise too. They come out as bins [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]: is the address the bin, or only the order of arrival?
+```
+
+Write a few of these numbers in binary, and read them backwards.
+
+<details>
+<summary><code>src/average.h</code>, where you start, and the top level</summary>
+
+<CodeBlock language="cpp" title="labs/fft-stream/src/average.h">{averageSrc}</CodeBlock>
+
+<CodeBlock language="cpp" title="labs/fft-stream/src/fft_average.cpp">{topSrc}</CodeBlock>
+
+</details>
+
+## Or take AMD's
+
+Vitis HLS brings an FFT library, `hls_fft.h`. Behind it is the same core as in the Vivado catalog. For most designs it is the right choice, and it is worth knowing what you get when you do not say anything:
+
+| Setting | Default for one sample per clock | In this module |
+| --- | --- | --- |
+| Rounding | Truncation | Half to even |
+| Order of the bins | Bit-reversed | Bit-reversed |
+| Input, output, twiddles | 16 bits each | 24, 24, 18 |
+| Scaling | By a schedule you pass in | 1/2 at every stage |
+
+A 16-bit FFT that truncates is a different instrument from ours. [F4](../f4-dsp-for-fpgas) shows what it does to the noise floor of a long transform.
+
+Use the library when you want a length that software can change, more than one channel, <Term>SSR</Term>, or simply less code to maintain. Write your own when the bits must match a model that several teams share, as in this capstone, or when you want to simulate on a machine without Vitis.
+
+One line in the manual matters for the RFSoC. With more than one sample per clock, the library's FFT pauses its input for six clocks at the start of every frame. A converter that sends a word on every clock does not pause with it. You need a faster clock for the FFT and a FIFO between the two, or a transform that runs without gaps.<FieldNote>Search the manual for the words "gap" and "cycle" before you put any block behind a converter. Nobody prints such a line in bold.</FieldNote>
+
+<Quiz
+  id="c140-library-or-own"
+  title="Which one?"
+  questions={[
+    {
+      prompt: "You need 1024 points, one sample per clock, 16-bit data, and nobody has a model of the exact bits. What do you start with?",
+      choices: [
+        "AMD's library, with convergent rounding and enough output bits set by hand, and a test that compares levels with NumPy",
+        {text: "Your own FFT, because libraries are always larger", why: "You would pay with weeks of verification for an area that you have not measured."},
+        {text: "AMD's library with all its defaults, because AMD chose them well", why: "The default truncates at 16 bits. That may be fine, but you should decide it and not find it later in the noise floor."},
+      ],
+      answer: 0,
+      explain: "Take the verified core, set what matters, and test what you need. The bits will not match another model, so compare levels in dB, with a limit that you have derived.",
+    },
+  ]}
+/>
+
+## Then, in Vitis HLS
+
+`hls_config.cfg` has the settings. As in module 8, we have not run these steps.
+
+| Look at | Expect | Why |
+| --- | --- | --- |
+| II of every loop | 1 | One sample per clock |
+| DSP of the FFT | 40 | Ten stages with four products of 25 × 18 bits. One DSP slice each, because the slice multiplies 27 × 18 |
+| DSP of the power | 4 | A square of 24 bits needs two slices |
+| Interval of one call | About $4096 \cdot (2^k + 1)$ clocks | The samples, and the time to empty the delay lines |
+| Latency | A range or `?` | The number of turns depends on `avg_log2`. `LOOP_TRIPCOUNT` only helps the report |
+
+<Ask id="c140-ask-own-fft" />
+
+## Check your work
+
+- [ ] `make test` passes with your `src/average.h`, including 65,536 frames of the largest power.
+- [ ] `make compare` says `identical`, and you can derive the −84 dB on paper.
+- [ ] You have tried `make compare TWIDDLES=10` and predicted the result before you looked.
+- [ ] You can say why the last stages keep their delay lines in registers.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The peak is in a strange bin, and a small step of the tone makes it jump | Bit-reversed order | Reverse the address, once |
+| The level depends on the number of averages | The sum wraps, or the shift is missing | Count the bits; shift by `16 - avg_log2` |
+| The second run is right only if the first was quiet | Frame 0 adds to old contents | Write in frame 0, add in the others |
+| C simulation stops with `read from empty stream` | The test bench sent too few samples | 4096 × 2^k, exactly |
+| The match with NumPy is 20 dB worse than the golden model's | A short word | Divide the decibels by 6.02 and look for it |
+
+## What to remember
+
+- Run each stage in one loop over the whole run. One call per frame loses a third of the time in the first stage alone.
+- `DEPENDENCE` is a promise. Give the true distance.
+- Expect about −84 dB against NumPy for this FFT and this signal. Better is as suspicious as worse.
+- Compare three ways, then divide by 6.02 to find the short word.
+- An average of $2^k$ values needs $k$ more bits. Test the largest signal with the largest count.
+
+<Sources
+  from={{}}
+  note={<>The capstone's golden model in <a href="https://github.com/Apexia-Engineering/rfsoc-university/tree/main/capstone">capstone/</a> in this repository. AMD UG1399, <i>Vitis High-Level Synthesis User Guide</i> (DEPENDENCE and STREAM pragmas, canonical dataflow, quantization modes, Fast Fourier Transform IP library with its defaults and its note on super sample rate). AMD PG109, <i>Fast Fourier Transform LogiCORE IP Product Guide</i>. AMD UG579, <i>UltraScale Architecture DSP Slice User Guide</i>. S. He and M. Torkelson, "A new approach to pipeline FFT processor", Proc. IPPS 1996 (single-path delay feedback). The expected error is derived on this page and measured with the lab.</>}
+/>

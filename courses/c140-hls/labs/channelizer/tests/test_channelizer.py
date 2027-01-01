@@ -29,8 +29,7 @@ def test_the_model_is_a_filter_mixer_and_decimator() -> None:
     for k in (0, 3, 13):
         shifted = x * np.exp(-2j * np.pi * k * np.arange(len(x)) / model.M)
         slow = np.convolve(shifted, h)[model.M - 1 : len(x) : model.M]
-        turn = np.exp(2j * np.pi * k * (model.M - 1) / model.M)   # the samples of a frame count from its start
-        assert np.abs(fast[:, k] - slow * turn).max() < 2e-6 or np.abs(fast[:, k] - slow / turn).max() < 2e-6
+        assert np.abs(fast[:, k] - slow).max() < 2e-6
 
 
 # ---- your part: filters.h

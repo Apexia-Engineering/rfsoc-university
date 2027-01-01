@@ -118,6 +118,67 @@ def test_small_tuning_error_inside_the_tolerance_passes():
     assert st.run_simulated(freq_error_hz=0.6e6).passed     # one bin off
 
 
+class FakeChannel:
+    """A transmitter or receiver channel with the attributes run_board() touches."""
+
+    def __init__(self, board, index):
+        self.board, self.index = board, index
+        self.control = type("Control", (), {"enable": False, "gain": 0.0})()
+        self.dac_block = type("Dac", (), {"OutputCurr": 19993, "MixerSettings": {"Freq": 1228.8, "FineMixerScale": 1}})()
+        self.adc_block = type("Adc", (), {"DSA": {"Attenuation": 0.0}, "MixerSettings": {"Freq": -1228.8}})()
+
+    def transfer(self, n):
+        if self.board.fail:
+            raise RuntimeError("DMA channel not idle")
+        on = [ch for ch in self.board.tx if ch.control.enable]
+        assert len(on) == 1                              # one transmitter at a time
+        ch = on[0]
+        return self.board.capture(ch.index, ch.dac_block.MixerSettings["Freq"] * 1e6, ch.control.gain, n)[self.index]
+
+
+@pytest.fixture
+def fake_board(monkeypatch):
+    class Board:
+        fail = False
+        capture = staticmethod(st.simulated_capture({0: 2, 1: 3}))
+
+        def __init__(self, _bit):
+            self.tx = [FakeChannel(self, i) for i in range(2)]
+            rx = [FakeChannel(self, i) for i in range(4)]
+            self.radio = type("Radio", (), {"transmitter": type("T", (), {"channel": self.tx}),
+                                            "receiver": type("R", (), {"channel": rx})})
+            Board.last = self
+
+        def init_rf_clks(self):
+            pass
+
+    for name in ("pynq", "pynq.overlays", "pynq.overlays.base"):
+        monkeypatch.setitem(sys.modules, name, type(sys)(name))
+    sys.modules["pynq.overlays.base"].BaseOverlay = Board
+    return Board
+
+
+def test_board_run_reports_the_settings_and_turns_every_dac_off(fake_board):
+    r = st.run_board()
+    assert r.passed, st.report(r)
+    assert "  settings: DAC current 19993 uA, mixer scale 1, ADC attenuation 0 dB" in st.report(r)
+    assert not any(ch.control.enable for ch in fake_board.last.tx)
+
+
+def test_settings_that_cannot_be_read_do_not_spoil_the_result(fake_board, monkeypatch):
+    monkeypatch.setattr(FakeChannel, "adc_block", property(lambda ch: type("Adc", (), {
+        "MixerSettings": {"Freq": -1228.8}})(), lambda ch, v: None), raising=False)
+    r = st.run_board()
+    assert r.passed and "settings: could not be read" in st.report(r)
+
+
+def test_board_run_turns_every_dac_off_when_a_capture_fails(fake_board):
+    fake_board.fail = True
+    with pytest.raises(RuntimeError):
+        st.run_board()
+    assert not any(ch.control.enable for ch in fake_board.last.tx)
+
+
 def test_command_line_exit_codes(capsys):
     assert st.main(["--simulate"]) == 0
     assert "PASS" in capsys.readouterr().out

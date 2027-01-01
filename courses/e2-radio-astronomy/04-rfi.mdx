@@ -1,0 +1,395 @@
+---
+title: "RFI: detect it, cut it out, and say honestly what that did to the data"
+sidebar_label: "4. RFI"
+sidebar_position: 4
+description: Derive the spectral kurtosis and its thresholds, count the false alarms, learn which interference it cannot see, and measure the bias that a careless flagger puts into the result.
+tools: [python, pytest]
+weight: useful
+matters: Every receiver that averages needs a rule for what to leave out. The engineer who can state the false alarm rate and the bias of that rule is the one whose averages are believed.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import power from './figures/m4-power.json';
+import kurtosis from './figures/m4-kurtosis.json';
+import work from '!!raw-loader!./labs/rfi/work/rfi.py';
+
+By the end of this module you can build a detector for interference from two sums per channel, set its threshold for a false alarm rate that you choose, prove that rate on clean noise, and say what your flags did to the average. You will also know two kinds of interference that this detector does not see at all.
+
+**You need:** [module 2](./02-pfb-spectrometer.mdx), and NumPy. The lab is in `labs/rfi`.
+
+## What you are up against
+
+**<Term>RFI</Term>** is any signal made by people that lands in your band. It is often many orders of magnitude stronger than the sky.
+
+| Kind | In time | In frequency | Example |
+| --- | --- | --- | --- |
+| Steady carrier | always | one channel | a beacon, a clock harmonic |
+| Broadcast, mobile networks | always, or in frames | many channels together | TV, LTE |
+| Pulsed | short, repeating | a few channels | aircraft transponders, navigation beacons |
+| Spark | once, microseconds | the whole band | a relay, a fence, ignition |
+| Your own board | always | fixed channels | 245.76 MHz and its multiples |
+
+The last row comes first in practice. Put a 50 Ω load on the input before you blame a transmitter.
+
+The best cures come before any algorithm: a quiet place, a metal box around your own electronics, an analog filter in front of the amplifier, and enough bits in the ADC that a loud neighbour does not clip. A clipped sample is lost in every channel. What is left after that is a job for statistics.
+
+And statistics have a way in. Noise from the sky is Gaussian, and nearly nothing made by people is.
+
+## Spectral kurtosis
+
+Look at the power $p = |X|^2$ of one channel, frame after frame. For Gaussian noise it follows an exponential distribution, whose standard deviation equals its mean. So $\sigma_p^2/\mu_p^2 = 1$, *at any level*. Now other signals:
+
+- A **steady carrier** has the same power in every frame. Its $\sigma_p$ is small: the ratio goes below 1.
+- **Short bursts** make a few frames enormous. The ratio goes far above 1.
+
+So estimate this ratio for every channel. You need two sums over $M$ frames, $S_1 = \sum p$ and $S_2 = \sum p^2$. The obvious estimate is $M S_2/S_1^2 - 1$. It is a little too low for finite $M$, and we can find out by how much. For $M$ independent exponential values, the average of $S_1^2$ is $M(M+1)\mu^2$ and the average of $S_2$ is $2M\mu^2$. For such values the ratio $S_2/S_1^2$ is independent of $S_1$, which allows us to divide the averages:
+
+$$
+\left\langle \frac{S_2}{S_1^2} \right\rangle = \frac{2}{M+1} \quad\Rightarrow\quad \left\langle \frac{M S_2}{S_1^2} - 1\right\rangle = \frac{M-1}{M+1}
+$$
+
+Multiply by the inverse, and you have the **<Term>spectral kurtosis</Term>** estimator of Nita and Gary, which gives exactly 1 on average for clean noise:
+
+$$
+\widehat{SK} = \frac{M+1}{M-1}\left(\frac{M S_2}{S_1^2} - 1\right)
+$$
+
+The same method with fourth moments gives its variance: $4M^2 / \big((M-1)(M+2)(M+3)\big)$, which for large $M$ is simply $4/M$. So $\sigma_{SK} \approx 2/\sqrt M$.
+
+Everything a radio astronomer could want is in this line. The gain is not in it, so the bandpass does not matter. The level of the sky is not in it. And it costs one more multiplier and one more accumulator for each lane of your spectrometer.
+
+<NumericAnswer
+  id="e2-sk-sigma"
+  title="How far does clean noise wander?"
+  prompt="You compute the spectral kurtosis over M = 1024 frames. What is its standard deviation on clean noise?"
+  answer={0.0624}
+  tolerance={0.0003}
+  traps={[
+    {value: 0.0313, why: "That is 1/√M, the scatter of the power itself. The kurtosis contains squares of powers and scatters twice as much."},
+    {value: 0.0039, why: "That is 4/M, the variance. Take the root."},
+    {value: 0.125, why: "That is 4/√M. The variance is 4/M, so its root has a 2 on top."},
+  ]}
+  explain="√(4 × 1024² / (1023 × 1026 × 1027)) = 0.0624, and 2/√1024 = 0.0625. So about 1.00 ± 0.06, and values between 0.83 and 1.22 are all ordinary."
+/>
+
+### Predict it for a carrier
+
+A carrier with power $r$ on top of noise with power 1: the mean of $p$ is $1 + r$, and its variance is $1 + 2r$. The kurtosis becomes
+
+$$
+SK = \frac{1 + 2r}{(1+r)^2} = 1 - \left(\frac{r}{1+r}\right)^2
+$$
+
+As strong as the noise, $r = 1$: 0.75. Easy to see with $M = 1024$. One fifth of the noise, $r = 0.2$: 0.972. Invisible. Put the lower limit in and solve, and a carrier has to reach 0.69 of the channel's noise before a dump of 1024 frames notices it.
+
+## The threshold, and the false alarms
+
+Everyone's first threshold is $1 \pm 3\sigma$. The lab tried it on a million dumps of clean noise:
+
+```bash
+cd courses/e2-radio-astronomy/labs/rfi
+make solution
+E2_SRC=solution python3 survey.py --alarms
+```
+
+```text
+clean noise, share of dumps flagged (simulated, 1 000 000 dumps for each M)
+     M      limits at equal distance, 3 sigma           limits from the distribution
+            limits          below     above            limits          below     above
+    64   0.272  1.728     0.000%    1.086%        0.492  2.166     0.083%    0.136%
+   256   0.628  1.372     0.003%    0.683%        0.698  1.496     0.104%    0.129%
+  1024   0.813  1.187     0.027%    0.395%        0.834  1.217     0.134%    0.135%
+                                     asked for:                   0.135%    0.135%
+```
+
+Three sigma should give 0.135 % on each side. With 256 frames it gives five times more above, and almost nothing below. The distribution of the kurtosis leans to the right. So you flag good data on one side, and you miss carriers on the other. The limits have to follow the real distribution. Nita and Gary describe it by its first four moments, which can be computed exactly, and the lab's `sk_limits` does the same.
+
+You *choose* the **<Term>false alarm rate</Term>**. Then you *measure* it, with a load on the input. It is one of the few things in this business that you can prove before breakfast.<FieldNote>The formula assumes independent frames. Behind a polyphase filter bank, neighbouring frames share samples. We checked: with the 4-tap filter of module 2 and M = 1024, 76,800 simulated dumps gave 0.14 % below and 0.13 % above. It does not matter here. With another filter, another window or overlapping FFTs, measure again.</FieldNote>
+
+<NumericAnswer
+  id="e2-false-alarms-per-second"
+  title="Alarms in an empty sky"
+  prompt="2048 channels, one dump of 1024 spectra every 2.133 ms, limits set for 0.135 % on each side. How many channels are flagged per second when there is no interference at all?"
+  answer={2592}
+  tolerance={10}
+  traps={[
+    {value: 1296, why: "There are two limits, and each one fires."},
+    {value: 5.5, why: "That is for one dump. There are 469 dumps in a second."},
+    {value: 2882, why: "0.3 % is the rule of thumb for 3 sigma on both sides together. Here it is 2 × 0.135 %."},
+  ]}
+  explain="2048 × 468.75 = 960,000 values a second, and 0.27 % of them are 2592. That is fine, because it costs 0.27 % of the data. But if somebody shows you a log with 2,600 'detections' a second and calls it a busy site, you now know what he detected."
+/>
+
+<Limits id="e2-flagged-clean" />
+
+## What it sees, and what it does not
+
+Here are 60 dumps of 160 channels. First the power:
+
+<Plot data={power} alt="Waterfall of power. Bright vertical lines at channels 40 and 150, faint ones at 60, 90 and 120, and one bright horizontal line at dump 33." caption="Power, in dB (simulated). Five channels contain interference, and something short happened in dump 33." />
+
+And the kurtosis of the same data:
+
+<Plot data={kurtosis} alt="Waterfall of spectral kurtosis. Channel 40 is dark, channel 90 very bright, channel 120 a little bright in places, and dump 33 a bright horizontal line. Channels 60 and 150 look like their neighbours." caption="Kurtosis (simulated). Dark is a steady carrier, bright is bursts. Two of the five channels have disappeared." />
+
+The bursts in channel 90 are on for 1 % of the time. In power they are barely visible, and in kurtosis they shine. The flash in dump 33 lights up every channel. Channel 40 is a steady carrier, dark. But channels 60 and 150 look perfectly healthy:
+
+```bash
+E2_SRC=solution python3 survey.py
+```
+
+```text
+200 dumps of 1024 frames, kurtosis limits 0.834 to 1.217 (simulated)
+  channel                          power   kurtosis   expected   dumps kept   power after
+    40  steady carrier            2.001      0.747      0.750        2.5%        2.038
+    60  weak steady carrier       1.201      0.974      0.972      100.0%        1.201
+    90  short bursts, 1 %         1.201      3.663      3.722        0.0%          nan
+   120  bursts, 10 %              1.185      1.211      1.222       55.0%        1.184
+   150  on half the time          2.003      1.004      1.000      100.0%        2.003
+   200 to 210  the line, +0.02    1.019      1.002      1.000       99.7%        1.020
+  all clean channels              1.001      1.000      1.000       99.8%
+```
+
+Channel 60 is too weak for one dump, as computed above. Channel 150 is not weak at all. It doubles the power. Why does the kurtosis say 1.00?
+
+Let a signal be on for a share $d$ of the time, with power $R$ while it is on. Then $\langle p\rangle = 1 + dR$ and $\langle p^2\rangle = 2 + d(4R + R^2)$. Ask when the ratio $\langle p^2\rangle/\langle p\rangle^2$ is 2, the value for noise:
+
+$$
+2 + 4dR + dR^2 = 2 + 4dR + 2d^2R^2 \quad\Rightarrow\quad d = \tfrac12
+$$
+
+$R$ has dropped out. **Anything that is on for exactly half of the time looks like noise, however strong it is.** Shorter bursts give more than 1, longer ones less. This is the blind spot of the kurtosis, and the papers about it say so. It is not exotic: many digital signals share a channel in time slots.
+
+<GutCheck
+  id="e2-gut-kurtosis-one"
+  title="Certified as noise"
+  ask="Channel 150: twice the power of its neighbours, kurtosis 1.004. The pipeline keeps all of it. Do you?"
+  call="check"
+  callWhy={{
+    believe: "The kurtosis says that the power fluctuates like noise. It does not say that the sky made it. What else gives exactly 1?",
+    wrong: "You cannot know that from these two numbers. A real spectral line gives the same kurtosis, and it may be strong.",
+  }}
+  reasons={[
+    "Kurtosis 1 means either noise, and a strong line from the sky is noise too, or a signal that is on half of the time. A second test has to decide",
+    {text: "A kurtosis of 1.004 is more than 1, so it is interference", why: "Averaged over 200 dumps it is 1.004 ± 0.004. That is 1."},
+    {text: "Twice the power is always interference", why: "Masers and the hydrogen line of a nearby cloud can do that with a small system temperature. And the reverse is the important case: weak interference that nobody questions."},
+  ]}
+  reason={0}
+  tell="I change the dump length. If a transmitter sends in slots of some milliseconds, a dump much shorter than a slot sees it either on or off, and the kurtosis falls apart into values that are clearly not 1. Real noise stays at 1 for every length. Or I point away. A line from the sky goes, and a transmitter stays. Kurtosis is a witness, not a judge."
+>
+
+```text
+  channel                          power   kurtosis   dumps kept
+   150                             2.003      1.004      100.0%
+  all clean channels               1.001      1.000       99.8%
+```
+
+(From the run above.)
+
+</GutCheck>
+
+One more pattern to know. Connect a load to a *real* input, straight from the ADC without its mixer, and look at the first and the last channel:
+
+<GutCheck
+  id="e2-gut-dc-two"
+  title="Two channels always fail"
+  ask="Input terminated, real samples, no offset. Channel 0 and the last channel are flagged in every dump, with a kurtosis of 2. Everything else is 1. Is there interference at DC and at half the sample rate?"
+  call="believe"
+  callWhy={{
+    check: "You could look for a while. First ask what is special about the values of these two FFT bins when the input is real.",
+    wrong: "2.00 is a suspiciously round number for interference, and it is the same at both ends of the band.",
+  }}
+  reasons={[
+    "For a real input these two bins have no imaginary part. The square of one real Gaussian number scatters by √2 times its mean, so the ratio is 2",
+    {text: "The converter has an offset", why: "An offset is a steady carrier at 0 Hz. It would push the kurtosis below 1, not above."},
+    {text: "Clock leakage at half the sample rate", why: "Also steady, so also below 1. And it would have to have the same strength in both places."},
+  ]}
+  reason={0}
+  tell="Two is a fingerprint. Complex noise gives 1, real noise gives 2. The same number also gives away a dead Q channel. So I accept it, take the two bins off the list, and use the surprise: a kurtosis of 2 in every channel of a complex spectrometer means that half of my signal is missing before the FFT."
+>
+
+```text
+kurtosis of a real input, channels 0 to 4 and the last two: 1.989 0.998 1.003 0.995 1.004 0.993 2.009
+```
+
+(64-point real FFT of clean noise, M = 1024, average of 200 dumps. Simulated.)
+
+</GutCheck>
+
+<Quiz
+  id="e2-rfi-which-side"
+  title="Above or below?"
+  questions={[
+    {
+      prompt: "A harmonic of a board clock sits in channel 512, as strong as the noise there. What does the kurtosis of that channel do?",
+      choices: [
+        "It falls to about 0.75",
+        {text: "It rises to about 2", why: "Above 1 means bursts. A clock never pauses."},
+        {text: "It stays at 1, because the carrier only adds power", why: "It adds power that does not fluctuate. The scatter grows less than the mean."},
+      ],
+      answer: 0,
+      explain: "1 − (r/(1+r))² with r = 1 is 0.75.",
+    },
+    {
+      prompt: "You average each channel over 16 frames before you compute S1 and S2, to save memory. What happens to the detector?",
+      choices: [
+        {text: "Nothing, the statistics are the same", why: "An average of 16 exponential values is no longer exponential. Its relative scatter is 4 times smaller."},
+        "The raw value becomes about 1/16, the formula needs a correction, and short bursts get harder to see",
+        {text: "It becomes more sensitive, because the noise is lower", why: "The information about fast fluctuations is exactly what the averaging removes."},
+      ],
+      answer: 1,
+      explain: "Nita and Gary give a generalized estimator for averaged powers, with M N + 1 in place of M + 1. It works, but the best place for S2 is right behind the squarer.",
+    },
+  ]}
+/>
+
+## Cutting it out
+
+**<Term>Excision</Term>** is simple: leave out the flagged dumps, average the rest, and divide by the number that you really used. Three rules:
+
+1. **Flag early, average late.** One bad millisecond ruins one millisecond. After ten seconds of averaging it has ruined ten seconds.
+2. **Keep the count.** The weight of each channel goes into the file with the data. CHIME does this: blocks that fail a kurtosis test get weight zero, and the share that was lost is stored with the result.
+3. **Look at what is left.** In channel 120 above, the flagger removed 45 % of the dumps, and the average did not improve at all, 1.185 before and 1.184 after. It had thrown away the dumps where luck pushed the kurtosis over the limit, and the other half contains just as many bursts. If a channel loses more than a few percent, drop the whole channel.
+
+### Does flagging change the result?
+
+Yes, if you flag by the quantity that you want to measure. Here is clean noise, with nothing in it to remove, flagged in five ways:
+
+```bash
+E2_SRC=solution python3 survey.py --bias
+```
+
+```text
+clean noise of power 1, 100 dumps of 1024 frames, 1024 channels (simulated)
+  flagged by                       kept    average   scatter   scatter if unbiased
+  nothing                        100.0%   0.99997   0.00325   0.00313
+  kurtosis, limits for 0.135 %    99.7%   0.99996   0.00325   0.00313
+  kurtosis, the worst 40 %        60.0%   1.00003   0.00428   0.00403
+  power, 3 sigma above the mean   99.8%   0.99978   0.00323   0.00313
+  power, the highest 40 %         60.0%   0.97974   0.00264   0.00403
+```
+
+Look at the third line. Even if the kurtosis throws away 40 % of perfectly good data, the average stays at 1. That is no accident. For Gaussian noise, the shape of the fluctuations and their level are independent of each other, which is the property we used to derive the estimator. So a flag on the shape knows nothing about the level.
+
+Now the last line. Flagging the highest powers cuts off one side of the distribution, and the average falls by 2 %. In a search for a line of 0.1 %, that is a disaster.
+
+<GutCheck
+  id="e2-gut-forty-percent"
+  title="40 % removed, no bias"
+  ask="From a report: 'We removed the 40 % of the dumps with the highest power. This introduces no bias, and as a welcome effect the noise went down.' Do you believe it?"
+  call="wrong"
+  callWhy={{
+    believe: "Take the second claim alone. What should happen to the noise when 40 % of the data are gone?",
+    check: "You could run it on clean noise, and the table above did. But the sentence about the noise is already enough.",
+  }}
+  reasons={[
+    "With 60 % of the data the noise must be 1.29 times higher. It went down, so the cut shaped the distribution, and with it the mean",
+    {text: "No flagger should ever remove 40 %", why: "It can be necessary. About 42 % of CHIME's band is masked for interference. How much you remove is not the problem. How you choose is."},
+    {text: "The median would have been used instead of the mean", why: "That helps against outliers. It does not repair a distribution whose upper part was cut away on purpose."},
+  ]}
+  reason={0}
+  tell="Less data and less noise cannot both be true. That is the sentence I look for. Then I ask by what the dumps were chosen. By the power itself means a bias of 0.64 times the scatter of one dump: with 1024 frames 2 %, or 1.3 K in a 65 K system. Nobody finds millikelvins that way. The test costs nothing: run the same flagger on a terminated input, and see whether the average moves."
+>
+
+| | Before | After |
+| --- | --- | --- |
+| Share of the data used | 100 % | 60 % |
+| Average power | 1.0000 | 0.9797 |
+| Scatter from channel to channel | 0.0033 | 0.0026 |
+
+(The last row of the table above. Simulated.)
+
+</GutCheck>
+
+<NumericAnswer
+  id="e2-noise-after-excision"
+  title="The honest price"
+  prompt="An unbiased flagger removes 40 % of the data. By what factor does the noise of the average rise?"
+  answer={1.29}
+  tolerance={0.01}
+  traps={[
+    {value: 1.67, why: "Noise follows the square root of the amount of data."},
+    {value: 1.18, why: "That is for 28 %. 40 % removed leaves 0.6, and 1/√0.6 is the factor."},
+    {value: 0.77, why: "That is the inverse. Less data means more noise, always."},
+  ]}
+  explain="1/√0.6 = 1.29. Or read it as time: you have to observe 1.67 times longer for the same result."
+/>
+
+<Limits id="e2-sk-1024" />
+
+### More than one witness
+
+Since each test has a blind spot, real systems use several:
+
+- **Kurtosis of each dump.** Fast bursts and strong carriers. No bias.
+- **Each channel against its own history.** A jump in power by several sigma, compared with the median of the last minutes. It catches the half-time transmitter when it switches on. Use limits on *both* sides, and wide ones.
+- **Each channel against its neighbours.** After a long average, a narrow spike over a smooth bandpass. It catches weak carriers. It also catches narrow lines from the sky, so keep a list of channels that are protected.
+- **Another antenna.** Noise from the sky is common to antennas that point at the same place, and so is distant RFI. But with fringe stopping on, a transmitter on the ground does *not* turn with the sky, and averages away. Correlators suffer much less than single dishes.
+
+## In the FPGA
+
+The kurtosis needs $S_1$ and $S_2$ for each channel and dump. Squaring a 36-bit power gives 72 bits, which nobody wants. Scale the power to 17 bits first, and the square fits one DSP48E2, whose narrow input takes 18 bits *with* a sign:
+
+| | Width, unsigned |
+| --- | --- |
+| Power, scaled and rounded | 17 bits |
+| $S_1$ over 1024 frames | 27 bits |
+| $p^2$ | 34 bits |
+| $S_2$ over 1024 frames | 44 bits |
+
+Choose the scale so that the noise is at least some tens of counts, so rounding does not distort the ratio, and let the rest be headroom for bursts. Saturate, do not wrap. A burst that wraps to a small number is a burst that you have hidden from yourself.
+
+The division can wait. $S_1$ and $S_2$ of 2048 channels every 2 ms are less than 100 Mb/s, and a processor computes the kurtosis easily. Only if you want to *cut in real time*, before the long accumulator, must the decision be made in the fabric. Then avoid the division too: compare $(M+1)\,(M S_2 - S_1^2)$ with limit $\times (M-1)\, S_1^2$. And remember that the dump you decide about has already gone by. It has to wait in a memory until the verdict is known.
+
+## The lab
+
+Complete the estimator, its standard deviation and the weighted average in `labs/rfi/work/rfi.py`. `sk_limits` is there already.
+
+```bash
+make test
+python3 survey.py
+python3 survey.py --alarms
+python3 survey.py --bias
+```
+
+One test asks your average for a channel in which *nothing* is left. The right answer is not zero.
+
+<details>
+<summary><code>labs/rfi/work/rfi.py</code> (starter)</summary>
+
+<CodeBlock language="python" title="labs/rfi/work/rfi.py">{work}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes in `labs/rfi`.
+- [ ] You can say which way the kurtosis moves for a clock line, for a spark, and for a transmitter that is on half of the time.
+- [ ] You measured the false alarm rate of your own limits on clean noise.
+- [ ] You can explain why flagging on power biases the average and flagging on kurtosis does not.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Clean noise gives a kurtosis of 2 everywhere | The data are real where you think they are complex: I or Q is missing, or is a copy of the other | Look at I and Q separately |
+| Clean noise gives about 1/N | The powers were averaged over N frames before the sums | Take $S_2$ before any averaging, or use the generalized formula |
+| Everything is flagged in the same channels as the tone you put in, and next to it | Overflow or clipping spreads the tone | Lower the level first |
+| Values slightly below 1 in every channel | Power was rounded too coarsely, or it saturates | Look at the scaling in front of the square |
+| The average is `nan` | Nothing was left in that channel | That is the correct answer. Do not replace it by 0, or someone will average the zero |
+
+## What to remember
+
+- Gaussian noise has a kurtosis of 1 at any level. Carriers pull it down, bursts push it up.
+- $\sigma_{SK} \approx 2/\sqrt M$, and the distribution leans to the right. Take the limits from the distribution, and then count false alarms on a load.
+- On half of the time looks like noise. So does any spectral line, which is what makes the method useful.
+- Flag on the shape, never on the level. Keep the weights.
+- Less data means more noise. A flagger that makes the noise smaller is changing your result.
+
+<Ask id="e2-ask-excision" />
+
+<Sources
+  from={{}}
+  note={<>G. M. Nita and D. E. Gary, <i>Statistics of the spectral kurtosis estimator</i>, PASP 122, 2010, and <a href="https://arxiv.org/abs/1005.4371">The generalized spectral kurtosis estimator</a>, MNRAS 406, 2010 (estimator, moments, thresholds at 0.13499 %). E. Smith and others, <a href="https://arxiv.org/abs/2207.07642">Simulating spectral kurtosis mitigation against realistic RFI signals</a>, 2022 (the weakness near 50 % duty cycle). J. Taylor and others, <a href="https://arxiv.org/abs/1808.10365">Spectral kurtosis based RFI mitigation for CHIME</a>, 2018. CHIME Collaboration, <a href="https://arxiv.org/abs/2201.07869">An overview of CHIME</a>, 2022, sections on the X-engine and on RFI (kurtosis over 256 samples and all inputs, zero weights, 42 % of the band masked). Mean and blind spot are derived on the page, and all rates and biases were measured with the lab.</>}
+/>

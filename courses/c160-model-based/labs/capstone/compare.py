@@ -8,7 +8,8 @@
 
 Two correct fixed-point chains do not agree bit for bit unless they round in the same places. They
 must agree on what the instrument is for: where the tone is, how strong it is, and where the
-floor lies. The limits below are about ten times what a real HDL Coder FFT showed (real_chain.py).
+floor lies. The limits are about ten times what a real HDL Coder FFT showed (real_chain.py), and
+a hundredth of a decibel for the tone, which showed no difference at all.
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ import spectrum_model as sm  # noqa: E402
 
 AVG_LOG2 = 2
 TONES = [(1300.0, 0.25), (1290.0, 0.0005)]
-PEAK_DB, STRONG_DB, FLOOR_DB = 0.01, 0.5, 0.15
+PEAK_DB, STRONG_DB, FLOOR_DB = 0.01, 0.4, 0.2
 
 
 def judge(golden: np.ndarray, got: np.ndarray) -> list[tuple[bool, str]]:

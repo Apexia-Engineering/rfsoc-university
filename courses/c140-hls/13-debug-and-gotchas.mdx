@@ -1,0 +1,321 @@
+---
+title: "Debug and gotchas"
+sidebar_label: "13. Debug and gotchas"
+sidebar_position: 13
+description: Find out in which of five places an HLS design went wrong, and recognize the faults that C simulation cannot show, from cut bits to a dataflow region that got slower.
+tools: [python, vitis]
+weight: core
+matters: Nobody is hired to write kernels that work the first time. They are hired to find out quickly why one does not.
+engineer_review: pending
+tool_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import timelineFig from './figures/m13-timeline.json';
+import kernelsSrc from '!!raw-loader!./labs/bug-hunt/src/kernels.h';
+import shippedSrc from '!!raw-loader!./labs/bug-hunt/tb/tb_shipped.cpp';
+import timeSrc from '!!raw-loader!./labs/dataflow-time/dataflow_time.py';
+
+By the end of this module you can take a kernel that misbehaves, say in which of five places it went wrong, and pick the one experiment that proves it. You will find four bugs that a passing test bench did not see, and you will know why a `DATAFLOW` pragma can make a design three times slower.
+
+**You need:** the rest of this course. Work in `labs/bug-hunt` and `labs/dataflow-time`. Both run without Vitis.
+
+## Five places
+
+An HLS design passes through five stages, and each can show things that the one before cannot:
+
+| Stage | Shows | Cannot show |
+| --- | --- | --- |
+| C simulation | Wrong values | Time, full FIFOs, overlapping turns |
+| C synthesis report | II, resources, slack | Whether the values are right, how long data-dependent loops take |
+| C/RTL co-simulation | Deadlocks, latency, wrong promises about dependences | The real neighbours of the kernel, routing delays |
+| Vivado implementation | Real timing, real area | Behaviour |
+| The board | Everything at once | Why |
+
+So the question is never just "what is wrong?" It is "what is the earliest stage that can show it?" Go back to that stage, because there an experiment takes seconds and not an hour.
+
+```mermaid
+flowchart TD
+  B["wrong on the board"] --> C{"C simulation with<br/>the same input?"}
+  C -->|"wrong too"| V["a bug in the values:<br/>stay in C++"]
+  C -->|"right"| D{"co-simulation?"}
+  D -->|"wrong or stuck"| T["a bug in time:<br/>FIFO depth, dependence, II"]
+  D -->|"right"| E{"timing met?<br/>all warnings read?"}
+  E -->|"no"| F["fix that first"]
+  E -->|"yes"| G["the kernel's neighbours:<br/>clock, reset, address, stream"]
+```
+
+<Quiz
+  id="c140-first-stage"
+  title="Which stage shows it first?"
+  questions={[
+    {
+      prompt: "A filter kernel gives wrong results in the last stage of its delay line, because somebody declared `dependence ... false` where the dependence is real. What is the earliest stage that can show it?",
+      choices: [
+        {text: "C simulation", why: "It executes one turn after the other and ignores the pragma. All values are right."},
+        {text: "The synthesis report", why: "The tool believed the promise. It reports II = 1 and is happy."},
+        "Co-simulation",
+        {text: "The board", why: "It will show it, but an hour later, and without telling you why."},
+      ],
+      answer: 2,
+      explain: "The wrong values come from turns that overlap, and overlap exists only in the RTL. The same holds for FIFO depths. This is why a kernel that was never co-simulated is not finished.",
+    },
+  ]}
+/>
+
+## Four bugs that passed
+
+The header below holds four small kernels. They came with a test bench, and it passes:
+
+```bash
+cd courses/c140-hls/labs/bug-hunt
+make shipped
+```
+
+```text
+half          0.5 gives 0.25, -0.5 gives -0.25        ok
+block_mean    a constant 0.25 gives 0.25              ok
+magnitude     3000, -4000 gives 25000000              ok
+largest_step  one step of 1000 gives 1000             ok
+```
+
+Each of them is wrong. Read the code, and read the test bench as if you were paid to distrust it. What does it not ask?
+
+<CodeBlock language="cpp" title="labs/bug-hunt/src/kernels.h">{kernelsSrc}</CodeBlock>
+
+Then run better questions:
+
+```bash
+make test
+```
+
+### 1. Cut bits make a line at 0 Hz
+
+```text
+over all inputs the output is -0.25 LSB off on average. An error that always has the same sign is a
+constant added to the signal, and a constant is a line at 0 Hz
+```
+
+An `ap_fixed` type that says nothing about rounding uses `AP_TRN`: the bits that do not fit are dropped. In <Term>two's complement</Term> that is always a step **down**. Halving cuts one bit, so the error is 0 or −½, and −¼ on average. When many bits are cut, as behind a multiplication, it is −½ of a step on average.
+
+An error that points in both directions is <Term>quantization noise</Term>. An error that always points in the same direction is a signal: a constant, and so a line in the middle of the spectrum. On I and on Q it is half a step, together 0.707 steps. For a 16-bit output that is
+
+$$
+20 \log_{10} \frac{0.707}{32768} = -93.3\ \text{dBFS}
+$$
+
+Averaging does not remove it. It makes it stand out.
+
+<Limits id="c140-centre-line" />
+
+<GutCheck
+  id="c140-gut-centre-line"
+  title="A line in the middle"
+  ask="The input is terminated. After 256 averages the spectrum shows a flat floor and one thin line at exactly 1228.8 MHz, where the oscillator is. Level: −93 dBFS. Two people have an answer ready. One says: rounding. The other says: the ADC. What do you do?"
+  call="check"
+  callWhy={{
+    believe: "A line is there, no doubt. But whose is it? Two causes put a line in this very place.",
+    wrong: "Nothing is proved wrong yet. Work out what each of the two explanations predicts when you move one thing.",
+  }}
+  reasons={[
+    "1228.8 MHz is a quarter of the sample rate, where an interleaved ADC has an offset spur, and it is also the 0 Hz of everything behind the mixer. Move the oscillator and see which one the line follows",
+    {text: "It is at −93.3 dBFS, so it is the rounding", why: "The level fits, and that is a good hint. But a spur of the ADC can have any level, this one included."},
+    {text: "The ADC's offset is removed by its calibration, so it must be the rounding", why: "The calibration reduces it. The data sheet still gives a level for what is left."},
+  ]}
+  reason={0}
+  tell="Two suspects in the same place: then I move the place. Set the oscillator to 1238.8 MHz. If the line stays at 1228.8 on the frequency axis, it comes from the converter. If it moves along to 1238.8, it comes from my own arithmetic, because that is where 0 Hz is now. One line of Python, and the argument is over. Here the numbers favour the rounding: −93.3 is exactly half a step."
+>
+
+```text
+256 averages, input terminated, oscillator at 1228.8 MHz
+median floor         -111.2 dBFS per bin
+line at 1228.8 MHz    -93.3 dBFS
+```
+
+Simulated: noise, cut to 16 bits with `AP_TRN`. With `AP_RND_CONV` the same bin reads −111.3.
+
+</GutCheck>
+
+### 2. A static that remembers too much
+
+```text
+blocks of 0.25, 0.25 and 0 must give 8192, 8192, 0. Got ['8192', '16384', '16384']
+```
+
+`static` was right for a delay line, where the next call needs the past. A block that stands alone must not have a past. The shipped test bench called the kernel once. Always call a kernel at least twice, with different data, and then once with silence.
+
+There is a cousin of this bug in hardware. A reset does not put a `static` back to its first value, unless you ask for it. By default Vitis HLS only resets control registers. Values from before the reset are still there afterwards. The capstone kernel has one `#pragma HLS reset` for exactly this reason.
+
+### 3. An int that is one bit short
+
+```text
+I = Q = -32768 must give 2^31 = 2147483648, got 1097364144128. The sanitizer says:
+kernels.h:33:37: runtime error: signed integer overflow: 1073741824 + 1073741824 cannot be represented in type 'int'
+```
+
+`ap_int` grows with every operation. `int` does not. The author converted to `int` because it was familiar. The result is right for every input but one corner, and there it is off by a factor of 511.
+
+### 4. One step too far
+
+```text
+ERROR: AddressSanitizer: heap-buffer-overflow
+READ of size 2
+```
+
+The loop has 64 turns, and 64 samples have only 63 steps between them. The last turn reads `x[64]`. In C++ that is whatever lies behind the array. In hardware it is whatever the memory gives for an address that does not exist, usually some other sample. The shipped test bench had 65 elements, "to be safe", and hid it.
+
+The last two messages come from the compiler's sanitizers. With `g++` you turn them on by `-fsanitize=address,signed-integer-overflow`. Vitis HLS has the same two switches for its C simulation.<FieldNote>Run the sanitizers once per kernel, early. They find in a second what would be a strange number on the board half a year later. C simulation becomes slower, so leave them off for the long runs.</FieldNote>
+
+<NumericAnswer
+  id="c140-trn-line"
+  title="How strong is the line?"
+  prompt="A kernel cuts its output from 40 to 18 bits with AP_TRN. The output is Q1.17, so full scale is 131072 steps, on I and on Q. At what level does the line at 0 Hz appear, in dBFS?"
+  answer={-105.35}
+  tolerance={0.15}
+  unit="dBFS"
+  traps={[
+    {value: -93.3, why: "That is for 16 bits. Two more bits make the step four times smaller."},
+    {value: -108.4, tolerance: 0.2, why: "That is one rail alone. I and Q both have the offset: 0.5 and 0.5 make a length of 0.707."},
+    {value: -102.3, tolerance: 0.2, why: "On average half a step is lost, not a whole one."},
+  ]}
+  explain="0.707 / 131072 is −105.35 dB. Each bit more lowers the line by 6 dB, and AP_RND_CONV removes it."
+/>
+
+## DATAFLOW made it slower
+
+This one surprises everybody once. A kernel has one loop that scales, filters and limits 1024 values, in a single pass. Somebody reads that task-level parallelism is good, cuts the loop into three, puts arrays between them and adds the pragma.
+
+<GutCheck
+  id="c140-gut-slower"
+  title="Three times slower with DATAFLOW"
+  ask="The same work on a block of 1024 values, in clock cycles. Before the change the kernel was one loop. After it, three loops in a DATAFLOW region take 3101 cycles. The author thinks that the tool ignored the pragma. Is this number possible with a pragma that works?"
+  call="believe"
+  callWhy={{
+    wrong: "How long must the second loop wait if it reads from an array that the first one fills?",
+    check: "Look at the last column. What changed there, and what does that say about the one before it?",
+  }}
+  reasons={[
+    "Arrays between the loops become ping-pong buffers. The next loop starts when a whole block is written, so one call takes three passes",
+    {text: "Each process needs a start signal, and those cost 2000 cycles", why: "A start costs a cycle or two. Here whole passes are added."},
+    {text: "The three loops share one multiplier", why: "Then the II would rise, and the last column would suffer as well."},
+  ]}
+  reason={0}
+  tell="DATAFLOW buys overlap, and a single call through ping-pong buffers has nothing to overlap with. So I ask two questions. What lies between the tasks, arrays or streams? And does one call follow the next? With streams, a value moves on as soon as it exists, and 3101 becomes 1055. With a hundred calls in a row, even the ping-pong version is fine, because then three blocks are on their way at the same time."
+>
+
+```text
+calls    three loops    one fused loop    dataflow, arrays    dataflow, streams
+    1           3101              1053                3101                 1055
+  100         310199            105399              105467               102530
+```
+
+From `labs/dataflow-time`, a model of the schedule. Not a tool report.
+
+</GutCheck>
+
+<Plot data={timelineFig} alt="Timeline of three loops. With ping-pong buffers each loop starts after the one before has ended, and the last ends at 3101 cycles. With FIFOs the three overlap almost completely and the last ends at 1055." caption="One call. Above: arrays between the loops. Below: streams. Each bar is one loop." />
+
+Read the table once more, by column. One <Term>fused loop</Term> was the best answer for a single block, and nearly as good as streams for many. You do not need tasks for work that fits into one pipeline. You need them when the steps have different rates, when one of them waits for a whole frame, or when one loop would be too much for a human to read.
+
+```bash
+cd ../dataflow-time
+make run
+python3 dataflow_time.py --ii 1 1 4
+```
+
+<NumericAnswer
+  id="c140-dataflow-interval"
+  title="What sets the pace?"
+  prompt="Three tasks in a DATAFLOW region are connected by streams. Each handles 2048 values per call. Their IIs are 1, 3 and 2. Calls follow each other without a pause. About how many clocks pass between two results of 2048 values?"
+  answer={6144}
+  tolerance={40}
+  unit="clocks"
+  traps={[
+    {value: 12288, tolerance: 60, why: "That is the sum of all three. In a dataflow region they work at the same time."},
+    {value: 2048, tolerance: 20, why: "That is the fastest task. The others cannot follow."},
+    {value: 4096, tolerance: 20, why: "That is the last task. It waits for the one in the middle."},
+  ]}
+  explain="The slowest task sets the pace: 2048 × 3 = 6144 clocks. Making the others faster changes nothing. If this is too slow, work on the task with II = 3 only."
+/>
+
+## More things that C simulation will not tell you
+
+| The trap | Where it bites | The habit that avoids it |
+| --- | --- | --- |
+| A stream has no limit in C simulation. In hardware it has 2 places | Co-simulation or the board hangs | Set depths on purpose wherever a path splits and joins ([module 5](./05-fixed-point-and-streams.mdx)) |
+| `write_nb` and `full()` never fail in C simulation | The branch for a full stream was never executed | Do not use them, or test that branch with a stream class of your own, as in the capstone |
+| `ap_fixed` wraps by default | +1.0 in Q1.15 becomes −1.0 | `AP_SAT` in every type that stores a result |
+| A name on the left does not widen the right | `ap_int<32> y = a * b` with two `short` is fine, with two `int` it has already overflowed | Use `ap_int` from the input on |
+| A local array begins with random values in C++. In hardware it usually still holds those of the last call | The first frame differs | Write before you read, or make it `static` and mean it |
+| A scalar goes from an early process to a late one | Deadlock | Let it leave the region through an argument ([module 12](./12-capstone-spectrum-analyzer.mdx)) |
+| Latency is shown as `?` | Nowhere. A loop depends on a variable, so there is no fixed number | `LOOP_TRIPCOUNT` fills in the report and changes nothing in the hardware |
+
+<Quiz
+  id="c140-debug-question-mark"
+  title="A question mark in the report"
+  questions={[
+    {
+      prompt: "The synthesis report of the capstone kernel shows `?` as its latency. Every loop has an II of 1. What do you do?",
+      choices: [
+        "Nothing, or add LOOP_TRIPCOUNT to make the report readable. The number of turns depends on AVG_LOG2, so there is no single latency",
+        {text: "Search for an endless loop", why: "A loop with a variable bound is enough to cause the question mark. The capstone's loops all end."},
+        {text: "Replace AVG_LOG2 by a constant, because kernels with an unknown latency cannot be built", why: "They can. Only loops that you want to unroll completely need a fixed bound."},
+      ],
+      answer: 0,
+      explain: "The tool says that it does not know, and that is honest. You know: 4096 × 2^k and about 4200. Measure it in co-simulation and on the board.",
+    },
+  ]}
+/>
+
+## When it hangs on the board
+
+A kernel that never comes back is waiting for a stream. Find out which, in this order:
+
+1. **Read offset 0x00.** If bit 2 is set, the kernel is idle: it was never started, or it is finished. If not, it is busy.
+2. **Look at the input.** Is `TVALID` high? If not, the problem is in front of the kernel: a converter without a clock, or a reset that is still active.
+3. **Look at the output.** Is `TREADY` high? If not, somebody behind the kernel does not take the data. A DMA that was not started is the classic.
+4. **Both look good, and it is stuck?** Then the kernel waits for itself. That is a deadlock, and co-simulation with the same number of samples will show it on your desk.
+
+And when the numbers are wrong, not missing, divide. An offset that is twice what it should be, a time that is twice, a level that is 6 dB off, a channel number with its bits reversed: every one of them names its cause. Most of the gut checks in this course were solved by one division.
+
+<Ask id="c140-ask-csim-passes" />
+
+<details>
+<summary>The test bench that passed, and the timing model</summary>
+
+<CodeBlock language="cpp" title="labs/bug-hunt/tb/tb_shipped.cpp">{shippedSrc}</CodeBlock>
+
+<CodeBlock language="python" title="labs/dataflow-time/dataflow_time.py">{timeSrc}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes in `labs/bug-hunt`, and no fix took more than two lines.
+- [ ] For each of the four bugs you can name the input that the shipped test bench should have tried.
+- [ ] You can say what a `DATAFLOW` region gains for one call and for many, with arrays and with streams.
+- [ ] You know the four steps for a kernel that hangs, without the list.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| A line in the middle of every spectrum | Bits are cut, not rounded | `AP_RND_CONV` where a result is stored |
+| The first call is right, later ones drift | A `static` that should be local | Clear it at the start, or drop `static` |
+| Right for small signals, absurd at full scale | `int`, or a type without `AP_SAT` | `ap_int` from input to output; test the corner |
+| Different results on two computers | Uninitialized or out-of-range memory | Sanitizers |
+| DATAFLOW brought nothing | Arrays between tasks and a single call | Streams, or one loop |
+| C simulation passes, co-simulation stops | FIFO depth, or a scalar between processes | Module 5, and the capstone's flag |
+
+## What to remember
+
+- Ask for the earliest stage that can show the fault, and debug there.
+- A test bench that passes has answered only what it was asked. Call twice, try the corners, turn on the sanitizers.
+- Cut bits are a signal, not noise: a line at half a step, in the middle of the spectrum.
+- DATAFLOW buys overlap. Look at what lies between the tasks and at how many calls follow each other.
+- When a number is wrong, divide it by the right one.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1399, <i>Vitis High-Level Synthesis User Guide</i> (sanitizers during C simulation, quantization and overflow modes, initialization and reset, control-driven task-level parallelism, configuring dataflow memory channels, co-simulation deadlock detection, synthesis summary). AMD DS926, <i>Zynq UltraScale+ RFSoC Data Sheet: DC and AC Switching Characteristics</i> (RF-ADC offset spur). The messages on this page were printed by the labs, with long paths cut off. The cycle counts are from the model in <code>labs/dataflow-time</code>, which is checked against a clock-by-clock simulation.</>}
+/>

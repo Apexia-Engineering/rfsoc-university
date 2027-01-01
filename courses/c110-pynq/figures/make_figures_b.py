@@ -63,8 +63,9 @@ def stored_not_applied():
 
 
 def sample_order():
-    """A +40 MHz tone with three faults in the order of the samples."""
-    x = samples.tone(40 / samples.FS, 8192, seed=1)
+    """A +40 MHz tone with three faults in the order of the samples. A quarter of full scale, because
+    a real tone at an RF-ADC keeps only half its amplitude in the I/Q samples."""
+    x = 0.25 * samples.tone(40 / samples.FS, 8192, seed=1)
     out = []
     for fault in ("mirrored", "half-band", "pair-swap"):
         f, y = samples.spectrum(samples.break_it(x, fault))
@@ -81,7 +82,7 @@ def sample_order():
 
 def two_lines():
     """The evidence of a gut check: a 20 MHz tone whose pairs of samples are exchanged."""
-    f, y = samples.spectrum(samples.break_it(samples.tone(20 / samples.FS, 8192, seed=2), "pair-swap"))
+    f, y = samples.spectrum(samples.break_it(0.25 * samples.tone(20 / samples.FS, 8192, seed=2), "pair-swap"))
     px, py = peaks(f * samples.FS, y, 1024)
     return {
         "settings": "1 TONE SENT · 307.2 MSPS I/Q · 8192 SAMPLES · SIMULATED",

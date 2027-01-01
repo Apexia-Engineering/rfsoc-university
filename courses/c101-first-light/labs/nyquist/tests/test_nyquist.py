@@ -57,6 +57,28 @@ def test_nrz_droop():
     assert nq.nrz_droop_db(nq.FS) == -math.inf or nq.nrz_droop_db(nq.FS) < -200
 
 
+@pytest.mark.parametrize("f", [300, 1000, 1800, 2200, 2400])
+def test_loopback_level_lies_between_flat_and_edge(f):
+    # Equal rates: on the flat part of a step the ADC reads the DAC's own sample, with no droop at
+    # all. On the edge between two steps it reads their average, which is cos(pi f / fs).
+    lo, hi = nq.loopback_range_db(f)
+    assert hi == pytest.approx(0, abs=0.1)
+    assert lo == pytest.approx(20 * math.log10(math.cos(math.pi * f / nq.FS)), abs=0.15 if f < 2300 else 1.5)
+
+
+def test_half_a_sample_of_delay_takes_the_deepest_dip_away():
+    levels = [nq.loopback_db(2200, d / 100) for d in range(100)]
+    worst = levels.index(min(levels))
+    assert levels[worst] < -15
+    assert nq.loopback_db(2200, 0.78) < -15 < -1 < nq.loopback_db(2200, 0.28)
+    assert levels[(worst + 50) % 100] > -1
+
+
+def test_loopback_table(capsys):
+    assert nq.main(["--loopback"]) == 0
+    assert " 2200.0 MHz   -3.08 dB   -0.1 dB  -15.7 dB" in "\n" + capsys.readouterr().out.replace("\n", "\n ")
+
+
 @pytest.mark.parametrize("f, mode", [(300, 2), (1900, 2), (1966.08 + 0.1, 1), (2300, 1), (3000, 2), (2600, 1)])
 def test_cal_mode_hint(f, mode):
     assert nq.cal_mode_hint(f) == mode

@@ -8,12 +8,15 @@
 #   make full               40 ms of radio through your RTL, and the audio measured
 #   make listen             build/listen.wav: a short tune through the golden receiver
 #   make tables             rewrite the ROM contents in tables/
+#   make resources          count the cells of the whole receiver with Yosys, if you have it
 BLOCK ?=
 export BLOCK
 STARTER_HDL := sv
 include ../lab.mk
 
-.PHONY: golden full listen tables
+.PHONY: golden full listen tables resources
+
+YOSYS := $(shell command -v yosys || command -v yowasp-yosys)
 
 golden:
 	$(PYTHON) golden.py
@@ -26,3 +29,9 @@ listen:
 
 tables:
 	$(PYTHON) golden.py --tables
+
+resources:
+	@mkdir -p build
+	@if [ -z "$(YOSYS)" ]; then echo "Yosys is not installed: pip install yowasp-yosys"; else \
+	  $(YOSYS) -q -p "read_verilog -sv rtl/fm_rx.sv rtl/fm_mixer.sv $(wildcard work/*.sv); synth_xilinx -family xcup -flatten -top fm_rx -noiopad -noclkbuf; tee -o build/fm_rx.txt stat" 2> build/yosys.log; \
+	  grep -E "DSP48|FD[RSCP]E|LUT|RAM|SRL" build/fm_rx.txt; fi

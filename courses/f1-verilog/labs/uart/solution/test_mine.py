@@ -12,7 +12,7 @@ from uartlab import CPB, DEPTH, PERIOD_NS, reset, send_frame
 
 @cocotb.test()
 async def rx_reports_a_break_once(dut):
-    """A line held low for 30 bits, as when a cable is pulled, is one error and not three."""
+    """A line held low for 30 bits, as when the far end has no power, is one error and not three."""
     await reset(dut, rx=1)
     errors = good = 0
 

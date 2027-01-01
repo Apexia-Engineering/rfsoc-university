@@ -19,6 +19,7 @@ import contextlib
 import io
 import logging
 import os
+import re
 import shutil
 import sys
 from dataclasses import dataclass, field
@@ -35,6 +36,7 @@ if shutil.which("timeout") and "SIM_CMD_PREFIX" not in os.environ:
     os.environ["SIM_CMD_PREFIX"] = f"timeout -k 5 {LIMIT_S}"
 
 EXT = {"sv": ".sv", "vhdl": ".vhd"}
+HDL_ERROR = re.compile(r"^ERROR: .*:\d+:.*|^.*assertion error\):.*", re.M)
 SIM = {"sv": "SystemVerilog on Icarus", "vhdl": "VHDL on GHDL"}
 
 
@@ -177,4 +179,8 @@ def read_results(results: Path, log: Path) -> Result:
     r.passed = r.tests > 0 and r.failed == 0
     if r.tests == 0:
         r.message = "no tests ran"
+    # cocotb never hears about an assertion that fails inside the simulator, so look for one (module 6).
+    heard = HDL_ERROR.search(log.read_text(errors="replace")) if log.exists() else None
+    if heard and r.passed:
+        r.passed, r.message = False, "an assertion in the HDL failed: " + heard.group(0).strip()
     return r

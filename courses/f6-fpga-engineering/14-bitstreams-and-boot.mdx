@@ -1,0 +1,328 @@
+---
+title: "Bitstreams, JTAG and how a Zynq starts"
+sidebar_label: "14. Bitstreams, JTAG and boot"
+sidebar_position: 14
+description: Check a bitstream before you load it, work out how long loading must take, follow an RFSoC from power-on to running logic, and find the step at which it stopped.
+tools: [vivado, python, pytest]
+weight: useful
+matters: "Every new board starts with the same problem: it does not come up. An engineer who can say at which of six steps it stopped is worth a great deal that day."
+engineer_review: pending
+tool_check: pending
+board_check: pending
+---
+
+By the end of this module you can look at a `.bit` file and say whether it is whole and meant for your chip, predict how long it takes to load, and follow the steps from power-on to running logic to find out where a dead board stopped.
+
+**You need:** [module 1](./01-tool-flow.mdx) for the build that makes the bitstream, and the lab `labs/config-image`, which needs only Python. The JTAG part needs a board and Vivado or the Lab Edition from [S2](../s2-vivado-vitis/05-lab-edition.mdx).
+
+## What is in a bitstream
+
+The programmable logic forgets everything when it loses power. What makes it your design is a few hundred million bits of SRAM: the contents of each LUT, the settings of each wire switch, the starting value of each register and block RAM. The **<Term>bitstream</Term>** sets them all.
+
+Three facts follow from that, and each of them helps you to judge a file.
+
+**Its size depends on the chip and not on your design.** An empty design and a full one set the same number of bits. For the ZU48DR, AMD gives 275,498,848 bits. That is 34.4 MB.
+
+**It only fits one chip type.** The data goes to positions, and another chip has other positions. So the bitstream contains an ID, and the chip compares it with its own before it accepts anything.
+
+**It starts with a marker.** After some filling bytes comes the sync word `AA995566`. Before it, the chip ignores everything.
+
+A `.bit` file adds a small header in plain text in front. Read it before you load a file, above all one that someone has sent you:
+
+```bash
+cd courses/f6-fpga-engineering/labs/config-image
+python bitinfo.py ~/Downloads/design.bit --part xczu48dr-ffvg1517-2-e
+```
+
+<GutCheck
+  id="f6-gut-trust-this-bit"
+  title="A file from the internet"
+  ask="You have an RFSoC 4x2 and a bitstream from an open source project's repository. This is what the lab's script says about the file. Are you willing to load it?"
+  call="believe"
+  callWhy={{
+    wrong: "Each line is as it should be: the chip, the package, the grade, the length and the marker.",
+    check: "You have just done the checking that a file allows. Whether the design does what you hope, only the board can say.",
+  }}
+  reasons={[
+    {text: "The date is recent", why: "It is good to know, but old files work as well as new ones."},
+    "The part is the one on the board, and the data is exactly as long as a full ZU48DR bitstream",
+    {text: "It was built with a known Vivado version", why: "The chip does not care which version made the file. Your software might: a hardware description from another version can cause trouble later."},
+  ]}
+  reason={1}
+  tell="Part, length, sync word: three seconds, and they rule out a broken download and the wrong board. Then I check what the pins do. A design for the same chip on a different board loads without complaint and can drive a pin that another chip is driving too."
+>
+
+```text
+design      d_1_wrapper
+part        xczu48dr-ffvg1517-2-e
+built       2025/12/15 21:26:35 with Vivado 2023.1
+data        34,437,356 bytes = 275,498,848 bits, sync word at byte 80
+```
+
+Real output for `qick_4x2.bit` from the repository of the QICK project.
+
+</GutCheck>
+
+<Limits id="f6-bitstream-size" />
+
+<GutCheck
+  id="f6-gut-right-size-wrong-chip"
+  title="The size is right"
+  ask="A colleague has lost the file's name but knows its size: 34,437,473 bytes, exactly what his ZU48DR files always have. 'So it is ours. Load it.' Is he right?"
+  call="wrong"
+  callWhy={{
+    believe: "The ZU49DR's bitstream has exactly the same size. So have those of the ZU28DR and several others of the family.",
+    check: "The check takes one command, and its result is below.",
+  }}
+  reasons={[
+    {text: "The file is 117 bytes too long", why: "Those are the text header. The data is 34,437,356 bytes, as it should be."},
+    "Most RFSoC parts share one size, so the size cannot tell them apart",
+    {text: "A bitstream of this size must be compressed", why: "The other way round: this is the full, uncompressed size."},
+  ]}
+  reason={1}
+  tell="Size proves that a file is complete. It does not prove that it is yours. In this case nothing breaks: the chip compares the ID in the data with its own and refuses. The trouble is the hour you spend on cables and drivers because programming failed."
+>
+
+```text
+design      d_1_wrapper
+part        xczu49dr-ffvf1760-2-e
+built       2025/12/15 20:22:24 with Vivado 2023.1
+data        34,437,356 bytes = 275,498,848 bits, sync word at byte 80
+CHECK: built for xczu49dr, the board has xczu48dr: the chip will refuse it
+```
+
+Real output for `qick_216.bit` from the same project, compared with the part of an RFSoC 4x2.
+
+</GutCheck>
+
+What the chip does **not** check is the speed grade. A file built for `-2` loads on a `-1` chip without a word. Its timing was proven for a faster chip than the one it runs on. For the RFSoC 4x2, AMD's product page and all board files say -2, and this course follows them. The marking on the package of your chip settles it.
+
+### Give your own files a name tag
+
+You will have twenty files called `top.bit`. Let the build put an identity into each one:
+
+```tcl
+set_property BITSTREAM.CONFIG.USERID 2F6A91C0 [current_design]  ;# for example the commit, readable over JTAG
+set_property BITSTREAM.CONFIG.USR_ACCESS TIMESTAMP [current_design]   ;# readable by your own logic
+```
+
+With the second one, the time of the build sits in a register inside the chip. Your logic reads it through the primitive `USR_ACCESSE2` and software can print it. The 32 bits are packed from the top: 5 bits of day, 4 of month, 6 of year since 2000, 5 of hour, 6 of minute, 6 of second.
+
+<NumericAnswer
+  id="f6-usr-access-day"
+  title="When was this built?"
+  prompt="Software reads 0x79B4A59F from the build time register. On which day of the month was the bitstream made?"
+  answer={15}
+  tolerance={0.1}
+  traps={[
+    {value: 31, why: "That is the lowest 6 bits, the seconds. The day is at the top."},
+    {value: 7, why: "0x7 is the top hexadecimal digit, which is only 4 bits. The day has 5."},
+    {value: 30, why: "You took 6 bits: 011110. The day has 5: 01111."},
+  ]}
+  explain="0x79B4A59F starts with 0111 1001 1011 … The first five bits are 01111 = 15. Then 0011 = March, 011010 = 26, 01010 = 10 h, 010110 = 22 min, 011111 = 31 s: 15 March 2026, 10:22:31. If the number does not match your last build, you are debugging an old file."
+/>
+
+## Loading over JTAG
+
+JTAG is the four-wire port for programming and debugging. The data goes in **one bit at a time**, so the time is easy to predict:
+
+$$
+t = \frac{\text{bits}}{f_\text{JTAG}} = \frac{275{,}498{,}848}{15 \times 10^6\ \text{Hz}} = 18.4\ \text{s}
+$$
+
+```tcl
+open_hw_manager
+connect_hw_server
+current_hw_target [lindex [get_hw_targets] 0]
+set_property PARAM.FREQUENCY 15000000 [current_hw_target]
+open_hw_target
+current_hw_device [lindex [get_hw_devices xczu48dr*] 0]
+set_property PROGRAM.FILE {build/top.bit} [current_hw_device]
+program_hw_devices [current_hw_device]
+refresh_hw_device [current_hw_device]
+get_property REGISTER.IR.BIT5_DONE [current_hw_device]   ;# 1 = the PL is configured
+```
+
+The data sheet allows up to 25 MHz in the speed grades -1 and -2. Your cable may offer less.
+
+<NumericAnswer
+  id="f6-jtag-time-25"
+  title="At the limit"
+  prompt="How long does a full, uncompressed bitstream for a ZU48DR take over JTAG at 25 MHz, in seconds?"
+  answer={11}
+  tolerance={0.2}
+  unit="s"
+  traps={[
+    {value: 1.38, why: "That is bytes divided by the bit rate. JTAG moves one bit per clock, and there are 275 million of them."},
+    {value: 18.4, why: "That is the time at 15 MHz."},
+    {value: 0.34, why: "JTAG has one data wire. You divided by 32 as well."},
+  ]}
+  explain="275,498,848 / 25,000,000 = 11.0 s. The processor's own port, PCAP, is 32 bits wide at up to 200 MHz and needs 43 ms for the same data. That is why boards boot fast and JTAG feels slow."
+/>
+
+<Limits id="f6-jtag-load-time" />
+
+<GutCheck
+  id="f6-gut-three-second-load"
+  title="Done in three seconds"
+  ask="Programming a ZU48DR over JTAG at 15 MHz usually takes you 18 seconds. Today's file is done in three, and DONE is high. Carry on?"
+  call="check"
+  callWhy={{
+    believe: "It may well be right. But a file with a sixth of the bits is a different kind of file, and you should know which kind before you trust what the board does.",
+    wrong: "DONE is high and the time fits the file: 45 million bits at 15 MHz is 3.0 s. Nothing is broken yet.",
+  }}
+  reasons={[
+    {text: "JTAG cannot be that fast", why: "It is not fast. It moved fewer bits."},
+    {text: "DONE can only be high after 18 seconds", why: "DONE rises at the end of the data, however much there is."},
+    "The file holds 16 % of a full bitstream: compressed, or a partial one",
+  ]}
+  reason={2}
+  tell="Time is the cheapest measurement at the bench. Too short means less data. If somebody has turned on BITSTREAM.GENERAL.COMPRESS, all is well: identical frames are sent once, and a small design shrinks a lot. If it is a partial bitstream, it changes one region and expects the rest to be loaded already. The name and the build script will tell you which."
+>
+
+```text
+design      blink
+part        xczu48dr-ffvg1517-2-e
+data        5,625,000 bytes = 45,000,000 bits, sync word at byte 80
+CHECK: 16 % of a full xczu48dr bitstream: compressed, or a partial bitstream
+```
+
+The lab's script on a file made up for this exercise.
+
+</GutCheck>
+
+## How the logic wakes up
+
+When the last bit is in, the chip runs a short start-up sequence. Its usual order explains several strange faults:
+
+1. A **checksum** over all data is compared. If it is wrong, the `INIT_B` pin goes low and the logic stays dead.
+2. **DONE** goes high.
+3. **The pins are released.** Until now your outputs were switched off, held by weak pull-ups or by nothing, depending on the pin `PUDC_B`.
+4. **The registers are released** from their starting values and begin to follow the clock.
+
+Step 3 comes before you control anything. So if a pin of yours enables a power supply or a transmitter, it floats, or it is pulled **up**, from power-on until this moment. Give it an external resistor to the safe side.<FieldNote>Look at this on a new board with a scope: every output that can move, heat or transmit something, from power-on to DONE. It takes an hour, and a floating enable pin on a power amplifier is an expensive way to learn about it.</FieldNote>
+
+Step 4 has a catch as well. The release does not reach all registers in the same clock. [Module 15](./15-reset-strategy.mdx) is about that.
+
+Note what DONE means: the data arrived whole. It does not say that your clock runs, that your reset was released, or that anyone designed the right thing.
+
+## How a Zynq starts: the processor comes first
+
+On a plain FPGA, the logic loads itself from a flash chip. A Zynq is different. **The processor side starts first, and loads the logic like any other file.**
+
+| Step | Who works | What happens | What you can see if it stops here |
+| --- | --- | --- | --- |
+| 1 | Power supplies, oscillator | The reset pin `PS_POR_B` is released | Nothing at all |
+| 2 | Power management unit, ROM | Checks voltages and the clock | The error pin, `PS_ERROR_OUT` |
+| 3 | Boot ROM | Reads the mode pins, looks for a boot image, loads the FSBL | The serial port is silent |
+| 4 | <Term>FSBL</Term> | Starts DDR and clocks, loads the **bitstream through the PCAP** | Some text, then silence |
+| 5 | The logic | Start-up sequence as above, `PS_DONE` goes high | DONE stays low |
+| 6 | U-Boot, Linux | Software | Text, and a name for the fault |
+
+[S3 module 5](../s3-petalinux-yocto/05-boot-bin-and-sd-card.mdx) builds the boot image and follows the software steps in detail. Two points belong here.
+
+**The <Term>PCAP</Term>** is the door through which the processor writes the logic. Linux can use it at any time. When a PYNQ notebook loads an overlay, that is what happens: the logic is replaced in some tens of milliseconds while Linux keeps running. So on a board with PYNQ, you hardly ever put your bitstream into the boot image.
+
+**The mode pins** decide where the boot ROM looks. They are read once, at power-on:
+
+| Pins [3:0] | Source |
+| --- | --- |
+| `0000` | JTAG: wait for the debugger |
+| `0010` | Quad-SPI flash, 32-bit addresses |
+| `0101` | SD card, controller 1 |
+| `1110` | SD card, controller 1 through a level shifter |
+
+Your board's guide tells you which switch is which bit, and whether ON means 0 or 1. Get that wrong and you have a silent board that is in perfect health.
+
+<Parsons
+  id="f6-zynq-boot-order"
+  title="From power to logic"
+  prompt="Put the start of a Zynq UltraScale+ in order, up to running logic. One line does not belong."
+  lines={["the power-on reset pin is released", "the power management unit checks the supplies", "the boot ROM reads the mode pins", "the boot ROM loads the FSBL into on-chip memory", "the FSBL starts the DDR memory", "the FSBL sends the bitstream through the PCAP", "DONE goes high and the registers are released"]}
+  distractors={[
+    {text: "the logic loads itself from flash", why: "That is how an FPGA without a processor starts. In a Zynq, the processor side comes up first and loads the logic."},
+  ]}
+/>
+
+<Quiz
+  id="f6-where-did-it-stop"
+  title="Where did it stop?"
+  questions={[
+    {
+      prompt: "New board, SD card inserted. All supplies are right, the serial port prints nothing, DONE is low. The same card boots another board of the same type. What do you look at first?",
+      choices: [
+        {text: "The bitstream, because DONE is low", why: "The bitstream is loaded by the FSBL. The silent serial port says that not even the FSBL has run."},
+        "The boot mode switches, then the error pin",
+        {text: "The Linux image", why: "Linux comes last. Two steps before it have not happened."},
+      ],
+      answer: 1,
+      explain: "Silence means that nothing of yours has run. The boot ROM prints nothing. Either it looks in the wrong place, or it found no valid image. The card is good, since it boots another board, so look at the switches.",
+    },
+    {
+      prompt: "DONE is high, Linux runs, and your design does nothing. Registers read as zero or the bus hangs. What is the likely class of fault?",
+      choices: [
+        {text: "The bitstream was damaged on the way", why: "The checksum would have failed and DONE would be low."},
+        {text: "The boot mode", why: "The boot is long over, and it worked."},
+        "A clock or a reset from the processor to the logic is missing",
+      ],
+      answer: 2,
+      explain: "The logic is loaded and waits. In most Zynq designs the processor supplies the clock and the reset, and both are set up by software. If you load a bitstream over JTAG without running the FSBL or Linux first, exactly this happens: no clock.",
+    },
+    {
+      prompt: "You load a new bitstream over JTAG while Linux is running, and Linux freezes a moment later. Why?",
+      choices: [
+        "Linux was talking to logic that is no longer there, and an access on the bus never got its answer",
+        {text: "JTAG stops the processor", why: "Programming the logic does not stop it. That is why it can still make an access and hang on it."},
+        {text: "The new bitstream has a timing error", why: "Even a perfect one does this. The moment of replacement is the problem."},
+      ],
+      answer: 0,
+      explain: "A read from the logic waits until the logic answers. During loading nobody is there. So load the logic from Linux, through the FPGA manager or PYNQ, after the drivers that use it have been stopped.",
+    },
+  ]}
+/>
+
+## Lab: read before you load
+
+```bash
+python bitinfo.py --times          # how long a full load takes, at best
+python bitinfo.py yourfile.bit     # part, date, length, sync word
+make test
+```
+
+1. Run it on every `.bit` file on your disk. PYNQ images and open source projects are good hunting grounds.
+2. Cut a file short with `head -c 20000000 file.bit > short.bit` and run it again. The script compares the length in the header with what is there. A browser that stopped in the middle makes exactly this file.
+3. On a board, load a full file over JTAG with a stopwatch, and compare with the sum.
+
+## Check your work
+
+- [ ] `make test` reports 8 passed.
+- [ ] You can give the load time over JTAG for your chip without looking it up, from its number of bits.
+- [ ] You can name three things that DONE does not tell you.
+- [ ] For a silent board, you can say which three things you look at, in which order. (Supplies and power-on reset, mode pins, error pin.)
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `this is not a .bit file: no header was found` | A `.bin` or something else, or a web page saved under that name | Look at the first bytes. Git repositories often give you a small text pointer instead of the file. |
+| `the header promises 34,437,356 bytes of data and the file holds ...` | A broken download or copy | Load it again and compare the checksums |
+| Programming fails at once | Wrong chip: the ID does not match | Compare the part in the header with the chip |
+| Programming fails at the end | Checksum error: a noisy cable, or JTAG too fast | Lower `PARAM.FREQUENCY` and try again |
+| Nothing on the serial port | Mode pins, no boot image, or the wrong serial port | The table above, step 3 |
+| DONE is high and the design is dead | No clock or no reset from the processor | Run the FSBL or Linux first |
+| The board runs an old design after a power cycle | You loaded over JTAG, which does not write the card or the flash | Put the new file into the boot image, or load it from software after the start |
+
+<Ask id="f6-ask-dead-board" />
+
+## What to remember
+
+- A full bitstream's size depends only on the chip. 34.4 MB for a ZU48DR, whatever the design.
+- Right size means complete. The part name in the header says whether it is yours.
+- JTAG time is bits divided by clock. Much faster means less data: compressed, or partial.
+- DONE says that the data arrived. It says nothing about your clock, your reset or your design.
+- In a Zynq, the processor starts first and loads the logic. Silence on the serial port means that the trouble is before your bitstream.
+
+<Sources
+  from={{}}
+  note={<>AMD UG570 (configuration, start-up sequence, ID check), UG1085 (boot flow, mode pins, bitstream length, PCAP), UG908 (bitstream properties and hardware manager commands) and DS926 (JTAG and PCAP clock limits). The header format follows PYNQ's own reader. The two real files are from the QICK project, which is published under the MIT license. Nothing on this page has been run on a board yet.</>}
+/>

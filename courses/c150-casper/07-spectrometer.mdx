@@ -1,0 +1,413 @@
+---
+title: "The spectrometer, step by step"
+sidebar_label: "7. The spectrometer"
+sidebar_position: 7
+description: Build CASPER's wideband spectrometer block by block, model it in Python with the same bit widths, and learn to tell a noise floor made by the converter from one made by arithmetic.
+tools: [casper, python]
+tool_check: pending
+board_check: pending
+weight: core
+matters: A spectrometer is the whole of wideband receiver design in one drawing, and the question "what sets this floor?" comes up in every receiver you will ever build.
+engineer_review: pending
+rfsoc_book:
+  chapters: [5]
+  note: "Windows, leakage and averaging, without the filter bank."
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import model from '!!raw-loader!./labs/spectrometer/spectrometer.py';
+import shape from './figures/channel-shape.json';
+import two from './figures/two-accumulators.json';
+import scatter from './figures/radiometer.json';
+import notch from './figures/overflow-notch.json';
+
+By the end of this module you can draw a spectrometer that covers almost 2 GHz at once, say what every width in it is for, read it from Python in <Term>dBFS</Term> and MHz, and work out whether its noise floor comes from the converter or from your own arithmetic.
+
+**You need:** the RFDC settings from [module 6](./06-rfdc-block.mdx), the filter bank and FFT blocks from [module 4](./04-dsp-library.mdx), and Python 3 with NumPy for the lab in `labs/spectrometer`. Drawing and building needs the [S5](../s5-casper-setup) setup. The lab needs neither MATLAB nor a board.
+
+## Three numbers describe it
+
+CASPER publishes two spectrometers for the RFSoC 4x2. One takes real samples, one takes I/Q. Everything about them follows from the sample rate and the length of the FFT:
+
+| | Real design | Complex design |
+| --- | --- | --- |
+| Samples into the filter bank | 1966.08 MSPS, real | 1966.08 MSPS, I/Q |
+| Transform length | 4096 | 2048 |
+| Band | 0 to 983.04 MHz | 0 to 1966.08 MHz, centred on 983.04 |
+| Channels | 2048 | 2048 |
+| **Channel spacing** | 480 kHz | 960 kHz |
+| One spectrum takes | 2.083 µs | 1.042 µs |
+| Default accumulation | 262,144 spectra, 546 ms | 262,144 spectra, 273 ms |
+
+The last two rows hold for a design with no gaps: every sample is used, and used once. A real transform of 4096 points gives only 2048 channels, because the other half is a mirror image.
+
+This page builds the complex one.
+
+```mermaid
+flowchart LR
+  A["rfdc<br/>8 x 16-bit I, Q"] --> B["munge<br/>oldest first"]
+  B --> C["pfb_fir<br/>4 taps, 24-bit"]
+  C --> D["fft<br/>2048, 24-bit"]
+  D --> E["8 x power<br/>I² + Q²"]
+  E --> F["8 x vacc<br/>64-bit sums"]
+  F --> G["8 BRAMs<br/>q1 to q8"]
+  G --> H["Python"]
+```
+
+## Draw it
+
+The settings below are those of `rfsoc4x2_tut_spec_cx.slx`. Open CASPER's model next to this page and find each one. The steps are written from that model, and nobody has run them in MATLAB for this course yet.
+
+1. **Platform and RFDC.** 245.76 MHz. 3932.16 MSPS, decimate by 2, I/Q, fine mixer, NCO −0.98304 GHz, 8 samples per clock.
+2. **`bus_create` and munge.** Join the I word and the Q word, then reorder to I0, Q0, I1, Q1 and so on, as in module 6. One pair for each of the four connectors, and a multiplexer on `adc_chan_sel`.
+3. **`pfb_fir`.** Size 2¹¹, **4 taps**, Hamming, 2³ inputs, 16 bits in, 24 out.
+4. **`fft`.** Size 2¹¹, 2³ inputs, 24 bits. The `shift` input gets the constant 2047: eleven ones, so that each of the eleven stages divides by two and nothing can overflow.
+5. **Eight `power` blocks**, one for each channel that leaves the FFT on a clock.
+6. **Eight `simple_bram_vacc` blocks.** Each adds up a 256-channel share of the spectrum, in 64 bits.
+7. **`acc_cntrl`.** It counts clocks and says when a sum is complete. The length comes from a register, `acc_len`.
+8. **Eight shared BRAMs**, `q1` to `q8`, and a counter of finished sums, `acc_cnt`.
+9. **`sync_gen`** starts everything on the same clock, and repeats every 2³⁰ clocks.
+
+One wire deserves a look. The FFT block has an output called `of`, which goes high when a number did not fit. In CASPER's model it ends in a terminator: nobody reads it. With the shift at 2047 that is safe. In your own design, run it into a register.
+
+<Quiz
+  id="c150-shift-wire"
+  title="Free gain?"
+  questions={[
+    {
+      prompt: "A colleague sets the FFT's shift to 0 so that weak signals come out larger. What does that risk?",
+      choices: [
+        {text: "Nothing. 24 bits are plenty", why: "A tone grows by up to 2048 times in this FFT. That is 11 more bits than it came with."},
+        "A strong tone overflows inside the FFT and wraps, which puts false lines all over the band",
+        {text: "The noise floor rises by 11 bits", why: "Everything rises together until something does not fit. Then it is no longer a spectrum."},
+      ],
+      answer: 1,
+      explain: "With no division, the FFT adds up 2048 samples of a tone. Divide at every stage unless you know that no line can be that strong, and read the overflow flag either way.",
+    },
+  ]}
+/>
+
+### Why a filter bank, and not just an FFT?
+
+An FFT on its own is a poor set of filters: a strong tone leaks into every channel. A window helps, and makes each channel wider. A **filter bank** goes further. It works on four transforms' worth of samples at a time, so that it can make channels that are flat on top and steep at the sides:
+
+<Plot data={shape} alt="Response of one channel against frequency offset in channels. The filter bank with width 1 is flat near the centre, 6 dB down at half a channel, and falls below minus 50 dB one channel away. With width 1.2 it is a little wider. The FFT with a Hann window is 1.4 dB down at half a channel, only 6 dB down at one channel, and has a side lobe at minus 32 dB beyond two channels." caption="Computed from the coefficients. One channel away from its centre, the filter bank is 50 dB down and a Hann window 6 dB." />
+
+The price is at the edges. A tone exactly halfway between two channels is 6.1 dB down in both. That has a consequence which you will meet on the first day.
+
+<GutCheck
+  id="c150-gut-six-db"
+  title="Two designs, one tone"
+  ask="The same 800.16 MHz tone at the same level goes into both spectrometers. Their readings differ by 6 dB. Are both designs working?"
+  call="believe"
+  callWhy={{
+    check: "The numbers to check are on the screen. Compare the frequencies, and not only the levels.",
+    wrong: "Before you suspect the calibration, ask where 800.16 MHz falls in each set of channels.",
+  }}
+  reasons={[
+    "The tone is halfway between two channels of the complex design, and in the middle of one in the real design",
+    {text: "A complex design always loses 6 dB", why: "Both designs lose the same 6 dB between a real sine and its half in one channel. That is already in both numbers."},
+    {text: "Its channels are twice as wide, so each gets less of the tone", why: "Wider channels collect more noise. A tone has no width, so it does not care."},
+  ]}
+  reason={0}
+  tell="Look at the frequency column first: 799.68 is not 800.16. A tone that is not reported where you put it is not on a channel's centre, and with a filter bank that can cost up to 6.1 dB. Move the generator by half a channel, 480 kHz, and the 6 dB come back. If they do not, start to worry."
+>
+
+```text
+complex:  strongest channel 799.68 MHz, -32.10 dBFS
+real:     strongest channel 800.16 MHz, -26.01 dBFS
+```
+
+Output of the lab's model, for a tone 20 dB below the converter's full scale.
+
+</GutCheck>
+
+## Why add up?
+
+One spectrum of noise is a mess. Each channel's power jumps around its true value by *as much as that value itself*. To see why, note that the noise in a channel is a random I and a random Q. The sum of their squares follows an exponential distribution, and for that one the standard deviation equals the mean.
+
+Add up $N$ independent spectra and the mean grows $N$ times, but the scatter only $\sqrt{N}$ times:
+
+$$
+\frac{\sigma_P}{P} = \frac{1}{\sqrt{N}} = \frac{1}{\sqrt{\Delta f \, \tau}}
+\qquad\text{or, in decibels,}\qquad
+\sigma = \frac{10}{\ln 10} \frac{1}{\sqrt{N}} \approx \frac{4.34\ \text{dB}}{\sqrt{N}}
+$$
+
+The second form is the <Term>radiometer equation</Term>. A channel of width $\Delta f$ delivers $\Delta f$ independent values a second, so $N = \Delta f \, \tau$ after a time $\tau$. Radio astronomers live by it: it says how long you must look to see something that is a small fraction of your noise.
+
+So how flat should your floor be? At the default of 262,144 spectra, 4.34 / 512 = **0.0085 dB**. Among 2048 channels the extremes lie about 3.5 standard deviations out, so the whole floor fits in a band 0.06 dB high, as far as chance is concerned.
+
+<NumericAnswer
+  id="c150-time-to-tenth"
+  title="How long to a tenth of a decibel?"
+  prompt="You want the scatter of the floor to be 0.1 dB in the complex design, with its 960 kHz channels. How long must you accumulate, in milliseconds?"
+  answer={1.965}
+  tolerance={0.03}
+  unit="ms"
+  traps={[
+    {value: 0.0452, why: "You found √N = 43.4 and used it as N. Square it first."},
+    {value: 3.93, why: "That is the real design, whose spectra take 2.083 µs."},
+    {value: 1886, why: "That is the number of spectra. Each takes 1.0417 µs."},
+  ]}
+  explain="√N = 4.343 / 0.1 = 43.4, so N = 1886 spectra. At 1.0417 µs each, that is 1.96 ms. For 0.01 dB you need a hundred times longer, 0.2 s."
+/>
+
+Be careful with two things. The formula in decibels holds once $N$ is more than about ten: for a *single* spectrum, the scatter of the dB values is 5.6 dB and not 4.3. And neighbouring spectra of a filter bank share samples, so they are not quite independent. For these four taps it costs 5% of $N$, which nobody will notice.
+
+<Limits id="c150-floor-scatter" />
+
+On a real board the floor will look *less* flat than 0.0085 dB, and that is fine. The decimation filter has ripple, and the input circuit has a slope. Those are the same in every accumulation. Chance is not. So to test the radiometer equation, divide one accumulation by the next one and look at the scatter of the *ratio*. It should be √2 times the formula.
+
+## Run the model
+
+```bash
+cd courses/c150-casper/labs/spectrometer
+python3 spectrometer.py
+```
+
+```text
+model, cx: 2048 channels of 960 kHz, 1024 spectra, 1.067 ms
+strongest channel 799.68 MHz, -32.10 dBFS
+floor -109.2 dBFS per channel, 0.05 of the accumulator's last bit per spectrum
+scatter 0.617 dB, the radiometer equation says 0.136 dB
+other lines: 0.00, 491.52, 983.04, 1474.56 MHz
+```
+
+It is a <Term>fixed-point</Term> model with the bit widths of CASPER's design, fed with noise at the level AMD's data sheet gives. Now judge its third line.
+
+<GutCheck
+  id="c150-gut-too-quiet"
+  title="Better than the data sheet"
+  ask="The data sheet's −154 dBFS/Hz puts the noise at −101 dBFS in a 960 kHz channel. This spectrometer shows −109.2. Would you tell your manager that the receiver is 8 dB better than AMD promises?"
+  call="wrong"
+  callWhy={{
+    believe: "The model was fed with exactly the data sheet's noise. So 8 dB of it went missing between the input and the screen.",
+    check: "You can settle it with the output above. Read the end of the third line, and compare the two numbers in the fourth.",
+  }}
+  reasons={[
+    "The noise is smaller than the accumulator's last bit, so most of it is cut off before it is added",
+    {text: "1024 spectra are not enough to measure a floor", why: "Averaging changes the scatter and not the mean. 1024 spectra are plenty for a mean."},
+    {text: "The filter bank rejects noise better than an FFT", why: "It does a little: its channels are 20 % narrower than their spacing. That is 1 dB, and it is already in the −101."},
+  ]}
+  reason={0}
+  tell="Too good is also wrong. A digital chain can add noise, and it can lose signals, but it cannot make the converter quieter. Two things in the output give it away. The floor is 0.05 of one step for each spectrum. And its scatter is four and a half times what the radiometer equation allows: that is what you get when most additions add nothing and a few add one."
+>
+
+```text
+floor -109.2 dBFS per channel, 0.05 of the accumulator's last bit per spectrum
+scatter 0.617 dB, the radiometer equation says 0.136 dB
+```
+
+</GutCheck>
+
+## Where the noise went
+
+[Module 4](./04-dsp-library.mdx) showed how small noise dies inside an FFT. The accumulator behind it can do the same, and it is worth working out by hand once, because it happens in real instruments.
+
+**How big is a step?** The accumulator is a 64-bit number with 34 bits after the binary point, so its last bit is worth $2^{-34}$. Each addition cuts off whatever is smaller. Is that small? A tone at 0 dBFS leaves the filter bank and the FFT with an amplitude of 0.502, so its power is 0.252. One step is $2^{-34} / 0.252$ of that, which is **−96.4 dBFS** in every spectrum. (Module 4 gives −102.4 for the same step. That is its size at the FFT's output. The filter bank halves every tone on the way there, and that is the 6 dB.)
+
+**How big is the noise?** On this scale a sine that fills the ADC reads −6 dBFS, so −154 becomes −160 dBFS in each hertz. A channel collects 960 kHz × 0.80 = 767 kHz of noise, or 58.8 dB. That gives **−101.2 dBFS**: about a third of a step.
+
+**What is left?** The power in a channel is exponentially distributed with a mean of $m$ steps. Cut each value down to a whole number and the average of what remains is
+
+$$
+\bar{n} = \sum_{k=1}^{\infty} P(\text{power} \ge k) = \sum_{k=1}^{\infty} e^{-k/m} = \frac{1}{e^{1/m} - 1}
+$$
+
+For $m$ = 0.33 that is 0.051. Of the noise, 15% gets through. The floor reads 8 dB low.
+
+<Plot data={two} alt="Two spectra of the same samples from 0 to 1966 MHz. Both show a tone at 800 MHz and small lines at multiples of 491.52 MHz. With every bit kept the floor is flat at about minus 99 dBFS. With 34 fraction bits it lies about 4.5 dB lower and is visibly rougher." caption="Simulated: the same samples through the same filter bank and FFT, added up in two ways. The noise is −151.8 dBFS/Hz here, 2 dB above the typical figure. That is the level which fits CASPER's own plot best." />
+
+Is this only a model's worry? CASPER's tutorial page shows a screenshot of the complex design, taken on a real board with a tone at 800 MHz. Its vertical axis is 10 log₁₀ of the accumulated number. We read the floor as 47 dB, by eye. If it was taken with the script's default of 262,144 spectra, that is
+
+$$
+\frac{10^{4.7}}{262144} = 0.19
+$$
+
+of one step per spectrum. So on that board, too, the accumulator cut off most of the noise: by the formula above, the true floor was 4.5 dB higher. We have not measured this ourselves. If you have a board, you can: see below.
+
+Does it matter? For a tone 70 dB above the floor, no. For a floor that you want to *measure*, yes, because it is no longer proportional to anything. Turn the input noise up by 1 dB and this floor rises by about 3.<FieldNote>Coarse steps are not evil in themselves. Correlators have been built with 2-bit samples for decades and lose little. They can, because somebody sets the gain so that the noise is always about one step high or more. The rule is the same at every rounding in the chain: keep the noise above the step, or you are no longer measuring it.</FieldNote>
+
+**The cure** is one number. Give the accumulator 46 bits after the point, and nothing is cut off, because the power itself has no more than that. The 18 bits that remain in front hold half a million spectra at full scale.
+
+```bash
+python3 spectrometer.py --acc-frac 46
+```
+
+```text
+floor -101.2 dBFS per channel, 1355.99 of the accumulator's last bit per spectrum
+scatter 0.144 dB, the radiometer equation says 0.136 dB
+```
+
+<NumericAnswer
+  id="c150-headroom"
+  title="Room at the top"
+  prompt="You give a 64-bit accumulator 46 fraction bits. Take the power in a channel to stay below 0.5 in every spectrum. How many spectra can you add without an overflow? Give the power of two."
+  answer={19}
+  tolerance={0.1}
+  traps={[
+    {value: 18, why: "18 bits are in front of the point, so the sum may reach 2^18. Each spectrum adds less than a half."},
+    {value: 64, why: "Most of the 64 bits are behind the point."},
+  ]}
+  explain="The sum must stay below 2^18, and each spectrum adds less than 2^-1, so 2^19 = 524,288 spectra fit. CASPER's default of 2^18 uses half of that. Beyond it, use a longer word, or give up a few bits at the bottom on purpose."
+/>
+
+On your board, one line of Python answers the question. Terminate the input, and divide the median of the accumulated words by `acc_len`:
+
+<Limits id="c150-floor-steps" />
+
+### A floor made of rounding
+
+CASPER's *real* design has the opposite trouble. Its FFT carries 18 bits, and one step of its accumulator equals one step of the 18-bit numbers, squared. Nothing is cut off. But inside the FFT, every stage rounds. Its rounding takes an exact half *away from zero*, so a value of 1 that is divided by two becomes 1 again. The noise of the rounding feeds itself.
+
+```bash
+python3 spectrometer.py --design real
+```
+
+```text
+floor -92.8 dBFS per channel, 2.25 of the accumulator's last bit per spectrum
+```
+
+The converter alone would give −104.2 dBFS in a 480 kHz channel. So this floor is made by arithmetic, 11 dB above the real one. Again CASPER's screenshot agrees, with the same assumption: 58 dB from 262,144 spectra is 2.4 steps.
+
+How would you notice on a bench, without a model? **Change what the input does and see if the floor follows.** Take the terminator off, put the antenna on, turn up the attenuator. A floor that never moves was not made by anything outside. If you have an amplifier in front that lifts the noise by 20 dB, neither design has a problem. That is how they are normally used.
+
+| | Too few bits in the sum | Too few bits in the FFT |
+| --- | --- | --- |
+| The floor is | too low | too high |
+| Scatter | several times 4.34/√N, however long you add | stops falling: part of the floor is a fixed pattern |
+| When the input noise rises 1 dB, the floor | rises 3 dB | hardly moves |
+| Cure | more fraction bits in the accumulator | more data bits in the FFT, and rounding to even |
+
+## Lines that never leave
+
+The model reported four lines that nobody sent: 0, 491.52, 983.04 and 1474.56 MHz. They are multiples of $f_s/8$. A fast ADC is built from slower ones that take turns, and each has its own tiny offset. The pattern repeats every eight samples, and that makes these lines. [101 module 8](../c101-first-light/08-measuring.mdx) has the full story. In CASPER's screenshot you can see lines close to all three.
+
+One of them deserves a warning. In the complex design, 983.04 MHz is $f_s/4$, and it is also the NCO frequency. So it lands in channel 0, the middle of the band. **The centre channel of an I/Q spectrometer is always suspect.** Here it holds the converter's offset line.
+
+<Quiz
+  id="c150-plan-around"
+  title="Plan around them"
+  questions={[
+    {
+      prompt: "You design for 4915.2 MSPS, I/Q, decimation by 16 and the NCO at −1.2288 GHz. Your band is 1075.2 to 1382.4 MHz. Which offset lines fall inside it?",
+      choices: [
+        {text: "None. Decimation filters them out", why: "The decimation filter removes what is outside the band. A line in the band goes straight through."},
+        "One, at 1228.8 MHz, which is the exact centre",
+        {text: "Three, at 614.4, 1228.8 and 1843.2 MHz", why: "Those are the multiples of fs/8, but two of them are outside this band."},
+      ],
+      answer: 1,
+      explain: "fs/8 = 614.4 MHz, and fs/4 = 1228.8 is where the NCO sits. Move the NCO by a few megahertz and the line moves off the centre, where you can recognise it. It does not go away.",
+    },
+  ]}
+/>
+
+## When the sum is too big
+
+A 64-bit sum never fills up here. But 64-bit memories are expensive, and many designs use 32. What does it look like when that is not enough?
+
+<GutCheck
+  id="c150-gut-notch"
+  title="A station with a hole"
+  ask="A strong, wide signal around 1200 MHz. In its middle, where it should be strongest, there is a deep notch. Is that how the signal looks?"
+  call="wrong"
+  callWhy={{
+    believe: "Some signals do have a notch. Look at its edges: how does the curve go from the top into the hole?",
+    check: "One thing to try: halve the accumulation length. But the shape of the edges tells you already what will happen.",
+  }}
+  reasons={[
+    "The curve rises smoothly to one level and then falls off a cliff on both sides, so the sums wrapped around",
+    {text: "A filter in front has a notch there", why: "A filter's notch has slopes. Between one channel and the next this curve drops by more than 15 dB."},
+    {text: "The converter is clipping", why: "Clipping spreads power over the whole band. It does not take it away from the strongest channels."},
+  ]}
+  reason={0}
+  tell="Nothing in nature has an edge one channel wide at exactly the same height on both sides. That height is the largest number the accumulator can hold. Past it, the sum starts again from zero, so the strongest channels show the smallest numbers. Accumulate half as long: if the hole closes, it was never there."
+>
+
+<Plot data={notch} alt="A smooth hump around 1200 MHz. It rises to about minus 30 dBFS on both sides and then drops abruptly by 15 dB or more in the ten channels at its centre, where the values jump between minus 38 and minus 54 dBFS" caption="Simulated with the lab's model and a 32-bit accumulator. The true peak is at −29.5 dBFS. The accumulator is full at −30.1." />
+
+</GutCheck>
+
+## Read it out
+
+The eight BRAMs hold the channels like cards dealt to eight players: `q1` has channels 0, 8, 16, and `q2` has 1, 9, 17. Each channel is a 64-bit number, high half first, and `casperfpga` hands over the bytes so that Python's `>Q` reads them. The first 1024 channels lie above the NCO frequency and the last 1024 below it, as in any FFT.
+
+`labs/spectrometer` has the host code. It is the same for the model and for a board:
+
+```python
+import casperfpga, spectrometer as sp
+fpga = casperfpga.CasperFpga('192.168.2.140')
+fpga.upload_to_ram_and_program('rfsoc4x2_tut_spec_cx.fpg')
+
+s = sp.Spectrometer(fpga, sp.COMPLEX)
+s.start(acc_len=262144, adc=3)      # ADC_A
+s.wait()                            # up to 4.4 s for the first sync pulse
+words = s.read()
+mhz, dbfs = s.mhz(), s.dbfs(words)
+```
+
+Two details in there cost people an afternoon.
+
+`wait()` does not simply wait until `acc_cnt` moves. That counter starts as soon as the design is loaded, but until the first <Term>sync pulse</Term> it is not in step with the spectra, and channel 0 can be anywhere. The first pulse comes 2³⁰ clocks after loading, which is 4.4 seconds. So the code waits for `sync_cnt`, lets the sum that was running at that moment finish, and takes the one after it. CASPER's script sleeps for five seconds instead. Now you know why.
+
+`read()` does one thing that CASPER's script does not. It reads `acc_cnt`, then the memories, then `acc_cnt` again. If the two differ, a new sum was written while you were reading, and your spectrum is half old and half new. Then it tries again.
+
+<Parsons
+  id="c150-safe-read"
+  title="One spectrum, not two halves"
+  prompt="Put the readout in order. One line looks helpful and breaks it."
+  lines={[
+    "before = fpga.read_uint('acc_cnt')",
+    "lanes = [fpga.read(f'q{i+1}', 2048) for i in range(8)]",
+    "after = fpga.read_uint('acc_cnt')",
+    "if before == after:",
+    "    words = interleave(lanes)",
+  ]}
+  distractors={[{text: "fpga.write_int('cnt_rst', 1)", why: "That stops the accumulation that is running and throws it away. Then you wait for the next sync, up to 4.4 seconds."}]}
+/>
+
+To turn dBFS into dBm at the connector, calibrate with a generator as in [101 module 8](../c101-first-light/08-measuring.mdx). Put the tone on the centre of a channel first, or you build the 6 dB from above into your calibration.
+
+<Limits id="c150-cx-floor" />
+
+<Ask id="c150-ask-floor-moves" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/spectrometer`.
+- [ ] You can explain each line of the model's report, and why `--acc-frac 46` changes two of them.
+- [ ] `--tone 800.64` gives back the 6 dB. Say why before you run it.
+- [ ] On a board: the median of a terminated accumulation, divided by `acc_len`, and what it tells you.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `TimeoutError: sync_cnt stays below 1` | No fabric clock, or `cnt_rst` is still at 1 | `fpga.estimate_fpga_clock()`, then `fpga.read_uint('cnt_rst')` |
+| The spectrum is flat and the same on all four inputs | `adc_chan_sel` is ignored, or the tiles are not in state 15 | [Module 6](./06-rfdc-block.mdx), `rfdc.status()` |
+| A tone appears in the wrong half of the band | The two halves of the FFT's output were not swapped | Use `s.mhz()` for the axis, and sort by it |
+| One tone makes eight lines, 245.76 MHz apart | The munge order is wrong | [Module 6](./06-rfdc-block.mdx), the comb |
+| A wide signal appears eight times, smaller each | The BRAMs were joined end to end and not dealt out | Interleave them, as `read()` does |
+| `every readout was torn` | `acc_len` is so short that a new sum comes during each readout | Accumulate for longer than a readout takes |
+
+<details>
+<summary>The lab: <code>labs/spectrometer/spectrometer.py</code></summary>
+
+<CodeBlock language="python" title="labs/spectrometer/spectrometer.py">{model}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Spacing is sample rate over transform length. Time for one spectrum is the inverse of it.
+- The floor scatters by 4.34 dB / √N. Test it on the ratio of two accumulations.
+- Keep the noise above one step at every rounding. Median divided by `acc_len` tells you.
+- A floor that is too low is as wrong as one that is too high.
+- Change the input. A floor that does not follow was made inside.
+- Cliffs at one height mean overflow. A comb means order. A line at fs/8 means the converter.
+
+<Sources
+  from={{}}
+  note={<>CASPER, <a href="https://casper-toolflow.readthedocs.io/projects/tutorials/en/latest/tutorials/rfsoc/tut_spec.html">Example spectrometer</a> (the two screenshots, the default accumulation length), and the models <code>rfsoc4x2_tut_spec_cx.slx</code> and <code>rfsoc4x2_tut_spec.slx</code> with their script and .fpg files in <a href="https://github.com/casper-astro/tutorials_devel">tutorials_devel</a> at commit d14b793, from which every width, rounding mode and register name was read. CASPER's <a href="https://github.com/casper-astro/mlib_devel">mlib_devel</a>, branch m2021a at 0b8150e: <code>pfb_coeff_gen_calc.m</code>, <code>pfb_fir_init.m</code>, <code>fft_init.m</code>, <code>butterfly_direct_init.m</code>, <code>twiddle_general_init.m</code>. AMD DS926 (RF-ADC noise density, offset spurs). R. H. Dicke, "The measurement of thermal radiation at microwave frequencies", Rev. Sci. Instrum. 17, 1946 (the radiometer equation). The loss in the accumulator is our own calculation. It has not been checked with CASPER or on a board of ours.</>}
+/>

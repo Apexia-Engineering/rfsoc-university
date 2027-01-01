@@ -1,0 +1,149 @@
+# Left and right limits for 130, modules 7 to 13. STYLE.md, "Judging results", describes the fields.
+
+# ---------------------------------------------------------------- module 7
+- id: c130-spi-status
+  quantity: Byte read from register 0x003 of an LMK04828
+  context: "Its data-out pin switched to SPI readback (0x16E = 0x3B), on a board whose data line has a pull-up, such as the RFSoC 4x2"
+  unit: ""
+  zones:
+    - {upto: 5, verdict: wrong, says: "0: a chip without power holds the line low, or the pin still shows lock and the PLL is not locked. 3: the bits are shifted by one."}
+    - {upto: 6, verdict: normal, says: "The type number of this family. Read 0x004 and 0x005 as well: 208 and 91 make it an LMK04828."}
+    - {upto: 254, verdict: wrong, says: "Another chip, or the wrong chip select. 12 is 6 shifted by one bit: look at the SPI mode."}
+    - {verdict: wrong, says: "255: nobody answers, and you read the pull-up. Or the pin still shows lock, and the chip is locked."}
+  basis: datasheet
+  source: "TI LMK04828 data sheet SNAS605, registers 0x003 to 0x005 and 0x16E; Real Digital RFSoC 4x2 schematic, sheet 16"
+  why: "An ID is a value that a wire cannot produce by itself. All zeros and all ones are exactly what wires produce, so no status bit counts before the ID is right."
+  lesson: c130-vitis-linux/clocks-and-mts
+- id: c130-tile-start
+  quantity: Time from a restart to state 15 for an ADC tile
+  context: "Gen 3 converter, clocks already running, XRFdc_StartUp"
+  unit: ms
+  zones:
+    - {upto: 60, verdict: wrong, says: "Faster than the calibration alone. You are looking at the state from before the restart, or the restart was refused. Check its return value."}
+    - {upto: 200, verdict: normal, says: "About 63 ms of calibration, and some tens of milliseconds for supplies, clock and PLL."}
+    - {upto: 1000, verdict: check, says: "Slow. Something made the tile wait. Log the state while it starts, and see where it stays longest."}
+    - {verdict: wrong, says: "The driver gives up after one second. The state tells you what the tile is waiting for: module 6."}
+  basis: datasheet
+  source: "AMD PG269, Power-on Sequence Steps; the one-second limit is in AMD's rfdc driver"
+  why: "PG269 gives about 63 ms for the calibration of a Gen 3 ADC tile, and up to 25 ms for the supplies after configuration. No software makes that shorter."
+  lesson: c130-vitis-linux/clocks-and-mts
+
+# ---------------------------------------------------------------- module 8
+- id: c130-gic-id
+  quantity: GIC number of a PL interrupt
+  context: "The number behind GIC-0 in /proc/interrupts, for a block wired to pl_ps_irq0 or pl_ps_irq1"
+  unit: ""
+  zones:
+    - {upto: 120, verdict: wrong, says: "A peripheral of the processor system. 32 to 39 means that the bit number, 0 to 7, was written into the device tree. 89 to 96 means that 32 was subtracted twice."}
+    - {upto: 128, verdict: normal, says: "pl_ps_irq0, bits 0 to 7. In the device tree: 89 to 96."}
+    - {upto: 135, verdict: wrong, says: "Reserved numbers between the two groups. You counted on from the first group."}
+    - {upto: 143, verdict: normal, says: "pl_ps_irq1, bits 0 to 7. In the device tree: 104 to 111."}
+    - {upto: 152, verdict: wrong, says: "Not a PL interrupt."}
+    - {verdict: wrong, says: "153 to 160, or 168 to 175: the GIC's own number was written into the device tree, and Linux added 32 again."}
+  basis: datasheet
+  source: "AMD UG1085, GIC interrupt table: PL_PS_Group0 is 121 to 128, PL_PS_Group1 is 136 to 143"
+  why: "A device tree counts shared interrupts from zero, and the GIC counts them from 32. Linux adds the 32 and shows you the sum."
+  lesson: c130-vitis-linux/device-tree-for-pl
+
+# ---------------------------------------------------------------- module 9
+- id: c130-run-time-k8
+  quantity: Time of one run with 256 averages
+  context: "Capstone core at 307.2 MSPS, 4096 points, measured around spec_run()"
+  unit: ms
+  zones:
+    - {upto: 3.41, verdict: wrong, says: "Less time than the samples take to arrive. The result is an old one, or AVG_LOG2 was written after the start."}
+    - {upto: 10, verdict: normal, says: "3.43 ms for the run, and the rest for the copy of 32 KB and the wake-up."}
+    - {upto: 100, verdict: check, says: "The system is busy, or the copy is slow. Time the run and the copy one by one."}
+    - {verdict: wrong, says: "No run takes this long. The program waited for an interrupt that came late, or not at all."}
+  basis: arithmetic
+  why: "256 x 4096 samples at 307.2 MSPS are 3.413 ms, and the core needs 4200 clocks more to empty its FFT: 3.427 ms. Software can add time and never take any away."
+  lesson: c130-vitis-linux/uio-and-dma
+- id: c130-uncached-ratio
+  quantity: Read time of an uncached buffer over a cached one
+  context: "The same loop over the same number of bytes, on one Cortex-A53 core, buffers much larger than the caches"
+  unit: times
+  zones:
+    - {upto: 1.5, verdict: check, says: "No difference. Is the buffer really uncached? Or is the loop so slow that memory does not matter?"}
+    - {upto: 25, verdict: normal, says: "5 to 20 in published measurements. Small steps, such as byte by byte, are at the slow end. Copy the buffer once and work on the copy."}
+    - {verdict: check, says: "More than published tests found. Something else is in the way too, such as a debugger or a second master on the same port."}
+  basis: rule-of-thumb
+  why: "A cached read fetches 64 bytes at once and then hits 15 times. An uncached one goes to the DDR for each access. The tests behind these numbers ran on a Zynq-7000 and on a board its author does not name, so measure yours."
+  lesson: c130-vitis-linux/uio-and-dma
+
+# ---------------------------------------------------------------- module 10
+- id: c130-udp-goodput
+  quantity: UDP data rate at the receiver
+  context: "Gigabit Ethernet, 1472 bytes of data in each packet, standard frames"
+  unit: Mb/s
+  zones:
+    - {upto: 90, verdict: check, says: "Is that what the sender produces? If it should be more, look at the link speed."}
+    - {upto: 95.8, verdict: check, says: "Exactly what a 100 Mb/s link gives. A pair in the cable is broken, or the port is slow."}
+    - {upto: 958, verdict: normal, says: "A gigabit link. Where you land depends on the sender."}
+    - {verdict: wrong, says: "More than the wire carries. You measured at the sender, or you counted bytes as bits, or the frames are jumbo frames."}
+  basis: arithmetic
+  why: "1472 bytes of data take 1538 bytes on the wire, with headers, checksum, preamble and gap. 1472 / 1538 x 1000 = 957."
+  lesson: c130-vitis-linux/streaming
+- id: c130-tcp-goodput
+  quantity: TCP data rate
+  context: "Gigabit Ethernet, standard frames, one connection, measured over 10 seconds or more"
+  unit: Mb/s
+  zones:
+    - {upto: 94.5, verdict: wrong, says: "A 100 Mb/s link, or a program that waits. ethtool shows the speed."}
+    - {upto: 850, verdict: check, says: "One end is busy, or packets are lost and sent again. Look at the processor load, then at the retransmissions in `ss -ti`."}
+    - {upto: 942, verdict: normal, says: "941 is the limit. Near it, the network is not your problem."}
+    - {verdict: wrong, says: "Not possible with standard frames. 990 means jumbo frames. More than that was not measured on this link."}
+  basis: arithmetic
+  why: "1448 bytes of data take 1538 bytes on the wire, because the TCP header carries 12 bytes of timestamps. 1448 / 1538 x 1000 = 941."
+  lesson: c130-vitis-linux/streaming
+- id: c130-loss-run
+  quantity: Packets lost in a row
+  context: "UDP at full gigabit rate, 1472 bytes each, one receiver, Linux's default receive buffer"
+  unit: packets
+  zones:
+    - {upto: 0, verdict: normal, says: "No loss. On a quiet wire with a fast reader this is what you should see."}
+    - {upto: 3, verdict: check, says: "Single frames. Look at the wire: error counters on both ports, then the cable."}
+    - {upto: 81274, verdict: check, says: "The reader was away. The run times 12.3 us is how much longer it slept than its buffer lasts. Look at RcvbufErrors."}
+    - {verdict: wrong, says: "More than a second. That is no overflow: the link went down, or the sender was restarted and counts from a new number."}
+  basis: arithmetic
+  why: "A gigabit link brings 81,274 full packets a second. The default buffer held 92 of them when we measured it, which is 1.1 ms. Everything after that is thrown away until somebody reads again."
+  lesson: c130-vitis-linux/streaming
+
+# ---------------------------------------------------------------- module 11
+- id: c130-multiboot
+  quantity: The value of multiboot at the U-Boot prompt
+  context: "SD card with BOOT.BIN and one golden image, BOOT0001.BIN"
+  unit: ""
+  zones:
+    - {upto: 0, verdict: normal, says: "BOOT.BIN is running."}
+    - {upto: 1, verdict: check, says: "The golden image is running. BOOT.BIN was turned down, now or before the last power cycle. Switch the power off and on. If it is 1 again, BOOT.BIN is bad."}
+    - {verdict: wrong, says: "There is no such image on this card. Somebody set the register, or the card is not the one you think."}
+  basis: datasheet
+  source: "AMD UG1085, Golden Image Search and Fallback; U-Boot's zynqmp.c sets the variable from CSU_MULTI_BOOT"
+  why: "The boot ROM and the FSBL add 1 for each image that fails, and the number survives a reset. Only a power cycle sets it back to 0."
+  lesson: c130-vitis-linux/boot-chain
+
+# ---------------------------------------------------------------- module 12
+- id: c130-spectrum-rate
+  quantity: Finished runs per second
+  context: "The capstone core with 256 averages, runs back to back, from two looks at /api/health"
+  unit: runs/s
+  zones:
+    - {upto: 20, verdict: check, says: "The core is idle most of the time. Is something slow between the runs, or is somebody else's setting 65536 averages?"}
+    - {upto: 291.8, verdict: normal, says: "The run takes 3.43 ms. What is missing to 292 is the copy and the wake-up."}
+    - {verdict: wrong, says: "Faster than the samples. Old results are counted as new ones, or AVG_LOG2 is not what you think."}
+  basis: arithmetic
+  why: "One run lasts 3.427 ms, so there cannot be more than 1 / 3.427 ms = 292 in a second. A simulated instrument with more than 256 averages repeats its result and does not keep to this."
+  lesson: c130-vitis-linux/capstone
+
+# ---------------------------------------------------------------- module 13
+- id: c130-uart-line
+  quantity: Time for each line in a loop that prints without a pause
+  context: "Bare metal, xil_printf, about 35 characters, 115200 baud"
+  unit: ms
+  zones:
+    - {upto: 0.5, verdict: check, says: "Faster than the wire. You timed a line that fitted into the empty buffer of the serial port, 64 characters, and not the loop."}
+    - {upto: 4, verdict: normal, says: "Ten bits for each character: 35 of them take 3.0 ms. Your program stands still for that time."}
+    - {verdict: check, says: "A longer line, several lines, or a slower serial port."}
+  basis: arithmetic
+  why: "115200 bits a second and 10 bits for each character make 87 us for a character. xil_printf waits whenever the port's buffer is full, so a loop that prints runs at the speed of the wire."
+  lesson: c130-vitis-linux/debug

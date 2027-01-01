@@ -79,7 +79,7 @@ export function windowNumbers(s: WindowState) {
   const true2 = s.level2 + windowResponseDb(s.win, bin2 - b2);
   const leak = windowResponseDb(s.win, bin2 - s.offset);
   const margin = true2 - leak;
-  return {reads1, reads2: true2, leak, margin, /** Worst error that leakage can add to tone 2. */ error2: db20(1 + fromDb20(-margin))};
+  return {reads1, loss2: s.level2 - true2, reads2: true2, leak, margin, /** Worst error that leakage can add to tone 2. */ error2: db20(1 + fromDb20(-margin))};
 }
 
 export function judgeWindow(s: WindowState): Call {
@@ -90,6 +90,7 @@ export function judgeWindow(s: WindowState): Call {
   if (s.spacing < lobe) return {verdict: 'suspicious', why: `The second tone sits on the first one's main lobe, which is ${lobe} bins wide on each side for this window. Its level can be wrong by up to ${num(n.error2, 1)} dB. Use a longer FFT.`};
   if (n.margin < 10) return {verdict: 'suspicious', why: `The second tone stands only ${num(n.margin, 1)} dB above the leakage, so its level can be wrong by up to ${num(n.error2, 1)} dB. Try a window with lower side lobes.`};
   if (n.reads1 < -1) return {verdict: 'suspicious', why: `The first tone falls between two bins and reads ${num(-n.reads1, 1)} dB low. That is scalloping: the tone did not get weaker.`};
+  if (n.loss2 > 1) return {verdict: 'suspicious', why: `The second tone falls between two bins and reads ${num(n.loss2, 1)} dB low. That is scalloping: the tone did not get weaker.`};
   if (s.win === 'rect' && n.leak < -100) return {verdict: 'right', why: 'Both tones sit on their bins, where the leakage of the other is zero. This only happens when tone and clock are locked. Move the tone half a bin and look again.'};
-  return {verdict: 'right', why: `Both tones are clear. ${name} leaks ${n.leak < -150 ? 'less than −150' : num(n.leak, 0)} dB into the second tone's bin, ${n.margin > 150 ? 'far' : `${num(n.margin, 0)} dB`} below it.`};
+  return {verdict: 'right', why: `Both tones are clear. ${name} leaks ${n.leak < -150 ? 'less than −150' : num(n.leak, 0)} dB into the second tone's bin, ${n.margin > 150 ? 'far' : `${num(n.margin, 0)} dB`} below it${n.margin < 20 ? `, which can still shift its reading by ${num(n.error2, 1)} dB` : ''}.`};
 }

@@ -25,7 +25,7 @@ export function jitterNumbers(s: JitterState) {
 export function judgeJitter(s: JitterState): Call {
   const n = jitterNumbers(s);
   const d = n.clock - n.own;
-  if (d < -6) return {verdict: 'wrong', why: `The clock is the limit. Your ${num(s.enob, 1)}-bit converter works like one of ${num(n.enob, 1)} bits here, and a better converter would change nothing. Fix the clock or lower the input frequency.`};
+  if (d < -6) return {verdict: 'wrong', why: `The clock is the limit. Your ${num(s.enob, 1)}-bit converter works like one of ${num(n.enob, 1)} bits here, and even a perfect converter would gain ${n.clock - n.total < 0.05 ? 'nothing' : `only ${num(n.clock - n.total, 1)} dB`}. Fix the clock or lower the input frequency.`};
   if (d < 6) return {verdict: 'suspicious', why: `Clock and converter noise are about equal, and together they cost ${num(n.lost, 1)} dB. A small change in jitter now shows in the result.`};
   return {verdict: 'right', why: `The converter sets the result, ${num(n.total, 1)} dB. The clock allows ${num(n.clock, 0)} dB, so it costs you only ${num(n.lost, 2)} dB. A better clock would not help.`};
 }
@@ -38,5 +38,5 @@ export function judgeReading(s: JitterState, measured: number): Call {
   if (d > 1) return {verdict: 'wrong', why: `${num(d, 1)} dB better than clock and converter allow together. Look for noise you left out: a narrow noise band, averaging, or a filter after the ADC.`};
   if (d > -3) return {verdict: 'right', why: `Within 3 dB of the ${num(n.total, 1)} dB that the clock and the converter allow. Believe it.`};
   if (d > -12) return {verdict: 'suspicious', why: `${num(-d, 1)} dB worse than it should be. Look at the signal generator first: its noise and harmonics count too. Then the input level, then the clock.`};
-  return {verdict: 'wrong', why: `${num(-d, 0)} dB worse than it should be. That is not jitter or noise. Look for clipping, leakage without a window, or a tone far below full scale.`};
+  return {verdict: 'wrong', why: `${num(-d, 0)} dB worse than it should be. A clock that is a little worse than you think does not explain that. Look for clipping, leakage without a window, or a tone far below full scale.`};
 }

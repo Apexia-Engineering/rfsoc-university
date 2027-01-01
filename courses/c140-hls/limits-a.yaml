@@ -1,0 +1,110 @@
+# Left and right limits for 140 modules 1 to 7. Each one is worked out on its lesson page or cited.
+- id: c140-hls-clock-period
+  quantity: Target clock period in the synthesis report
+  context: a kernel that will run on the 307.2 MHz clock of the RFSoC's data path
+  unit: ns
+  zones:
+    - {upto: 2.5, verdict: check, says: "Far faster than you need. Every operation is cut into more pieces, so the kernel is deeper and has more registers. Is there a reason?"}
+    - {upto: 3.256, verdict: normal, says: "1000 / 307.2 = 3.255 ns, or a little less to have something in hand."}
+    - {upto: 9.99, verdict: wrong, says: "A slower clock than the one it will get. The report can look perfect, and the block will fail timing in Vivado."}
+    - {verdict: wrong, says: "10 ns is what the tool uses when nobody gives a clock. Your setting did not arrive: look for a typing error in the config file, or for the line above the [hls] header."}
+  basis: arithmetic
+  why: "The tool packs as much logic into each clock as the period allows. A schedule made for a longer period does not fit a shorter one."
+  lesson: c140-hls/setup
+- id: c140-loop-clocks
+  quantity: Clocks for a loop
+  context: 1024 iterations, one sample in each, a pipeline asked for an II of 1
+  unit: clocks
+  zones:
+    - {upto: 1023, verdict: wrong, says: "Fewer clocks than iterations. Either somebody unrolled the loop, or part of it was removed because nothing uses its result. Look at the DSP count."}
+    - {upto: 1100, verdict: normal, says: "1023 intervals of 1 clock, and then the depth of the pipeline."}
+    - {upto: 2045, verdict: check, says: "No whole number of clocks for each iteration gives this. Something happens before or after the loop, or this is the latency of more than the loop."}
+    - {upto: 2200, verdict: check, says: "An II of 2. Find the line in the log that says why: a memory port, or a result that comes back too late."}
+    - {verdict: wrong, says: "An II of 3 or more, or no pipeline at all. At one sample for each clock this kernel cannot keep up with its input."}
+  basis: arithmetic
+  why: "The last iteration starts (trips - 1) x II clocks after the first one and then needs its full depth."
+  lesson: c140-hls/cpp-to-rtl
+- id: c140-axis-rate
+  quantity: Data rate on one AXI4-Stream port
+  context: 32 bits of TDATA, clock of 307.2 MHz
+  unit: MB/s
+  zones:
+    - {upto: 614, verdict: check, says: "Less than half of what the port can move. Fine if the source is slow. If it should be busy, look for an II of 2, or for TREADY going low."}
+    - {upto: 1228.8, verdict: normal, says: "4 bytes in each clock at most, and somewhat less when one side pauses."}
+    - {verdict: wrong, says: "More than one beat in each clock, which cannot happen. The width, the clock or the way the time was measured is not what you think."}
+  basis: arithmetic
+  why: "A stream moves at most one beat for each clock edge. Width in bytes times clock is a ceiling no design gets past."
+  lesson: c140-hls/interfaces
+- id: c140-ii-16-taps
+  quantity: Initiation interval
+  context: one output of a 16-tap filter in each iteration, the 16 samples read from one dual-port memory
+  unit: clocks
+  zones:
+    - {upto: 7, verdict: wrong, says: "Two ports give two samples in each clock, so 16 take 8. Either the array was partitioned after all, by you or by the tool, or the code does not read what you think."}
+    - {upto: 8, verdict: normal, says: "16 reads on 2 ports. The multipliers wait for the memory."}
+    - {upto: 16, verdict: check, says: "Only one port is free for reading, or the samples are also moved along in the same memory, which costs writes."}
+    - {verdict: wrong, says: "More than one clock for each sample read. The loop is not pipelined, or each result waits for the one before."}
+  basis: arithmetic
+  why: "Reads divided by ports, rounded up. Split the array into B memories and the limit becomes 16 / (2 B)."
+  lesson: c140-hls/pragmas
+- id: c140-sum-bias
+  quantity: Mean error of a sum of 64 products
+  context: ap_fixed accumulator, measured in steps of its last bit, busy signal
+  unit: steps
+  zones:
+    - {upto: -36, verdict: wrong, says: "Truncating all 64 additions explains 32 steps. The rest comes from somewhere else, such as inputs that were truncated too."}
+    - {upto: -28, verdict: check, says: "Half a step lost in each of 64 additions. The accumulator has the default rounding and too few bits after the point."}
+    - {upto: -0.55, verdict: check, says: "Some additions truncate and some do not, or several truncations follow each other."}
+    - {upto: -0.45, verdict: check, says: "One truncation, at the end. Ask whether half a step matters where the result goes."}
+    - {upto: 0.05, verdict: normal, says: "The accumulator keeps every bit and the result is rounded once."}
+    - {verdict: wrong, says: "Truncation never pushes a result up. Look for an offset in the input or for a rounding constant that is added twice."}
+  basis: arithmetic
+  why: "AP_TRN rounds down, by half a step on average. An accumulator does it again at every addition, and the losses add up instead of cancelling."
+  lesson: c140-hls/fixed-point-and-streams
+- id: c140-wait-depth
+  quantity: Depth of the stream that holds the block
+  context: the samples of a 64-sample block wait for a result that needs the whole block
+  unit: samples
+  zones:
+    - {upto: 63, verdict: wrong, says: "The design stops for good in hardware. C simulation passes all the same, because its streams have no limit."}
+    - {upto: 71, verdict: check, says: "It runs, but the input has to pause in every block while the result is finished. A converter cannot pause."}
+    - {upto: 256, verdict: normal, says: "The block, plus the clocks the slower path needs. Rounding up to a power of two costs nothing much."}
+    - {verdict: check, says: "It works. It also hides the reason for the number, and it costs memory. Work out what the slow path really delays."}
+  basis: simulated
+  why: "When two paths split and meet again, the short one must hold everything the long one delays: 64 samples here, and one more for each clock of latency, 6 in this model."
+  lesson: c140-hls/fixed-point-and-streams
+- id: c140-estimated-period
+  quantity: Estimated clock period in the synthesis report
+  context: target 3.255 ns, clock uncertainty 27 %, speed grade -2, a kernel with at least one multiplier
+  unit: ns
+  zones:
+    - {upto: 1.29, verdict: wrong, says: "A DSP slice in a -2 part stops at 775 MHz, which is 1.29 ns. The multipliers are not in this estimate: were they removed, or is this another block's line?"}
+    - {upto: 2.377, verdict: normal, says: "Inside the 73 % of the period the tool allows itself. It says that the schedule works, not that the placed design will."}
+    - {upto: 3.255, verdict: check, says: "The estimate eats into the part kept for wires. It may still close. Read which operation is the slow one before you spend an hour on place and route."}
+    - {verdict: wrong, says: "Too slow before a single wire is counted. The log has a warning about an operation that exceeds the cycle time."}
+  basis: datasheet
+  source: "AMD DS926, DSP48 Slice Switching Characteristics, for the 775 MHz. AMD UG1399, Specifying the Clock Frequency, for the 27 %."
+  why: "3.255 ns less 27 % leaves 2.376 ns. The tool fills that with logic and leaves the rest to routing, whose delay it cannot know."
+  lesson: c140-hls/resources-and-reports
+- id: c140-lut-ratio
+  quantity: LUTs after place and route, divided by the estimate of C synthesis
+  context: a kernel that Vivado has placed and routed on its own
+  zones:
+    - {upto: 0.05, verdict: check, says: "So little is left that something may have been removed. Check that every output is still connected."}
+    - {upto: 1.1, verdict: normal, says: "The usual direction. HLS adds up its parts one by one, and Vivado merges and trims them."}
+    - {upto: 2, verdict: check, says: "More than estimated. Look for a wide multiplexer, a big array of registers, or a multiplier that went into LUTs."}
+    - {verdict: wrong, says: "Not the same design. Compare the version, the part and the options of the two reports."}
+  basis: rule-of-thumb
+  why: "There is no formula. One study of many designs, with an older version of the tool, found estimates 4.5 times the real number of LUTs on average and up to 40 times. Collect your own ratio, and never plan a chip on the estimate alone."
+  lesson: c140-hls/resources-and-reports
+- id: c140-cosim-ratio
+  quantity: Latency in co-simulation, divided by the worst case in the synthesis report
+  context: the same kernel, the same clock, no stalls switched on
+  zones:
+    - {upto: 0.5, verdict: check, says: "A loop ended early for this data. Is that what the data should do, or does the test bench only send short or empty packets?"}
+    - {upto: 1.0, verdict: normal, says: "The report gives the longest path through the code. Real data takes that path or a shorter one."}
+    - {upto: 1.1, verdict: check, says: "Longer than the longest path. Something waited: a stream without data, or a full FIFO."}
+    - {verdict: wrong, says: "It waits a lot. Find the first stall in the waveform. In hardware this kernel will not reach the throughput you worked out."}
+  basis: arithmetic
+  why: "C synthesis counts clocks for the worst path and assumes that data is there when it is wanted. Co-simulation counts what happened."
+  lesson: c140-hls/cosimulation

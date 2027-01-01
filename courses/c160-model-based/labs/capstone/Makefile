@@ -5,7 +5,7 @@
 #   make test       the capstone's own tests on your exercise/chain_adapter.sv
 #   make solution   the same on the reference adapter
 #   make check      CI: the solution passes and the untouched exercise fails
-#   make words      how much noise each FFT word length adds
+#   make words      what each FFT word length does to the noise floor
 #   make compare FILE=vectors/p_matlab.txt
 #                   judge a spectrum that MATLAB or your board produced against the golden model
 # The tests use a stand-in for the generated chain. To run them on the real one:

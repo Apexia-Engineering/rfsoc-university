@@ -1,0 +1,392 @@
+---
+title: "Capstone: the spectrum analyzer, model-based"
+sidebar_label: "6. Capstone"
+sidebar_position: 6
+description: Generate the window, FFT and power calculation of the shared spectrum analyzer from MATLAB, fit them into the instrument you know, and prove that the result is good enough.
+tools: [matlab, vivado, python, iverilog, cocotb]
+weight: core
+matters: Real projects mix generated and hand-written logic, and the bugs live at the seam between them.
+tool_check: pending
+board_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [5, 13]
+  notebooks: [C2]
+  note: The book's spectrum analyser notebook runs the Strathclyde design that this course takes its real generated FFT from.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import wordFig from './figures/word-length.json';
+import misframeFig from './figures/misframe.json';
+import chain from '!!raw-loader!./labs/capstone/matlab/spectrum_chain.m';
+import adapter from '!!raw-loader!./labs/capstone/exercise/chain_adapter.sv';
+import compare from '!!raw-loader!./labs/capstone/compare.py';
+
+By the end of this module the spectrum analyzer that every Tier 1 course builds has a signal chain generated from MATLAB. Its control, averaging and registers are the shared ones, so the same software reads it and the same six acceptance tests judge it. And you can say how close to the golden model a generated chain has to be, and why not closer.
+
+**You need:** modules [1](./01-hdl-coder-fixed-point.mdx) and [2](./02-axi-stream-ip-core.mdx), and a look at [the capstone's page](pathname:///capstone). Everything up to "Generate it" runs with free tools. After that: HDL Coder with DSP HDL Toolbox. For the board: an RFSoC 4x2 and the Vivado design from course [120](../c120-vivado-rtl) or [110](../c110-pynq).
+
+## Decide where to cut
+
+You could draw the whole instrument in Simulink. Don't. Look at what is in it:
+
+```mermaid
+flowchart LR
+    A[Samples<br/>307.2 MSPS] --> B[Run control]
+    B --> C[Window]
+    C --> D[FFT 4096]
+    D --> E[Power]
+    E --> F[Averager<br/>and RAM]
+    F --> G[Registers<br/>AXI4-Lite]
+    G -.->|start, averages| B
+    subgraph gen [Generated from MATLAB]
+      C
+      D
+      E
+    end
+```
+
+The three boxes in the middle are mathematics on a stream. MATLAB describes them in thirty lines, and you will want to try variants. The boxes around them are state machines, memories and a bus. They exist, they are tested bit for bit, and a drawing of them would be harder to read than the code.
+
+There is a hard reason too. The capstone's register map begins with an ID at address 0. An IP core from HDL Coder begins with its own reset register there ([module 2](./02-axi-stream-ip-core.mdx)). So you generate plain HDL for the chain, without any bus, and keep the register block that all the other courses use.
+
+<Quiz
+  id="c160-where-to-cut"
+  title="Where to cut"
+  questions={[
+    {
+      prompt: "A teammate wants to generate the averager as well, so that \"everything is in one model\". What is the best argument against it here?",
+      choices: [
+        {text: "HDL Coder cannot generate memories", why: "It can. That is not the reason."},
+        "It already exists, is verified, and is shared with five other flows; a second version is a second thing to prove",
+        {text: "The averager is too fast for generated code", why: "It runs at the same clock as the rest."},
+      ],
+      answer: 1,
+      explain: "Generate what changes and what is easier to express in the model. Reuse what is proven. The value of the shared shell is that a difference between two courses can only come from the chain.",
+    },
+  ]}
+/>
+
+## Choose the types
+
+The <Term>golden model</Term> has an FFT of 24 bits that halves its result at each of 12 stages. Copy those settings into DSP HDL Toolbox, 24-bit input and `Normalize` on, and you pay double. Its twiddle factors are always as wide as its input. So every product is 24 by 24 bits, and a DSP slice takes 27 by 18.
+
+What if you go down to 18 bits, where everything fits? Try it in Python first:
+
+```bash
+cd courses/c160-model-based/labs/capstone
+make words
+```
+
+<GutCheck
+  id="c160-gut-too-quiet"
+  title="Seven decibels better, for half the price"
+  ask="18 bits read a noise floor of −109.2 dBFS. 24 bits read −102.4. Take the 18-bit FFT?"
+  call="wrong"
+  callWhy={{
+    believe: "The input is the same in both rows. Can an FFT with fewer bits remove noise that is in the samples?",
+    check: "The third column of the table already tells you what happened to the noise.",
+  }}
+  reasons={[
+    "99.7 % of the bins are exactly zero: the noise is smaller than the FFT's last bit, so it was rounded away",
+    {text: "18-bit twiddles are not accurate enough", why: "The row with 24-bit data and 18-bit twiddles reads the same as the best one. The twiddles are fine."},
+    {text: "The FFT overflows with 18 bits", why: "It halves at every stage, so it cannot overflow. An overflow would raise the floor, not lower it."},
+  ]}
+  reason={0}
+  tell="The noise floor is a property of the signal, not of your FFT. Halving 12 times divides by 4096, and with 18 bits the last one is worth −90 dBFS. Noise at −102 per bin is a quarter of that step, so it rounds to zero. A floor below the input's own noise is always a fault. And it will hide every weak signal that you built the analyzer to find."
+>
+
+Simulated: a tone at −12 dBFS and the capstone's noise, 16 frames.
+
+```text
+noise floor of the samples themselves: -102.4 dBFS per bin
+
+data bits  twiddle bits   floor reads  bins at zero  DSP48E2, 20 products
+       16            16        -114.4        100.0%                    20
+       18            18        -109.2         99.7%                    20
+       20            20        -101.9         52.1%                    40
+       24            18        -102.4          0.3%                    20
+       24            24        -102.4          0.3%                    40
+```
+
+</GutCheck>
+
+<Plot
+  data={wordFig}
+  alt="Two spectra of the same signal from 1106 to 1352 megahertz. With 24 data bits the floor is flat near minus 103 decibels. With 18 bits most of the floor is missing and only the tone stands."
+  caption="The same 16 frames through the same FFT with 24 and with 18 data bits. Empty bins are drawn at −140 dBFS. Simulated."
+/>
+
+There is a better way than either, and the real design from module 2 shows it: let the word grow, by <Term>bit growth</Term>, and never divide. Switch `Normalize` off and feed in 16 bits. Each stage adds one bit, so 12 stages give 28 bits. Nothing is ever divided, so nothing small is lost. The twiddles are 16 bits, as wide as the input, and the widest product is 27 by 16 bits: one slice each. Dividing by 4096 at the end costs nothing, because it only moves the binary point.
+
+| Choice | Products | DSP slices for the FFT | Floor |
+| --- | --- | --- | --- |
+| 24 bits in, scaled | 24 × 24 | 40 | right |
+| 18 bits in, scaled | 18 × 18 | 20 | **wrong, too low** |
+| **16 bits in, grows to 28** | up to 27 × 16 | **20** | right |
+
+The counts assume the 20 multipliers that the generated 4096-point FFT in module 2 has. The capstone's hand-written FFT uses 40, because it is a simpler algorithm with twice as many twiddle multiplications. Here the library beats the hand.
+
+<NumericAnswer
+  id="c160-lsb-level"
+  title="The size of the last bit"
+  prompt="An FFT scales by 1/4096 in total and keeps 18-bit results with 16 bits after the binary point. A full-scale tone reads 0.5 at its bin, because the Hann window halves it, and that is 0 dBFS. At what level is one LSB, in dBFS?"
+  answer={-90.3}
+  tolerance={0.2}
+  unit="dBFS"
+  traps={[
+    {value: -96.3, why: "That compares one LSB with 1.0. Full scale reads 0.5 here, so the distance is 6 dB less."},
+    {value: -108.4, why: "That is 6.02 × 18. Two of the 18 bits are left of the binary point."},
+  ]}
+  hint="One LSB is 2 to the power −16. Compare it with 0.5."
+  explain="20 log10(2⁻¹⁶ / 2⁻¹) = 20 log10(2⁻¹⁵) = −90.3 dBFS. Noise that is 12 dB below this rounds to zero almost always. The 28-bit result of the growing FFT has its last bit at −156.5 dBFS after the same division."
+/>
+
+## The chain in MATLAB
+
+<CodeBlock language="matlab" title="labs/capstone/matlab/spectrum_chain.m">{chain}</CodeBlock>
+
+Read it from the bottom to the top, as the data flows. Four things in it are worth finding:
+
+- **It is written from the output back to the input.** Each register is read before it is written, so each stage costs one clock. In the other order the whole chain would be one wire.
+- **The counter is `uint16` and is reset by hand.** A `fi` counter would stop at 4095 ([module 1](./01-hdl-coder-fixed-point.mdx)).
+- **`reinterpretcast` is the division by 4096.** The same 28 bits, with the point 12 places further left.
+- **`BitReversedOutput` is `true`.** That is the block's default, and here it is also what you want: the capstone's averager expects bins in bit-reversed order, because its own FFT delivers them that way. Ask for natural order and you wait another frame, and every bin lands in the wrong place.
+
+## The seam
+
+Now the two halves meet. On one side is the capstone's control logic. On the other side is a chain with the ports that HDL Coder gives it. Between them sits one small module, and it is your exercise:
+
+<CodeBlock language="verilog" title="labs/capstone/exercise/chain_adapter.sv">{adapter}</CodeBlock>
+
+The comment at the top contains everything you need, and it is easy to read over. Run the tests first:
+
+```bash
+make test
+```
+
+They build the whole instrument with a stand-in for the generated chain. The stand-in computes what the golden model computes, and it *behaves* like the FFT from DSP HDL Toolbox. Then they run the capstone's **own** tests on it, the same file that checks the hand-written core.
+
+<GutCheck
+  id="c160-gut-second-run"
+  title="Perfect, and then not"
+  ask="The first measurement after a reset is right to the last bit. The second one looks like this. Do you trust the second one?"
+  call="wrong"
+  callWhy={{
+    believe: "The tone is in the right bin, and that is the only thing here that is right.",
+    check: "You could run it again, and every later run is wrong by the same amount. What is different between the first run and all others?",
+  }}
+  reasons={[
+    "Something is left over from the first run, so the second one starts in the middle of a frame",
+    {text: "The FFT overflows at this level", why: "The level is the same in both runs, and the first one is exact."},
+    {text: "The averager does not clear its memory", why: "Then levels would rise from run to run. Here the tone falls by 20 dB."},
+    {text: "The noise of the second run is higher", why: "41 dB higher, with the same input? That is not noise. That is a frame with a step in it."},
+  ]}
+  reason={0}
+  tell="First run right, all later runs wrong: that is state which survives. Ask what was sent between the two runs. The control logic pushes its own FFT empty with zeros, a few more than one frame of them. The generated FFT counts those too. So its next frame begins with leftovers, and the tone starts in the middle of the window. The window is supposed to prevent exactly that, and the floor jumps."
+>
+
+The instrument with 64 bins, in simulation, with the adapter as you get it. Run 1 had passed.
+
+```text
+run 2: level there -32.153 dBFS, -20.1136 dB from the model;
+       floor -44.18 dBFS per bin, +41.288 dB from the model
+```
+
+</GutCheck>
+
+Repair the adapter so that only whole frames go through. Then `make test` passes, bit for bit, in every run.
+
+### Why you might never have noticed
+
+With 64 bins the damage is 20 dB. With 4096 bins the number of stray samples is another one: the delay from the chain's last input to the end of the result, modulo 4096. Nobody chooses that number. It falls out of the FFT's latency and a few registers.
+
+<Plot
+  data={misframeFig}
+  alt="Tone level and floor against the number of stray samples. The tone stays near minus 12.7 decibels for the first thousand samples. The floor is flat to about one hundred, then rises by 30 decibels."
+  caption="What a 4096-point analyzer reads when its frame starts with stray zeros. The floor moves long before the tone. Simulated with the golden model, and checked at 64 points against the RTL."
+/>
+
+The FFT in module 2 delivers its first output 8238 clocks after its first input. With it, 50 or 60 stray samples would be left over. At that point in the plot the tone and the floor are both right to a tenth of a decibel, and you would ship it. Then one day somebody changes an option that changes the latency by 250 clocks, and the floor comes up by 6 dB, in a part of the design that nobody touched.<FieldNote>This is why a test that compares numbers is worth more than a look at the screen, and why it has to run the design more than once. Ask every block you meet three questions: does it work the first time, the second time, and after a stop in the middle? Most integration bugs answer yes to the first and no to one of the others.</FieldNote>
+
+<Limits id="c160-floor-vs-model" />
+
+## Generate it
+
+With HDL Coder:
+
+```bash
+make vectors                      # the input samples and the golden answer
+```
+
+```matlab
+>> cd courses/c160-model-based/labs/capstone/matlab
+>> build_chain
+```
+
+`build_chain` prints the FFT's latency, runs the testbench, and generates Verilog. The testbench writes `vectors/p_matlab.txt`. Judge that first, because it is fast:
+
+```bash
+make compare FILE=vectors/p_matlab.txt
+```
+
+Then put the generated Verilog into the instrument, in place of the stand-in, and run the tests at the real size:
+
+```bash
+make solution CHAIN=matlab/codegen/spectrum_chain/hdlsrc N=4096
+```
+
+:::note[Not run by us]
+We have no MATLAB license. The MATLAB files follow the documentation and have not been run. The stand-in, the adapter, the instrument around them and the comparison script have been run, and so has `real_chain.py`. The step above has not: if you do it, you are the first. [Tell us](https://github.com/Apexia-Engineering/rfsoc-university/issues/new).
+:::
+
+## How close is close enough?
+
+The generated chain will **not** match the golden model bit for bit. It rounds in other places. So you need limits, and you need them *before* you look at the result. Here they are, with the reason for each:
+
+| Check | Limit | Why |
+| --- | --- | --- |
+| Peak bin | the same | Rounding cannot move a tone |
+| Level of the tone | 0.01 dB | Rounding noise is about 100 dB below it |
+| Bins 20 dB or more above the noise | 0.4 dB | At 20 dB above, the noise's own share is small |
+| Floor, averaged over its bins | 0.2 dB | A mean of thousands of bins hardly moves |
+| Bins that read exactly zero | at most 1 % | More means that the word is too short |
+
+Where do the numbers come from? From a generated FFT that is known to be right. `real_chain.py` puts the Strathclyde FFT from module 2 into the capstone's chain and judges it:
+
+```bash
+(cd ../generated-hdl && make fetch)
+python3 real_chain.py
+```
+
+<GutCheck
+  id="c160-gut-worst-bin"
+  title="One bin is off by 1.8 dB"
+  ask="Everything passes, and then the last line says that one bin is 1.83 dB away from the golden model. Is the generated FFT good enough?"
+  call="believe"
+  callWhy={{
+    check: "Look at the level of that bin. What is a small error, added to a number that is small itself?",
+    wrong: "The tone agrees to four decimals, and the floor to 0.02 dB. A broken FFT could not do that.",
+  }}
+  reasons={[
+    "The bin is a dip in the noise, 7 dB below the average, where a tiny error is a large fraction",
+    {text: "1.83 dB is within the limit of 3 dB", why: "There is no such limit in the table, and making one up afterwards is how bad designs pass."},
+    {text: "Bin 2101 is outside the usable band", why: "It is, and it does not matter here. The same happens in dips inside the band."},
+  ]}
+  reason={0}
+  tell="A decibel is a ratio. The same rounding error is 0.00 dB on the tone, 0.04 dB on a strong bin, and almost 2 dB in the deepest dip of the noise. So never judge a noise floor by its worst bin. Judge the mean. A true fault shows up in the strong bins or in the mean, and both are perfect here."
+>
+
+```text
+ok    peak in bin 949, expected 949
+ok    level there -12.668 dBFS, +0.0000 dB from the model
+ok    23 bins stand 20 dB or more above the noise: worst 0.037 dB off
+ok    floor -103.02 dBFS per bin, +0.018 dB from the model
+ok    0 bins read exactly zero
+      single worst bin 2101: 1.83 dB off, at -109.8 dBFS
+```
+
+</GutCheck>
+
+<Limits id="c160-tone-vs-model" />
+
+### When it does not pass
+
+Name the mismatch before you hunt for it. `labs/mismatch` has ten of them, all made from one right answer. `make cases` prints them with the verdict of the reference solution:
+
+```text
+late         512 of 512 differ, by up to  12043: 1 sample late
+scaled       512 of 512 differ, by up to  14916: scaled by 2
+rounding     256 of 512 differ, by up to      1: rounding: never more than 1 apart
+conjugate    512 of 512 differ, by up to  27358: conjugate: Q has the wrong sign
+swapped      512 of 512 differ, by up to  27864: I and Q are swapped
+skewed       512 of 512 differ, by up to   7193: I and Q are 1 sample apart: one branch has an extra register
+reordered    480 of 512 differ, by up to  26501: the same values in another order
+```
+
+Look at the middle column. One sample late and a factor of two both look like a disaster, and both are one-line repairs. The two functions that tell them apart are yours to write: one finds the shift that lines two signals up, the other finds the best single gain.
+
+```bash
+cd ../mismatch
+make test
+```
+
+<Quiz
+  id="c160-name-mismatch"
+  title="Name it"
+  questions={[
+    {
+      prompt: "The generated chain puts a tone at 1300 MHz into bin 949, and the board shows it in bin 2780. 949 in binary is 001110110101, and 2780 is 101011011100. What is it?",
+      choices: [
+        {text: "A wrong NCO frequency", why: "That would shift every tone by the same number of bins. Look at the two patterns of bits."},
+        "Bit-reversed order: the bins are right and stored in the wrong places",
+        {text: "An overflow in the FFT", why: "An overflow spreads energy over many bins. Here one clean line sits in a strange place."},
+      ],
+      answer: 1,
+      explain: "Read 001110110101 from right to left and you get 101011011100. Somewhere, one side reorders and the other does not expect it. That is the BitReversedOutput setting, or the averager's address.",
+    },
+    {
+      prompt: "The level of every tone is 6.02 dB too low, and the floor is 6.02 dB too low as well. Where do you look?",
+      choices: [
+        "At a shift by one bit somewhere in the amplitude, such as the binary point after the FFT",
+        {text: "At the window", why: "A missing window changes the tone by 6 dB upwards, and the floor by another amount. Here both moved together."},
+        {text: "At the averaging", why: "A factor of two in power is 3.01 dB. 6.02 is a factor of two in amplitude."},
+      ],
+      answer: 0,
+      explain: "Everything moved by the same factor, and the factor is a power of two. So it is not noise, not rounding, and not the signal.",
+    },
+  ]}
+/>
+
+## On the board
+
+On the RFSoC 4x2 the chain slides into the Vivado design that you have from another course:
+
+1. In the project from course 120 or 110, replace `spectrum_core` by `spectrum_core_mb`. Add `labs/capstone/rtl/spectrum_core_mb.v`, your `chain_adapter.sv`, the generated Verilog, and from `capstone/rtl` the control logic, averager, registers and RAM.
+2. Nothing else changes: the ports, the address and the software are the same.
+3. Build, and read the timing report. Generated logic needs its pipelining options at 307.2 MHz. If a path fails, it is most likely in the power calculation or at the window's multiplier, where this code has only one register on each side.
+4. Connect DAC_A to ADC_A with the S4 loopback cable. That is transmitter 1 and receiver 3 in PYNQ's base overlay.
+5. Run the six acceptance tests with `capstone/model/acceptance.py`, as on [the capstone's page](pathname:///capstone).
+
+What to expect in resources: 20 DSP slices for the FFT, if your release generates what we measured, plus 2 for the window and 4 for the power. That is 26, where the hand-written core has 46. Compare it with Vivado's report. If the FFT alone takes 40, its products are wider than 27 by 18 bits, and you should go back to the types.
+
+<Ask id="c160-ask-not-bit-exact" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/capstone`: four runs in a row, and the capstone's own tests, bit for bit.
+- [ ] `make test` passes in `labs/mismatch`.
+- [ ] You can explain the three rows of the table under "Choose the types" without looking.
+- [ ] With MATLAB: `make compare` says `ok` five times for `p_matlab.txt`, and `make solution CHAIN=... N=4096` passes.
+- [ ] On the board: six of six acceptance tests, with the same limits as every other course.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| The first run is right and the second is wrong | Stray samples between runs | Only whole frames may reach the chain |
+| Most bins read zero | The FFT scales and its word is too short | Let the word grow, or use 24 bits |
+| The tone is in the wrong bin, and clean | Bit-reversed order on one side only | `BitReversedOutput` and the averager have to agree |
+| The tone is mirrored about the centre | The sign of Q, or of the NCO | `conjugate` in the mismatch lab |
+| No result ever arrives, FRAMES stays at 0 | `startOut` is not connected, or the chain is held in reset | The averager waits for the start of a frame |
+| Icarus cannot find `spectrum_chain` | `CHAIN` points at the wrong folder | It wants the folder with the `.v` files |
+
+## What to remember
+
+- Generate the mathematics. Keep proven control logic and registers, and cut where a plain stream crosses.
+- A noise floor below the input's own noise is a fault. Count the bins that are exactly zero.
+- Let a word grow instead of starting wide, and then move the binary point for free.
+- Test a block for the second run, not only the first. The floor shows a framing error before the tone does.
+- Set the limits before you compare. Judge strong bins and the mean floor, never the single worst bin.
+
+<details>
+<summary>The judge: <code>labs/capstone/compare.py</code></summary>
+
+<CodeBlock language="python" title="labs/capstone/compare.py">{compare}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>MathWorks: <a href="https://www.mathworks.com/help/dsphdl/ref/dsphdl.fft-system-object.html">dsphdl.FFT</a> (growth, scaling, twiddle width, output order), <a href="https://www.mathworks.com/help/dsphdl/ref/dsphdl.fft.getlatency.html">its latency</a>, <a href="https://www.mathworks.com/help/hdlcoder/ref/codegen.html">codegen for HDL</a>. The golden model, the core and the acceptance tests in the repository's <code>capstone/</code> folder. The generated FFT is from the University of Strathclyde's <a href="https://github.com/strath-sdr/rfsoc_sam">rfsoc_sam</a> (BSD 3-Clause). All results on this page are simulated.</>}
+/>

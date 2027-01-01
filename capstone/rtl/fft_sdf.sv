@@ -3,7 +3,7 @@
 //
 // Streaming N-point FFT: log2(N) radix-2 stages in a row, one sample per clock,
 // frames back to back. Every stage halves its result, so the output is DFT / N
-// and a full-scale input cannot overflow.
+// and no 16-bit sample can overflow it, whatever the window (up to 1.0).
 //
 // Format in and out: 24-bit Q2.22. The bit above 1.0 is there because a complex
 // sample of size up to sqrt(2) can be turned until all of it is in I or in Q.

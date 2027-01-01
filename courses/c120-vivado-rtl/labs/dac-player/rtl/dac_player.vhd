@@ -65,7 +65,7 @@ begin
         last_q <= unsigned(last);
         run    <= enable and m_axis_tready;                      -- low only until the DAC tile has started
       elsif addr = last_q then
-        run <= '0';                                              -- TODO 1: this loop has a seam. Where, and how long is it?
+        run <= '0';                                              -- TODO 1: where is the seam, and how long?
       else
         addr <= addr + 1;
       end if;
@@ -74,7 +74,7 @@ begin
       first_here <= at_zero & first_here(0 to READ_LATENCY - 2);
       loop_start <= at_zero;                                     -- TODO 3: word 0 is not on the output yet
 
-      m_axis_tdata <= ram_data;                                  -- TODO 2: what does the DAC play when nothing should play?
+      m_axis_tdata <= ram_data;                                  -- TODO 2: what does an idle DAC play?
 
       if aresetn = '0' then
         run          <= '0';

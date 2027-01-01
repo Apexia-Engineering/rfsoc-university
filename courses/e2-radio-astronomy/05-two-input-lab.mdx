@@ -1,0 +1,433 @@
+---
+title: "Lab: a two-input correlator, from RTL to cables on the bench"
+sidebar_label: "5. Two-input correlator"
+sidebar_position: 5
+description: Build the X-engine of a correlator in VHDL or SystemVerilog, then correlate two inputs of an RFSoC 4x2 that hear the same noise through cables of different length, and read the difference in picoseconds.
+tools: [ghdl, iverilog, cocotb, python, pynq]
+board_check: pending
+weight: useful
+matters: This is a complete small instrument with a result you can check with a ruler. It is also a project to show in an interview, because every number in it has a prediction next to it.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import accPuzzle from './exercises/accumulate-dump.wave.json';
+import zones from './figures/m5-zones.json';
+import terminated from './figures/m5-terminated.json';
+import xengVhd from '!!raw-loader!./labs/xengine/rtl/xeng.vhd';
+import xengSv from '!!raw-loader!./labs/xengine/rtl/xeng.sv';
+import requantVhd from '!!raw-loader!./labs/xengine/rtl/requant.vhd';
+import requantSv from '!!raw-loader!./labs/xengine/rtl/requant.sv';
+import twoInput from '!!raw-loader!./labs/two-input/two_input.py';
+
+By the end of this module you have written and tested the part of a correlator that multiplies and adds, and you can connect two inputs of an RFSoC 4x2 to one noise source and measure the difference between two cables to a few picoseconds. You will predict every result before you look at it.
+
+**You need:** modules [1](./01-instruments.mdx) to [3](./03-correlators.mdx), and one hardware language. For the bench part: an RFSoC 4x2 that has passed [S4](../s4-pynq-bringup/08-smoke-test.mdx), a noise source, a low-pass filter with an edge near 1700 MHz, a two-way splitter, a fixed attenuator, two 50 Ω loads, and cables of two different lengths. Without a board, everything runs on a simulated bench.
+
+```mermaid
+flowchart LR
+  N["noise source"] --> T["attenuator"] --> L["low-pass<br/>1700 MHz"] --> S["splitter"]
+  S -- "short cable" --> A["ADC_A"] --> FA["channels"] --> QA["4 bits"] --> X["multiply,<br/>accumulate"]
+  S -- "longer cable" --> B["ADC_B"] --> FB["channels"] --> QB["4 bits"] --> X
+  X --> P["phase slope<br/>= delay"]
+```
+
+## Part 1: the X-engine in RTL
+
+The F-engines deliver one channel per clock, in order, as wide complex numbers. Two blocks follow.
+
+### Round to 4 bits, with care
+
+`requant` multiplies by a coefficient and rounds. Three details decide whether it is right:
+
+- **Round to the nearest.** Cutting off the low bits always rounds down, by half a step on average. In a 4-bit number, half a step is a large offset. The offset is the same in both inputs, so it *correlates*, and you have built a false signal into your instrument.
+- **Saturate.** A value that is too large must become the largest code, not wrap to the other sign.
+- **Use −7 to +7, not −8.** With −8 allowed, strong noise is clipped at different heights on the two sides, and again an offset appears.
+
+Count what you clip. It is the only way to know from the outside whether the level is right.
+
+What level? Play with the bit-true model:
+
+```bash
+cd courses/e2-radio-astronomy/labs/xengine
+python3 model.py
+```
+
+```text
+correlation put in 0.02, phase 40.1 deg. Without quantizing: 0.0201, 39.1 deg (simulated)
+  rms in steps    clipped   correlation    phase    rms read back
+          0.10     0.000%   every sample is 0
+          0.25     0.000%        0.0045     50.5            0.201
+          0.50     0.000%        0.0151     37.6            0.559
+          1.00     0.000%        0.0188     38.9            1.048
+          2.00     0.041%        0.0197     39.0            2.033
+          2.83     1.643%        0.0199     38.9            2.818
+          4.00    11.745%        0.0196     39.5            3.728
+          8.00    57.501%        0.0178     40.1            5.280
+```
+
+Between 2 and 4 steps nearly nothing is lost, and even at 8, with more than half of all samples clipped, 90 % of the correlation is still there. Quantizing is forgiving on the loud side. At a level of 0.1, every sample is zero and so is your instrument. If you see exact zeros in a correlator, look at the level first.
+
+### Multiply, and add up
+
+`xeng` computes three sums for each channel:
+
+$$
+\sum |a|^2, \qquad \sum |b|^2, \qquad \sum a\,b^* = \sum (a_r b_r + a_i b_i) + j \sum (a_i b_r - a_r b_i)
+$$
+
+Check the signs with one example by hand: $a = 2j$ and $b = 3$. Then $a b^* = 6j$: $a$ leads by 90 degrees, and the result says +90. This is the first test in the lab.
+
+The sums live in a memory with one word per channel. Read the old sum, add the new product, write it back. In the first spectrum of an accumulation the new product *replaces* the old sum. That one condition saves you from having to clear the memory, which would cost a whole spectrum of data in every dump.
+
+<WaveDraw puzzle={accPuzzle} />
+
+<NumericAnswer
+  id="e2-accumulator-seconds"
+  title="How wide is wide enough?"
+  prompt="With codes from −7 to +7, each product adds at most 98 to a sum. The accumulator is 32 bits, signed. In CASPER's 4x2 example a channel comes round every 2.083 µs. After how many seconds can the sum overflow?"
+  answer={45.6}
+  tolerance={0.2}
+  unit="s"
+  traps={[
+    {value: 91.3, why: "The cross products can be negative, so these sums are signed and one of the 32 bits is the sign."},
+    {value: 34.9, why: "That uses 128, for codes down to −8. This design never makes a −8."},
+  ]}
+  explain="(2³¹ − 1) / 98 = 21.9 million spectra, and 21.9 million × 2.083 µs = 45.6 s. Real samples are around 3 steps rms, so a sum grows about six times more slowly. But design for the worst case, because a strong carrier will find it."
+/>
+
+Your files have four marked tasks. `requant` rounds down and wraps. `xeng` forgets the conjugate and never starts again from zero. Pick one language:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/xengine/rtl/requant.vhd (starter)">{requantVhd}</CodeBlock>
+
+<CodeBlock language="vhdl" title="labs/xengine/rtl/xeng.vhd (starter)">{xengVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="verilog" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/xengine/rtl/requant.sv (starter)">{requantSv}</CodeBlock>
+
+<CodeBlock language="systemverilog" title="labs/xengine/rtl/xeng.sv (starter)">{xengSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+make test HDL=vhdl        # or HDL=verilog
+make lint
+```
+
+The tests compare every sum with the NumPy model, bit for bit: every rounding case, data with gaps, three accumulations in a row, the largest possible sum. The last one sends correlated noise through both blocks together and reads the coefficient and the phase back.
+
+With 1024 channels and 32-bit sums, Yosys counts 4 DSP slices (all in the two scalers), 4 block RAMs of 36 Kb, and about 540 LUTs and 380 registers for the pair. The 4-bit multipliers are so small that they are made of LUTs. This is a count from an open-source tool, not a Vivado result, but it shows why an X-engine for two inputs costs almost nothing. At 1966.08 MSPS with real samples, four channels arrive per clock, so you would build it four times.
+
+## Part 2: plan the bench
+
+The 4x2 needs a design that starts *all* captures on one trigger. PYNQ's base overlay cannot do it: each receiver has its own transfer, started by its own register write, so two captures never cover the same moment, and their correlation is zero for any source. We use the open `rfsoc_mts` overlay from the University of Strathclyde, which you may know from [201](../c201-multi-tile-sync). It captures all four inputs at once, 8192 real samples each at 4000 MSPS.
+
+That is 2 µs at a time. The script takes 250 such captures, and runs the F-engine, the 4-bit rounding and the X-engine in Python. It is a correlator with a very small duty cycle, and perfectly good for a cable.
+
+### Levels first
+
+Do the sum of [101 module 2](../c101-first-light/02-rf-safety.mdx) for the *strongest* level your source can make, not for its data sheet typical.
+
+<NumericAnswer
+  id="e2-pad-size"
+  title="Which attenuator?"
+  prompt="Your noise source is an amplifier chain that cannot put out more than +18 dBm, whatever happens. The splitter takes 3.5 dB. You want never to exceed −5 dBm at an ADC input. What is the smallest attenuation that guarantees this, in dB?"
+  answer={19.5}
+  tolerance={0.1}
+  unit="dB"
+  traps={[
+    {value: 23, why: "The splitter already takes 3.5 dB of it. Using 23 dB would be safe, but it is not the smallest."},
+    {value: 13.5, why: "That only keeps the level at +1 dBm, full scale for a sine. Noise has peaks 12 dB above its average, so it needs room."},
+    {value: 26.5, why: "The splitter reduces the level. Its loss helps you, so subtract it."},
+  ]}
+  explain="18 − 3.5 − (−5) = 19.5 dB, so take the 20 dB pad. Put it between the source and the filter, and leave it there."
+/>
+
+Then the level you want. Full scale is about +1 dBm for a sine. Noise of −13 dBFS has its rms 6 times below the clipping point. Anything from −40 to −12 dBFS in total is fine. At −40, the noise of the ADC is still 20 dB lower.
+
+The strength of a noise source is given as its <Term>ENR</Term>, in dB above a resistor at room temperature, which gives −174 dBm/Hz. But it need not be a special instrument. Any amplifier chain with a 50 Ω load at its input makes noise: −174 dBm/Hz, plus its <Term>noise figure</Term>, plus its gain.
+
+<NumericAnswer
+  id="e2-bare-noise-diode"
+  title="Without an amplifier"
+  prompt="A noise diode with an ENR of 15 dB gives −159 dBm/Hz. You connect it straight to the splitter (3.5 dB). The ADC's own noise is −154 dBFS/Hz, which is −153 dBm/Hz at the input. What correlation coefficient do you expect between the two inputs?"
+  answer={0.10}
+  tolerance={0.005}
+  traps={[
+    {value: 0.2, why: "That forgets the splitter. Each input gets −162.5 dBm/Hz."},
+    {value: 0.11, why: "That is S/N. The coefficient is S/(S+N)."},
+    {value: 0.316, why: "The ratio of powers goes into the coefficient, not its square root."},
+  ]}
+  explain="−162.5 − (−153) = −9.5 dB, so S/N = 0.112 and S/(S+N) = 0.101. To get above 0.99 the source must be 20 dB stronger than the ADC's noise, which takes about 30 dB of gain behind this diode."
+/>
+
+### The filter is not optional
+
+The converter samples at 4000 MSPS and its input is open to 6 GHz. Noise between 2000 and 4000 MHz folds into your band ([101 module 4](../c101-first-light/04-nyquist-and-calibration.mdx)). For a power spectrum that only raises the level. For a correlator it is worse. A component at $f_s - f$ appears at $f$ as its complex conjugate, so its phase runs *backwards*. Add the two, with equal strength:
+
+$$
+e^{j2\pi f\tau} + e^{-j2\pi(f_s - f)\tau} = e^{j2\pi f\tau}\left(1 + e^{-j2\pi f_s\tau}\right)
+$$
+
+The size of this is $2|\cos \pi f_s\tau|$, for *every* frequency. If the delay is a whole number of samples, you notice nothing. At half a sample, or one and a half, the correlation is zero.
+
+<NumericAnswer
+  id="e2-killer-cable"
+  title="The cable that kills the signal"
+  prompt="No filter, noise of equal strength in both zones, 4000 MSPS, cables with a velocity factor of 0.70. What is the smallest difference in length for which the correlation disappears completely, in mm?"
+  answer={26.2}
+  tolerance={0.2}
+  unit="mm"
+  traps={[
+    {value: 52.5, why: "That is one whole sample, where the correlation is perfect again."},
+    {value: 37.5, why: "That is the length in air. In the cable the wave is slower, so the same delay needs less length."},
+    {value: 13.1, why: "cos(π fs τ) is zero at fs τ = 1/2, not at 1/4."},
+  ]}
+  explain="Half a sample is 125 ps. 125 ps × 0.70 × 299.8 mm/ns = 26.2 mm. One centimetre decides between a correlation of 1 and nothing, and no power spectrum will tell you why."
+/>
+
+<GutCheck
+  id="e2-gut-second-zone"
+  title="A cable that fails above 1 GHz"
+  ask="Two cables, 79 mm apart in length. In the morning the correlation was perfect. In the afternoon somebody borrowed the low-pass filter, and above 1 GHz the correlation is nearly gone. Both power spectra look healthy. Do you replace the longer cable?"
+  call="wrong"
+  callWhy={{
+    believe: "What changed between morning and afternoon? Not the cable.",
+    check: "Swapping the cable would be a test, and a slow one. Work out how many samples 79 mm are.",
+  }}
+  reasons={[
+    "79 mm are 1.5 samples, and without the filter the second Nyquist zone folds in with the opposite phase and cancels the first",
+    {text: "The cable is lossy at high frequencies", why: "Loss lowers the level a little on one side. The coefficient divides the level out, so it would hardly move."},
+    {text: "The noise source does not reach above 1 GHz", why: "Then the power spectra would fall there. They do not, because noise from above 2 GHz has filled the gap."},
+  ]}
+  reason={0}
+  tell="High power on both sides and no correlation means that each input holds something that does not match. Either it is noise of its own, or it is two things that fight each other. I ask which filter is missing before I ask which cable is broken. A quick test without any filter at hand: make the cables equal. If the correlation comes back, it was folding."
+>
+
+<Plot data={zones} alt="Correlation coefficient from 0 to 2000 MHz. With the filter it is 0.99 from 200 to 1800 MHz. Without the filter it is high up to 600 MHz, falls steadily and stays near 0.07 above 1200 MHz, with a narrow dip near 200 MHz." caption="The same source and cables, with and without the low-pass filter. Simulated." />
+
+</GutCheck>
+
+## Part 3: on the bench
+
+:::warning[Loads, levels, order]
+Board on first, noise source last. Before you switch the source on, check the attenuator: it is the only thing between its strongest output and the converter. Going home, source off first.
+:::
+
+Install the overlay once, in a JupyterLab terminal on a board with internet access. The project asks for a newer PYNQ image than the one S4 installs, so use a second SD card.
+
+```bash
+pynq install git+https://github.com/strath-sdr/rfsoc_mts
+```
+
+**Run 1, two loads.** Close ADC_A and ADC_B with 50 Ω. In a root shell, in your clone of the course:
+
+```bash
+cd courses/e2-radio-astronomy/labs/two-input
+python3 two_input.py --board --pair a b --save loads.npz
+```
+
+Predict first: with 2000 frames, unrelated inputs give a coefficient of about $1/\sqrt{2000}$ = 0.022 in every channel. Then compare with what the simulated bench shows:
+
+<GutCheck
+  id="e2-gut-terminated"
+  title="Two loads that agree"
+  ask="Both inputs are closed with 50 Ω loads. There is no source. Eight channels are correlated, at up to 36 times the expected noise. Is the correlator making this up?"
+  call="believe"
+  callWhy={{
+    check: "Look at the list of frequencies before you repeat the run. What do 500, 1000 and 1500 MHz have to do with 4000 MSPS?",
+    wrong: "The chance of 0.81 in a channel with a noise of 0.022 is nil. So something common is really there. What do two converters on one chip share?",
+  }}
+  reasons={[
+    "They sit at multiples of one eighth of the sample rate, and right beside them. These are the converters' own offset lines. Both inputs run from one clock, so the lines keep a fixed phase and correlate",
+    {text: "The two loads pick up the same radio station", why: "A station would not sit at 0, 1/8, 2/8 and 3/8 of your sample rate."},
+    {text: "4 bits are too few for such weak signals", why: "Rounding adds noise of its own, independent in each input. It does not make a line."},
+  ]}
+  reason={0}
+  tell="Everything that two channels share will correlate: the clock, the supply, the DC offset, crosstalk. Averaging longer does not remove it. It makes it stand out more. So I keep this run in a file. It is the list of channels I will never use, and the smallest correlation I can ever claim to have measured with this box."
+>
+
+<Plot data={terminated} alt="Correlation coefficient against frequency. Nearly all channels lie near 0.02. The channel at 0 MHz reaches 0.81, the one at 1500 MHz 0.49, and there are small spikes at 500, 1000 and 2000 MHz." caption="Two terminated inputs, 2000 frames. Simulated, with offset lines as strong as the data sheet's typical value." />
+
+```text
+correlated channels: 8 of 512, mean coefficient from 600 to 1500 MHz 0.022
+      0.00 MHz   0.81
+      3.91 MHz   0.47
+    500.00 MHz   0.12
+   1000.00 MHz   0.23
+   1496.09 MHz   0.22
+   1500.00 MHz   0.49
+   1503.91 MHz   0.19
+   1996.09 MHz   0.20
+```
+
+(The end of the run's output. The neighbours of a line show it too, because the Hann window in front of this FFT makes each channel wider.)
+
+</GutCheck>
+
+Large telescopes fight this too. HERA has built phase switches into its front ends: the phase of each antenna can flip in a pattern of its own, and be flipped back after the converter. Whatever enters in between is scrambled, and averages out.
+
+**Run 2, two cables.** Measure the difference of the two cables with a ruler, connector face to connector face. Look up the <Term>velocity factor</Term>: about 0.66 for solid polyethylene, 0.70 for solid PTFE, and up to 0.85 for foam. Write down the delay you expect. Then connect the source and run:
+
+```bash
+python3 two_input.py --board --pair a b --mm 100 --vf 0.70
+```
+
+This is the simulated bench with a cable 100 mm longer:
+
+```text
+inputs A and B: -14.9 and -15.4 dBFS, highest sample 68.6 % of full scale
+2000 frames of 1024: noise of the coefficient 0.022
+correlated channels: 494 of 512, mean coefficient from 600 to 1500 MHz 0.988
+B is later than A by +480.4 ps, phase at 0 Hz +0.0 deg, scatter about the line 0.18 deg
+expected from 100 mm of cable at 0.70 c: +476.5 ps
+```
+
+Read it from the top, in this order, every time:
+
+1. **Level.** −15 dBFS, and the highest sample at 69 %. Nothing clips. If this line is wrong, do not read on.
+2. **Coefficient.** 0.988. Why not 1? Because of the 4 bits. Run it with `--bits 8` and it is 1.000.
+3. **Scatter about the line.** 0.18 degrees. The phase is straight, so this is a delay and nothing else.
+4. **Phase at 0 Hz.** 0. A pure delay goes through zero. Anything else means an inverted input, an NCO or a filter.
+5. **And only now the delay.** 480.4 ps against 476.5 from the ruler. The difference, 3.9 ps, is 0.8 mm of cable. Your ruler is no better than that, and the two inputs are not perfectly equal either.
+
+<Limits id="e2-two-input-rho" />
+
+<Limits id="e2-cable-skew" />
+
+**Run 3, swap.** To separate the cables from the board, exchange the two cables at both ends and measure again. The cable's part changes its sign, and the board's part does not. Half of the difference of the two results is the cable. Half of the sum is the splitter and the two inputs. In the simulated bench the second number is 4 ps, and now you know where the 3.9 came from.
+
+**Run 4, the other tile.** ADC_A and ADC_B share a tile. ADC_D is in another one, and the overlay has to align the two with multi-tile sync first ([201](../c201-multi-tile-sync)). Move the longer cable to ADC_D:
+
+```bash
+python3 two_input.py --board --pair a d --mm 100
+```
+
+```text
+D is later than A by +487.3 ps, phase at 0 Hz -179.9 deg, scatter about the line 0.17 deg
+expected from 100 mm of cable at 0.70 c: +476.5 ps
+```
+
+<Quiz
+  id="e2-inverted-input"
+  title="Minus one hundred and eighty"
+  questions={[
+    {
+      prompt: "The delay is right, but the line meets 0 Hz at −180 degrees. What is the matter with ADC_D?",
+      choices: [
+        "Its P and N are swapped on the board, so every sample has the wrong sign. Multiply by −1 and carry on",
+        {text: "It is half a sample late", why: "Half a sample is a delay. It would tilt the line: 90 degrees more at 1000 MHz and 180 at 2000. It would still go through zero at 0 Hz."},
+        {text: "The tiles are not synchronized", why: "That makes a delay of whole samples, and so again a slope."},
+        {text: "The multi-tile sync turned the phase by half a turn", why: "There is no NCO in this design whose phase could be turned."},
+      ],
+      answer: 0,
+      explain: "A sign is the same at every frequency: a flat 180 degrees. AMD's example for the 4x2 flips ADC_D for this reason. Strathclyde's flips ADC_C and ADC_D. Do not argue. Measure your board: the phase at 0 Hz tells you for each input.",
+    },
+    {
+      prompt: "After a power cycle, the same measurement gives +2487.3 ps instead of +487.3. What happened?",
+      choices: [
+        {text: "The cable warmed up", why: "Cables change by fractions of a picosecond per degree, not by nanoseconds."},
+        "The tiles came up 8 samples apart: 2 ns is one word of the fabric clock, so the sync did not run or did not work",
+        {text: "The fit took the wrong turn", why: "The slope is ambiguous by 1/(3.90625 MHz) = 256 ns. 2 ns is far inside."},
+      ],
+      answer: 1,
+      explain: "8 samples of 250 ps are exactly one clock at 500 MHz. Errors of whole words come from FIFOs and syncs, errors of whole samples from counting, and errors of a few picoseconds from the analog world.",
+    },
+  ]}
+/>
+
+**No noise source?** Use the board's own DAC_A. The script can load its memory with one period of pseudo-noise:
+
+```bash
+python3 two_input.py --board --pair a b --mm 100 --dac
+```
+
+Connect DAC_A through the same low-pass filter to the splitter. You need the filter here as well: a DAC at 4000 MSPS also sends images at 4000 MHz minus each frequency, and they fold back exactly onto your signal, with the wrong phase slope.
+
+**Run 5, weak.** Take the amplifier out, or add attenuation, until the source is weaker than the ADC's noise. This is the simulated noise diode without an amplifier:
+
+<GutCheck
+  id="e2-gut-only-a-tenth"
+  title="Only a tenth"
+  ask="A noise diode straight on the splitter, no amplifier. The coefficient is 0.095, and the levels are those of an open ADC. Is the correlator losing nine tenths of the signal?"
+  call="believe"
+  callWhy={{
+    check: "You computed the expected value above. Compare before you start to search.",
+    wrong: "The correlator can only find what the inputs have in common. How much of each input is the diode?",
+  }}
+  reasons={[
+    "The diode is 9.5 dB weaker than the ADC's own noise, so 0.10 is the right answer",
+    {text: "The 4-bit rounding removes weak signals", why: "It costs 1.3 % at the right level, and that level is set by the total noise and not by the signal."},
+    {text: "The cables are too different in length", why: "100 mm are 2 of the 1024 samples in a frame. That costs 0.2 %."},
+  ]}
+  reason={0}
+  tell="A coefficient is a fraction: how much of each input is shared. With −162.5 dBm/Hz from the source and −153 of its own, a tenth is shared. And look at the delay: 486 ps, right to 2 %, from a signal nine times weaker than the noise of the converter that recorded it. This is the whole trick of radio astronomy on one bench. The sky is always the weak source."
+>
+
+```text
+inputs A and B: -60.6 and -60.7 dBFS, highest sample 0.3 % of full scale
+2000 frames of 1024: noise of the coefficient 0.022
+correlated channels: 47 of 512, mean coefficient from 600 to 1500 MHz 0.095
+B is later than A by +485.8 ps, phase at 0 Hz -3.1 deg, scatter about the line 10.92 deg
+expected from 100 mm of cable at 0.70 c: +476.5 ps
+```
+
+(Simulated bench, `--bare-source`.)
+
+</GutCheck>
+
+We have not run these five steps on a board yet. If you do, tell us what you measured.
+
+## Where to go from here
+
+To make this a real instrument, move the F-engine into the fabric. In CASPER that is two `pfb_fir_real` and `fft_wideband_real` blocks with two streams each, a multiplier of each channel's coefficients, a slice to 4 bits, and four vector accumulators in place of one. [150](../c150-casper) builds the spectrometer with these blocks. Keep to ADC_A and ADC_B at first: they share a tile, and you can leave multi-tile sync for later. CASPER's published example has it switched off.
+
+Then add a delay line of whole samples in front of one input, and a phase for each channel after the FFT. Point two small antennas at the Sun. At 21 cm it is the brightest natural source in the sky, and a baseline of a few metres shows you fringes that turn exactly as fast as you can now compute.<FieldNote>Start with the cable and the noise source anyway. On the sky, everything can be wrong at the same time: the pointing, the amplifiers, the position, the sign. On the bench you know the answer, so there is only one thing to find.</FieldNote>
+
+<details>
+<summary>The script: <code>labs/two-input/two_input.py</code></summary>
+
+<CodeBlock language="python" title="labs/two-input/two_input.py">{twoInput}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes in `labs/xengine`, in your language, and `make test` passes in `labs/two-input`.
+- [ ] `make demo` in `labs/two-input`: you can explain each of its five results before you read the text again.
+- [ ] On the board: a list of the channels that correlate with two loads, a cable difference that agrees with your ruler, and a swap that separates the cable from the board.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `test_xeng` reports `ab is ...` with the right size and a wrong sign or phase | The conjugate is missing or on the wrong input | $a_i b_r - a_r b_i$ for the imaginary part |
+| The first accumulation is right, the following ones grow | The sums never start again | On the first spectrum, add the product to zero and not to the memory |
+| Codes of −8 | The low bits were kept and not limited | Saturate at ±7 on both sides |
+| On the board: no correlation in any channel, good levels | The captures do not start together, or you connected another pair | Check `--pair`, and use this overlay and not the base overlay |
+| The coefficient is high at some frequencies and low at others | Folding from the second zone, or a reflection in one cable | Put the filter in. Then replace cables one at a time |
+| The delay changes by 250 ps or 2 ns between runs | One sample, or one word of 8 | Run the sync again, and see [201](../c201-multi-tile-sync) |
+| The delay is off by about 1 % of the cable | The velocity factor | Measure a cable of known length, and use the value you get |
+
+## What to remember
+
+- Rounding, saturation and equal limits on both sides keep a 4-bit quantizer honest. An offset in it is a false correlation.
+- The first spectrum replaces the sum, and the others add to it. No clear, no gap.
+- A correlator finds everything the inputs share, and the clock comes first on that list.
+- Noise from the wrong Nyquist zone has the opposite phase slope. Filter before you correlate.
+- Read level, coefficient, straightness and the value at 0 Hz, and the delay last.
+
+<Ask id="e2-ask-two-channels" />
+
+<Sources
+  from={{}}
+  note={<>A. R. Thompson, J. M. Moran and G. W. Swenson, <a href="https://link.springer.com/book/10.1007/978-3-319-44431-4"><i>Interferometry and Synthesis in Radio Astronomy</i></a>, 3rd edition, 2017, open access (quantization, phase switching). University of Strathclyde, <a href="https://github.com/strath-sdr/rfsoc_mts">rfsoc_mts</a> (overlay, capture length, requirements, polarity of ADC_C and ADC_D). AMD, <a href="https://github.com/Xilinx/RFSoC-MTS">RFSoC-MTS</a>, archived (polarity of ADC_D). AMD DS926 (full scale, noise density, offset spurs). L. M. Berkhout and others, <a href="https://arxiv.org/abs/2401.04304">HERA Phase II deployment and commissioning</a>, 2024 (phase switching against crosstalk). CASPER <a href="https://github.com/casper-astro/tutorials_devel">tutorials_devel</a>, settings of <code>rfsoc4x2_tut_spec.slx</code>. All results on this page come from the labs.</>}
+/>

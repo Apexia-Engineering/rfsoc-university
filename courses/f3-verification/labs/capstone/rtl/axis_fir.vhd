@@ -35,11 +35,11 @@ end entity axis_fir;
 
 architecture rtl of axis_fir is
 
-  type taps_t is array (0 to 7) of integer range -32768 to 32767;
+  type taps_t is array(0 to 7) of integer range -32768 to 32767;
 
   constant H : taps_t := (-1024, -1536, 4608, 14336, 14336, 4608, -1536, -1024);
 
-  type samples_t is array (0 to 7) of signed(15 downto 0);
+  type samples_t is array(0 to 7) of signed(15 downto 0);
 
   signal x       : samples_t; -- x(0) is the newest sample
   signal x_valid : std_logic;

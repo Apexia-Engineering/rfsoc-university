@@ -1,0 +1,344 @@
+---
+title: "Verify against NumPy with cocotb"
+sidebar_label: "5. Verify with cocotb"
+sidebar_position: 5
+description: Drive an RTL filter with your frozen vectors, line its outputs up with the golden ones, add random gaps, and prove the testbench works by planting bugs for it to find.
+tools: [cocotb, iverilog, ghdl]
+weight: core
+matters: A passing test is only worth as much as the bugs it would have caught. This is how you find out which ones those are.
+engineer_review: pending
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import latencyPuzzle from './exercises/latency.wave.json';
+import lateByOne from './figures/late-by-one.json';
+import pipeSv from '!!raw-loader!./labs/verify/rtl/fir_pipe.sv';
+import pipeVhd from '!!raw-loader!./labs/verify/rtl/fir_pipe.vhd';
+import benchStart from '!!raw-loader!./labs/verify/work/bench.py';
+
+By the end of this module you have a <Term>cocotb</Term> testbench that compares a pipelined RTL filter with your NumPy model bit for bit, and you know what it can see, because you planted seven bugs in the filter and it found all seven. You can also tell in a minute whether a mismatch is a late answer or a wrong one.
+
+**You need:** the frozen vectors from [module 2](./02-golden-model.mdx), the gap test from [module 4](./04-two-bugs.mdx), and a first cocotb test behind you ([S1 module 4](../s1-free-sim-tools/04-python-and-cocotb.mdx)). [F3](../f3-verification) goes much deeper into testbenches; this page is the part every DSP port needs.
+
+## The design to check
+
+`fir_pipe` is the 31-tap filter in hardware. Every step has its own <Term>register</Term>, so each clock only has to fit one multiplication or one addition:
+
+```mermaid
+flowchart LR
+  s["s_data<br/>s_valid"] --> t["31 taps<br/>delay line"] --> p["31 products"] --> a["5 levels<br/>of adders"] --> r["round<br/>and clamp"] --> m["m_data<br/>m_valid"]
+  s -. "valid walks beside the data" .-> m
+```
+
+That is one register for the delay line, one for the products, five for the adder levels and one for the rounding. Eight in all, so an output appears **eight clocks** after its sample. There is no `ready`: like an RF-ADC, the source cannot be told to wait.
+
+<details>
+<summary>The source: <code>rtl/fir_pipe</code></summary>
+
+<Tabs groupId="hdl">
+<TabItem value="verilog" label="SystemVerilog" default>
+<CodeBlock language="verilog" title="rtl/fir_pipe.sv">{pipeSv}</CodeBlock>
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+<CodeBlock language="vhdl" title="rtl/fir_pipe.vhd">{pipeVhd}</CodeBlock>
+</TabItem>
+</Tabs>
+
+</details>
+
+<NumericAnswer
+  id="f8-predict-latency"
+  title="Predict the latency"
+  prompt="Someone extends the filter to 63 taps and keeps the same structure: a delay line, products, a tree of adders with a register per level, and a rounding stage. What is its latency in clocks?"
+  answer={9}
+  tolerance={0.1}
+  unit="clocks"
+  traps={[
+    {value: 8, why: "The adder tree grows too: 63 products need 6 levels, not 5."},
+    {value: 63, why: "That would be a chain that adds one product per clock. A tree adds them in pairs, so it grows with the logarithm."},
+    {value: 6, why: "That is the adder tree alone. Count the delay line, the products and the rounding as well."},
+  ]}
+  explain="log2(63) = 5.98, so 6 levels of adders. 1 + 1 + 6 + 1 = 9. Predict the latency before you simulate. If the simulation says something else, one of you is wrong, and it is worth knowing which."
+/>
+
+## Drive, collect, compare
+
+A testbench for a stream does three jobs. In cocotb they fit in a few lines. This is the heart of the lab's `tests/fir_bench.py`:
+
+```python
+for beat in beats(x, rng) + [None] * 12:          # None is an empty clock
+    dut.s_valid.value = int(beat is not None)
+    dut.s_data.value = junk() if beat is None else beat
+    await FallingEdge(dut.clk)
+    if int(dut.m_valid.value):
+        got.append(dut.m_data.value.to_signed())
+check(got, want)
+```
+
+Four details in there are doing quiet work:
+
+- **Inputs change on the falling edge**, half a clock away from the edge that samples them. Nothing is ever ambiguous about which value a register saw.
+- **Junk on the bus** while valid is low, for the reason you met in module 4.
+- **`to_signed()`**. Read a 16-bit −1 without it and you get 65535.
+- **Twelve empty clocks at the end.** The last sample still needs eight clocks to come out. Stop the clock too early and the last outputs are missing. <FieldNote>When a test reports one output too few, or eight too few, and all the others match, suspect the end of the test before the design. This course's own FM receiver failed its first full run with 143 outputs instead of 144. The receiver was right. The testbench had stopped a few clocks before the last one came out.</FieldNote>
+
+<Parsons
+  id="f8-bench-loop"
+  title="One clock of the testbench"
+  prompt="Put the body of the loop in order. Two lines do not belong."
+  lines={[
+    "dut.s_valid.value = int(beat is not None)",
+    "dut.s_data.value = junk() if beat is None else beat",
+    "await FallingEdge(dut.clk)",
+    "if int(dut.m_valid.value):",
+    "    got.append(dut.m_data.value.to_signed())",
+  ]}
+  distractors={[
+    {text: "    got.append(int(dut.m_data.value))", why: "That reads the bits as an unsigned number: −1 becomes 65535, and every negative output looks wrong."},
+    {text: "if len(got) == 8:", why: "Do not count clocks to find the first output. `m_valid` tells you, and it stays right when someone adds a register."},
+  ]}
+  swappable={[[0, 1]]}
+/>
+
+## Latency: let valid carry it
+
+The output is eight clocks late. How do you know which golden value to compare with?
+
+**If the block has a valid output, use it.** Collect every output that arrives with `m_valid` high, and compare the list with the golden list. The latency disappears from the problem: the third output is the third output, whenever it arrives. Gaps disappear as well.
+
+<WaveDraw puzzle={latencyPuzzle} />
+
+**If there is no valid**, you have to count, and then you have to prove the count. Which brings up the question that costs beginners the most time.
+
+## Late, or wrong?
+
+<GutCheck
+  id="f8-gut-late-by-one"
+  title="Close, but not quite"
+  ask="The RTL follows the golden output nicely, with an error of about 20 % of the signal. The first idea on the table is to add fractional bits. Is this a precision problem?"
+  call="wrong"
+  callWhy={{
+    believe: "A rounding error is half a step at most. This one is over a thousand steps.",
+    check: "Look at where the error is zero and where it is largest. That is all the evidence you need.",
+  }}
+  reasonPrompt="What is it?"
+  reasons={[
+    "The RTL is one sample late: the error is largest where the signal is steepest and zero at its peaks",
+    {text: "The gain is too low", why: "A gain error is largest at the peaks. Here the peaks have the right height, and the error is zero there."},
+    {text: "The sum overflows", why: "Overflow makes jumps by a power of two. This error is smooth."},
+  ]}
+  reason={0}
+  tell="Look at the peaks. Same height, moved to the right. The difference between a signal and itself one sample later is close to its slope, so the error is another wave, a quarter period away, and it is zero where the signal is flat. Precision problems do not know about slopes. Count the registers, or shift one list by one and compare again."
+>
+
+<Plot data={lateByOne} alt="Two sine-like curves of the same height, the RTL one slightly to the right of the golden one. Their difference is a smaller wave that crosses zero at the peaks." caption="Golden values from the quiet part of the frozen vectors, and the same values one output late." />
+
+</GutCheck>
+
+Comparing at several shifts settles it without any reasoning. `align.py` does that, and the numbers have a clear signature:
+
+```bash
+make align
+```
+
+```text
+Case A: 400 values, 400 expected
+  shift              -3     -2     -1      0      1      2      3
+  values wrong      397    398    399    400      0    398    397
+  from output         0     66    132    198    264    330
+  best shift          1      1      1      1      1      1
+
+Case B: 400 values, 400 expected
+  shift              -3     -2     -1      0      1      2      3
+  values wrong      397    398    399    210    399    398    397
+  from output         0     66    132    198    264    330
+  best shift          0      0      0      0      0      0
+
+Case C: 399 values, 400 expected
+  shift              -3     -2     -1      0      1      2      3
+  values wrong      397    398    210    189    398    397    396
+  from output         0     66    132    198    264    330
+  best shift          0      0      0     -1     -1     -1
+```
+
+<Quiz
+  id="f8-read-align"
+  title="Three failures, three causes"
+  questions={[
+    {
+      prompt: "Case A is wrong in 400 of 400 values at shift 0, and right in all of them at shift 1. What is it?",
+      choices: [
+        "Pure latency: every value is right and arrives one place late",
+        {text: "A badly broken filter, since every value is wrong", why: "Every value is right. They are only compared with the wrong neighbours."},
+        {text: "A lost sample", why: "After a lost sample the values come early, not late, and the ones before the accident would still match at shift 0."},
+      ],
+      answer: 0,
+      explain: "One shift with zero mismatches ends the discussion. The worst-looking result of the three is the easiest to fix.",
+    },
+    {
+      prompt: "In Case B the best shift is 0 everywhere, and still 210 of 400 values are wrong there. What now?",
+      choices: [
+        {text: "Search more shifts", why: "At shift 0 about half the values match. By chance almost none would. So this is the right alignment, and the values themselves differ."},
+        "The alignment is right and the arithmetic is not. About half the values wrong points at rounding",
+        {text: "A sample is lost in the middle", why: "Then the best shift would change partway through. It is 0 from start to end."},
+      ],
+      answer: 1,
+      explain: "No shift fixes it, so it is a real mismatch. This one drops the low bits instead of rounding. That changes the result whenever the fraction is a half or more, which is half the time.",
+    },
+    {
+      prompt: "Case C has one value too few. The best shift is 0 at first, and −1 from about output 198 on. What happened?",
+      choices: [
+        {text: "The latency is wrong by one", why: "A latency error is the same from the first output to the last."},
+        {text: "Rounding goes wrong in the second half", why: "At shift −1 the second half matches exactly. The values are right."},
+        "One sample was dropped near output 200, and everything after it moved up by one",
+      ],
+      answer: 2,
+      explain: "The place where the best shift changes is the place to look in the waveform. Here it is output 210. A full FIFO or a missed handshake does this, and the last column of a long log will only tell you that everything is wrong.",
+    },
+  ]}
+/>
+
+## Test the test
+
+The starter testbench in this lab passes. Run it with the log on:
+
+```bash
+cd ~/rfsoc-university/courses/f8-numpy-to-fpga/labs/verify
+make good
+```
+
+Then someone breaks the filter completely: `m_valid` is tied to zero, and no result ever comes out. Here is the log of the same testbench on that filter:
+
+<GutCheck
+  id="f8-gut-zero-compared"
+  title="Still green"
+  ask="These two lines are from the run on a filter you were not told about. Would you sign it off?"
+  call="wrong"
+  callWhy={{
+    believe: "Read the first line again, slowly, to the end.",
+    check: "There is a number in the first line that already decides it.",
+  }}
+  reasons={[
+    "It compared 0 outputs, so there was nothing that could have failed",
+    {text: "431 samples are too few", why: "431 would be fine for a first run. The trouble is that none of them was checked."},
+    {text: "4545 ns is too short", why: "It is 454 clocks, enough for 431 samples and the pipeline. Plenty of simulated time went by without a single comparison."},
+  ]}
+  reason={0}
+  tell="Find the number of comparisons before you look at the word passed. The starter compares with zip(got, want), which stops at the end of the shorter list. If nothing comes out, the shorter list is empty, the loop runs zero times, and no assertion can fail. Print the count in every test you write, and make the test fail if the count is not what you sent."
+>
+
+```text
+4545.00ns INFO     test                               sent 431 samples, compared 0 outputs
+4545.00ns INFO     cocotb.regression                  fir_bench.matches_golden passed
+```
+
+</GutCheck>
+
+<Limits id="f8-outputs-compared" />
+
+That is one blind spot. To find the rest, plant bugs on purpose and see which ones get through. This is called <Term>mutation testing</Term>, and it is the only direct measurement of how good a testbench is. `mutants.py` makes seven one-line changes to the filter, one at a time:
+
+```bash
+make caught
+```
+
+```text
+ok      passes_the_good_filter[sv]
+ok      catches[no-rounding-sv]
+MISSED  catches[gap-shifts-sv]
+MISSED  catches[sum-32-bits-sv]
+MISSED  catches[no-low-clamp-sv]
+ok      catches[tap-30-missing-sv]
+ok      catches[valid-early-sv]
+MISSED  catches[never-valid-sv]
+ok      passes_a_harmless_change[taps-reversed-sv]
+```
+
+Four of seven get through. Every one of them would have reached a board with a green test report behind it.
+
+## Lab: catch them all
+
+`work/bench.py` holds the three decisions that matter: which vectors to send, when to send them, and how to compare.
+
+<CodeBlock language="python" title="labs/verify/work/bench.py">{benchStart}</CodeBlock>
+
+Change them until `make test` passes. Each missed bug needs something different, and it is worth working out which before you try: the manifest from module 2 lists what each part of the vectors is for.
+
+Then write a comparison that **explains**. A message that says `assert False` costs you an hour. The reference testbench prints this for the seven bugs, and you can read the cause straight from it:
+
+| The message | The bug |
+| --- | --- |
+| `958 of 1954 outputs differ, first at 2: got -36, want -35` | No rounding. About half of them, each by one |
+| `19 of 1954 outputs differ, first at 140: got 28563, want -32768` | No clamp at the bottom. 19 is `saturated_low` in the manifest |
+| `133 of 1954 outputs differ, first at 97: got -12443, want 20325` | The 32-bit sum. Off by 32768, and only where it is loud |
+| `1612 of 1954 outputs differ, first at 30: got 0, want -53` | The last tap is missing. The impulse reaches it at output 30 |
+| `1935 of 1954 outputs differ, first at 6: got -108, want 223` | Junk from the gaps in the delay line |
+| `1887 of 1954 outputs differ ... Every value matches 1 place(s) later` | Valid is one clock early |
+| `0 outputs arrived for 1954 samples sent` | Valid never comes |
+
+**How many, where first, and by how much.** Those three numbers are most of a diagnosis, and they cost one line of Python.
+
+<Limits id="f8-share-wrong" />
+
+<GutCheck
+  id="f8-gut-reversed-taps"
+  title="The bug that got away"
+  ask="An eighth change uses the taps in the opposite order, last one first. Your improved testbench, which catches all seven bugs, still passes this filter. Do you trust the pass?"
+  call="believe"
+  callWhy={{
+    wrong: "Before you blame the testbench, work out what this change does to the output. Write the taps down in both orders.",
+    check: "You can check it without a simulator. `h == h[::-1]` is one line of Python.",
+  }}
+  reasons={[
+    "This filter's taps are symmetric, so reversing them gives the same filter",
+    {text: "The order of the taps never matters in a sum", why: "The order of the additions does not. Which sample meets which tap does, in any filter that is not symmetric."},
+    {text: "The impulse in the vectors would have caught it", why: "The impulse shows the taps in order, and it does catch swapped taps. But these read the same in both directions."},
+  ]}
+  reason={0}
+  tell="Not every change is a bug. This one is called an equivalent mutant: the source is different and the behavior is the same, so no test can fail it and none should. Remember what it means for the next filter, though. If a design will ever be used with taps that are not symmetric, test it once with taps that are not symmetric, such as 1, 2, 3, 4. Otherwise a reversed delay line can hide for years."
+>
+
+```text
+ok      passes_a_harmless_change[taps-reversed-sv]
+```
+
+```python
+>>> h = [-212, -243, -142, 215, ..., 215, -142, -243, -212]
+>>> h == h[::-1]
+True
+```
+
+</GutCheck>
+
+<Ask id="f8-ask-trust-a-pass" />
+
+## Check your work
+
+- [ ] `make test` ends with `9 passed`: the good filter, seven bugs caught, and one harmless change let through.
+- [ ] `make good` reports that it compared as many outputs as it sent samples.
+- [ ] `make test HDL=vhdl` passes too. The testbench never needed to know the language. GHDL runs this filter more slowly than Icarus, so give it a minute.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `the testbench fails the correct filter` | The check is stricter than the design, or the gaps are not handled | Run `make good` and read the first difference |
+| `gap-shifts` is still missed | `beats` never returns `None` | Insert empty clocks at random, sometimes several in a row |
+| `never-valid` is still missed | The lengths are not compared | `assert len(got) == len(want)` |
+| `sum-32-bits` is still missed | `PARTS` leaves out the loud parts | Send `worst`, `step` and `noise` as well |
+| `ValueError` about a value that cannot be converted | You read `m_data` while it is unknown, before valid | Read `m_data` only when `m_valid` is 1 |
+
+## What to remember
+
+- Compare by position, with `m_valid` as the guide. Latency and gaps then take care of themselves.
+- Zero mismatches at some other shift: it is late. No shift helps: it is wrong. The best shift changes partway: a sample was lost.
+- Count comparisons, print the count, and fail on the wrong count.
+- Plant bugs. A test you have never seen fail has told you nothing yet.
+- Report how many, where first and by how much.
+
+<Sources
+  from={{}}
+  note={<>The cocotb documentation, <a href="https://docs.cocotb.org/en/stable/">docs.cocotb.org</a> (triggers and reading values). R. A. DeMillo, R. J. Lipton and F. G. Sayward, "Hints on test data selection: help for the practicing programmer", <i>IEEE Computer</i> 11(4), 1978 (the origin of mutation testing). All logs, counts and messages come from <code>labs/verify</code>.</>}
+/>

@@ -1,0 +1,446 @@
+---
+title: "Blinky and AXI GPIO: one register each way"
+sidebar_label: "2. Blinky and AXI GPIO"
+sidebar_position: 2
+description: Let software drive four LEDs and read switches, buttons and a millisecond counter through two registers, and find out why an LED is dark, dim or stuck.
+tools: [vivado, pynq, ghdl, iverilog, cocotb]
+weight: core
+matters: Every design you will ever put on an RFSoC starts with a few registers that software can write and read. When they do not work, you need to know which of six places to look at.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import ctrlVhd from '!!raw-loader!./labs/gpio-blinky/rtl/led_ctrl.vhd';
+import ctrlSv from '!!raw-loader!./labs/gpio-blinky/rtl/led_ctrl.sv';
+import doneVhd from '!!raw-loader!./labs/gpio-blinky/solution/led_ctrl.vhd';
+import doneSv from '!!raw-loader!./labs/gpio-blinky/solution/led_ctrl.sv';
+import buildTcl from '!!raw-loader!./labs/gpio-blinky-vivado/build.tcl';
+import boardPy from '!!raw-loader!./labs/gpio-blinky-vivado/sw/gpio_blinky.py';
+import boardC from '!!raw-loader!./labs/gpio-blinky-vivado/sw/gpio_blinky.c';
+import brightnessFig from './figures/m02-brightness.json';
+
+By the end of this module a line of Python on the board switches your LEDs, sets their brightness and reads your switches, and you can say what each part of that path looks like when it is broken. You also write your first logic for this board that a test can judge: a dimmer.
+
+**You need:** [module 1](./01-setup.mdx). The registers of an AXI GPIO and PYNQ's own driver for it are in [110, module 3](../c110-pynq/03-gpio-and-interrupts.mdx). Here you build the other side.
+
+## The path of one write
+
+Software writes one 32-bit word. This is everything it passes on its way to an LED:
+
+```mermaid
+flowchart LR
+  SW["Software<br/>write(0xA0000000, 0x1FF0E)"] --> PS["Processor port<br/>M_AXI_HPM0_FPD"]
+  PS --> SC["SmartConnect<br/>AXI4 to AXI4-Lite"]
+  SC --> G["AXI GPIO<br/>offset 0x0"]
+  G -- "ctrl, 32 wires" --> L["led_ctrl<br/>your HDL"]
+  L --> P["Pins AR11, AW10,<br/>AT11, AU10"]
+```
+
+An <Term>AXI GPIO</Term> is the simplest way to cross from software to logic. It turns an address into wires. Channel 1 drives 32 of them, and channel 2 looks at 32 others. What the bits mean is up to you:
+
+| Register | Offset | Bits | Meaning |
+| --- | --- | --- | --- |
+| `ctrl` | `0x0` (channel 1) | 3 to 0 | Which LEDs are on |
+| | | 15 to 8 | Brightness, 0 to 255 |
+| | | 16 | LED 0 beats once a second |
+| `status` | `0x8` (channel 2) | 3 to 0 | The slide switches |
+| | | 7 to 4 | The push buttons |
+| | | 31 to 8 | Milliseconds since reset |
+
+The millisecond counter is there for a reason. A register that **moves on its own** proves more than any register you write: it shows that the clock runs, that the reset is released, and that the value you read comes from your logic and from nobody's memory. Put one into every design.
+
+<NumericAnswer
+  id="c120-gpio2-offset"
+  title="Where is the status?"
+  prompt="The AXI GPIO sits at 0xA0000000. How many bytes after that address do you read `status`, which is connected to channel 2?"
+  answer={8}
+  tolerance={0}
+  unit="bytes"
+  traps={[
+    {value: 2, why: "That is the channel number, or a count of words. AXI addresses count bytes."},
+    {value: 4, why: "Offset 4 is the direction register of channel 1. Each channel has two registers, data and direction, so the second channel starts after eight bytes."},
+    {value: 12, why: "That is the direction register of channel 2."},
+  ]}
+  explain="Data and direction of channel 1 are at 0x0 and 0x4, data and direction of channel 2 at 0x8 and 0xC. So `status` is at 0xA0000008. Being off by 4 is the most common address mistake there is, because 4 is one register."
+/>
+
+What happens if you get it wrong? **Nothing, and that is the problem.**
+
+<GutCheck
+  id="c120-gut-silent-write"
+  title="The write worked"
+  ask="The LEDs are dark. Your colleague says: the write gave no error, so the register has the value, and the fault must be in the HDL or in the pins. Do you follow?"
+  call="wrong"
+  callWhy={{
+    believe: "No error means that some block answered. Which register did the write go to?",
+    check: "You can check without the board. Compare the offset in the first line with the table above.",
+  }}
+  reasons={[
+    {text: "The value is wrong: bit 16 should be 0", why: "0x1FF0E asks for LEDs 1 to 3 at full brightness and a beat on LED 0. It is a good value."},
+    "Offset 4 is the direction register. The GPIO block answered the write with OK, and the data register still holds 0",
+    {text: "Python needs a flush after a write", why: "An MMIO write goes out at once. There is no buffer to flush."},
+  ]}
+  reason={1}
+  tell="A bus answers for the block, not for the register. As long as the address falls inside the block's 64 KB, you get OK, even where there is no register at all: AMD's guide says that such a write has no effect and such a read returns zero. So 'no error' means you hit the right block. It never means you hit the right register."
+>
+
+```text
+>>> mmio.write(0x4, 0x0001FF0E)
+>>> mmio.read(0x8)
+4848640
+```
+
+An example, not captured on a board. The behaviour is the one that AMD documents in PG144.
+
+</GutCheck>
+
+Look at the second line again. 4848640 is `0x49FC00`: no switch, no button, and 18,940 ms since reset. The path to the block and back works, the clock runs, and the logic is out of reset. One read, and four suspects are gone.
+
+There is an honest trap in the other direction too:
+
+<GutCheck
+  id="c120-gut-reads-zero"
+  title="It reads back zero"
+  ask="You wrote 0x1FF0E to offset 0. LEDs 1 to 3 are on and LED 0 beats. Then you read offset 0 to be sure, and get 0. Is the design fine?"
+  call="believe"
+  callWhy={{
+    wrong: "The LEDs do exactly what the word says. What would have to be true for a broken register to do that?",
+    check: "The check has happened: you see it on the board. The question is only what this read means.",
+  }}
+  reasons={[
+    {text: "The LED keeps its last value while the register is cleared", why: "There is no memory behind the register. The wires are the register's outputs, so if it were 0, all LEDs would be off."},
+    {text: "Python read too early", why: "The processor finishes the write before it starts the read, and the GPIO takes only a few clocks for each."},
+    "The block returns zero for bits that are outputs. It reads the pins on the input side, and there is nothing connected",
+  ]}
+  reason={2}
+  tell="Write-then-read-back is a good habit, but only for registers that can be read back. AMD's guide says that output bits of this block always read as zero. If you need to know what was last written, keep a copy in software, or feed `ctrl` back into channel 2. In your own register blocks, make every control register readable. Module 6 does."
+>
+
+```text
+>>> mmio.write(0x0, 0x0001FF0E)
+>>> mmio.read(0x0)
+0
+```
+
+An example, not captured on a board. The rule is in the register description of PG144.
+
+</GutCheck>
+
+## Build the drawing in Tcl
+
+The block design grows by two blocks and one bus. This is the whole build script:
+
+<CodeBlock language="tcl" title="labs/gpio-blinky-vivado/build.tcl">{buildTcl}</CodeBlock>
+
+Read it with four questions. You will ask the same four about every AXI design:
+
+1. **Which processor port?** `M_AXI_GP0` in the settings is the port that the drawing calls `M_AXI_HPM0_FPD`. The preset switches on a second one, which this design does not need.
+2. **Which clock?** One wire joins `pl_clk0` to everything: the processor's side of the port, the reset block, the SmartConnect, the GPIO, and your own logic. With one clock in the design there is no clock crossing to get wrong.
+3. **Which reset?** `peripheral_aresetn`, active low, to everything that has an `aresetn`. Our `resetn` has the same polarity, so no inverter is needed.
+4. **Which address?** `c120::address` puts the GPIO at `0xA0000000` and gives it 64 KB. Letting Vivado choose would work too. But then the number in your software depends on the order in which blocks were added.
+
+`C_ALL_OUTPUTS` and `C_ALL_INPUTS_2` fix the direction of both channels. Without the first one, the channel has a direction register that starts as all inputs, and the LEDs stay dark until software writes 0 to offset 4.
+
+Connecting `gpio_io_o` and `gpio2_io_i` by themselves gives the "overridden by the user" warning from module 1. This is the place where it is harmless.
+
+## Your part: a dimmer
+
+Here is the logic, with a gap in it:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/gpio-blinky/rtl/led_ctrl.vhd">{ctrlVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/gpio-blinky/rtl/led_ctrl.sv">{ctrlSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Two things in it are worth a look before you start. The switches and buttons pass through two flip-flops, because a finger does not wait for your clock. [F6](../f6-fpga-engineering) explains why two. And everything slow is counted in millisecond ticks from **one** divider. That is cheaper than several long counters, and there is only one number to change when the clock changes.
+
+An LED has no brightness input. You switch it on and off so fast that the eye sees an average. This is pulse-width modulation, PWM: a counter `step` goes round and round, and the LED is on while `step` is below the brightness.
+
+**How many steps should one turn have?** Brightness is a number from 0 to 255, and both ends should be exact: 0 never on, 255 never off. With 256 steps, 0 to 255, the LED at brightness 255 is still off for the one step where `step` is 255. With **255** steps, 0 to 254, both ends are right. Off-by-one questions like this one decide whether "fully on" is really fully on, and the lab tests it.
+
+How fast does one turn go? Each step lasts 256 clocks, so a turn takes 256 × 255 = 65,280 clocks. At 100 MHz that is 1,532 turns a second, far too fast to see.
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/gpio-blinky
+make test                 # VHDL. Use HDL=sv for SystemVerilog
+```
+
+The starter fails its brightness tests. Write the missing lines until all tests pass.
+
+### Half the light is not half as bright
+
+Set the brightness to 128 and the LED is on for half of the time. It will not look half as bright. The eye is far more sensitive to small amounts of light than to large ones, and there is a standard curve for it, called CIE lightness:
+
+<Plot
+  data={brightnessFig}
+  alt="Curve of how bright a light looks against the share of the time it is on. The curve rises steeply at first: 18.4 percent of the time looks 50 out of 100, and 50 percent of the time looks 76. A straight dashed line shows what a power meter would read."
+  caption="Computed from the CIE 1976 lightness formula. It describes an average eye and a steady light in a bright room, so take it as a guide."
+/>
+
+<NumericAnswer
+  id="c120-half-bright"
+  title="Make it look half as bright"
+  prompt="From the curve, which brightness value (0 to 255) makes the LED look half as bright as fully on?"
+  answer={47}
+  tolerance={2}
+  unit=""
+  traps={[
+    {value: 128, why: "That is half of the light. It looks like 76 out of 100."},
+    {value: 18.4, why: "That is the percentage. The register counts in steps of 1/255."},
+    {value: 194, why: "That is 76 % of 255. You read the curve the wrong way round: 50 is on the vertical axis here."},
+  ]}
+  explain="Lightness 50 belongs to 18.4 % of the time, and 0.184 × 255 = 47. Remember this when you judge any LED by eye: a blinking LED with a 50 % duty cycle looks only a little dimmer than one that is always on."
+/>
+
+That last sentence has sent many people looking in the wrong place:
+
+<GutCheck
+  id="c120-gut-dim-led"
+  title="Steady, and a little dim"
+  ask="In your own first version, LED 1 shows one bit of a free-running counter. It should blink. It is on all the time, slightly dimmer than LED 3, which is tied to 1. A colleague says the clock is dead. Right or wrong?"
+  call="wrong"
+  callWhy={{
+    believe: "What does a counter bit do without a clock? It stays at 0 or at 1. Could that look dim?",
+    check: "You do not need an oscilloscope. Work out how often bit 19 changes, and compare that with what an eye can follow.",
+  }}
+  reasons={[
+    "A dead clock gives an LED that is fully on or fully off. A dim one is switching, and bit 19 of a 100 MHz counter repeats 95 times a second",
+    {text: "The pin has the wrong I/O standard, which gives a weak 1", why: "All LED pins share the same bank and standard. And LED 3, next to it, is at full brightness."},
+    {text: "The LED is a dimmer type", why: "All four are the same part. Swap the two signals in the XDC if you want to prove it: the dimness moves with the signal."},
+  ]}
+  reason={0}
+  tell="Dim means fast. Fully on or off means stuck. So the brightness of an LED that should blink already tells you whether the clock is alive, and the repair here is a higher counter bit, not a new clock. An LED that is much too fast or too slow by a whole factor is a clock that is not what you think."
+>
+
+```vhdl
+led(1) <= std_logic(count(19));   -- count: 27 bits, +1 on every clock of 100 MHz
+```
+
+```text
+bit 26         0.745 Hz  blinks
+bit 24         2.980 Hz  blinks
+bit 22        11.921 Hz  blinks
+bit 20        47.684 Hz  flickers
+bit 19        95.367 Hz  looks steadily half on
+```
+
+The table is from `make rates` in the lab.
+
+</GutCheck>
+
+<Limits id="c120-blink-rate" />
+
+## Predict what synthesis will keep
+
+Before you build, count your registers. It takes a minute, and it is the cheapest test you own.
+
+<NumericAnswer
+  id="c120-led-ctrl-registers"
+  title="Count the flip-flops"
+  prompt="How many flip-flops does the finished led_ctrl have? The millisecond divider counts to 99,999, `ms_count` has 24 bits, the beat counts to 499 and toggles one bit, the prescaler counts to 255 and the step to 254. Eight inputs are synchronized, and the four LED outputs are registered."
+  answer={87}
+  tolerance={0}
+  unit="flip-flops"
+  traps={[
+    {value: 79, why: "Each input passes through two flip-flops, so the eight inputs need 16."},
+    {value: 119, why: "`status` is not a register. It is 32 wires from registers that you have counted already."},
+    {value: 71, why: "You left out the synchronizer: eight inputs, two flip-flops each."},
+    {value: 70, why: "You left out the millisecond divider. Counting to 99,999 takes 17 bits."},
+  ]}
+  explain="17 (divider) + 24 (milliseconds) + 9 + 1 (beat) + 8 + 8 (PWM) + 16 (synchronizer) + 4 (LEDs) = 87. Yosys finds 87 as well, in both languages, and so should Vivado. That number is in `expect.json`, and the gate from module 1 compares it with the build."
+/>
+
+Now break the connections in the top level, one at a time, and let Yosys count again:
+
+```bash
+make registers
+```
+
+```text
+                                   registers  LUTs
+wired up                                  87    42
+status left open                          47    41
+LED pins left open                        57    10
+ctrl tied to 0, status left open           0     0
+```
+
+Nothing in `led_ctrl` changed between these lines. What changed is who listens. **A tool keeps logic only if it can influence an output.** Close all ways out, and the whole block is gone, with no error and a very good timing result.
+
+<GutCheck
+  id="c120-gut-47-registers"
+  title="Forty short"
+  ask="Your build is done, and the gate stops it. A colleague says: the optimizer is good, 47 is better than 87, take it. What do you say?"
+  call="wrong"
+  callWhy={{
+    believe: "An optimizer can merge a few registers. It cannot do the same job with half of the bits.",
+    check: "The gate has done the check. The next step is to find out which 40 registers they are, and arithmetic is enough for that.",
+  }}
+  reasons={[
+    {text: "The PWM was removed, because the brightness is constant", why: "That would be 8 + 8 = 16 registers, and the brightness comes from software, so the tool cannot know it."},
+    {text: "The millisecond divider was moved into a DSP block", why: "Then 17 registers would be missing, not 40, and the report would count one DSP."},
+    "40 = 24 + 16: the millisecond counter and the synchronizer. Both feed only `status`, so `status` is not connected",
+  ]}
+  reason={2}
+  tell="Do not ask whether the number is close. Subtract, and find the parts that add up to the difference. Here only one combination fits, and it names the port. The LEDs of this build would work, which is the nasty part: you would find the fault days later, when the switches read 0."
+>
+
+```text
+STOP: 47 registers in the core, 87 expected
+```
+
+Printed by the lab's `gate.py` for a build with these numbers. The 47 is what Yosys keeps when `status` is left open.
+
+</GutCheck>
+
+## On the board
+
+### The clock comes from software
+
+In the S2 blinky, the LED blinked as soon as the bitstream was in. This design is different. `pl_clk0` is made inside the processor, and after power-on it is **off**. It starts when the boot software sets up the processor. So how you load the design decides whether it runs:
+
+| You load with | Is `pl_clk0` running? |
+| --- | --- |
+| PYNQ's `Overlay` | Yes. Linux is up, and PYNQ also sets the frequency from the `.hwh` |
+| JTAG, while Linux runs on the board | Yes, at whatever frequency was set before |
+| JTAG, board in JTAG boot mode, no software loaded | **No** |
+| Vitis, "run" | Yes. Vitis runs the processor setup first |
+
+<Quiz
+  id="c120-dead-clock"
+  title="What does the board tell you?"
+  questions={[
+    {
+      prompt: "The board is in JTAG boot mode and no software has run. You load the module 1 design with the hardware manager. DONE goes high. Which LEDs light up?",
+      choices: [
+        {text: "None", why: "`led(3)` is tied to 1. It needs a configured chip and nothing else."},
+        "Only led(3)",
+        {text: "led(3) and led(2)", why: "led(2) shows the reset. The reset block needs 16 clocks to release it, and there is no clock."},
+        {text: "All, and two of them blink", why: "The counter needs pl_clk0, and nobody has switched that on."},
+      ],
+      answer: 1,
+      explain: "DONE and `led(3)` say: configured. `led(2)` would say: clocked and out of reset. The two blinking LEDs would say: still clocked. Here you stop after the first step, and the fix is to set up the processor, not to change the design.",
+    },
+    {
+      prompt: "You write 0x0000000F to ctrl at offset 0. All LEDs stay dark. The status register counts milliseconds. Why?",
+      choices: [
+        {text: "The LEDs are active low", why: "On this board a 1 switches an LED on. The texts in the board file say otherwise, the reference manual says active high, and your own led(3) from module 1 settles it."},
+        "The brightness field, bits 15 to 8, is 0",
+        {text: "The write went to the wrong block", why: "Possible in general. But you wrote to offset 0 of the block whose status you can read."},
+      ],
+      answer: 1,
+      explain: "0xF sets the four LED bits and leaves the brightness at 0, which means off. Write 0xFF0F. A register with several fields is always written as a whole, so every write has an opinion about every field.",
+    },
+    {
+      prompt: "`status` reads 0x00000003 again and again. The two lowest bits follow the slide switches. What is wrong?",
+      choices: [
+        {text: "The clock is dead", why: "Then the synchronizer could not pass on the switches, and the bus would not answer either, because it uses the same clock."},
+        {text: "The address is wrong", why: "The switches answer, so you are at the right register."},
+        "Your block is held in reset, and the rest of the design is not",
+      ],
+      answer: 2,
+      explain: "The synchronizer has no reset, so the switches still come through. The millisecond counter has one, and it stands still at 0. The GPIO block answers, so its own reset is released. Live inputs with frozen time mean that only your block is in reset. The usual cause is the polarity: an active-low reset that somebody inverted on its way to your code.",
+    },
+  ]}
+/>
+
+### From Python, and from C
+
+This is the complete driver. `make board` copies it to the board together with the bitstream:
+
+<Tabs groupId="sw">
+<TabItem value="pynq" label="PYNQ">
+
+<CodeBlock language="python" title="labs/gpio-blinky-vivado/sw/gpio_blinky.py">{boardPy}</CodeBlock>
+
+</TabItem>
+<TabItem value="c" label="Bare metal">
+
+<CodeBlock language="c" title="labs/gpio-blinky-vivado/sw/gpio_blinky.c">{boardC}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Both do the same two bus transactions. On bare metal you use the address directly. Under Linux, `MMIO` asks the system to map a page of physical memory into your program first, which is why it needs root.
+
+`clock_mhz` is the interesting part. It compares the millisecond counter with the processor's own clock, and that turns "the LED blinks a bit fast" into a number:
+
+<NumericAnswer
+  id="c120-clock-from-ms"
+  title="Three times too fast"
+  prompt="You start from somebody else's project. `status` counts 14,999 milliseconds while the processor waits 5.000 seconds. The HDL was written for a 100 MHz clock. What does the logic really run at, in MHz?"
+  answer={300}
+  tolerance={0.5}
+  unit="MHz"
+  traps={[
+    {value: 33.3, why: "The counter runs fast, so the clock is faster than planned. You divided where you should multiply."},
+    {value: 100, why: "That is the frequency in the HDL. It is a belief. The counter is the measurement."},
+    {value: 15, why: "That is the time the counter thinks has passed, in seconds."},
+  ]}
+  explain="The counter ticks every 100,000 clocks. 14,999 ticks are 1.4999 billion clocks, in 5 seconds: 300 MHz. A factor of exactly 3 is never a bad crystal. Somebody set pl_clk0 to 300 MHz in the block design, and nobody told `CLK_HZ`. With a 5-second wait this method is good to about 0.02 %, because both readings are only exact to one millisecond."
+/>
+
+If that design was built with the 100 MHz constraint and software then set 300 MHz, it is worse than a fast LED: the logic runs at three times the speed it was checked for. Module 5 shows how that happens without anybody noticing.
+
+<FieldNote>A heartbeat LED is for counting, not for decoration. Count the beats for 30 seconds with a phone in your other hand. 30 beats at one per second, and you have just measured your clock to a few percent, without a cable.</FieldNote>
+
+<Ask id="c120-ask-dead-led" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/gpio-blinky` with your own `led_ctrl`, in the language you work in.
+- [ ] You can explain the numbers 47 and 57 in the `make registers` table to somebody else.
+- [ ] With Vivado: `make test` in `labs/gpio-blinky-vivado` ends with `GO: every check passed` and 87 registers in the core.
+- [ ] With a board: the script prints a clock close to 100.00 MHz, the LEDs follow your writes, and the switches and buttons read 1 when they are on or pressed.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| All LEDs dark, `status` reads 0 and never changes | You are not talking to this block: another design is loaded, or the address is not the one in `build.tcl` | Look at `ol.ip_dict`, which lists what the loaded design has and where |
+| The board hangs on the first read, and even the serial port stops | The logic has no clock or is in reset, so nobody answers the bus, and the processor waits | Load through `Overlay`, which sets the clock. Power-cycle the board after a hang |
+| `status` counts, LEDs stay dark | Brightness 0, a write to offset 4, or a channel whose direction is still "input" | Write `0xFF0F` to offset 0. Then look at `C_ALL_OUTPUTS` |
+| Switches read, milliseconds stay at 0 | Your block is held in reset | Follow `resetn` back to its source, and check the polarity at every block |
+| An LED is steadily a bit dim | It switches too fast to see | Use a higher counter bit. `make rates` lists them |
+
+<details>
+<summary>One good answer for the dimmer (try it yourself first)</summary>
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/gpio-blinky/solution/led_ctrl.vhd">{doneVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/gpio-blinky/solution/led_ctrl.sv">{doneSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+</details>
+
+## What to remember
+
+- "No error" means that some block answered. It does not mean that you hit the right register.
+- Put a counter that moves on its own into a readable register of every design. One read then proves clock, reset, address and path.
+- Logic that nobody listens to disappears. Subtract the count you got from the count you expected, and find the parts that add up to the difference.
+- Dim is fast, stuck is stuck. An LED tells you which, if you know that 50 % of the time looks like 76 % of the brightness.
+- `pl_clk0` is made by the processor, and it is off until software has set the processor up.
+
+<Sources
+  from={{}}
+  note={<>AMD PG144, <i>AXI GPIO</i> (register offsets, output bits that read as zero, addresses without a register, default direction); UG1085, <i>Zynq UltraScale+ Device Technical Reference Manual</i> (clock control register of the PL clocks and its value after reset); PG164 (Processor System Reset). Pins, I/O standard and polarity: Real Digital's <code>4x2_LED_PB__SW.xdc</code> in <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a> and the RFSoC 4x2 Reference Manual, appendix A. PYNQ's <code>Overlay</code> and <code>MMIO</code>: the <a href="https://github.com/Xilinx/PYNQ">PYNQ</a> source. The brightness curve is the lightness formula of CIE 1976.</>}
+/>

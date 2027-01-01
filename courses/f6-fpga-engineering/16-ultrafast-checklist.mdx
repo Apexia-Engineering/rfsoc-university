@@ -1,0 +1,299 @@
+---
+title: "Sign-off: UltraScale+ habits and the UltraFast checklist"
+sidebar_label: "16. UltraScale+ and the UltraFast checklist"
+sidebar_position: 16
+description: Tell old FPGA advice from current, ask the right questions at each stage of a project, and judge a finished build in ten minutes before it goes near a board.
+tools: [vivado, python, pytest]
+weight: useful
+matters: At the end of every build somebody says whether it may go onto hardware. This module gives you an order for that decision, so that you can make it yourself and explain it to others.
+engineer_review: pending
+tool_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import signoffTcl from '!!raw-loader!./labs/signoff/scripts/signoff.tcl';
+
+By the end of this module you can take a finished build and decide whether it may go onto a board, in a fixed order that takes ten minutes. You also know which questions to ask months earlier, when the answers are still cheap.
+
+**You need:** modules [8](./08-first-timing-analysis.mdx) to [15](./15-reset-strategy.mdx). This one ties them together. The lab is `labs/signoff`.
+
+## Advice has a date
+
+Most of what you find about FPGAs on the web was written for an older family. Much of it is still true. Some of it names parts that your chip does not have. When an answer in a forum does not work, compare these first:
+
+| Older AMD families (7 series) | UltraScale+ | What changes for you |
+| --- | --- | --- |
+| `BUFG`, `BUFR`, `BUFH`, `BUFIO` | `BUFGCE`, `BUFGCE_DIV`, `BUFG_PS`, `BUFG_GT` | No regional buffers. A buffer can divide a clock by 1 to 8 by itself. |
+| `IDDR`, `ODDR`, `ISERDESE2` | `IDDRE1`, `ODDRE1`, `ISERDESE3` | The SERDES does 1 to 4 or 1 to 8 and has no bit slip input. You build that yourself, as in module 12. |
+| `IDELAYE2`, 32 steps | `IDELAYE3`, 512 steps | Finer steps, and an own start-up order |
+| `MMCME2` | `MMCME4` | Other limits for the inner frequency. Never copy M, D and O from an old design. |
+| `DSP48E1`, 25 × 18 bits | `DSP48E2`, 27 × 18 bits | Two more bits on one side, and a few new modes |
+| Slice with 4 LUTs, `CARRY4` | Slice with 8 LUTs, `CARRY8` | "Slices used" cannot be compared between families. Count LUTs. |
+| no large memory | UltraRAM, 288 Kb each | Deep buffers no longer eat all block RAM |
+| A phase shift moves the clock's edges in the analysis | By default, a phase shift is extra clock delay | Old multicycle paths for shifted clocks can be wrong now. |
+| Synchronizer failures by rule of thumb | `report_synchronizer_mtbf` | You get a number for your build. |
+
+[F7](../f7-building-blocks/index.md) goes through the blocks one by one. The quick test for any code you find: look at the **names with a number at the end**. If they are not in the library guide for UltraScale, the advice is from another time.
+
+<Quiz
+  id="f6-old-advice"
+  title="From a forum"
+  questions={[
+    {
+      prompt: "A blog explains how to divide an input clock by 4 with a BUFR and use it for a deserializer. Your chip is an RFSoC. What do you do?",
+      choices: [
+        {text: "Use it as it is. A clock buffer is a clock buffer", why: "There is no BUFR in UltraScale+."},
+        "Keep the idea and use a BUFGCE and a BUFGCE_DIV side by side, driven from the same source",
+        {text: "Divide the clock with two flip-flops", why: "Then the clock comes out of the fabric, late and at a different moment in each build. Module 5 showed what that does."},
+      ],
+      answer: 1,
+      explain: "The idea, one fast and one slow clock from the same source, is still right. Only the part has changed.",
+    },
+    {
+      prompt: "A design from a 7 series board has `set_multicycle_path 2` for a clock that an MMCM shifts by 90 degrees. You move it to an UltraScale+ chip. What do you check?",
+      choices: [
+        {text: "Nothing: constraints do not depend on the family", why: "This one does. It repaired an edge that the analysis moved in the old family."},
+        {text: "Whether 90 degrees still exist", why: "They do. The question is how the analysis counts them."},
+        "How the phase shift enters the analysis: as extra delay, the edges stay and the multicycle path is too generous by one clock",
+      ],
+      answer: 2,
+      explain: "In UltraScale+ the default counts the shift as clock latency. The next edge is then the right one without any exception, and the old line gives the path a whole period too much. Look at the requirement in the path report.",
+    },
+  ]}
+/>
+
+## The price of a question
+
+AMD has collected its advice on working style under the name **UltraFast**. It comes as a thick guide, UG949, and as a checklist in a spreadsheet, XTP301. Nobody reads either from front to back. The idea behind both is simple: **ask each question at the last moment when the answer is still cheap.**
+
+A bad pin choice costs nothing on paper and a new board once it is made. A missing register costs one line while you write the code and a week of moving blocks around at the end.
+
+| When | Ask | If you skip it |
+| --- | --- | --- |
+| Before the schematic | Does each clock come in on a clock-capable pin? Is each bank's voltage right for everything on it? Do fast pins belong together? | A new board |
+| | Which outputs must be safe while the chip is not configured? | Damaged hardware ([module 14](./14-bitstreams-and-boot.mdx)) |
+| Before the code | How many clocks, and where does each crossing go? | Crossings nobody has listed ([module 9](./09-multiple-clocks.mdx)) |
+| | How many DSPs, block RAMs and LUTs does this need, on paper? | A design that does not fit ([module 7](./07-synthesis-and-anatomy.mdx)) |
+| With each block | Does it meet timing alone, with a clock 5 to 10 % faster than it needs? | A block that fails only when the chip is full |
+| After synthesis | Are all clocks there? Any Critical Warning? Logic levels within budget? | Hours of placing and routing a design that cannot work |
+| After placement | WNS near zero or better? Hold better than −0.5 ns? | A route that runs all night and fails |
+| After routing | The sign-off below | A board that nearly works |
+
+<NumericAnswer
+  id="f6-overconstrain"
+  title="A little faster than needed"
+  prompt="A block will run at 307.2 MHz, a period of 3.255 ns. You build it alone and want 10 % in hand, so you constrain it with a period that is 10 % shorter. What is that period in ns?"
+  answer={2.93}
+  tolerance={0.01}
+  unit="ns"
+  traps={[
+    {value: 3.58, why: "That is 10 % longer: an easier goal than the real one."},
+    {value: 3.155, why: "You took off 0.1 ns. 10 % of 3.255 is 0.3255 ns."},
+  ]}
+  explain="3.255 × 0.9 = 2.93 ns, which is 341 MHz. In the full chip, its neighbours will take the good places and wires get longer. Put the real period back for the final build: a clock that is too fast there makes the tools fight for nothing."
+/>
+
+### Start with the clocks alone
+
+One habit from the guide is worth adopting on your first project. It is called **baselining**. As soon as most of your blocks exist, build the design with the constraints that come with the IP, with the clocks and with the crossings between them. Leave out the delays of inputs and outputs, and leave out every exception that you are not sure of. Bring the slack to about zero. Save that build.
+
+From then on you have a reference. When the slack gets worse next week, you know that it once passed, and you can compare. And you have proved that the heart of the design works before you argue about pins.
+
+## The third slack
+
+Module 8 mentioned WPWS in one line. It is the <Term>pulse width check</Term>, and it is different from the other two. Setup and hold are about data on its way between registers. WPWS is about the clock pin of each cell alone: **is this clock slow enough for this part, and is it high and low for long enough?**
+
+$$
+\text{slack} = T_\text{clock} - T_\text{min of the cell}
+$$
+
+The clock buffers of the ZU48DR stop at 775 MHz in the -2 grade. That is a shortest period of 1.290 ns. No register and no wire can change it.
+
+<NumericAnswer
+  id="f6-wpws"
+  title="One grade down"
+  prompt="A design uses a 614.4 MHz clock. In the -1 speed grade the global clock buffer allows at most 667 MHz. What is the slack of its period check, in ns?"
+  answer={0.128}
+  tolerance={0.003}
+  unit="ns"
+  traps={[
+    {value: 0.337, why: "You used 775 MHz, the limit of the -2 grade."},
+    {value: -0.128, why: "Clock period minus the shortest allowed period: 1.628 − 1.499. It passes."},
+    {value: 52.6, why: "That is the margin in MHz. Slack is a time, so take the difference of the periods."},
+  ]}
+  explain="1000 / 614.4 = 1.628 ns, and 1000 / 667 = 1.499 ns. The slack is 0.128 ns. A 737.28 MHz clock has 1.356 ns: it passes in a -2 and fails in a -1, whatever the logic looks like."
+/>
+
+<Limits id="f6-wpws" />
+
+<GutCheck
+  id="f6-gut-third-slack"
+  title="Both positive, and not met"
+  ask="WNS is positive, WHS is positive, no endpoint fails. But the line at the end of the timing summary does not say that all constraints are met. Is the build good?"
+  call="check"
+  callWhy={{
+    believe: "The tool checks three things, and you have looked at two. The missing sentence is about the third.",
+    wrong: "You do not know yet what has failed. Open the section on pulse width, and the report on bus skew, and then decide.",
+  }}
+  reasons={[
+    {text: "The summary is out of date", why: "Possible, and quick to rule out by running it again. But there is a check that you have not read."},
+    {text: "0.014 ns of hold slack is too little", why: "That is what most routed designs show. It passes."},
+    "The pulse width check is neither in WNS nor in WHS, and a clock that is too fast for its buffer fails there",
+  ]}
+  reason={2}
+  tell="Three slacks, not two. If one clock is faster than a cell allows, no data path shows it. I search the report for one sentence, that all user specified timing constraints are met. If it is missing, something has failed, and I read on until I have found it."
+>
+
+| | |
+| --- | --- |
+| WNS | +0.120 ns |
+| WHS | +0.014 ns |
+| Failing endpoints, setup and hold | 0 and 0 |
+| WPWS | −0.040 ns |
+| Fastest clock | 800 MHz, period 1.250 ns |
+| Part | `xczu48dr-ffvg1517-2-e` |
+
+Example of the format. The −0.040 ns is computed: 1.250 ns minus the 1.290 ns of a clock buffer at 775 MHz. The rest is the lab's `examples/pulse-width.txt`.
+
+</GutCheck>
+
+## Sign-off in ten minutes
+
+Read the reports in an order in which **each step makes the next one meaningful**. WNS comes late, because three earlier answers can make it worthless.
+
+<Parsons
+  id="f6-signoff-order"
+  title="In which order?"
+  prompt="Put the sign-off in order, from the questions that can make all others worthless to the ones that need a judgement. One line does not belong."
+  lines={["right part, right speed grade, routed design", "no register without a clock", "each clock has the frequency it has on the board", "every exception is true, and none is ignored", "WNS, WHS and WPWS are zero or more", "no critical entry in the crossing and methodology reports", "every input and output without a delay has a reason"]}
+  distractors={[
+    {text: "WNS is positive, so skip the rest", why: "WNS is the worst slack of what was checked. Everything above it in this list decides what was checked."},
+  ]}
+/>
+
+A machine can do most of it. This script runs in Vivado on the routed design and writes one fact per line:
+
+<CodeBlock language="tcl" title="labs/signoff/scripts/signoff.tcl">{signoffTcl}</CodeBlock>
+
+A short Python program then reads the facts and says **STOP** or **LOOK**. The lab has seven made-up builds to try it on:
+
+```bash
+cd courses/f6-fpga-engineering/labs/signoff
+python signoff.py examples/*.txt
+```
+
+```text
+hold.txt:
+  STOP  hold fails by 0.006 ns: no clock is slow enough to save it
+  LOOK  2 outputs have no delay constraint: fine for a button or an LED, not for a data bus
+setup.txt:
+  STOP  setup fails by 0.021 ns: it may run at 305.3 MHz instead of 307.2 MHz, in the lab only
+```
+
+These are two of the seven. Note how little of the script is about WNS.
+
+<GutCheck
+  id="f6-gut-ordinary-build"
+  title="Nothing special"
+  ask="The build for next week's measurement. It passes with 41 picoseconds, which is a bit more than one percent of the period, and two outputs have no delay constraint. Would you load it?"
+  call="believe"
+  callWhy={{
+    wrong: "Nothing in the table fails. A small positive slack is how every full design ends, because the tools stop when they are done.",
+    check: "The one open point has a name next to it: two outputs, and both are LEDs.",
+  }}
+  reasons={[
+    {text: "41 ps is a comfortable margin", why: "It is not meant to be comfortable. Jitter, temperature and voltage are already inside the number."},
+    "All registers have a clock, the clocks are the real ones, three slacks are positive, and the unconstrained outputs are LEDs",
+    {text: "It is only for a measurement", why: "A wrong measurement is worse than none. The standard for loading a build is the same."},
+  ]}
+  reason={1}
+  tell="A good build is boring. Part right, clocks right, coverage complete, three small positive slacks, no critical entries, and a short list of exceptions that somebody can explain. I do not ask for more margin than that. I ask for the list."
+>
+
+| | |
+| --- | --- |
+| Part, and the board's part | `xczu48dr-ffvg1517-2-e`, the same |
+| Clock in the constraints, and on the board | 3.255 ns, 307.2 MHz |
+| Registers without a clock | 0 |
+| WNS, WHS | +0.041 ns, +0.010 ns |
+| "All user specified timing constraints are met" | yes |
+| Critical entries in crossings and methodology | 0 |
+| Outputs without a delay | 2: `led[0]`, `led[1]` |
+
+Made up for this exercise: `examples/clean.txt` in the lab.
+
+</GutCheck>
+
+<GutCheck
+  id="f6-gut-slow-clock"
+  title="The best build so far"
+  ask="Here is another build for the same board. It has seven times the slack of the last one. Would you rather load this one?"
+  call="wrong"
+  callWhy={{
+    believe: "The slack is measured against 4.000 ns. The board gives this design 3.255 ns.",
+    check: "You can do the check in your head: 4.000 − 0.301 = 3.699 ns is what the worst path needs. The board has 3.255.",
+  }}
+  reasonPrompt="What is wrong with it?"
+  reasons={[
+    {text: "0.301 ns is too much slack for a full design", why: "It is more than usual, which is a hint. The proof is in another line."},
+    "The clock was constrained at 250 MHz, and the board runs it at 307.2 MHz",
+    {text: "The two outputs without a delay", why: "They are LEDs, as before."},
+  ]}
+  reason={1}
+  tell="Before I am pleased about slack, I ask: slack against what? With the right clock this design fails by 0.44 ns. The constraint file came from another board, and nothing in Vivado knows which board you have. So compare the clock table with the schematic or with the program that sets up the clock chip, every time."
+>
+
+| | |
+| --- | --- |
+| Clock in the constraints | 4.000 ns |
+| Clock on the board | 307.2 MHz |
+| Registers without a clock | 0 |
+| WNS, WHS | +0.301 ns, +0.012 ns |
+| "All user specified timing constraints are met" | yes |
+| Outputs without a delay | 2: `led[0]`, `led[1]` |
+
+Made up for this exercise: `examples/slow-clock.txt` in the lab.
+
+</GutCheck>
+
+What a script cannot do is know your intentions. It cannot tell that a false path is untrue, that two outputs are LEDs, or that a crossing was forgotten on purpose. So keep the sign-off in two parts: what the machine has checked, and a page in which a person explains each exception, each unconstrained pin and each waived message.<FieldNote>Keep that page next to the code and give it a date. In half a year somebody will ask why there is a false path on that register. If the answer is "I do not know any more", take it out and see what fails.</FieldNote>
+
+## Lab: judge seven builds
+
+1. Read each file in `examples/` and write your own verdict first. Then run the script.
+2. `no-clock.txt` has the largest WNS of all seven. Say in one sentence why that is no surprise.
+3. Run `python signoff.py examples/clean.txt --board xczu48dr-ffvg1517-1-e`. One line appears. Which module told you about it?
+4. Break your own design on purpose in Vivado: take one `create_clock` out, build, and run the script on the result. It is the best way to find out whether your sign-off works.
+
+## Check your work
+
+- [ ] `make test` reports 8 passed.
+- [ ] You can write the sign-off order from memory and say for each step what it protects.
+- [ ] You can name the three slacks, and for each of them what you would change if it were negative.
+- [ ] You have run the checks on a design of your own, or on one of the builds from this course.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The script finds nothing wrong with a build that you know is bad | It does not know that fault | Add a rule and an example file. That is how such scripts grow. |
+| `STOP  no timing path was found at all` | No clock, or an exception that covers everything | `report_clocks`, then `report_exceptions` |
+| `STOP  setup and hold pass, yet the report says constraints are not met` | Pulse width or bus skew | Open both reports |
+| Hundreds of methodology warnings on the first run | Normal for a design that nobody has checked before | Critical Warnings first, then one kind at a time |
+| Many unconstrained inputs and outputs early in a project | You are baselining, so you left them out on purpose | Note it, and add them before sign-off |
+| An instance from an old design is not found | A 7 series part | The table at the top, then the library guide |
+
+<Ask id="f6-ask-signoff" />
+
+## What to remember
+
+- Advice has a date. Check the names of the parts before you follow it.
+- Ask each question at the last moment when the answer is still cheap. Pins come before code, clocks before blocks.
+- There are three slacks: setup, hold and pulse width. All three must be zero or more.
+- WNS is worth nothing until you know that every register has a clock and that the clock is the one on the board.
+- A good build is boring. What you hand over is the build and a short list of explained exceptions.
+
+<Sources
+  from={{}}
+  note={<>AMD UG949 and XTP301 (the methodology and its checklist), UG1231 (its two-page summary), UG906 (timing summary, pulse width, methodology report), UG974 (the UltraScale library), and DS926 (clock buffer limits). The seven builds are made up, and <code>signoff.tcl</code> has not been run in Vivado yet.</>}
+/>

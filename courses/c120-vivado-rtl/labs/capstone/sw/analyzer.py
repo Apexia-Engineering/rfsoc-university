@@ -47,6 +47,7 @@ class Analyzer:
                                    "Program the clock chips before you touch anything behind that clock")
         if hw.ctrl.read(0x00) != CTRL_ID:
             raise RuntimeError("rf_ctrl does not answer with its ID")
+        hw.set_mixers()
         self.core = regs.Spectrum(hw.spec)
         self.control = 0
 
@@ -132,10 +133,7 @@ class Pynq:
         time.sleep(0.5)
         self.ol = ol = Overlay(bitfile, download=download)
         self._allocate = allocate
-        self.rfdc = ol.rfdc
-        self._mixer(self.rfdc.dac_tiles[2].blocks[0], 1228.8, xrfdc.MIXER_MODE_C2R, xrfdc)
-        for block in (0, 1):                # ADC_B, ADC_A
-            self._mixer(self.rfdc.adc_tiles[2].blocks[block], -1228.8, xrfdc.MIXER_MODE_R2C, xrfdc)
+        self.rfdc, self._xrfdc = ol.rfdc, xrfdc
 
         def window(name: str) -> MMIO:
             for table in (ol.ip_dict, ol.mem_dict):
@@ -147,9 +145,14 @@ class Pynq:
         self.dma = ol.axi_dma.recvchannel
         self.buffer = None
 
-    @staticmethod
-    def _mixer(block, mhz: float, mode: int, xrfdc) -> None:
+    def set_mixers(self) -> None:
         """The same settings as AMD's base overlay, so levels compare with the 101 labs."""
+        self._mixer(self.rfdc.dac_tiles[2].blocks[0], 1228.8, self._xrfdc.MIXER_MODE_C2R)
+        for block in (0, 1):                # ADC_B, ADC_A
+            self._mixer(self.rfdc.adc_tiles[2].blocks[block], -1228.8, self._xrfdc.MIXER_MODE_R2C)
+
+    def _mixer(self, block, mhz: float, mode: int) -> None:
+        xrfdc = self._xrfdc
         block.NyquistZone = 1
         block.MixerSettings = {
             "CoarseMixFreq": xrfdc.COARSE_MIX_BYPASS, "EventSource": xrfdc.EVNT_SRC_TILE,

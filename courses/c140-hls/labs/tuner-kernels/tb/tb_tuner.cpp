@@ -4,7 +4,7 @@
 // Test bench for tuner, for g++ and for Vitis HLS.
 //   tb_tuner [folder]
 // The folder holds in.txt (first line the step, then `i q`) and expected.txt (`i q`), written by
-// model.py. Writes kernel.txt beside them. Returns 0 only if every sample is identical.
+// tuner_model.py. Writes kernel.txt beside them. Returns 0 only if every sample is identical.
 #include <cstdio>
 #include <string>
 

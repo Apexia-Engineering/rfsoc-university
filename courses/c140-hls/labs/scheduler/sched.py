@@ -164,7 +164,7 @@ def schedule(loop: Loop, clock_mhz: float = 307.2, uncertainty: float = 27.0, po
     period = 1000 / clock_mhz
     usable = period * (1 - uncertainty / 100)
     if not ops:
-        return Result(0, 0, 0, {}, 0, 0, 0, 0, 0, period, usable)
+        return Result(1, 1, 1, {}, 0, 0, 0, 0, 0, period, usable)  # an II of 1 costs nothing if nothing is left
     memories = {o.memory for o in ops if o.memory}
     limit = {m: ports for m in memories}
     uses = {m: sum(o.memory == m for o in ops) for m in memories}
@@ -218,7 +218,7 @@ def energy(_: argparse.Namespace | None = None) -> Loop:
 
 def forgotten(_: argparse.Namespace | None = None) -> Loop:
     k = energy()
-    k.name, k.about = "forgotten", "the energy loop, but nobody returns or stores the sum"
+    k.name, k.about = "forgotten", "the energy loop, with the sum written to an argument passed by value"
     for o in k.ops:
         o.output = False
     return k
@@ -317,18 +317,17 @@ def overlap(res: Result, iterations: int) -> str:
 
 def report(loop: Loop, res: Result, show: int = 0) -> str:
     lines = [f"{loop.name}: {loop.about}", f"clock {res.clock_ns:.3f} ns, of which {res.usable_ns:.3f} ns may hold logic"]
-    if not res.start:
-        return "\n".join([*lines, "no result ever leaves this loop, so nothing is left to build:", "latency 0, II -, no multipliers, no memory"])
-    lines += ["", table(loop, res), ""]
-    if show:
+    lines += ["", table(loop, res), ""] if res.start else [""]
+    if show and res.start:
         lines += [overlap(res, show), ""]
     lines += [
         f"II the memory ports allow       {res.ii_ports}",
         f"II the loop's own results allow {res.ii_loop}",
         f"II                              {res.ii}",
         f"clocks for one iteration        {res.depth}",
-        f"clocks for the loop             ({loop.trip} - 1) x {res.ii} + {res.depth} = {res.latency}, or {res.latency * res.clock_ns / 1000:.3f} us",
+        "clocks for the loop             " + (f"({loop.trip} - 1) x {res.ii} + {res.depth} = {res.latency}, or {res.latency * res.clock_ns / 1000:.3f} us" if res.start else "0"),
         f"iterations per second           {1000 / res.clock_ns / res.ii:.1f} million",
+        f"operations in one iteration     {len(res.start)}",
         f"multipliers {res.multipliers}, adders {res.adders}, values waiting between clocks {res.registers} bits",
     ]
     return "\n".join(lines)

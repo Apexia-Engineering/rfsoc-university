@@ -50,6 +50,8 @@ MUTATIONS = [
     ("overflow: Q not checked", "spectrum_ctrl.sv", " || at_rail(data_q[31:18])", ""),
     ("overflow: 0x8000 not checked", "spectrum_ctrl.sv", " || (x == 14'h2000)", ""),
     ("overflow: input pin not connected", "spectrum_ctrl.sv", "over_q ||", "1'b0 ||"),
+    ("bus: a second write overruns the first answer", "axil_regs.sv", "have_data && !s_axi_bvalid", "have_data"),
+    ("bus: answer before the data", "axil_regs.sv", "if (have_addr && have_data &&", "if (have_addr &&"),
     ("registers: start while busy", "axil_regs.sv", " & ~busy;", ";"),
     ("registers: power readable while busy", "axil_regs.sv", "if (was_done && done) s_axi", "s_axi"),
     ("registers: byte strobes ignored", "axil_regs.sv", "if (wbyte0) begin", "if (1'b1) begin"),

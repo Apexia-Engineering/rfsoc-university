@@ -106,10 +106,12 @@ def main() -> int:
     p.add_argument("--before", type=float)
     p.add_argument("--after", type=float)
     p.add_argument("--skew", type=float)
-    p.add_argument("--clock", default="rx_clk")
-    p.add_argument("--port", default="{rx_d[*]}")
+    p.add_argument("--clock", help="name of the clock in the printed constraints")
+    p.add_argument("--port")
     a = p.parse_args()
     ddr = a.case == "ddr-in"
+    a.clock = a.clock or ("rx_clk" if ddr else "sys_clk")
+    a.port = a.port or ("{tx_d[*]}" if a.case == "system-out" else "{rx_d[*]}")
     if a.case == "system-in":
         d = system_in(a.period, a.tco, a.data_trace, a.clk_to_chip, a.clk_to_fpga)
     elif a.case == "system-out":

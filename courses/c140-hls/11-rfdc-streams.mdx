@@ -1,0 +1,368 @@
+---
+title: "HLS blocks between RFDC streams"
+sidebar_label: "11. Between RFDC streams"
+sidebar_position: 11
+description: Put HLS kernels behind an RF-ADC and in front of an RF-DAC, process eight samples per clock, and prove that no sample is lost.
+tools: [python, vitis, vivado]
+weight: core
+matters: A converter never waits. Most HLS designs that fail on an RFSoC fail here, and their reports look perfect.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+rfsoc_book:
+  chapters: [9, 11]
+  note: What happens inside the RF-ADC and RF-DAC before and after these streams.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import staleFig from './figures/m11-stale.json';
+import stalePuzzle from './exercises/stale-samples.wave.json';
+import lanesSrc from '!!raw-loader!./labs/wide-stream/src/lanes.h';
+import wideSrc from '!!raw-loader!./labs/wide-stream/src/wide.cpp';
+import toneSrc from '!!raw-loader!./labs/wide-stream/src/tone_source.cpp';
+import ratesSrc from '!!raw-loader!./labs/wide-stream/rates.py';
+
+By the end of this module you can connect an HLS kernel to the streams of the <Term>RFDC</Term>: pick the right number of samples per clock, write a kernel that handles eight at once, and show with a stopwatch that nothing was lost. You also know why the first samples after a pause are old.
+
+**You need:** modules [8](./08-fir-mixer-nco.mdx) and [9](./09-fft-and-averaging.mdx), and module [3](./03-interfaces.mdx) for the stream interfaces. Course [120](../c120-vivado-rtl) builds the block design around the converter. Work in `labs/wide-stream`.
+
+## A stream with bad manners
+
+<Term>AXI4-Stream</Term> is a polite protocol. The source waits with its word until the sink is ready. The RFDC uses the same wires, and it is not polite. It follows its sample clock and nothing else. AMD's product guide says it in the port tables:
+
+| Port | What the protocol says | What the RFDC does |
+| --- | --- | --- |
+| RF-ADC `TREADY` (an input of the RFDC) | The source waits while it is low | It is not used. The next sample comes anyway |
+| RF-DAC `TVALID` (an input of the RFDC) | The sink ignores the data while it is low | It is not used. The DAC takes what is on the wires |
+
+So a kernel behind the ADC must be ready on every clock, and a kernel in front of the DAC must have a word on every clock. There is no error message for the times when it does not.
+
+The words themselves, on a chip with dual ADC tiles such as the one on the RFSoC 4x2 and the ZCU208:
+
+- I and Q of one ADC come on **two streams**: the even one carries I, the odd one Q. ADC_A of the 4x2 uses `m22_axis` and `m23_axis`.
+- I and Q for a DAC go out on **one stream**, interleaved: I, Q, I, Q, with the first I in the lowest 16 bits.
+- Every sample has 16 bits. The oldest one sits in the lowest bits of the word.
+- The ADC has 14 bits, aligned to the top of each 16-bit word. So full scale is the same number as for 16 bits.
+
+How many samples share a word? As many as the clock demands:
+
+$$
+\text{samples per clock} = \frac{\text{converter rate} / \text{decimation}}{\text{stream clock}}
+$$
+
+At 4915.2 MSPS with decimation by 16 and a clock of 307.2 MHz that is one complex sample. With decimation by 2, as in AMD's base overlay, it is eight, in two words of 128 bits.
+
+<NumericAnswer
+  id="c140-lanes-needed"
+  title="How many lanes?"
+  prompt="An RF-ADC runs at 4915.2 MSPS and sends real samples without decimation. Your kernel closes timing at 409.6 MHz with an II of 1. How many samples must it take per clock?"
+  answer={12}
+  tolerance={0.1}
+  unit="samples"
+  traps={[
+    {value: 16, why: "That is for 307.2 MHz. At 409.6 MHz fewer are enough."},
+    {value: 6, why: "That would be right for decimation by 2."},
+    {value: 24, why: "Real samples count once. There is no Q here."},
+  ]}
+  explain="4915.2 / 409.6 = 12 samples of 16 bits, a word of 192 bits. That is the widest word a Gen 3 RFDC offers per stream."
+/>
+
+## Keep up, or lose samples for ever
+
+An II of 1 says: the loop starts a new turn on every clock. It does not say how many samples a turn handles, and it says nothing about the time between two calls. Both must be right:
+
+$$
+\text{clock} \times \frac{\text{lanes}}{\text{II}} \times \frac{\text{turns}}{\text{turns} + \text{pause between calls}} \;\ge\; \text{sample rate}
+$$
+
+<GutCheck
+  id="c140-gut-ii-one"
+  title="II = 1, timing met"
+  ask="This kernel sits behind an RF-ADC that decimates by 2 and sends eight samples per clock at 307.2 MHz. C simulation passes. The report says II = 1 for the loop LANES, and timing is met at 307.2 MHz. Does it keep up?"
+  call="wrong"
+  callWhy={{
+    believe: "II = 1 for which loop? How many clocks pass between two reads of the stream?",
+    check: "You can answer it from the code alone. Count the clocks for one word.",
+  }}
+  reasons={[
+    "One word takes eight turns of the inner loop, so eight clocks, and a new word arrives on every clock: seven of eight are lost",
+    {text: "The outer loop has no PIPELINE pragma, so its II is unknown", why: "It is known well enough. It contains eight turns, and no pragma on the outside makes them fewer."},
+    {text: "A for loop without an end does not synthesize", why: "It does. A kernel that runs for ever is normal in front of a converter."},
+  ]}
+  reason={0}
+  tell="I never ask for the II. I ask how many samples go in per clock, and I multiply by the clock. 307.2 million here, and the converter sends 2457.6 million. The report is right about everything it says. It just does not know that there is a converter."
+>
+
+```cpp
+WORDS:
+  for (;;) {
+    word_t w = s_axis.read();                  // 8 samples of 16 bits
+  LANES:
+    for (int k = 0; k < 8; k++) {
+#pragma HLS pipeline II=1
+      out.write(process(w.range(16 * k + 15, 16 * k)));
+    }
+  }
+```
+
+</GutCheck>
+
+Keep the arithmetic at hand. The lab has it as a small program:
+
+```bash
+cd courses/c140-hls/labs/wide-stream
+make rates
+```
+
+```text
+one lane, II 1, decimate by 16
+    converter 307.2 MSPS, kernel 307.2 MSPS: keeps up
+one lane, II 1, decimate by 2
+    converter 2457.6 MSPS, kernel 307.2 MSPS: loses 87.50 % of the samples
+eight lanes, II 1, decimate by 2
+    converter 2457.6 MSPS, kernel 2457.6 MSPS: keeps up
+eight lanes, II 2, decimate by 2
+    converter 2457.6 MSPS, kernel 1228.8 MSPS: loses 50.00 % of the samples
+one lane, II 1, 4096 per call, 12 clocks between calls, FIFO 1024
+    converter 307.2 MSPS, kernel 306.3 MSPS: loses 0.29 % of the samples, first loss after 1.14 ms
+```
+
+The last one deserves its own look, because it passes most tests.
+
+<GutCheck
+  id="c140-gut-one-millisecond"
+  title="It works for a millisecond"
+  ask="A kernel handles blocks of 4096 samples. Somebody noticed a few clocks of pause between two calls and put a FIFO of 1024 samples in front. Short captures are now perfect. Long ones have gaps. The proposal: make the FIFO 16 times deeper. Do you agree?"
+  call="wrong"
+  callWhy={{
+    believe: "Divide the depth of the FIFO by the number of clocks the kernel pauses per block. What does 16 times more buy?",
+    check: "The table is the check. At which block does it start, and what is special about that number?",
+  }}
+  reasons={[
+    "The kernel is slower than the converter on average, so any FIFO fills up. A deeper one only moves the first loss from 1.1 to 18 ms",
+    {text: "The FIFO must be a power of two deeper than the block", why: "No depth helps, as long as more goes in than comes out."},
+    {text: "The gaps come from the processor reading too slowly", why: "The samples are already missing at the input of the kernel. It starts after 85 blocks every time, and software is not that regular."},
+  ]}
+  reason={0}
+  tell="Twelve clocks of pause per block, 1024 places: 1024 through 12 is 85 blocks, and block 86 is the first that loses something. The numbers fit, so I know the cause. A FIFO is for a kernel that is late now and then. This one is late always. The cure is a loop that does not end, or a clock that is a little faster than the converter's."
+>
+
+```text
+blocks in a row     16      64      85      86     128     1024
+samples lost         0       0       0       8     512    11264
+```
+
+Simulated: 12 clocks of pause after every 4096 samples, and a FIFO of 1024.
+
+</GutCheck>
+
+The cure is the one from module 9: one loop for the whole run.
+
+### The stopwatch test
+
+There is a check that needs no logic analyzer, and it catches every kind of pause. A run over $n$ samples must take exactly $n / f_s$. 65,536 frames of 4096 samples at 307.2 MSPS are 873.8 ms. If the kernel ever makes the converter wait, samples go by, the kernel has to wait for others in their place, and **the run takes longer**.
+
+<Limits id="c140-long-run" />
+
+<NumericAnswer
+  id="c140-stopwatch"
+  title="Read the stopwatch"
+  prompt="You time a run of 16,384 frames of 4096 samples at 307.2 MSPS. It takes 219.5 ms. How many percent of the samples were lost while it ran?"
+  answer={0.48}
+  tolerance={0.04}
+  unit="%"
+  hint="First compute how long the samples themselves take. The kernel received all the samples it wanted, and in the extra time the converter went on sending."
+  traps={[
+    {value: 1.05, why: "That is the extra time in ms. Divide it by the whole duration to get a share."},
+    {value: 0, why: "16384 × 4096 / 307.2 MHz is 218.45 ms. The run took longer."},
+    {value: 48, tolerance: 5, why: "Check the decimal point: 1.05 ms out of 219.5 ms."},
+  ]}
+  explain="16384 × 4096 / 307.2 = 218,453 µs = 218.45 ms. The run took 1.05 ms longer, in which 1.05 / 219.5 = 0.48 % of all samples went by. Repeat it with twice the frames to make sure that it is not your software: lost samples grow with the length of the run, and software overhead does not."
+/>
+
+## Eight samples at once
+
+With more than one sample per clock the question changes. Not "what do I do with this sample?" but "what do I do with these eight, which follow each other?" The kernel in the lab tunes and decimates the base overlay's stream: eight complex samples in, one out, on every clock.
+
+<CodeBlock language="cpp" title="labs/wide-stream/src/wide.cpp">{wideSrc}</CodeBlock>
+
+Three things are different from module 8.
+
+**The oscillator has eight phases.** Lane $k$ is $k$ samples later than lane 0, so its phase is ahead by $k$ steps. The next word starts 8 steps later. And each lane needs its own copy of the table, because a memory has only two ports.
+
+**The filter slides by eight.** The window moves by a whole word on each clock.
+
+**Only one output is computed.** The filter decimates by 8, so seven of eight outputs would be thrown away. The code computes only the one that is due. That is why 64 taps cost no more multipliers than in a filter at one sample per clock: 32 per rail, thanks to the symmetry.
+
+Your part is `src/lanes.h`. The starter takes the lanes in the wrong order and gives all of them the same phase:
+
+<CodeBlock language="cpp" title="labs/wide-stream/src/lanes.h">{lanesSrc}</CodeBlock>
+
+```bash
+make lines TONE=420 LO=400 SRC=src     # what your version makes of one tone
+make test
+```
+
+<GutCheck
+  id="c140-gut-lane-order"
+  title="One clean line"
+  ask="Somebody tests a wide tuner. One tone in, one line out, at the right frequency, no spurs anywhere. The level changes with the input frequency, and he blames the filter. Four rows of his log. What do you say?"
+  call="wrong"
+  callWhy={{
+    believe: "The filter sees all four tones close to 0 Hz, where it is flat. So where do 19 and 30 dB go?",
+    check: "Compare rows two and three. In both the output lies in the flat part of the filter. What differs is the input.",
+  }}
+  reasons={[
+    "The level falls with the frequency before the mixer: the samples inside each word are in the wrong order",
+    {text: "The filter's pass band is too narrow", why: "30 MHz at the output reads −6.6 and 20 MHz reads −25.6. A low-pass filter would do the opposite."},
+    {text: "The oscillator has too few phase bits", why: "That makes weak spurs and does not touch the level of the tone."},
+  ]}
+  reason={0}
+  tell="A clean line proves little when a decimation by 8 follows, because the images of a lane fault all fold onto the tone itself. What is left is a wrong level. So I sweep the input frequency and not the output frequency. Slow signals hardly change inside one word, and so the order does not matter to them. At 400 MHz the signal turns by almost 60 degrees from one sample to the next, and then the order is everything."
+>
+
+```text
+tone (MHz)    oscillator (MHz)    line at (MHz)    level (dBFS)
+      5.0                 0.0              5.0            -6.0
+     30.0                 0.0             30.0            -6.6
+    420.0               400.0             20.0           -25.6
+    450.0               400.0             50.0           -36.5
+```
+
+Each tone went in at −6.0 dBFS. Simulated with the lab's model and the lanes of each word reversed.
+
+</GutCheck>
+
+<Quiz
+  id="c140-lane-zero"
+  title="Who is the oldest?"
+  questions={[
+    {
+      prompt: "A word from the RF-ADC arrives in a 128-bit `ap_uint`. Where is the sample that was taken first?",
+      choices: [
+        "In `w.range(15, 0)`",
+        {text: "In `w.range(127, 112)`, because time runs from left to right", why: "On paper we write the highest bits on the left. The converter fills the word from the lowest bits up."},
+        {text: "It depends on the decimation", why: "The decimation changes the number of samples in a word, not their order."},
+      ],
+      answer: 0,
+      explain: "Lane 0 is the oldest and sits in the lowest 16 bits. Remember it by how memory works: the first sample ends up at the lowest address.",
+    },
+  ]}
+/>
+
+## The first samples after a pause are old
+
+A kernel that runs only now and then, such as an analyzer that takes one spectrum per command, has one more surprise. Vitis HLS puts a register at every AXI4-Stream input, by default in both directions. Two words fit into it. While the kernel rests, the converter fills that register, and everything after that is lost.
+
+<WaveDraw puzzle={stalePuzzle} />
+
+So the first words of the next run are <Term>stale samples</Term>. Then the signal jumps. How bad is that? For a spectrum with a Hann window, two old samples do no harm at all, because the window starts at zero and hides them. With a FIFO of 1024 words in front of the kernel it is another story:
+
+<Plot data={staleFig} alt="Two spectra of a tone at 1300 MHz. In the second run the tone stands 90 dB above a flat noise floor. In the first run after a pause the tone has wide skirts, at minus 50 dBFS 2 MHz away from it, falling slowly to both sides." caption="One frame each. In the first run, a quarter of the frame is from before the pause. Simulated, with a 1024-word FIFO in front of the kernel." />
+
+If the first measurement after a pause has skirts and the second has none, you do not have phase noise. Throw away more samples at the start of each run than can wait anywhere between the converter and the kernel. The capstone drops 64, which costs 0.2 µs.<FieldNote>A time-domain capture has no window to hide behind. There even two stale samples are a click at the start of every record, and somebody will spend a day looking for it in the analog part.</FieldNote>
+
+## Toward the DAC
+
+On the way out the roles change. Now the kernel must deliver on every clock:
+
+<CodeBlock language="cpp" title="labs/wide-stream/src/tone_source.cpp">{toneSrc}</CodeBlock>
+
+With `step` at 0 this is a constant, and the DAC's own mixer turns a constant into one clean tone at its oscillator's frequency. With any other step the constant swings as a cosine. A cosine is two rotations in opposite directions, so the DAC sends **two** tones, one on each side. That is a handy way to get a two-tone signal from a single DAC.
+
+<Quiz
+  id="c140-dac-starve"
+  title="What does the DAC send?"
+  questions={[
+    {
+      prompt: "A waveform kernel in front of the DAC has an II of 2. It drives a new word with TVALID high on every second clock. What comes out of the DAC?",
+      choices: [
+        "On the clocks in between, the DAC takes whatever is on the data wires, so the waveform is distorted, with strong lines at multiples of half the stream clock",
+        {text: "The same waveform at half the speed", why: "The DAC does not slow down. It takes a word on every clock."},
+        {text: "The waveform with zeros in between, because TVALID is low", why: "The RFDC does not look at TVALID. Nothing replaces the data by zeros, unless you do it."},
+      ],
+      answer: 0,
+      explain: "If the kernel holds its last word, each word is used twice. If it does not, the DAC gets something else. In both cases the output repeats with half the clock, and that makes lines spaced by half the clock.",
+    },
+  ]}
+/>
+
+## Put it between the converters
+
+In a Vivado block design the kernel is one IP with a few rules. These steps come from AMD's documents and have not been run by us. Module 12 has the complete script.
+
+1. Connect `s_axis_i` to the even stream and `s_axis_q` to the odd one. The kernel reads one word from each, so they stay together.
+2. Run `ap_clk` from the same clock as the stream, `m2_axis_aclk` for ADC tile 226. A second clock of the same frequency is not the same clock.
+3. Hold `ap_rst_n` until that clock runs.
+4. Put a logic analyzer on `TVALID` and `TREADY` of the input. From the first sample of a run to its last, `TREADY` must never be low.
+5. Time a long run.
+
+<GutCheck
+  id="c140-gut-tready-low"
+  title="TREADY goes low"
+  ask="The analyzer triggers on TREADY low while the kernel is not idle. It triggers in every run. TVALID is high, TREADY is low, the kernel is busy: samples are going by. The kernel is the capstone's, set to a single frame. It drops 64 old samples and then needs 4096. Did you find a fault?"
+  call="believe"
+  callWhy={{
+    wrong: "Samples go by, that is true. Count how many the kernel had taken before. Did it want more?",
+    check: "The first row has the number you need. Compare it with what this run asks for.",
+  }}
+  reasons={[
+    "It had taken 4160 samples, 64 and 4096, which is all it wanted. The rest of the run only empties the FFT",
+    {text: "The RFDC ignores TREADY, so it does not matter when it is low", why: "It matters very much while the kernel still wants samples. The RFDC ignores it, and so the sample is gone."},
+    {text: "TREADY must be low at times, or the FIFOs would overflow", why: "A kernel that keeps up never has to say wait. While it takes samples, TREADY must be high on every clock."},
+  ]}
+  reason={0}
+  tell="I do not ask whether TREADY went low. I ask after how many samples. 4160 is exactly one run, so the input part has done its job and gone home, while the last frame is still on its way through the FFT. If it had been 1311, or a different number each time, I would be worried."
+>
+
+```text
+samples taken before TREADY fell      4160
+clocks from there to ap_idle          about 4200
+TREADY low before sample 4160         never
+```
+
+Worked out from the kernel's loops, as an example of what to write down. Not recorded on a board.
+
+</GutCheck>
+
+If you want the kernel itself to notice a missing sample, use a read that does not block. `read_nb` is allowed on an AXI4-Stream input, `write_nb` on an output is not. In a loop with an II of 1 that never stalls, a turn in which `read_nb` returns `false` is a clock without a sample. Be clear about what this finds: a converter that did not send. It does not find the samples that were lost because **the kernel** was not ready. For those you have the stopwatch.
+
+<Ask id="c140-ask-cannot-wait" />
+
+<details>
+<summary>The rate calculator: <code>rates.py</code></summary>
+
+<CodeBlock language="python" title="labs/wide-stream/rates.py">{ratesSrc}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes with your `src/lanes.h`.
+- [ ] For your own design you can write down three numbers: samples per second from the converter, samples per second into the kernel, and the clocks between two calls.
+- [ ] You know the duration of a run of your design to within a millisecond, before you measure it.
+- [ ] You can explain why a clean line is not enough to accept a wide tuner.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The level of a tone depends on its input frequency | Lane order, or one phase for all lanes | Lane 0 in the lowest bits; phase `+ k * step` |
+| The tone is at one eighth of the distance | The phase advances by one step per word | `phase += LANES * step` |
+| Short runs are good, long ones have gaps | The kernel is slower than the converter on average | One loop for the whole run; no deeper FIFO |
+| A run takes twice as long as it should | An II of 2 | Read the report for every loop, not only the top |
+| The first record after a pause differs from the next | Stale samples | Drop the first words of each run |
+| `TREADY` goes low and every report is clean | Something behind the kernel waits | Look at the output stream first: backpressure travels upstream |
+
+## What to remember
+
+- The RF-ADC ignores `TREADY` and the RF-DAC ignores `TVALID`. Nobody tells you when a sample is lost.
+- Samples per second into the kernel = clock × lanes / II, minus the pauses between calls. Compare that number, not the II.
+- A FIFO helps a kernel that is late sometimes. It cannot help one that is slow.
+- Time a long run. Any loss makes it longer.
+- Sweep the frequency at the input of a wide design. Slow signals hide lane faults.
+
+<Sources
+  from={{}}
+  note={<>AMD PG269, <i>Zynq UltraScale+ RFSoC RF Data Converter Gen 1/2/3/DFE LogiCORE IP Product Guide</i> (port tables for the RF-ADC and RF-DAC streams, interface data formats, data and clock rates, FIFO overflow). AMD UG1399, <i>Vitis High-Level Synthesis User Guide</i> (registered AXI4-Stream interfaces, non-blocking reads and writes, block-level protocols). Real Digital, <i>RFSoC 4x2 Reference Manual</i>, Rev A6 (ADC pin table). All tables and spectra on this page are computed by the lab or by <code>figures/make_figures_b.py</code>.</>}
+/>
