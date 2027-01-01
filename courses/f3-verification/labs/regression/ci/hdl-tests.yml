@@ -1,0 +1,69 @@
+# Run the HDL tests on every push, and look for new trouble every night.
+# In your own repository this file goes in .github/workflows/. RFSoC University, F3 module 7.
+name: hdl-tests
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "23 3 * * *"                  # every night at 03:23 UTC, on the default branch
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash                           # bash with pipefail: a failure inside a pipe counts
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04                 # a fixed image, not "latest": tools change only when you say so
+    timeout-minutes: 20                   # a test that hangs costs 20 minutes, not six hours
+    strategy:
+      fail-fast: false                    # one broken block must not hide the state of the others
+      matrix:
+        lab: [architecture, golden-model, cocotb-depth, capstone]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Simulators
+        run: sudo apt-get update && sudo apt-get install -y ghdl iverilog libpython3-dev
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Python packages, at pinned versions
+        run: pip install -r requirements.txt
+      - name: Test
+        run: make -C courses/f3-verification/labs/${{ matrix.lab }} solution | tee test.log
+      - name: Keep the logs when something fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.lab }}
+          path: |
+            test.log
+            courses/f3-verification/labs/${{ matrix.lab }}/build/**/*.log
+            courses/f3-verification/labs/${{ matrix.lab }}/build/**/results.xml
+
+  seeds:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Simulators
+        run: sudo apt-get update && sudo apt-get install -y iverilog libpython3-dev
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      # A push runs the same 200 seeds every time, so a red result is about the change.
+      - name: The fixed seeds
+        if: github.event_name != 'schedule'
+        working-directory: courses/f3-verification/labs/regression
+        run: python3 regress.py --rtl solution --seeds 1:200 --depth 4 16
+      # The night runs seeds nobody has run. The log says which, so any failure can be repeated.
+      - name: New seeds
+        if: github.event_name == 'schedule'
+        working-directory: courses/f3-verification/labs/regression
+        run: python3 regress.py --rtl solution --random 5000 --depth 4 16

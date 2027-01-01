@@ -51,6 +51,8 @@ def test_prediction_matches_a_measured_model():
     # One jitter value, 51 fs, explains DS926's noise at 3.5 GHz. See module 4.
     snr, sinad, bits = specs.predict(3500, ds926.NSD_EXTERNAL_CLOCK)
     r = specs.measure_model(3500)
+    assert r.tone_dbfs == pytest.approx(-1.0, abs=0.1)
+    assert r.nsd == pytest.approx(ds926.NSD_EXTERNAL_CLOCK[3500], abs=0.3)
     assert r.snr == pytest.approx(snr, abs=0.3)
     assert r.sinad == pytest.approx(sinad, abs=0.3)
     assert r.enob == pytest.approx(bits, abs=0.06)

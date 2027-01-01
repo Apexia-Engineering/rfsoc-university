@@ -1,0 +1,345 @@
+---
+title: "SmartConnect and the address map"
+sidebar_label: "6. SmartConnect and addresses"
+sidebar_position: 6
+description: Join registers and DMA engines to the processor with SmartConnect, give every master a complete address map, and keep one dead peripheral from freezing the whole system.
+tools: [vivado, ghdl, iverilog, cocotb]
+weight: core
+matters: A wrong address gives an error. A peripheral without a clock freezes the processor. Engineers who know the difference lose minutes instead of days.
+engineer_review: pending
+tool_check: pending
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import guardV from '!!raw-loader!./labs/axil-guard/rtl/axil_guard.v';
+import guardVhd from '!!raw-loader!./labs/axil-guard/rtl/axil_guard.vhd';
+import busMap from '!!raw-loader!./labs/bus-map/bus_map.py';
+
+By the end of this module you can connect register blocks and DMA engines with SmartConnect, write their address maps from Tcl, check the map of every master in a design, and put a guard in front of a peripheral whose clock can stop.
+
+**You need:** modules 1 to 5 of this course, and [F7 module 9](../f7-building-blocks/09-interconnect.mdx), which explains what an interconnect and an address map are. The two labs here run without Vivado.
+
+## What you ask SmartConnect to do
+
+<Term>SmartConnect</Term> is the junction of a block design. It looks at the address of each transaction and sends it to one slave. On the way it also repairs every mismatch between the two sides: bus width, clock, and protocol. You do not set those up. You connect the two ends, and the tool reads what each one needs.
+
+What you do set is small:
+
+| Parameter | Meaning | In a converter design |
+| --- | --- | --- |
+| `NUM_SI` | Number of masters that connect to it | 1 for registers: the processor. One for each DMA engine on the memory side |
+| `NUM_MI` | Number of slaves behind it | One for each register block |
+| `NUM_CLKS` | Number of clock pins | One for each **different** clock among its neighbours |
+
+Give it one clock pin for each clock source, and no more. SmartConnect works out which port belongs to which clock. If a port uses a clock that is not connected to it, validation stops with an error.
+
+Most RFSoC designs have two of them, and it pays to keep them apart:
+
+```mermaid
+flowchart LR
+  PS[Processor] -- "HPM0, 100 MHz" --> SC1[SmartConnect<br/>registers]
+  SC1 --> R1[RF Data Converter<br/>256 KB]
+  SC1 --> R2[DMA registers<br/>64 KB]
+  SC1 --> R3[your registers<br/>4 KB]
+  D1[DMA, capture] -- "128 bit" --> SC2[SmartConnect<br/>memory]
+  D2[DMA, playback] -- "128 bit" --> SC2
+  SC2 -- "HP0" --> DDR[(PS DDR4)]
+```
+
+The one on the left carries a few words a second, and it should be small. If all its slaves are 32-bit AXI4-Lite, SmartConnect builds itself in a low-area form that handles one transaction at a time. The one on the right carries gigabytes a second. Put one wide memory port on the left one, and it has to be built for speed for everybody.
+
+AMD's base overlay for the 4x2 uses the older AXI Interconnect in the same two places. It does the same job with more settings.
+
+## Build it from Tcl
+
+Here is the register side of a design, written as you would keep it in git. It joins the processor to the RF Data Converter and to one block of your own, on two clocks:
+
+```tcl
+set sc [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 sc_regs]
+set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI {2} CONFIG.NUM_CLKS {2}] $sc
+
+connect_bd_intf_net [get_bd_intf_pins ps/M_AXI_HPM0_FPD] [get_bd_intf_pins sc_regs/S00_AXI]
+connect_bd_intf_net [get_bd_intf_pins sc_regs/M00_AXI]   [get_bd_intf_pins rfdc/s_axi]
+connect_bd_intf_net [get_bd_intf_pins sc_regs/M01_AXI]   [get_bd_intf_pins my_regs/s_axil]
+
+connect_bd_net [get_bd_pins ps/pl_clk0]    [get_bd_pins sc_regs/aclk]
+connect_bd_net [get_bd_pins rfdc/clk_adc2] [get_bd_pins sc_regs/aclk1]
+connect_bd_net [get_bd_pins rst_axi/peripheral_aresetn] [get_bd_pins sc_regs/aresetn]
+
+assign_bd_address -offset 0xA0000000 -range 0x00040000 \
+  -target_address_space [get_bd_addr_spaces ps/Data] [get_bd_addr_segs rfdc/s_axi/Reg]
+assign_bd_address -offset 0xA0040000 -range 0x00001000 \
+  -target_address_space [get_bd_addr_spaces ps/Data] [get_bd_addr_segs my_regs/s_axil/reg0]
+validate_bd_design
+```
+
+`my_regs` sits on `rfdc/clk_adc2`, the clock of a converter tile, because its registers control logic in the sample path. Keep that in mind. It is about to matter.
+
+Write the addresses down yourself, as above. `assign_bd_address` with no arguments also works, and so does **Assign All** in the Address Editor. Both choose for you, and the choice may change when somebody adds a block. Then your software reads the wrong registers, and nothing reports an error.
+
+<Parsons
+  id="c120-bd-slave-order"
+  title="Add one register block"
+  prompt="Put the Tcl steps in an order that works. Two do not belong."
+  lines={[
+    "set_property CONFIG.NUM_MI {3} $sc",
+    "connect_bd_intf_net sc_regs/M02_AXI to the new block",
+    "connect_bd_net the block's clock and reset",
+    "assign_bd_address -offset ... -range ...",
+    "validate_bd_design",
+    "save_bd_design",
+  ]}
+  distractors={[
+    {text: "set_property CONFIG.NUM_SI {2} $sc", why: "NUM_SI counts masters. A register block is a slave, so it needs one more MI."},
+    {text: "assign_bd_address before connecting M02_AXI", why: "A block that is not connected to a master has no place in that master's map yet."},
+  ]}
+/>
+
+## Where a block may go
+
+Three rules, from [F7](../f7-building-blocks/09-interconnect.mdx): the range is a power of two and at least 4 KB, the base is a multiple of the range, and ranges do not overlap. The second rule leaves gaps, and the gaps are correct. `bus_map.py` places blocks in order, each at the lowest address the rule allows:
+
+```bash
+cd courses/c120-vivado-rtl/labs/bus-map
+python3 bus_map.py --place 64K 4K 256K 64K --from 0xA0000000
+```
+
+```text
+  64 KB  0x0A0000000 to 0x0A000FFFF
+   4 KB  0x0A0010000 to 0x0A0010FFF
+ 256 KB  0x0A0040000 to 0x0A007FFFF
+  64 KB  0x0A0080000 to 0x0A008FFFF
+```
+
+<NumericAnswer
+  id="c120-next-base"
+  title="The next free place"
+  prompt="A design uses 0xA0000000 to 0xA0010FFF. You add a block with a range of 128 KB. How many KB above 0xA0000000 is the lowest base address you may give it?"
+  answer={128}
+  tolerance={0.1}
+  unit="KB"
+  traps={[
+    {value: 68, why: "68 KB, 0xA0011000, is the first free address. It is not a multiple of 128 KB."},
+    {value: 64, why: "64 KB, 0xA0010000, belongs to the block that ends at 0xA0010FFF. It is also not a multiple of 128 KB."},
+    {value: 256, why: "That works. It is not the lowest: 128 is already a multiple of 128, and it is free."},
+  ]}
+  explain="The base must be a multiple of 128 KB = 0x20000. 0xA0000000 is taken, so the next one is 0xA0020000, 128 KB up. The 60 KB between the two blocks stay empty."
+/>
+
+<GutCheck
+  id="c120-gut-hole-in-map"
+  title="188 KB of nothing"
+  ask="A reviewer sees the map above and says that the tool wastes addresses: nothing lives between 0xA0011000 and 0xA003FFFF. Is the map right as it is?"
+  call="believe"
+  callWhy={{
+    check: "There is nothing to measure. Divide each base by its range, and you are done.",
+    wrong: "Try to close the gap. At which address would you put the 256 KB block, and is that a multiple of 256 KB?",
+  }}
+  reasons={[
+    "0xA0040000 is the first multiple of 256 KB after the small blocks, so a gap has to be there",
+    {text: "The gap is kept for blocks you add later", why: "You may use it for that. It is not why it exists."},
+    {text: "SmartConnect needs empty addresses to separate its slaves", why: "No. Two ranges may touch, as the last two in this map do."},
+  ]}
+  reason={0}
+  tell="Base divided by range has to be a whole number, and that is the only question to ask of a gap. An empty address costs nothing: it is a number nobody uses, not memory somebody paid for. If the gap bothers you, place the large blocks first, and it goes away."
+>
+
+```text
+  64 KB  0x0A0000000 to 0x0A000FFFF
+   4 KB  0x0A0010000 to 0x0A0010FFF
+ 256 KB  0x0A0040000 to 0x0A007FFFF
+  64 KB  0x0A0080000 to 0x0A008FFFF
+```
+
+</GutCheck>
+
+<Limits id="c120-map-range" />
+
+## Every master has a map of its own
+
+Open the Address Editor of a design with a DMA engine, and you find more than one list. Each master has its own <Term>address space</Term>. The processor's list says where the registers are. The DMA's list says which memory the DMA can write.
+
+A Zynq UltraScale+ shows its DDR memory to the PL in two pieces:
+
+| Piece | Addresses | On a board with 4 GB, such as the RFSoC 4x2 |
+| --- | --- | --- |
+| `DDR_LOW` | from `0x0000_0000`, 2 GB | the first 2 GB |
+| `DDR_HIGH` | from `0x8_0000_0000` | the other 2 GB |
+
+If only the first piece is in a DMA's map, the DMA works until somebody gives it a buffer in the second. `bus_map.py` reads the Tcl that Vivado writes, lists every address space, and looks for exactly this. Here it is on the RFSoC 4x2 base overlay (some lines are cut here):
+
+```bash
+python3 bus_map.py maps/base_overlay.csv
+```
+
+```text
+zynq_ultra_ps_e_0/Data: 28 ranges, 0x80000000 to 0x11FFFFFFFF
+CMAC/axi_dma/Data_MM2S: 1 range, 0x0 to 0x7FFFFFFF
+CMAC/axi_dma/Data_S2MM: 1 range, 0x0 to 0x7FFFFFFF
+radio/receiver/channel_00/axi_dma_imag/Data_S2MM: 2 ranges, 0x0 to 0xFFFFFFFFF
+...
+check: address_remap_0/M_AXI_out: reaches only the first 2 GB of the PS memory
+check: CMAC/axi_dma/Data_MM2S: reaches only the first 2 GB of the PS memory
+check: CMAC/axi_dma/Data_S2MM: reaches only the first 2 GB of the PS memory
+no overlap, every range aligned
+```
+
+The receiver's DMA engines see all of the memory. The Ethernet DMA sees half of it. Nothing here is illegal, so no tool complains.
+
+<GutCheck
+  id="c120-gut-half-memory"
+  title="It works, except when it does not"
+  ask="A DMA engine has passed every test for a week. Today two of five transfers fail, with the same code and the same size. The person at the next desk blames the DDR timing. Do you?"
+  call="wrong"
+  callWhy={{
+    believe: "Memory errors change data. They do not turn into a decode error, which is an answer about an address.",
+    check: "You can check without a board: the four columns contain the cause. Sort the rows by address.",
+  }}
+  reasons={[
+    "Every buffer below 2 GB works and every buffer above it fails, so the upper memory is missing from this DMA's address space",
+    {text: "The buffers that fail are larger", why: "All five have the same size."},
+    {text: "The failing buffers are not aligned", why: "They are. Look at the last digits: every address is a multiple of 64 KB."},
+  ]}
+  reason={0}
+  tell="Decode error means that the address is not in the map, and the map to look at is the DMA's, not the processor's. I sort by address, see the line at 2 GB, and open the Address Editor to add DDR_HIGH to this master. Where a buffer lands is up to the memory allocator, and that is why it worked for a week."
+>
+
+| Buffer, physical address | Bytes | Result |
+| --- | --- | --- |
+| `0x0_3A40_0000` | 131,072 | done |
+| `0x0_6F10_0000` | 131,072 | done |
+| `0x8_0250_0000` | 131,072 | `DMA Decode Error (invalid address)` |
+| `0x0_3A60_0000` | 131,072 | done |
+| `0x8_7000_0000` | 131,072 | `DMA Decode Error (invalid address)` |
+
+Worked out with `bus_map.py --buffer` for the Ethernet DMA of the base overlay. The message is the one PYNQ's DMA driver raises for this error.
+
+</GutCheck>
+
+`-offset 0x000800000000 -range 0x000800000000` on the DMA's address space adds the upper piece. The DMA must also have addresses wider than 32 bits: `c_addr_width`, which the base overlay sets to 64.
+
+## A hole answers. A dead block does not
+
+An address that belongs to nobody is harmless. SmartConnect answers it itself with an <Term>error response</Term>, DECERR, and the program gets a bus error. An address that belongs to a block **without a clock** is a different matter. SmartConnect passes the read on and waits. AMD's guide says it plainly: it never times out. The processor's core stops in the middle of one instruction, and it stays there.
+
+On an ordinary FPGA board that is rare, because clocks simply run. On an RFSoC it is waiting for you. A converter tile's output clock exists only after software has programmed the clock chips and the tile has started. Registers on that clock do not answer before that. In the base overlay, each receiver channel's `packet_generator` is such a block: its registers sit on `clk_adc0` or `clk_adc2`.
+
+| What you see | What it means | Where to look |
+| --- | --- | --- |
+| A bus error, at once | DECERR: no slave at this address | The address map, or the wrong bitstream |
+| A bus error, at once, at an address you know is right | SLVERR: the slave refused | The block's own documentation |
+| The terminal freezes, and so does everything else on that core | No answer at all | The clock and the reset of that block |
+
+<Quiz
+  id="c120-hang-or-error"
+  title="Who did not answer?"
+  questions={[
+    {
+      prompt: "A notebook loads a new overlay and reads the ID register of my_regs from the Tcl above. The whole board stops responding. What is the most likely cause?",
+      choices: [
+        "The clock chips are not set up yet, so clk_adc2 does not run and my_regs cannot answer",
+        {text: "The offset in the notebook is wrong", why: "A wrong offset hits a hole or another block. Both answer."},
+        {text: "SmartConnect needs a second clock pin", why: "It has two. A missing one is an error at validation, long before there is a bitstream."},
+      ],
+      answer: 0,
+      explain: "The read reached the right block, and the block has no clock. Set up the clocks first, and read the tile's status from the RF Data Converter's registers, which run on pl_clk0 and always answer.",
+    },
+    {
+      prompt: "Which change makes this impossible rather than unlikely?",
+      choices: [
+        {text: "A comment in the notebook that says to call init_rf_clks first", why: "It helps people who read it."},
+        {text: "A faster clock for SmartConnect", why: "It would wait for ever, at a higher frequency."},
+        "Something between SmartConnect and the block that answers when the block does not",
+      ],
+      answer: 2,
+      explain: "Only hardware can answer for a block that is dead. That is the lab below. AMD's IP for the same job is the AXI Protocol Firewall.",
+    },
+  ]}
+/>
+
+<FieldNote>Put the registers that tell you whether the system is alive on the clock that is always alive: ID, version, lock bits, the state of each clock. Then the first thing your software reads can never freeze it, and it knows what it may touch next.</FieldNote>
+
+## Lab: a decoder that always answers
+
+`axil_guard` is a small AXI4-Lite decoder with two slaves. It finds the slave from the upper address bits, answers the holes with DECERR, and forwards the rest. The starter does all that, and waits for ever for a silent slave. Add the last part:
+
+1. Count the clocks in which the transaction waits.
+2. After `TIMEOUT` of them, raise `timed_out` for one clock. The state machine turns it into SLVERR.
+3. Remember that port in `blocked` until reset, so that the next access is refused at once.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/axil-guard/rtl/axil_guard.vhd (the starter)">{guardVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="v" label="Verilog">
+
+<CodeBlock language="verilog" title="labs/axil-guard/rtl/axil_guard.v (the starter)">{guardV}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd courses/c120-vivado-rtl/labs/axil-guard
+make test HDL=vhdl       # or HDL=v
+```
+
+The test connects two register files, lets one of them lose its clock in the middle, and checks that the other goes on working. It also checks a peripheral that is slow but alive: one that answers four clocks before the limit must not be refused.
+
+Why does a blocked port stay blocked? Because AXI does not let a master take back a VALID. The read you gave up on is still pending at the peripheral. If its clock comes back, it will answer a question nobody is asking any more, and that answer must not be taken for the next one. A reset of both sides is the only clean way out.
+
+<NumericAnswer
+  id="c120-guard-time"
+  title="How long is TIMEOUT?"
+  prompt="The guard runs on the 100 MHz register clock with TIMEOUT = 1024. How long does the processor wait for a dead peripheral, in microseconds?"
+  answer={10.24}
+  tolerance={0.05}
+  unit="µs"
+  traps={[
+    {value: 3.33, why: "That uses 307.2 MHz, the clock of the peripheral. The guard counts its own clock, and it has to, because the other one may not run."},
+    {value: 1.024, why: "1024 x 10 ns is 10.24 µs, not 1.024."},
+    {value: 102.4, why: "One clock at 100 MHz is 10 ns, not 100 ns."},
+  ]}
+  explain="1024 clocks of 10 ns. A living peripheral behind a clock crossing answers in a few dozen clocks, so 1024 is generous, and 10 µs is nothing to a person."
+/>
+
+<Ask id="c120-ask-hang" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/axil-guard` for the language you use, and in `labs/bus-map`.
+- [ ] You ran `bus_map.py` on the Tcl of a design of your own, and every DMA engine reaches the memory you expect.
+- [ ] You can say which registers in your design are on a clock that may not run.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `no answer to 0x2000 after 128 clocks` in the lab | `timed_out` is still a constant | Count the clocks in the waiting state |
+| `a blocked port must answer at once` | The port is not remembered | Set its bit in `blocked` when it times out |
+| `a slow answer arrived in time and was refused` | The counter is not cleared between transactions | Set it to zero whenever the state is not waiting |
+| Validation stops with an error about a clock of SmartConnect | One of its neighbours uses a clock that it does not have | Raise `NUM_CLKS` and connect the clock |
+| Registers read values from another block | The address changed when a block was added | Fix the addresses in Tcl, as above |
+
+## What to remember
+
+- One SmartConnect for registers, another for memory. One clock pin for each different clock.
+- Write the addresses in Tcl. Base divided by range is a whole number, and gaps are normal.
+- Each master has its own map. Check that every DMA engine sees `DDR_LOW` and `DDR_HIGH`.
+- A hole answers at once with an error. A block without a clock never answers.
+- On an RFSoC, ask of every register block: which clock is it on, and who starts that clock?
+
+<Sources
+  from={{}}
+  note={<>AMD PG247, <i>SmartConnect</i> (address decode, clock pins, low-area mode, no timeout on a stalled slave, width conversion). AMD PG293, <i>AXI Protocol Firewall IP</i>. AMD UG1085, <i>Zynq UltraScale+ Device Technical Reference Manual</i> (system address map, DDR low and high). The base overlay's address maps and clocks: <code>boards/RFSoC4x2/base/base.tcl</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>. The DMA error text: <code>pynq/lib/dma.py</code> in <a href="https://github.com/Xilinx/PYNQ">PYNQ</a>.</>}
+/>
+
+<details>
+<summary>The map checker: <code>labs/bus-map/bus_map.py</code></summary>
+
+<CodeBlock language="python" title="labs/bus-map/bus_map.py">{busMap}</CodeBlock>
+
+</details>

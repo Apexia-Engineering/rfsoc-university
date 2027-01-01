@@ -1,0 +1,363 @@
+---
+title: "xrfdc: tiles, mixers and status"
+sidebar_label: "7. xrfdc"
+sidebar_position: 7
+description: Control every part of the RF data converter from Python, know which settings take effect at once and which wait, and read its status without being fooled by it.
+tools: [pynq, pytest]
+weight: core
+matters: The converter stores a setting and runs a setting, and they can differ. Nothing in the software tells you when they do.
+board_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [9, 11, 12]
+  notebooks: [A4]
+  note: The chapters explain what the blocks inside the RF-ADC and RF-DAC tiles do and how to plan frequencies. This page is about controlling them and about what their status words do not say.
+---
+
+import appliedFig from './figures/stored-not-applied.json';
+
+By the end of this module you can set the mixers, decimation, thresholds, attenuator and calibration of the RF data converter from Python, say for each one when it takes effect, and read the converter's status without believing more than it says.
+
+**You need:** modules [2](./02-overlays-and-mmio.mdx) and [6](./06-drivers.mdx), and [101 module 3](../c101-first-light/03-gen3-converters.mdx) for what the blocks inside a tile do. The lab runs on a model of the converter. With a board, run the same checks on the base overlay.
+
+## The object tree
+
+AMD's converter IP comes with a driver in C. PYNQ's `xrfdc` package wraps that driver, so a Python property such as `block.MixerSettings` ends in the C functions `XRFdc_GetMixerSettings` and `XRFdc_SetMixerSettings`. In the base overlay the driver object is `base.radio.rfdc`:
+
+```text
+rfdc                       IPStatus
+ ├─ adc_tiles[0..3]        PLLLockStatus, ClockSource, FIFOStatus, StartUp(), Reset() ...
+ │   └─ blocks[0..3]       MixerSettings, DecimationFactor, NyquistZone, DSA, thresholds ...
+ └─ dac_tiles[0..3]
+     └─ blocks[0..3]       MixerSettings, InterpolationFactor, InvSincFIR, SetDACVOP() ...
+```
+
+The list index is the tile's position, not its bank number. `adc_tiles[2]` is <Term>tile</Term> 226, and `dac_tiles[0]` is tile 228. On the RFSoC 4x2 the connectors map like this:
+
+| Connector | Tile | In Python | Base overlay channel |
+| --- | --- | --- | --- |
+| ADC_A | 226 | `adc_tiles[2].blocks[1]` | receiver 3 |
+| ADC_B | 226 | `adc_tiles[2].blocks[0]` | receiver 2 |
+| ADC_C | 224 | `adc_tiles[0].blocks[1]` | receiver 1 |
+| ADC_D | 224 | `adc_tiles[0].blocks[0]` | receiver 0 |
+| DAC_A | 230 | `dac_tiles[2].blocks[0]` | transmitter 1 |
+| DAC_B | 228 | `dac_tiles[0].blocks[0]` | transmitter 0 |
+
+The order runs backward, so "channel 0" is not connector A. This page uses the course loopback, DAC_A to ADC_A.<FieldNote>AMD's multi-tile example for this board multiplies ADC_D by −1 before it compares channels, because its differential pair is swapped on the board. For a spectrum it makes no difference. For phase between channels it is 180°.</FieldNote>
+
+**Errors are loud, messages are not.** When a C function returns failure, `xrfdc` raises `RuntimeError` with the function's name and whatever the driver printed. When the function succeeds, the printed text is thrown away, warnings included. So `DumpRegs()`, whose only output is text, shows nothing.
+
+## Stored is not applied
+
+A mixer setting passes through two places. Writing it puts it in registers. The mixer itself takes it over when an <Term>update event</Term> arrives, so that several blocks can change in the same instant. Until then the old frequency runs.
+
+Reading it back does not help. The driver answers from the same registers you wrote, so the setting reads back perfectly. The lab shows it with a 1000 MHz tone at the input:
+
+```bash
+cd courses/c110-pynq/labs/rfdc-model
+make demo
+```
+
+```text
+NCO at 1228.8, event sent          MixerSettings['Freq'] reads  -1228.8   1000 MHz tone reads  1000.2 MHz
+Freq set to -1600, no event        MixerSettings['Freq'] reads  -1600.0   1000 MHz tone reads  1371.4 MHz
+after UpdateEvent(EVENT_MIXER)     MixerSettings['Freq'] reads  -1600.0   1000 MHz tone reads  1000.0 MHz
+```
+
+The middle line is the trap. The software builds its frequency axis from the stored value and adds the offset it finds in the data. The data still come from the old <Term>NCO</Term>, so every line lands at
+
+$$f_{\text{shown}} = f_{\text{true}} + (f_{\text{stored}} - f_{\text{running}})$$
+
+Here that is 1000 + (1600 − 1228.8) = 1371.2 MHz, which the 0.6 MHz bins round to 1371.4. The plot looks healthy. It has one clean tone at the right level in the wrong place.
+
+<Plot data={appliedFig} alt="Two spectra of one 1000 MHz tone. Before the event the line is at 1371 MHz, after it at 1000 MHz." caption="Simulated with labs/rfdc-model. Same tone, same stored setting, before and after the event." />
+
+Which source fires the event is part of the setting, `MixerSettings['EventSource']`:
+
+| Source | The new setting runs when | Where it works |
+| --- | --- | --- |
+| `EVNT_SRC_IMMEDIATE` | you write it | DACs, and ADCs in quad tiles |
+| `EVNT_SRC_SLICE` | you call `UpdateEvent` on that block | DACs, and ADCs in quad tiles |
+| `EVNT_SRC_TILE` | you call `UpdateEvent` on any block in the tile | everywhere |
+| `EVNT_SRC_SYSREF` | the next <Term>SYSREF</Term> edge | everywhere, and needed to line up several tiles |
+| `EVNT_SRC_PL` | a pin of the IP rises | everywhere, if the design drives the pin |
+
+The XCZU48DR's ADC tiles hold two fast converters each, and for those the C driver refuses the first two. That is why the base overlay uses `EVNT_SRC_TILE` for its ADCs and `EVNT_SRC_IMMEDIATE` for its DACs, and why the same line of Python works on a DAC and seems to do nothing on an ADC.
+
+One event for the whole tile has a side effect. ADC_A and ADC_B share tile 226. Store a new frequency on both, then send one event, and both change together. Store one on ADC_B, forget it, and it will jump the next time anybody retunes ADC_A.
+
+<NumericAnswer
+  id="c110-stored-tone"
+  title="Where the tone seems to be"
+  prompt="ADC_A runs with its NCO at 1228.8 MHz. You write Freq = -1000 and send no event. A 1300 MHz tone is at the input. Where does it appear on an axis built from MixerSettings, in MHz?"
+  answer={1071.2}
+  tolerance={1.3}
+  unit="MHz"
+  traps={[
+    {value: 1300, why: "That is the right answer after the event. Before it, the data still come from the old NCO."},
+    {value: 1528.8, why: "The sign of the shift is the other way. The axis moved down with the stored value, and the line moved down with it."},
+    {value: 1157.6, why: "That is the tone mirrored about 1228.8 MHz. A missing event shifts the spectrum, it does not mirror it."},
+  ]}
+  explain="The tone is 1300 − 1228.8 = 71.2 MHz above the NCO that is running. The axis adds that to the stored 1000 MHz: 1071.2 MHz. Or use the formula: 1300 + (1000 − 1228.8)."
+/>
+
+<GutCheck
+  id="c110-gut-moved-lines"
+  title="After the retune"
+  call="wrong"
+  callWhy={{
+    believe: "Ask what should happen when you retune. Real signals keep their RF frequency, whatever the receiver does.",
+    check: "You can already tell. Three lines moved by the same 71.2 MHz, which is the size of the retune.",
+  }}
+  reasons={[
+    "Every line moved by exactly the amount the NCO was changed by",
+    {text: "The levels did not change", why: "They should not. A retune of 71 MHz keeps all three signals inside the passband."},
+    {text: "The lines are not on round numbers", why: "The bins are 0.6 MHz apart, so a reading can be 0.3 MHz off. That is normal."},
+    {text: "The weakest line is 20 dB below the strongest", why: "Nothing is wrong with three signals of different sizes."},
+  ]}
+  reason={0}
+  tell="Retune and watch. True signals stay, and the axis slides past them. If every line rides along with the axis, the hardware did not move: the event is missing. This is the ten-second test for any receiver you did not build yourself, and it also finds images, which move twice as far."
+>
+
+ADC_A was tuned from 1228.8 MHz to 1300 MHz with `MixerSettings['Freq'] = -1300`. Nothing changed at the input. The three strongest lines, from the lab's model:
+
+| Before, NCO at 1228.8 | After, NCO at 1300 |
+| --- | --- |
+| 1300.2 MHz, −18.5 dBFS | 1371.4 MHz, −18.5 dBFS |
+| 1549.8 MHz, −32.5 dBFS | 1621.0 MHz, −32.5 dBFS |
+| 900.0 MHz, −40.0 dBFS | 971.2 MHz, −40.0 dBFS |
+
+</GutCheck>
+
+<Limits id="c110-retune-move" />
+
+### One key, or the whole dictionary
+
+`block.MixerSettings['Freq'] = -1300` looks like one small write. It reads the whole structure from the driver, changes one entry, and writes the whole structure back. That is fine for one change. For several, each line is a separate write, and the driver sees combinations you never meant, such as the new mode with the old type. Some of those it refuses. Write the dictionary once:
+
+```python
+import xrfdc
+
+adc = base.radio.rfdc.adc_tiles[2].blocks[1]      # ADC_A
+adc.NyquistZone = 1
+adc.MixerSettings = {
+    'CoarseMixFreq':  xrfdc.COARSE_MIX_BYPASS,
+    'EventSource':    xrfdc.EVNT_SRC_TILE,
+    'FineMixerScale': xrfdc.MIXER_SCALE_1P0,
+    'Freq':           -1228.8,
+    'MixerMode':      xrfdc.MIXER_MODE_R2C,       # real in, I/Q out
+    'MixerType':      xrfdc.MIXER_TYPE_FINE,      # the NCO, not the fs/4 steps
+    'PhaseOffset':    0.0,
+}
+adc.UpdateEvent(xrfdc.EVENT_MIXER)
+```
+
+### Sign, zone and order
+
+For an ADC in the first <Term>Nyquist zone</Term>, a **negative** frequency moves the signal down to <Term>baseband</Term>. In an even zone the sampled spectrum is already mirrored, and a **positive** NCO frequency turns it the right way round again. For a signal at 3000 MHz with the ADC at 4915.2 MSPS:
+
+- It is in zone 2, and lands at 4915.2 − 3000 = 1915.2 MHz, mirrored.
+- Write `NyquistZone = 2`, then `Freq = 3000`, then the event.
+- The driver folds 3000 to −1915.2, sees an even zone, and turns the sign around. The NCO runs at +1915.2 MHz. A signal at 3100 MHz then appears 100 MHz **above** the centre, as it should.
+
+The driver does that folding once, when you write the frequency, with the zone it knows at that moment. Set the zone afterward and the frequency stays folded for the wrong zone: the spectrum is centred where you asked, and mirrored. So the order is zone, mixer, event. `labs/rfdc-model` has a test for each of these cases.
+
+<Quiz
+  id="c110-zone-order"
+  title="Zone and sign"
+  questions={[
+    {
+      prompt: "You want 3000 MHz at the centre of ADC_A's span with higher RF frequencies to the right. Which sequence does it?",
+      choices: [
+        {text: "`Freq = 3000`, event, `NyquistZone = 2`", why: "The frequency was folded while the block still said zone 1, so the NCO has the wrong sign and the spectrum is mirrored."},
+        "`NyquistZone = 2`, `Freq = 3000`, event",
+        {text: "`NyquistZone = 2`, `Freq = -3000`, event", why: "A negative sign is the zone 1 rule. In zone 2 it leaves the mirror image in place."},
+        {text: "`NyquistZone = 2`, event, `Freq = 3000`", why: "The event came before the new frequency, so the old one still runs."},
+      ],
+      answer: 1,
+      explain: "Zone first, because the driver uses it while it folds the frequency. Then the frequency, positive for an even zone. Then the event that applies it.",
+    },
+    {
+      prompt: "You store a new NCO frequency on ADC_B and do not send an event. An hour later a colleague retunes ADC_A with an event. What happens to ADC_B?",
+      choices: [
+        {text: "Nothing: the event was sent on ADC_A's block", why: "With the tile as the source, the event belongs to the tile. Both blocks listen to it."},
+        {text: "It raises an error, because its setting is out of date", why: "The driver keeps no record of what is pending."},
+        "It jumps to the frequency stored an hour ago",
+      ],
+      answer: 2,
+      explain: "ADC_A and ADC_B share tile 226, and the tile event applies whatever is stored on every block. Write and apply in one function, so that nothing is ever left waiting.",
+    },
+  ]}
+/>
+
+## What takes effect when
+
+| Setting | When it runs | What else it needs |
+| --- | --- | --- |
+| `MixerSettings`, `QMCSettings`, `CoarseDelaySettings` | at the block's event | the matching `EVENT_MIXER`, `EVENT_QMC` or `EVENT_CRSE_DLY` |
+| `DSA`, `thresholds` | at once | nothing |
+| `NyquistZone` | at once | write the mixer frequency again after it |
+| `CalibrationMode` | when the tile next starts | `tile.StartUp()` |
+| `DecimationFactor`, `InterpolationFactor`, `FabRdVldWords` | at once | a fabric design that expects the new rate |
+| Sample rate | inside `DynamicPLLConfig` | the call restarts the tile itself |
+
+**<Term id="dsa">DSA</Term>.** `adc.DSA = {'DisableRTS': 0, 'Attenuation': 10}` puts 10 dB in front of the ADC, in whole steps from 0 to 27 dB. Full scale is +1 dBm at 0 dB, so it becomes +11 dBm. The attenuator keeps its setting through `StartUp` and `Reset`, which makes it an easy thing to forget. If every level reads 10 dB low, look here first.
+
+**QMC.** The <Term id="qmc">QMC</Term> block corrects gain (0 to 2), phase (−26.5° to +26.5°) and offset (−2048 to 2047) of an I/Q pair. It waits for its event like the mixer.
+
+**Thresholds.** Each ADC block has two level detectors. They compare the size of every sample with a number from 0 to 16383, where 16383 is <Term>full scale</Term>, and drive output pins of the IP. Use one to catch an input that is about to clip without moving any samples into software. A level in <Term>dBFS</Term> becomes a code with $16383 \times 10^{\text{dBFS}/20}$:
+
+```python
+adc.thresholds[0].Settings = {
+    'ThresholdMode': xrfdc.TRSHD_STICKY_OVER,
+    'ThresholdOverVal': 14601,                 # -1 dBFS
+    'ThresholdUnderVal': 0,
+    'ThresholdAvgVal': 0,
+}
+```
+
+<NumericAnswer
+  id="c110-threshold-code"
+  title="A threshold at −3 dBFS"
+  prompt="You want the detector to trip when a sample's size passes −3 dBFS. What code do you write to ThresholdOverVal?"
+  answer={11598}
+  tolerance={20}
+  unit="code"
+  traps={[
+    {value: 8211, why: "That uses 10^(−3/10), which is for power. A threshold compares sample values, so divide by 20."},
+    {value: 5799, why: "That takes half the range as full scale. The code is unsigned: 16383 already stands for full scale."},
+    {value: 15892, why: "That is 97 % of full scale. −3 dB is a factor of 0.708, not 3 %."},
+  ]}
+  explain="16383 × 10^(−3/20) = 16383 × 0.7079 = 11,598. Remember that the detector sees everything at the ADC's input, including signals you will filter out later."
+/>
+
+**Decimation.** You can change `DecimationFactor` while the converter runs, and it is rarely what you want. Each doubling halves the sample rate. The IP's stream must then run at half the clock or half the width, and the fabric was built for one of them. The rule is
+
+$$f_{\text{stream}} = \frac{f_s}{\text{decimation} \times \text{samples per word}}$$
+
+With 4915.2 MSPS, a factor of 2 and 8 complex samples in a word that is 307.2 MHz. Change only the factor to 4 and it is 153.6 MHz, while the base design's clock still runs at 307.2. To get other rates, build another overlay, as [module 9](./09-your-own-overlay.mdx) does.
+
+## Status: what it says, and what it does not
+
+`rfdc.IPStatus` is one dictionary for everything. For tile 226 of a healthy design, from the lab's model:
+
+```text
+{'IsEnabled': 1, 'BlockStatusMask': 3, 'TileState': 15, 'PowerUpState': 1, 'PLLState': 1}
+```
+
+**`TileState`** is the useful one. Each tile runs through a fixed start-up sequence and stops at the step whose condition is not met. 15 is the end. A number below that names what is missing.
+
+<Limits id="c110-tile-state" />
+
+**`PLLLockStatus`**, a property of the tile, is 2 for locked and 1 for unlocked. It has two blind spots:
+
+1. **A tile that does not use its <Term>PLL</Term> always reads 2.** The C driver returns "locked" without looking at the hardware when the sample clock comes from outside.
+2. **Locked means "follows the reference", not "right".** Nothing in the chip knows what frequency the reference is. You tell the driver, and it multiplies. Give the board 500 MHz where the software expects 491.52, and the PLL locks, the tile reaches state 15, and `BlockStatus['SamplingFreq']` still says 4.9152, because that is the number it was configured with. The converter runs at 5000 MSPS.
+
+`labs/rfdc-model/health.py` turns all of these into sentences. Run it on the model in three states and compare the last one with the first:
+
+```bash
+python3 health.py                    # healthy
+python3 health.py --reference 0      # the clock chips were never programmed
+python3 health.py --reference 500    # the wrong reference
+```
+
+```text
+BAD  ADC tile 224: state 6, waiting for a clock: no reference, or its PLL is not locked
+BAD  ADC tile 224: PLL not locked: were the clock chips programmed?
+```
+
+That is the second run. The third reports `0 problem(s)`, exactly like the healthy one. No status word can catch a wrong reference. [Module 8](./08-xrfclk.mdx) shows two measurements that can.
+
+<GutCheck
+  id="c110-gut-pllstate"
+  title="One says 1, the other says 2"
+  call="believe"
+  callWhy={{
+    check: "There is a reason to look twice, and looking twice settles it: the two words use different codes, and here both mean locked.",
+    wrong: "They do not contradict each other. One is a hardware bit where 1 means locked. The other is a code from the driver where 2 does.",
+  }}
+  reasons={[
+    "`PLLState` is a raw bit and `PLLLockStatus` is an enumeration: 1 and 2 both mean locked here",
+    {text: "One of the two was read a moment later, and the PLL locked in between", why: "Possible in principle, but the tile had already reached state 15, and it does not get there unlocked."},
+    {text: "Status words that disagree are common and can be ignored", why: "A real disagreement is a finding. Look up what each value means before you decide that it is not one."},
+  ]}
+  reason={0}
+  tell="Read the values, not the numbers. In the C header `XRFDC_PLL_UNLOCKED` is 1 and `XRFDC_PLL_LOCKED` is 2, while the status register's lock bit is 1 for locked. TileState 15 agrees with both, since the sequence waits for the PLL in steps 6 to 10."
+>
+
+A colleague says the PLL of tile 226 is unlocked half the time, "depending on how you ask":
+
+```text
+>>> rfdc.IPStatus['ADCTileStatus'][2]
+{'IsEnabled': 1, 'BlockStatusMask': 3, 'TileState': 15, 'PowerUpState': 1, 'PLLState': 1}
+>>> rfdc.adc_tiles[2].PLLLockStatus
+2
+```
+
+</GutCheck>
+
+## Restarting a tile
+
+Three calls sound alike and differ in what survives:
+
+| Call | What it does | Your mixer and other settings |
+| --- | --- | --- |
+| `tile.StartUp()` | runs the start-up sequence again | kept |
+| `tile.ShutDown()` | stops the tile | kept for the next `StartUp` |
+| `tile.Reset()` | goes back to the values chosen in Vivado, then starts | **lost** |
+
+`tile.DynamicPLLConfig(1, 491.52, 4915.2)` changes the sample rate: source (1 is the tile's own PLL), reference in MHz, rate in MSPS. It restarts the tile by itself. The base overlay calls it for each tile the first time you touch `base.radio`, which is why that first access takes more than a second and why it must come after `init_rf_clks()`.
+
+Each ADC restart includes the foreground part of calibration, about 63 ms in a Gen 3 device. After it, give the background calibration a signal and some time before you judge spurs.
+
+<Parsons
+  id="c110-cal-mode"
+  title="Change the calibration mode"
+  prompt="You need ADC_A for a signal at 2100 MHz. That is above 0.4 fs, so calibration mode 1 suits it better than mode 2. Put the steps in order. Two do not belong."
+  lines={[
+    "adc = rfdc.adc_tiles[2].blocks[1]",
+    "adc.CalibrationMode = 1",
+    "rfdc.adc_tiles[2].StartUp()",
+    "wait until rfdc.IPStatus['ADCTileStatus'][2]['TileState'] == 15",
+    "capture, and compare the spurs with a capture made before",
+  ]}
+  distractors={[
+    {text: "rfdc.adc_tiles[2].Reset()", why: "Reset puts back the mode the bitstream was built with, and the mixer settings too. You would undo the line above."},
+    {text: "adc.UpdateEvent(xrfdc.EVENT_MIXER)", why: "Events apply mixer, QMC and delay settings. The calibration mode is only read when the tile starts."},
+  ]}
+/>
+
+<Ask id="c110-ask-locked" />
+
+## Check your work
+
+- [ ] `make test` in `labs/rfdc-model` passes, and you can say what each of its tests protects you from.
+- [ ] Without running it, you can predict what `make demo` prints for a tone at 1500 MHz.
+- [ ] On a board: `make board` reports every tile in state 15. Then retune ADC_A with and without the event, and watch a loopback tone.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The setting reads back, the spectrum does not move | No update event | `UpdateEvent(xrfdc.EVENT_MIXER)` |
+| `RuntimeError` that names `XRFdc_SetMixerSettings` on an ADC | `EVNT_SRC_IMMEDIATE` or `EVNT_SRC_SLICE` on a dual tile, or a mode and type that do not go together | Write the whole dictionary with `EVNT_SRC_TILE` |
+| The spectrum is mirrored | Wrong sign, or the zone was set after the frequency | Zone, then frequency, then event |
+| Another channel retuned by itself | Same tile, with a stored setting waiting | Apply every setting in the function that writes it |
+| `TileState` stays between 6 and 10 | No reference clock | `init_rf_clks()`, then `StartUp()` |
+| `TileState` stays at 14 | The stream's reset is held, or its clock is off | Check the clock and reset of the IP's stream ports in the design |
+| All levels are low by a whole number of dB | The DSA is not at 0 | Read `adc.DSA` |
+
+## What to remember
+
+- Stored and running are two different things. Mixer, QMC and delay settings need an event.
+- Reading a setting back proves only that it was stored. Retune, and look at whether real signals stay in place.
+- Set the Nyquist zone before the NCO frequency. Negative for odd zones, positive for even ones.
+- On this device an ADC event belongs to the whole tile, so it also applies what was left waiting on the other channel.
+- Locked does not mean the right frequency, and a tile without its PLL always says locked.
+- `StartUp` keeps your settings. `Reset` does not.
+
+<Sources
+  from={{}}
+  note={<>AMD PG269, Zynq UltraScale+ RFSoC RF Data Converter: mixer and event sources, NCO frequency conversion, threshold settings, calibration modes, power-on sequence. AMD's <a href="https://github.com/Xilinx/embeddedsw/tree/master/XilinxProcessorIPLib/drivers/rfdc">rfdc driver source</a>: event checks for dual tiles, frequency folding, <code>XRFdc_GetPLLLockStatus</code>, status codes. PYNQ's <a href="https://github.com/Xilinx/PYNQ/tree/master/sdbuild/packages/xrfdc">xrfdc package</a> and the RFSoC 4x2 base overlay in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>. Real Digital's RFSoC 4x2 Reference Manual for the connector order. AMD DS926 for the DSA range and full scale.</>}
+/>

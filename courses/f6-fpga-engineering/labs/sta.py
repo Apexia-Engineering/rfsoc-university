@@ -39,7 +39,7 @@ class Model:
     """Delays in nanoseconds. One LUT and its wire cost about a third of a nanosecond.
 
     That is the middle of the range AMD's UG949 implies when it calls 500 ps
-    "1 or 2 logic levels". The memory and DSP numbers are the -1 speed grade
+    "1 or 2 logic levels". The block RAM numbers are the -2 speed grade
     figures in DS926. Everything else is chosen to be round and plausible.
     """
 
@@ -55,8 +55,8 @@ class Model:
     carry_out: float = 0.06        # from the chain to a sum bit
     srl2q: float = 0.35
     lutram: float = 0.15
-    bram2q: float = 1.11           # DS926 TRCKO_DO, -1, no output register
-    bram2q_reg: float = 0.30       # DS926 TRCKO_DO_REG, -1
+    bram2q: float = 1.02           # DS926 TRCKO_DO, -2, no output register
+    bram2q_reg: float = 0.29       # DS926 TRCKO_DO_REG, -2
     dsp2q: float = 0.30
     macro_setup: float = 0.30      # into a memory or a DSP slice
     net: float = 0.20              # a wire to one load

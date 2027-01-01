@@ -38,6 +38,7 @@ MAX_NF = 4.0                    # dB, at high gain
 STRONG_HIGH_GAIN = -30.0        # dBm at the connector with the DSA at its normal setting
 STRONG_LOW_GAIN = -15.0         # dBm at the connector with the DSA at its strong-signal setting
 HEADROOM = 3.0                  # dB kept between a strong signal and full scale
+ANALOG_BANDWIDTH = 6000.0       # MHz, the RF-ADC's full-power bandwidth, DS926
 REPORT_ABOVE = -100.0           # dBm at the connector: the receiver reports every line above this
 # The scene, as (MHz, dBm at the connector, what it is). None is in the plan; all are on the air.
 SCENE = [
@@ -69,8 +70,7 @@ class Setting:
 
     def rejection_db(self, f: float) -> float:
         """Attenuation of the analog filter at f: a Chebyshev band-pass with 0.1 dB of ripple."""
-        lo, hi = self.filter_mhz
-        x = abs(f - (lo + hi) / 2) / ((hi - lo) / 2)
+        x = planner.bandpass_ratio(*self.filter_mhz, f)
         t = math.cosh(self.resonators * math.acosh(x)) if x > 1 else math.cos(self.resonators * math.acos(x))
         return 10 * math.log10(1 + (10 ** 0.01 - 1) * t * t)
 
@@ -90,6 +90,9 @@ class Plan:
         self.stages = [cascade.Stage(s["name"], s["gain_db"], s["nf_db"], s.get("iip3_dbm", math.inf))
                        for s in d["front_end"]]
         self.gain = sum(s.gain_db for s in self.stages)
+        # The parts behind the last band filter: nothing stops their noise in the other Nyquist zones.
+        last = max((i for i, s in enumerate(d["front_end"]) if s.get("band_filter")), default=-1)
+        self.unfiltered = self.stages[last + 1:]
         self.settings = [Setting(s["name"], tuple(s["filter_mhz"]), s["resonators"], s["nco_mhz"],
                                  s["decimation"], s["mirrored"]) for s in d["settings"]]
 
@@ -103,10 +106,18 @@ class Plan:
         a, b = sorted(self.to_rf(x) for x in s.output(self.fs))
         return max(a, s.filter_mhz[0]), min(b, s.filter_mhz[1])
 
-    def noise_figure(self) -> float:
+    def folded_noise(self) -> float:
+        """Noise that the unfiltered parts add from the other Nyquist zones, as part of the noise
+        factor at the connector. They are taken to pass everything the RF-ADC passes, 0 to 6 GHz."""
+        zones = ANALOG_BANDWIDTH / (self.fs / 2)
+        behind = cascade.lin(cascade.friis(self.unfiltered) + sum(s.gain_db for s in self.unfiltered))
+        return max(zones - 1, 0) * (behind - 1) / cascade.lin(self.gain)
+
+    def noise_figure(self, folded: bool = True) -> float:
         adc = cascade.Stage("RF-ADC", 0.0, cascade.adc_noise_figure(ds926.FULL_SCALE_DBM, ds926.NSD_IDLE))
         dsa = [cascade.Stage("DSA", -self.dsa, self.dsa)] if self.dsa else []
-        return cascade.friis([*self.stages, *dsa, adc])
+        nf = cascade.friis([*self.stages, *dsa, adc])
+        return cascade.dbv(cascade.lin(nf) + self.folded_noise()) if folded else nf
 
 
 # ------------------------------------------------------------------ arithmetic checks
@@ -145,7 +156,9 @@ def review(p: Plan) -> list[Check]:
               "the plan and the zone agree" if s.mirrored == (p.zone % 2 == 0) else
               f"zone {p.zone} {'is' if p.zone % 2 == 0 else 'is not'} mirrored")
     nf = p.noise_figure()
-    check("noise figure", nf <= MAX_NF, f"{nf:.2f} dB, at most {MAX_NF:.0f}")
+    extra = nf - p.noise_figure(folded=False)
+    check("noise figure", nf <= MAX_NF, f"{nf:.2f} dB, at most {MAX_NF:.0f}"
+          + (f"; {extra:.1f} dB of it is amplifier noise folding in from other zones" if extra > 0.5 else ""))
     fs_in = ds926.FULL_SCALE_DBM - p.gain + p.dsa
     check("headroom, high gain", STRONG_HIGH_GAIN <= fs_in - HEADROOM,
           f"{STRONG_HIGH_GAIN:.0f} dBm arrives {fs_in - STRONG_HIGH_GAIN:.1f} dB below full scale")
@@ -169,7 +182,8 @@ def receive(p: Plan, s: Setting, scene=SCENE, seed: int = 7) -> list[tuple[float
     n, fs = N * AVERAGES, p.fs
     to_dbfs = p.gain - p.dsa - ds926.FULL_SCALE_DBM         # connector dBm to dBFS
     tones = [(f, dbm - s.rejection_db(f) + to_dbfs, 0.3 + i) for i, (f, dbm, _) in enumerate(scene)]
-    front = cascade.friis(p.stages) + cascade.KT_DBM_HZ + to_dbfs       # front-end noise, dBFS/Hz
+    front = (cascade.dbv(cascade.lin(cascade.friis(p.stages)) + p.folded_noise())
+             + cascade.KT_DBM_HZ + to_dbfs)                 # front-end noise, dBFS/Hz
     nsd = rfs.power_sum(front, ds926.NSD_IDLE)
     adc = rfs.Adc(fs=fs, bits=14, nsd=nsd, jitter_fs=75.0, hd2=ds926.at(ds926.HD2, 4150) + 1,
                   hd3=ds926.at(ds926.HD3, 4150) + 2, offsets=8e-5 * rng.standard_normal(8),

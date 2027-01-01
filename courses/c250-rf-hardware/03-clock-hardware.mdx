@@ -1,0 +1,400 @@
+---
+title: "Clock distribution hardware: noise, levels and edges"
+sidebar_label: "3. Clock hardware"
+sidebar_position: 3
+description: Follow phase noise from a 10 MHz reference through a jitter cleaner, a synthesizer and a buffer to the converter, find out which part sets the jitter, and deliver a clock with the level and the edges the RF-ADC needs.
+weight: core
+matters: Clock hardware is where a custom RFSoC board wins or loses its noise floor. Most of the money goes to the wrong part, because nobody worked out which part makes the noise.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/clock-chain/work/clock.py';
+import budget from './figures/clock-budget.json';
+
+By the end of this module you can take the data sheets of a reference, a jitter cleaner and a synthesizer and say which of them sets the jitter at your converter, compare two jitter figures that were quoted under different conditions, and check that a clock has the level and the edge speed the RF-ADC asks for. Those are three separate questions. A clock can be perfect in two of them and fail the third.
+
+**You need:** [F5 on clock jitter](../f5-rf-sampling/04-clock-jitter.mdx), which derives jitter from phase noise, the clock tree from [101 module 5](../c101-first-light/05-clock-tree.mdx), Python 3 with NumPy, and the lab in `labs/clock-chain`.
+
+## The chain, and its parts
+
+The RFSoC 4x2, the ZCU208 and the ZCU216 all build their converter clocks in the same way, and many custom boards copy it:
+
+```mermaid
+flowchart LR
+  R["10 MHz reference"] --> L1["LMK04828, first PLL: follows the reference slowly"]
+  V["160 MHz crystal oscillator"] --> L1
+  L1 --> L2["LMK04828, second PLL: 2457.6 MHz, divided down"]
+  L2 -- "245.76 MHz" --> X["LMX2594: VCO at 7864.32 MHz, divided by 16"]
+  L2 -- "7.68 MHz" --> S["SYSREF"]
+  X -- "491.52 MHz" --> T["Tile PLL in the RFSoC: 4915.2 MHz"]
+```
+
+| Part | Its job | From its data sheet |
+| --- | --- | --- |
+| **LMK04828** <Term>jitter cleaner</Term> | Take one reference, make many low-frequency clocks with a known phase between them | 88 to 109 fs at 245.76 MHz, 12 kHz to 20 MHz, depending on the output type and VCO. 14 outputs |
+| **LMX2594** synthesizer | Turn one clean low frequency into a clean high one | 10 MHz to 15 GHz. 44 fs at 7.5 GHz, 100 Hz to 100 MHz. 2 outputs |
+
+Two chips, because no single one does both jobs well. The first has many outputs and can wait for a slow reference. The second has a quieter VCO at high frequency.
+
+## Multiply, and the noise grows
+
+Take a clock with a small timing error $\Delta t$. Its phase error is $2\pi f \Delta t$. Multiply the frequency by $N$, and the edges keep the same timing error, but it is now $N$ times as large a fraction of a cycle. So the phase error grows by $N$, and phase noise, which is a power, by
+
+$$
+20 \log_{10} N
+$$
+
+Divide, and it falls by the same rule. **The jitter in femtoseconds does not change in either case.** That is the fact to hold on to. 20 log N is a change of units, not a loss of quality.
+
+<NumericAnswer
+  id="c250-twenty-log-n"
+  title="From 10 MHz to the sample clock"
+  prompt="A 10 MHz reference has −150 dBc/Hz at 1 kHz offset. If a PLL follows it at that offset, what is the least phase noise you can find on the 4915.2 MHz sample clock at 1 kHz offset, in dBc/Hz?"
+  answer={-96.2}
+  tolerance={0.2}
+  unit="dBc/Hz"
+  traps={[
+    {value: -123.1, why: "That is 10 log10(491.52). Phase acts like a voltage, so multiplication counts with 20 log10."},
+    {value: -203.8, why: "Wrong direction. Multiplying a clock makes its phase noise worse."},
+    {value: -150, why: "A PLL does not remove noise that it follows. It copies the timing error, and that is a bigger angle at 4.9 GHz."},
+  ]}
+  explain="20 log10(491.52) = 53.8 dB, and −150 + 53.8 = −96.2 dBc/Hz. No PLL, however good, can do better inside its loop bandwidth. It can only add to this."
+/>
+
+<GutCheck
+  id="c250-gut-free-multiplication"
+  title="A synthesizer that adds nothing"
+  ask="A supplier's comparison chart for a 10 MHz to 5 GHz synthesizer module. Do you accept the second row?"
+  call="wrong"
+  callWhy={{believe: "Work out what perfect multiplication by 500 does to the first row.", check: "No measurement is needed. 20 log10 of 500 is 54 dB, and the chart shows 2."}}
+  reasons={[
+    "Multiplying by 500 costs at least 54 dB inside the loop, so −153 dBc/Hz at 10 MHz cannot become better than −99 at 5 GHz",
+    {text: "Phase noise must be the same at all frequencies if the jitter is the same", why: "The other way round. The same jitter is a larger angle at a higher frequency."},
+    {text: "−153 dBc/Hz is impossible for a 10 MHz oscillator", why: "Good oven oscillators reach that at 1 kHz offset. The first row is fine."},
+  ]}
+  reason={0}
+  tell="Before you compare any two phase noise numbers, move them to the same carrier. One 20 log N tells you whether a claim is ordinary, excellent or impossible. Here the chart probably normalized both rows to 10 MHz and lost the footnote."
+>
+
+| Signal | Phase noise at 1 kHz offset |
+| --- | --- |
+| 10 MHz reference in | −153 dBc/Hz |
+| 5 GHz output, locked to it | −151 dBc/Hz |
+
+</GutCheck>
+
+## Who makes the noise?
+
+A <Term>PLL</Term> steers a noisy oscillator, the VCO, so that it follows a quiet reference. It can only do so for changes slower than its <Term>loop bandwidth</Term>. So at the output:
+
+- **Below the loop bandwidth** you see the reference, moved up by 20 log N, plus the noise of the PLL's own phase detector and dividers.
+- **Above it** you see the free-running VCO.
+
+TI gives a simple model of the PLL's own noise. Its flat part, at the VCO's frequency, is
+
+$$
+\text{FOM} + 20\log_{10}\frac{f_\text{VCO}}{f_\text{PD}} + 10\log_{10} f_\text{PD}
+$$
+
+FOM is the **figure of merit**, −236 dBc/Hz for the LMX2594, and $f_\text{PD}$ is the rate at which the <Term>phase detector</Term> compares. The VCO frequency is given, so the only free choice is $f_\text{PD}$. Collect the terms and it enters as $-10\log_{10} f_\text{PD}$: **compare ten times as often and the PLL is 10 dB quieter.**
+
+<NumericAnswer
+  id="c250-pfd"
+  title="A faster phase detector"
+  prompt="PYNQ's register file divides the 245.76 MHz by 10 before the LMX2594's phase detector, so it compares at 24.576 MHz. You divide by 2 instead. By how many dB does the PLL's flat noise drop?"
+  answer={6.99}
+  tolerance={0.05}
+  unit="dB"
+  traps={[
+    {value: 13.98, why: "That is 20 log10(5) alone, from the smaller N. But a faster comparison also adds 10 log10(5) of noise power. The net gain is 10 log10."},
+    {value: 10, why: "That would be dividing by 1. From 10 to 2 is a factor of 5."},
+  ]}
+  explain="10 log10(5) = 7.0 dB. N falls from 320 to 64, which is worth 14 dB, and the detector makes 7 dB more noise because it works five times as often."
+/>
+
+### Do the budget
+
+`labs/clock-chain/work/clock.py` leaves five functions to you. With them it puts the LMK04828's measured noise, TI's PLL model, the LMX2594's VCO and its divider together, with the loop filter that AMD lists for the CLK104 card: a bandwidth of 32.7 kHz.
+
+```bash
+cd courses/c250-rf-hardware/labs/clock-chain
+make test
+python3 work/clock.py
+```
+
+```text
+LMX2594 at 491.52 MHz, phase detector at 24.576 MHz (model, data sheet typicals), dBc/Hz
+   offset   reference        PLL        VCO    divider      total
+     1 kHz      -118.2     -124.8     -150.2     -162.0     -117.4
+    10 kHz      -127.6     -131.5     -114.7     -162.0     -114.4
+    30 kHz      -130.2     -135.3     -118.6     -162.0     -118.2
+   100 kHz      -140.3     -145.3     -130.1     -162.0     -129.6
+  1000 kHz      -187.2     -180.9     -152.2     -162.0     -151.7
+ 10000 kHz      -237.9     -220.8     -172.2     -162.0     -161.6
+  reference    32.7 fs
+  PLL          18.8 fs
+  VCO         127.7 fs
+  divider      16.3 fs
+  together    134.2 fs   12 kHz to 20 MHz
+```
+
+<Plot data={budget} alt="Phase noise of the four contributions and their total against offset from 1 kHz to 20 MHz. The reference leads below about 4 kHz, the VCO forms a hump from there to a few megahertz, and the divider sets the floor at minus 162 dBc per hertz" caption="A model built from data sheet typicals. It is not a measurement of a CLK104 or an RFSoC 4x2." />
+
+Now you know something that no parts list tells you. The reference is clean, the PLL is clean, and **the VCO makes nine tenths of the noise power**, because this loop is too slow to correct it. A faster phase detector does not help here: `--pfd 245.76` gives 133.3 fs. The lever is the loop bandwidth:
+
+```text
+jitter at 491.52 MHz, 12 kHz to 20 MHz, in fs (model)
+  loop bandwidth   24.576 MHz PFD   245.76 MHz PFD
+        32.7 kHz            134.2            133.3
+       100.0 kHz             89.7             84.9
+       200.0 kHz             90.6             80.5
+       400.0 kHz            102.8             83.9
+      1000.0 kHz            131.8             91.9
+```
+
+The best loop is the one that hands over from reference to VCO where the two are equally noisy. Here that is between 100 and 200 kHz. And only then does the faster phase detector begin to pay. The order in which you fix things matters.<FieldNote>A loop filter designed for one job often gets copied to the next. AMD's guide says this one was designed for 15 GHz and works over the whole range. That is a fair choice for an evaluation card that must lock anywhere. On your own board you know the frequency, so run TI's design tool for it and change the four parts.</FieldNote>
+
+What the tile's own PLL then does with this clock depends on its loop bandwidth, which AMD does not publish. Noise outside it is filtered. So the 134 fs is an upper view of the reference, not the jitter of your samples. DS926's noise tables, as [F5](../f5-rf-sampling/04-clock-jitter.mdx) works out, say what you get in the end.
+
+<GutCheck
+  id="c250-gut-better-reference"
+  title="An expensive reference that changes nothing"
+  ask="A lab replaces the CLK104's 10 MHz crystal oscillator with a rack-mounted reference that is far quieter, and measures the 245.76 MHz output before and after. Do you believe that the jitter stays the same?"
+  call="believe"
+  callWhy={{wrong: "Look at the first PLL of the LMK04828. AMD gives it a loop bandwidth of about 20 to 30 Hz. What does the output follow at 12 kHz?", check: "One thing is worth checking: that the board really switched to the external input. But even if it did, this is the result to expect."}}
+  reasons={[
+    "The first PLL follows the reference only below about 30 Hz. From 12 kHz up the output's noise belongs to the 160 MHz crystal oscillator and the second PLL",
+    {text: "A reference only sets the frequency, never the noise", why: "It sets the noise too, but only inside the loop bandwidth. With a 100 kHz loop a poor reference would show clearly."},
+    {text: "Jitter does not depend on phase noise below 1 MHz", why: "It does. Here most of the 12 kHz to 20 MHz jitter comes from offsets below 1 MHz."},
+  ]}
+  reason={0}
+  tell="That is what a jitter cleaner is for: it takes the long-term accuracy of the reference and refuses its noise. The better reference did bring something, namely accuracy and a shared frequency with the rest of the lab. It does not show in a jitter figure that starts at 12 kHz."
+>
+
+```text
+LMK04828 output, 245.76 MHz, integrated 12 kHz to 20 MHz (an example, not a measurement)
+  on-board 10 MHz oscillator       98 fs
+  external 10 MHz rack reference   98 fs
+```
+
+</GutCheck>
+
+## A jitter figure has two ends
+
+Jitter is an area under a curve, so it depends on where you start and where you stop. Here is one curve, TI's published phase noise of the LMX2594 at 7.5 GHz, integrated four ways:
+
+```bash
+python3 work/clock.py --limits
+```
+
+```text
+LMX2594 at 7.5 GHz, one phase noise curve from TI's figure 8
+     0.1 kHz to   100 MHz   42.4 fs   the data sheet's headline
+      12 kHz to    20 MHz   37.2 fs   the telecom habit
+    1000 kHz to    20 MHz   14.0 fs   looks great in a brochure
+       1 kHz to   0.1 MHz   25.1 fs   the skirt alone
+```
+
+(TI prints 44.1 fs for the first row. Ours uses only the eight points TI lists, with straight lines between them.)
+
+<GutCheck
+  id="c250-gut-no-limits"
+  title="14 fs beats 42 fs"
+  ask="Two synthesizers for a sample clock at 7.5 GHz. Purchasing wants a decision today. Do you take part A?"
+  call="check"
+  callWhy={{believe: "What does the 14 fs count? Read both lines again and look for what is missing from one of them.", wrong: "The 14 fs may be true. You cannot call it wrong, only incomplete."}}
+  reasons={[
+    "Part A gives no integration limits. 14 fs and 42 fs could be the same curve, integrated from 1 MHz and from 100 Hz",
+    {text: "14 fs is below what physics allows", why: "No law forbids it. Over a narrow enough range any clock has little jitter."},
+    {text: "Part B is measured at the wrong frequency", why: "Both are at 7.5 GHz, and jitter in seconds does not change with a clean division anyway."},
+  ]}
+  reason={0}
+  tell="A jitter number without its limits is like a noise level without a bandwidth. The reply to the vendor is one sentence: 'From which offset to which offset, at what carrier?' Better still, ask for the curve. In fact both lines here are the LMX2594."
+>
+
+```text
+Part A    rms jitter 14 fs
+Part B    rms jitter 42 fs (100 Hz to 100 MHz), 7.5 GHz
+```
+
+</GutCheck>
+
+Which limits are right for a converter? The lower one depends on how long you look: a capture of 13 µs cannot see anything slower than about 75 kHz. The upper one is the trap. A sample clock's noise floor counts all the way to half the sample rate, because the sampling folds it back. The usual 20 MHz stops long before.
+
+<NumericAnswer
+  id="c250-floor-jitter"
+  title="The part the brochure leaves out"
+  prompt="A 4 GHz sample clock has a flat phase noise floor of −152 dBc/Hz. How much jitter does the floor alone contribute, counted out to 2 GHz, in fs?"
+  answer={63.2}
+  tolerance={1}
+  unit="fs"
+  traps={[
+    {value: 6.3, why: "That counts the floor only to 20 MHz. The range to 2 GHz is a hundred times wider, and jitter grows with the square root."},
+    {value: 44.7, why: "That leaves out the factor of 2. The floor is on both sides of the carrier."},
+    {value: 1589, why: "That is the phase in microradians. Divide by 2π × 4 GHz to get a time."},
+  ]}
+  hint="√(2 × 10^(−15.2) × 2×10⁹) is the phase in radians."
+  explain="2 × 6.31×10⁻¹⁶ × 2×10⁹ = 2.52×10⁻⁶ rad², so 1.59 mrad, and divided by 2π × 4×10⁹ that is 63 fs. To 20 MHz it is only 6.3 fs. A band-pass filter on the clock, close to the RFSoC, removes most of it."
+/>
+
+<Limits id="c250-clock-jitter-spec" />
+
+## Fan-out
+
+Every part the clock passes through adds its own noise. Independent jitters add as squares:
+
+<NumericAnswer
+  id="c250-buffer-jitter"
+  title="One more buffer"
+  prompt="A clock with 99 fs of jitter goes through a fan-out buffer that adds 60 fs of its own. What is the total, in fs?"
+  answer={115.8}
+  tolerance={0.3}
+  unit="fs"
+  traps={[
+    {value: 159, why: "Independent random errors do not all point the same way. Add the squares and take the root."},
+    {value: 99, why: "The buffer's share is not negligible: 60² is more than a third of 99²."},
+  ]}
+  explain="√(99² + 60²) = 115.8 fs. Turn it round to judge a part: to keep the total within 10%, a buffer may add up to 46% of what is already there."
+/>
+
+Where the noise enters decides what it does to a multichannel system. Jitter from **before** the split is the same in every channel. Combine 16 channels and it does not average away, but it also does not disturb the phase between them. Jitter from **after** the split is different in each channel. It averages away when you combine, and it blurs the phase between them. So put the good part before the split if you combine channels, and after the split if you compare them.
+
+A few rules from UG583 for the copper in between:
+
+- Put the synthesizer next to the RFSoC, the ADC's on the ADC side and the DAC's on the DAC side.
+- Keep each pair at 100 Ω, and match its two halves within 5 mils. An external sample clock for a DAC above 9 GSPS needs better: under 4 ps between P and N at the pins, and a duty cycle within 49 to 51%.
+- Match clocks to each other, within 10 mils, only where they are sample clocks for tiles that you synchronize.
+
+## Level and edges
+
+Now the questions that a noise budget never asks. DS926 wants, at the tile's clock pins:
+
+| | Least | Most |
+| --- | --- | --- |
+| Swing, peak to peak between the pins | 0.9 V | 2.8 V |
+| Slew rate | 4 V/ns | |
+| Duty cycle | 48% | 52% |
+| Coupling | AC only | |
+| Order | not before the tile's 1.8 V supply | |
+
+The swing is easy. In 100 Ω it is 0.1 to +9.9 dBm, and UG583 aims for +2 dBm at the balls.
+
+The **slew rate** is where sine waves get into trouble. A comparator turns the clock into a square wave, and during the time the input spends near the threshold, voltage noise becomes timing noise. The steepest slope of a sine with a swing of $V_\text{pp}$ is $\pi f V_\text{pp}$.
+
+<NumericAnswer
+  id="c250-sine-slew"
+  title="Can a sine do it?"
+  prompt="What is the smallest peak-to-peak swing, in volts, with which a 491.52 MHz sine reaches 4 V/ns at its steepest point?"
+  answer={2.59}
+  tolerance={0.02}
+  unit="V"
+  traps={[
+    {value: 1.3, why: "That is the amplitude. Peak to peak is twice that."},
+    {value: 8.14, why: "That leaves out the π: the slope of a sine is 2πf times its amplitude."},
+  ]}
+  explain="4×10⁹ / (π × 491.52×10⁶) = 2.59 V. It fits under the 2.8 V maximum, but only just. At 245.76 MHz you would need 5.2 V, which is not allowed. Below about 455 MHz no legal sine meets the number."
+/>
+
+<GutCheck
+  id="c250-gut-sine-clock"
+  title="The cleanest generator in the building"
+  ask="A team feeds the ADC tile's reference from a laboratory generator with superb phase noise. All the boxes are ticked. Does this clock meet DS926?"
+  call="wrong"
+  callWhy={{believe: "Level, duty cycle and noise are fine. Which row of the table above is missing from the list?", check: "You can work it out from what is shown: π × 122.88 MHz × 1.42 V."}}
+  reasons={[
+    "The edges are too slow: 0.55 V/ns against the 4 V/ns in the data sheet, so noise at the input turns into jitter inside the chip",
+    {text: "+4 dBm is too much for the clock input", why: "It is 1.42 V peak to peak in 100 Ω, well inside 0.9 to 2.8 V."},
+    {text: "A reference must not be a sine wave", why: "The shape is not the point. At a high enough frequency a sine has fast edges too."},
+  ]}
+  reason={0}
+  tell="Good phase noise at the generator is not good jitter at the sampler. Slow edges give every microvolt of noise time to move the crossing. Use a faster reference, or square the sine with a low-noise limiting buffer next to the chip. It will probably lock and run as it is, which is why this fault lives so long: the only symptom is a few decibels of SNR at high input frequencies."
+>
+
+```text
+reference for ADC tile 225
+  frequency      122.88 MHz      within 102.4 to 615 MHz
+  level          +4 dBm          1.42 V peak to peak
+  duty cycle     50 %
+  phase noise    better than the board's own synthesizer
+```
+
+</GutCheck>
+
+<Limits id="c250-clock-level" />
+
+The same reasoning explains a habit of clock designers that looks wasteful: they distribute a high frequency and divide at the destination. The edges stay fast and the divider removes noise as it goes.
+
+<Quiz
+  id="c250-clock-decisions"
+  title="Three decisions"
+  questions={[
+    {
+      prompt: "Your budget shows the VCO making most of the jitter. Which change helps?",
+      choices: [
+        {text: "A quieter reference oscillator", why: "The reference is not the limit here. Improving the smallest contribution changes nothing."},
+        "A wider loop bandwidth, or a synthesizer with a quieter VCO",
+        {text: "A higher figure of merit", why: "That makes the PLL's own part smaller, and it is already the smaller one."},
+      ],
+      answer: 1,
+      explain: "A wider loop corrects the VCO to higher offsets. It pays until the reference and the PLL, which then count over a wider range, are as noisy as the VCO.",
+    },
+    {
+      prompt: "You divide a 7.5 GHz clock with 40 fs of jitter down to 468.75 MHz with an ideal divider. What is the jitter now?",
+      choices: [
+        {text: "2.5 fs, sixteen times less", why: "The edges that remain are the same edges, with the same timing error."},
+        "40 fs. The phase noise falls by 24 dB, and the jitter in seconds stays",
+        {text: "640 fs, sixteen times more", why: "Division never adds jitter by itself. A real divider adds its own noise floor."},
+      ],
+      answer: 1,
+      explain: "Dividing keeps every sixteenth edge. Each is as early or late as it was before.",
+    },
+    {
+      prompt: "The LMX2594's lock bit is high, and the noise floor at 4 GHz is 6 dB too high. What does the lock bit tell you?",
+      choices: [
+        {text: "That the clock chain is healthy, so the problem is elsewhere", why: "Lock means that the frequency is right. A loop can be locked and noisy, or locked with slow edges at the far end."},
+        "That the frequency is right, and nothing about noise, level or edges",
+      ],
+      answer: 1,
+      explain: "To judge the clock, lower the input tone by 10 dB and watch the floor. If the floor falls too, it is clock noise.",
+    },
+  ]}
+/>
+
+<Ask id="c250-ask-clock-budget" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/clock-chain`. Two of its tests integrate TI's tables and compare with the jitter TI prints.
+- [ ] You can move a phase noise number from one carrier to another in your head: 6 dB for each doubling, 20 dB for each factor of ten.
+- [ ] You can name the part that sets the jitter at 491.52 MHz in the model, and what would change it.
+- [ ] For your own board's clock you know swing, slew rate and duty cycle at the pins, not only the jitter.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The integrated jitter is √2 too small | One side of the carrier only | Multiply the area by 2 |
+| The integral is far too large | You interpolated power instead of decibels between distant points | Interpolate the decibels against log10 of the offset |
+| `pll_noise` is 74 dB too low | The 10 log10 of the phase detector rate is missing | It is in hertz: 24.576 MHz adds 73.9 dB |
+| On a board: noise depends on which reference input you use | Level or edges differ between the two | Measure both at the pins with an active probe |
+
+<details>
+<summary>The starter: <code>labs/clock-chain/work/clock.py</code></summary>
+
+<CodeBlock language="python" title="labs/clock-chain/work/clock.py">{starter}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Multiplying a clock by N costs 20 log10 N of phase noise. Jitter in seconds stays the same.
+- Inside the loop bandwidth you see the reference and the PLL. Outside you see the VCO. Find out which one is largest before you spend money.
+- A jitter cleaner takes the reference's accuracy and ignores its noise.
+- Always ask for both integration limits. For a sample clock the floor counts to half the sample rate.
+- The RF-ADC needs edges of 4 V/ns. A low-frequency sine cannot deliver them, however clean it is.
+
+<Sources
+  from={{}}
+  note={<>TI LMK04828 data sheet, SNAS605AS (phase noise, noise floor and jitter tables at 245.76 MHz). TI LMX2594 data sheet, SNAS696C (PLL noise model and figure of merit, VCO phase noise, figures 8 and 21). AMD <a href="https://docs.amd.com/r/en-US/ug1437-clk104">UG1437, CLK104</a> (loop filters and bandwidths). AMD DS926 (RF converters clocking characteristics for ZU4xDR). AMD UG583 (clocking and routing guidelines for RFSoCs). The dividers are decoded from <code>LMX2594_491.52.txt</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>. The loop is modelled as a second-order loop with AMD's listed bandwidth and phase margin. The slew rates are worked out on this page from DS926's limits.</>}
+/>

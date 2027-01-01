@@ -3,7 +3,7 @@
 """Open a Vivado board file and say what it will make the tools believe.
 
     python3 board_audit.py board_files/rfsoc4x2/1.0/board.xml
-    python3 board_audit.py .../board.xml --silicon XCZU48DR-1FFVG1517E     compare with the chip
+    python3 board_audit.py .../board.xml --silicon XCZU48DR-2FFVG1517E     compare with the chip
     python3 board_audit.py .../board.xml --pins                            list every pin it defines
 
 The board_part string it prints is what Tcl wants:  set_property board_part <string> [current_project]
@@ -38,7 +38,7 @@ def parse_vivado_part(text: str) -> Part:
 
 
 def parse_silicon(text: str) -> Part:
-    """The chip, the data sheet and the parts list write XCZU48DR-1FFVG1517E."""
+    """The chip, the data sheet and the parts list write XCZU48DR-2FFVG1517E."""
     m = re.fullmatch(r"(xc\w+)-(l?\d)([a-z]{4}\d+)([a-z])", text.lower())
     if not m:
         raise ValueError(f"not an ordering code: {text}")

@@ -97,6 +97,9 @@ def main() -> int:
     ap.add_argument("--decode", type=lambda s: int(s, 0), metavar="ADDR")
     args = ap.parse_args()
     segs = sorted(load(args.map), key=lambda s: s.base)
+    if not segs:
+        print(f"{args.map}: no segments of the processor's address space in here")
+        return 1
 
     if args.decode is not None:
         s, w = decode(segs, args.decode), window(args.decode)

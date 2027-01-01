@@ -93,13 +93,14 @@ def test_block(name, hdl):
 @pytest.mark.skipif(bool(only) and only != "chain", reason="BLOCK selects one block")
 @pytest.mark.parametrize("hdl", f8lab.hdls())
 def test_chain(hdl):
-    simulate("chain", chain_case(0.003, [16, 16]), hdl)
+    # GHDL runs this design several times slower than Icarus, so it gets a shorter stretch.
+    simulate("chain", chain_case(0.003 if hdl == "sv" else 0.0008, [16, 16]), hdl)
 
 
 @pytest.mark.skipif(bool(only) and only != "chain", reason="BLOCK selects one block")
 @pytest.mark.parametrize("hdl", f8lab.hdls())
 def test_a_clock_that_is_too_slow_is_reported(hdl):
-    simulate("too-slow", chain_case(0.0005, [15, 15], overrun=1), hdl)
+    simulate("too-slow", chain_case(0.0002, [15, 15], overrun=1), hdl)
 
 
 def test_tables_are_fresh():

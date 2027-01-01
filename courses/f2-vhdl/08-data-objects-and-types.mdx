@@ -5,11 +5,15 @@ sidebar_position: 8
 description: Signals, variables and constants, and when each takes its new value; std_logic and its nine values; numbers with numeric_std; your own types; and the conversions between them.
 tools: [ghdl]
 image: /img/social/f2.png
+weight: core
+matters: "Signal or variable, signed or unsigned, how many bits: most wrong numbers in a design come from one of these three decisions."
+engineer_review: pending
 ---
 
 import CodeBlock from '@theme/CodeBlock';
 import sigVarVhd from '!!raw-loader!./exercises/rtl/sig_var.vhd';
 import sigVarPuzzle from './exercises/sig-var.wave.json';
+import evOverflow from '!!raw-loader!./labs/gut-checks/expected/overflow.txt';
 
 VHDL is strongly typed: a value of one type never quietly becomes another. That is annoying for a week and a relief for ever after, because the bugs it stops are the ones that are hardest to find on a board. This module covers the objects that hold values, the types those values have, and how to convert between them on purpose.
 
@@ -54,8 +58,8 @@ A real wire is not just 0 or 1. It can be undriven, driven by two gates at once,
 
 | Value | Meaning | Where you meet it |
 | --- | --- | --- |
-| `'U'` | Uninitialized | Every signal starts here in simulation until something drives it |
-| `'X'` | Unknown: driven both ways at once | Two drivers disagree, or an `'X'` input propagates |
+| `'U'` | <Term id="uninitialized-u">Uninitialized</Term> | Every signal starts here in simulation until something drives it |
+| `'X'` | <Term id="x-state">Unknown</Term>: driven both ways at once | Two drivers disagree, or an `'X'` input propagates |
 | `'0'` | Driven low | |
 | `'1'` | Driven high | |
 | `'Z'` | High impedance: not driven | Tri-state buses and bidirectional pins |
@@ -96,19 +100,47 @@ Only `'0'` and `'1'` exist inside an FPGA's logic. The other seven are there so 
 For numbers, `numeric_std` gives two types with the same bits and a meaning attached:
 
 - `unsigned(7 downto 0)`: 0 to 255.
-- `signed(7 downto 0)`: two's complement, -128 to 127.
+- `signed(7 downto 0)`: <Term>two's complement</Term>, -128 to 127.
 
 The convention in this course, and in most professional code: **ports are `std_logic_vector`**, so any block can connect to any other, and **arithmetic is done in `unsigned` or `signed`** inside the architecture.
 
 ## Integers
 
-`integer` is a 32-bit signed number, and `natural` (0 and up) and `positive` (1 and up) are its subtypes. Give every integer signal a range: synthesis sizes the register from the range, and simulation stops with an error if the value ever leaves it, which catches overflow bugs for free.
+`integer` is a 32-bit signed number, and `natural` (0 and up) and `positive` (1 and up) are its subtypes. Give every integer signal a range: synthesis sizes the register from the range, and simulation stops with an error if the value ever leaves it, which catches <Term>overflow</Term> bugs for free. <FieldNote>An integer, or a state name, has no `'U'`. In simulation it starts at the leftmost value of its type: 0 for `range 0 to 868`, and the first name for a list of states. So a counter or a state machine that nobody resets looks perfectly healthy in simulation. Only `std_logic` shows you that it was never set.</FieldNote>
 
 ```vhdl
 signal count : natural range 0 to 868;   -- synthesis builds a 10-bit counter
 ```
 
 Integers are ideal for counters, indexes and generics. Use `unsigned` or `signed` for data that has a fixed width on a bus.
+
+<GutCheck
+  id="f2-gut-integer-overflow"
+  title="The third sample"
+  ask="This block adds up the energy of a signal. Every sample in this run is 30,000. A colleague thinks that GHDL has crashed and wants to install it again. What do you say about the design?"
+  call="wrong"
+  callWhy={{
+    believe: "The run failed, so there is something to explain. How much does one sample add, and where does an integer end?",
+    check: "One multiplication is enough. What is 30,000 squared, and how many of those fit into an integer?",
+  }}
+  reasons={[
+    {text: "30,000 is too large for a 16-bit sample", why: "16 signed bits reach 32,767, so the samples are fine."},
+    {text: "GHDL has run out of memory", why: "Overflow is about a number that got too large. It has nothing to do with memory."},
+    "Two samples make 1.8 billion, an integer ends at 2,147,483,647, and the third sample does not fit",
+  ]}
+  reason={2}
+  tell="Do this multiplication before you write the line: 30,000 squared is 0.9 billion, and a VHDL integer ends a little above 2.1 billion. There is room for two loud samples. GHDL is doing you a favour here, because it checks the result of every integer operation. Hardware does not. In the chip, the same adder would wrap around to a negative number and carry on. GHDL names no line for this error, so the last value printed is your clue. For sums of squares, use `signed` with a width that you have worked out: 32 bits for one square, and 10 more for up to 1,024 of them."
+>
+
+```vhdl
+signal sum : integer := 0;
+...
+sum <= sum + to_integer(x) * to_integer(x);   -- x is signed(15 downto 0)
+```
+
+<CodeBlock language="text">{evOverflow}</CodeBlock>
+
+</GutCheck>
 
 <NumericAnswer
   id="f2-int-bits"
@@ -122,6 +154,10 @@ Integers are ideal for counters, indexes and generics. Use `unsigned` or `signed
   ]}
   explain="2^9 = 512 is not enough and 2^10 = 1024 is, so 10 bits hold 0 to 999."
 />
+
+Check this on the blinker from module 1. Its counter is declared as `natural range 0 to HALF_PERIOD - 1`. Yosys builds it with 27 flip-flops for the board's value of 50,000,000. Delete the range, and the same source gives 32.
+
+<Limits id="f2-blinker-ffs" />
 
 ## Your own types
 
@@ -137,7 +173,7 @@ end record;
 subtype byte_t is std_logic_vector(7 downto 0);                    -- a name for a constraint
 ```
 
-**Enumerations** name the states of a state machine (module 9), and synthesis picks the encoding. **Arrays** describe memories and register files (module 16's FIFO uses one). **Records** keep fields that travel together in one signal. **Subtypes** give a name to a range or width so you only write it once.
+**<Term>Enumerations</Term>** name the states of a state machine (module 9), and synthesis picks the encoding. **Arrays** describe memories and register files (module 16's FIFO uses one). **Records** keep fields that travel together in one signal. **Subtypes** give a name to a range or width so you only write it once.
 
 ## Conversions
 
@@ -173,7 +209,7 @@ Because nothing converts by itself, you write every conversion. These cover almo
 
 ## Lab: a saturating adder
 
-Adding two signed 8-bit numbers can overflow: 100 + 100 is 200, which does not fit in -128 to 127, and in plain 8-bit arithmetic it wraps around to -56. Audio and radio signal paths cannot afford that, because a wrap turns the loudest positive sample into a negative one. They **saturate** instead: anything above 127 becomes 127, anything below -128 becomes -128.
+Adding two signed 8-bit numbers can overflow: 100 + 100 is 200, which does not fit in -128 to 127, and in plain 8-bit arithmetic it wraps around to -56. Audio and radio signal paths cannot afford that, because a wrap turns the loudest positive sample into a negative one. They **<Term>saturate</Term>** instead: anything above 127 becomes 127, anything below -128 becomes -128.
 
 **`sat_add8`** does that. Its ports are `std_logic_vector`; inside, you:
 
@@ -187,6 +223,8 @@ make test      # all 65,536 input pairs
 ```
 
 The test tries every input pair, so a passing design is correct for every input it will ever see.
+
+<Ask id="f2-ask-signal-variable" />
 
 ## What to remember
 

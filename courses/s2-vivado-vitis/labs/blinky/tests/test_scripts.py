@@ -30,7 +30,7 @@ def test_good_build_writes_a_stamped_bitstream(tmp_path):
     r = tcl(tmp_path, "build.tcl")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "blinky: PASS" in r.stdout
-    assert "synth_design -top blinky_4x2 -part xczu48dr-ffvg1517-1-e" in r.stdout
+    assert "synth_design -top blinky_4x2 -part xczu48dr-ffvg1517-2-e" in r.stdout
     stamp = (tmp_path / "blinky_4x2.userid").read_text().strip()
     assert len(stamp) == 8 and int(stamp, 16) >= 0
     assert f"BITSTREAM.CONFIG.USERID 0x{stamp}" in r.stdout
@@ -55,6 +55,7 @@ def test_free_tier_build_stops_before_the_bitstream(tmp_path):
         ({"STUB_PARTS": ""}, "does not know"),
         ({"STUB_REGS": "0"}, "removed every register"),
         ({"STUB_CLOCKS": ""}, "no clock is defined"),
+        ({"STUB_PERIOD": "100.000", "STUB_WNS": "98.5"}, "the clock period is 100.000 ns"),
         ({"STUB_WNS": "inf"}, "not constrained"),
         ({"STUB_WNS": ""}, "not constrained"),
         ({"STUB_WNS": "-0.012"}, "timing is not met"),

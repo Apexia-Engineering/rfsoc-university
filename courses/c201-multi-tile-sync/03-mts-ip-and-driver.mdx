@@ -1,0 +1,418 @@
+---
+title: MTS in the RF Data Converter IP and driver
+sidebar_label: "3. MTS in the IP and driver"
+sidebar_position: 3
+description: Turn on multi-tile sync, run AMD's own driver code on your laptop, read every line of its log, and know what a return code of 0 does and does not promise.
+tools: [python, ghdl, iverilog, cocotb, pynq, vivado]
+weight: useful
+matters: The call is one line, and the log it can print is the only view you get inside the converters, so the person who can read it ends up owning the problem.
+tool_check: pending
+board_check: pending
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import meterVhd from '!!raw-loader!./labs/tile-align/rtl/marker_meter.vhd';
+import meterSv from '!!raw-loader!./labs/tile-align/rtl/marker_meter.sv';
+import markerPuzzle from './exercises/marker-count.wave.json';
+
+By the end of this module you can switch on <Term>MTS</Term> in the IP, read the driver's log line by line, work out its latencies and delays by hand, and name the fault behind every return code. You will do it by running AMD's own source code on your laptop, against simulated tiles, so you can break things on purpose.
+
+**You need:** Python 3 and a C compiler (`cc`), which Linux and macOS development setups have. The driver source is in the lab. [Module 1](./01-why-tiles-start-unaligned.mdx) and [module 2](./02-sysref-and-pl-sysref.mdx) explain what it is trying to do.
+
+## In the IP
+
+MTS has to be built in. In the RF Data Converter's settings, tick **Multi Tile Sync** on the Advanced tab for each tile of the group, and keep to these rules from PG269:
+
+- Tile 0 of each type is in the group, with its converter 0 switched on, even if you do not use it.
+- All tiles of a group run at the same sample rate, with the same decimation or interpolation, the same number of samples per clock and the same stream clock.
+- You supply a PL clock and a PL SYSREF. The stream clocks are made from that PL clock, not from the tiles' clock outputs.
+- SYSREF is handed from tile to tile inside the chip. A tile in that chain that you do not use must be powered down only as far as state 6, or it breaks the chain for the tiles behind it.
+
+If one tile makes the sample clock and passes it to the others, as Gen 3 parts can, that tile is the <Term>reference tile</Term>.
+
+## What the driver does
+
+One call, `XRFdc_MultiConverter_Sync`, does four things in order:
+
+```mermaid
+flowchart TD
+  A["Check the tiles: started, built for MTS, converter 0 on"] --> B["Find a safe way to catch SYSREF: try 128 delays in each tile, keep one far from an edge"]
+  B --> C["Restart every clock divider on a SYSREF edge"]
+  C --> D["Measure: how long does a tagged sample take to come out of each FIFO?"]
+  D --> E["Correct: delay the early tiles, 0 to 31 samples"]
+```
+
+Steps B and C make the tiles sample and pack alike. Steps D and E deal with the FIFOs, whose delay cannot be chosen, only measured and padded.
+
+Run it:
+
+```bash
+cd courses/c201-multi-tile-sync/labs/driver-sim
+python3 mts_driver.py
+```
+
+The decisions, arithmetic and messages below come from AMD's `xrfdc_mts.c`, compiled without a change. The tiles it talks to are our model, so the numbers are plausible and not measured.
+
+```text
+metal: info:      
+DTC Scan PLL
+metal: info:      ADC2: 00001322000000112200000011322000000112200000011322000000112200*0#011320000001132200000011220000001132200000011220000001132200000
+metal: info:      
+DTC Scan T1
+metal: info:      ADC2: 000000000000000000000000000000000011122220000000000000000*000000#000000000011132220000000000000000000000000000000000011122220000
+metal: info:      ADC0: 322200000000000000000000000000000000000111222200000000000#0000*00000000000000000111122200000000000000000000000000000000000111322
+metal: info:      ADC1: 200000000000000000000000000000000000111222200000000000000#0*00000000000000000111122220000000000000000000000000000000000111322200
+metal: info:      ADC3: 000000000000000000000000000000011132220000000000000000*00#0000000000000011112222000000000000000000000000000000000011132220000000
+metal: info:      ADC0: Marker: - 12, 0
+metal: info:      ADC1: Marker: - 12, 0
+metal: info:      ADC2: Marker: - 10, 0
+metal: info:      ADC3: Marker: - 12, 0
+metal: info:      SysRef period in terms of ADC T1s = 800
+metal: info:      ADC target latency = 96
+
+return code 0: OK
+ADC0: Latency   96   Offset   0   T1 code  62   windows 3   longest run of 3s 1
+ADC1: Latency   96   Offset   0   T1 code  59   windows 3   longest run of 3s 1
+ADC2: Latency   96   Offset  16   T1 code  57   windows 3   longest run of 3s 1
+ADC3: Latency   96   Offset   0   T1 code  54   windows 4   longest run of 3s 1
+```
+
+## Read the scan
+
+Each row of 128 digits is one tile's <Term>delay scan</Term>. In front of the sampler that catches SYSREF sits a <Term>delay tap chain</Term> with 128 settings. The driver tries each one, watches ten SYSREF edges, and writes down two flags:
+
+- **0**: nothing near. SYSREF was steady around the sample clock edge. Safe.
+- **1** or **2**: SYSREF changed just on one side of the clock edge, or just on the other.
+- **3**: both happened within ten edges. SYSREF moved about from one edge to the next, so a run of 3s shows its jitter.
+
+`*` is the code the driver chose and `#` the one it aimed for. Islands of `1`, `2` and `3` are the SYSREF edge, and the runs of `0` between them are safe windows. The islands repeat because delaying SYSREF by one whole sample clock brings you to the next clock edge.
+
+The choice is simple. A run of fewer than five zeros is ignored. In the reference tile the driver takes the middle of the window nearest to code 64. In every other tile it takes the window that keeps all chosen codes as close together as possible. The code of the reference tile is the target for the others, which is why `#` moves.
+
+There is a **PLL** scan only for ADC2, because only that tile's PLL makes a clock. Its islands are closer together, because that scan is against a faster clock.
+
+<NumericAnswer
+  id="c201-ps-per-code"
+  title="How long is one code?"
+  prompt="In the T1 scan of ADC2 the islands begin at codes 34, 75 and 117. The tile samples at 4000 MSPS. About how many picoseconds of delay is one code in this model?"
+  answer={6.02}
+  tolerance={0.2}
+  unit="ps"
+  traps={[
+    {value: 1.95, why: "That is 250 / 128. The chain covers about three sample clocks, not one. Use the distance between two islands."},
+    {value: 7.35, why: "That is 250 / 34. The first island's position depends on when SYSREF arrives. Only the spacing is one sample clock."},
+    {value: 3.01, why: "The islands are one sample clock apart, not half of one."},
+  ]}
+  explain="From 34 to 117 is 83 codes for two sample clocks, so the islands are 41.5 codes apart, and that is one T1 of 250 ps: 250 / 41.5 = 6.02 ps. The model uses 6. AMD does not publish the real figure, but your own scan shows it the same way."
+/>
+
+The distance between islands is also the key to the most dangerous picture in this module. All tiles should choose the *same* window. Tiles that choose windows one island apart catch SYSREF one sample clock apart, and everything after that is built on it.
+
+<Limits id="c201-code-spread" />
+
+<GutCheck
+  id="c201-gut-wrong-window"
+  title="Return code 0"
+  call="wrong"
+  callWhy={{
+    believe: "The code is 0 and the latencies match, and the tiles are still one sample apart. Look at where the stars are.",
+    check: "The scan already holds the proof. Compare the four T1 codes with the distance between islands.",
+  }}
+  reasons={[
+    "ADC0 and ADC1 picked codes 21 and 18, ADC2 and ADC3 picked 57 and 54: one whole window apart, so one sample apart",
+    {text: "ADC2's offset of 16 is too large", why: "16 samples is two words of FIFO depth, an everyday correction. The limit is 31."},
+    {text: "ADC3 has 4 windows and the others 3", why: "It starts its chain at another point of the clock cycle, so one more window fits. Harmless."},
+  ]}
+  reason={0}
+  tell="I read the stars before I read the return code. In a healthy group they stand in one column, give or take a few characters. Here two of them are 36 to 39 codes to the left of the others, and the islands are about 41 apart. This came from calling the sync a second time without calling Init first: the driver fitted new windows to codes left over from another sample rate."
+>
+
+The same simulated board, synchronized a second time. "It returns 0 and all four latencies are 96, so we are aligned. But the array has lost 0.7 dB at 500 MHz."
+
+```text
+metal: info:      ADC2: 000000000000000000000000000000000011122220000000000000000*000000#000000000011132220000000000000000000000000000000000011122220000
+metal: info:      ADC0: 322200000000000000000*00000000000000000111222200000000000#0000000000000000000000111122200000000000000000000000000000000000111322
+metal: info:      ADC1: 200000000000000000*00000000000000000111222200000000000000#0000000000000000000111122220000000000000000000000000000000000111322200
+metal: info:      ADC3: 000000000000000000000000000000011132220000000000000000*00#0000000000000011112222000000000000000000000000000000000011132220000000
+metal: info:      ADC0: Marker: - 12, 0
+metal: info:      ADC1: Marker: - 12, 0
+metal: info:      ADC2: Marker: - 10, 0
+metal: info:      ADC3: Marker: - 12, 0
+metal: info:      SysRef period in terms of ADC T1s = 800
+metal: info:      ADC target latency = 96
+
+return code 0: OK
+```
+
+</GutCheck>
+
+<GutCheck
+  id="c201-gut-clean-scan"
+  title="The cleanest scan you ever saw"
+  call="wrong"
+  callWhy={{
+    believe: "A scan without an edge is not a safe scan. It is a scan of nothing.",
+    check: "You could go and look for SYSREF on the board, and you should. But the log already says that it did not arrive.",
+  }}
+  reasons={[
+    "No islands at all: SYSREF never changed, so there was no edge to find, and the marker stayed at 0, 0",
+    {text: "All four tiles picked the same code, which cannot happen", why: "They would pick nearly the same code in a healthy group too. The equal codes here are only the middle of an empty row."},
+    {text: "A PLL scan should never be this clean", why: "True, but for the same reason as the others. It is one symptom, not a separate fault."},
+  ]}
+  reason={0}
+  tell="Zero edges is not good news. 128 codes should sweep SYSREF past the sample clock at least once, so a row with no 1, 2 or 3 means a dead SYSREF: clock chip not programmed, output off, or a tile in the chain powered down. The driver picks code 63 and carries on, and only the marker step notices."
+>
+
+"The scans are perfect, no jitter anywhere. Then it complains about a timeout."
+
+```text
+metal: info:      ADC2: 000000000000000000000000000000000000000000000000000000000000000*#000000000000000000000000000000000000000000000000000000000000000
+metal: info:      ADC0: 000000000000000000000000000000000000000000000000000000000000000*0000000000000000000000000000000000000000000000000000000000000000
+metal: info:      ADC1: 000000000000000000000000000000000000000000000000000000000000000*0000000000000000000000000000000000000000000000000000000000000000
+metal: info:      ADC3: 000000000000000000000000000000000000000000000000000000000000000*0000000000000000000000000000000000000000000000000000000000000000
+metal: info:      ADC0: Marker: - 0, 0
+metal: error:     Analog SysRef timeout, SysRef not detected on ADC tile 0
+```
+
+</GutCheck>
+
+## Read the markers
+
+With the dividers restarted, the driver measures the FIFOs. Each tile tags the sample it took on the analog SYSREF edge. That tag is the <Term>marker</Term>. In the logic, a counter starts from zero on each PL SYSREF and counts stream clocks. When the tagged sample comes out, two numbers are stored: the count, and which lane of the word it was in.
+
+<WaveDraw puzzle={markerPuzzle} />
+
+With $N$ samples per clock and a decimation of $D$, the latency in sample clocks is
+
+$$
+L = \text{count} \times N D + \text{lane} \times D
+$$
+
+Then the driver picks a goal, by default the largest $L$ of the group, and delays every other tile by $(\text{goal} - L)/D$ samples, rounded. That number is the **Offset** in its report.
+
+AMD's application note XAPP1349 prints a real log, from four tiles with 12 samples per clock and no decimation: marker `9, 8` in ADC0 and `10, 4` in the other three.
+
+<NumericAnswer
+  id="c201-offset-by-hand"
+  title="Do what the driver does"
+  prompt="From those markers, how many samples of delay does ADC0 get?"
+  answer={8}
+  tolerance={0}
+  unit="samples"
+  traps={[
+    {value: 12, why: "One count is 12 samples, but the lanes differ too: 8 in ADC0 and 4 in the others."},
+    {value: 16, why: "The lane adds to the latency. ADC0 is 9 x 12 + 8, not 9 x 12 − 8."},
+    {value: 116, why: "That is ADC0's latency. Its delay is what is missing to the largest latency."},
+  ]}
+  explain="ADC0: 9 x 12 + 8 = 116. The others: 10 x 12 + 4 = 124. The goal is 124, so ADC0 is delayed by 8 samples. The log in the app note shows the same 8."
+/>
+
+The app note's closing report gives 116 as the final latency of all four tiles. By the source, and by the sum you just did, it should be 124.<FieldNote>The lab feeds those markers to the current driver, and it reports 124 for every tile. The app note may come from an older release or an edited listing. Either way, the habit is the point: when a log contains enough numbers to check itself, check it, whoever wrote it.</FieldNote>
+
+Two details save confusion later. The counter restarts at every PL SYSREF, so a latency is only known up to one SYSREF period. If one tile reads 8 and another 792 with a period of 800, they are 16 apart, and the driver folds the second one to −8 before it compares. And for the printed line `target latency`, the driver uses the first tile's own latency as a starting aim. The real goal is set after that.
+
+## Pin the latency
+
+The default goal is the largest latency *this time*. Next time the FIFOs may start one word deeper, so the group is aligned again but everything arrives one word later. For <Term>deterministic latency</Term>, give a <Term>target latency</Term> that is at least the largest you ever see. Every tile is then padded up to the same number on every start.
+
+There is a ceiling. The delay line has 31 steps of $D$ sample clocks, so the target cannot be more than $31D$ above the smallest latency you ever see:
+
+$$
+L_\text{largest} \;\le\; \text{target} \;\le\; L_\text{smallest} + 31D
+$$
+
+PG269 adds that an ADC target should be a measured value plus a whole number of words, $ND$.
+
+<NumericAnswer
+  id="c201-target-window"
+  title="Choose a target"
+  prompt="Over 200 starts an ADC group with 8 samples per clock and no decimation shows latencies, before correction, of 160, 168 and 176. What is the largest target that works on every start and is one of these values plus whole words?"
+  answer={184}
+  tolerance={0}
+  unit="T1"
+  traps={[
+    {value: 191, why: "191 = 160 + 31 is the ceiling, but it is not a whole number of words above a measured value."},
+    {value: 192, why: "192 is 32 above the smallest latency, one step more than the delay line has."},
+    {value: 207, why: "You added 31 to the largest latency. The tile with the smallest one needs the most padding."},
+    {value: 176, why: "That works on every start you saw, with nothing to spare. One more word still fits."},
+  ]}
+  explain="The target must be at least 176 and at most 160 + 31 = 191. Whole words give 176 or 184. 184 leaves room for a start one word deeper than any you have seen."
+/>
+
+If the FIFOs can start more than about three words apart, the window closes and no target works every time. That is a reason to record latencies over many starts before you choose.
+
+```bash
+cd ../mts-model
+python3 mts_model.py --mts --target 104 --boots 500
+python3 mts_model.py --mts --target 112 --boots 500
+```
+
+The first line below is from a target of 104. The rest are from 112, one word too far:
+
+```text
+  total latency, T1: 104: 500
+
+aligned on 113 of 500 power-ups (22.6 %)
+  total latency, T1: 111: 156  112: 344
+  driver status 16 (DELAY_OVER) on 394 power-ups
+```
+
+A target that is too low is harmless: the driver says so and aligns the tiles anyway. A target that is too high leaves them misaligned.
+
+## What the latency is not
+
+<GutCheck
+  id="c201-gut-latency-12"
+  title="Twelve sample clocks"
+  call="believe"
+  callWhy={{
+    check: "A careful instinct, because no ADC answers in 3 ns. But this number is not the ADC's delay, so there is nothing here to chase.",
+    wrong: "It would be wrong if it were the delay through the converter. Ask what the counter counts from.",
+  }}
+  reasons={[
+    "The latency is counted from PL SYSREF to the tagged sample, so it depends on the phase between the two SYSREFs. Only the differences between tiles mean anything",
+    {text: "Gen 3 converters are that fast", why: "3 ns is one and a half fabric clocks. The FIFO alone holds longer than that."},
+    {text: "The units must be fabric clocks, not sample clocks", why: "The driver reports T1, and 12 fits: one word of 8 samples plus lane 4."},
+  ]}
+  reason={0}
+  tell="Equal is the good news here, and the size is an accident of cable and clock chip. AMD's own two examples read 12 on one board and 88 on the other at the same rates. What I do compare is this number with itself: same board, same build, next week."
+>
+
+These lines are printed in AMD's example notebook for the ZCU208, at 4000 MSPS:
+
+```text
+Latency DAC Tile 0:  112
+Latency DAC Tile 1:  112
+Latency ADC Tile 0:  12
+Latency ADC Tile 1:  12
+```
+
+"12 sample clocks is 3 ns. No ADC is that fast. The driver must be broken."
+
+</GutCheck>
+
+<Limits id="c201-reported-latency" />
+
+## Return codes
+
+The code is a sum of bits, so 4098 is 4096 + 2. `python3 mts_driver.py --faults` causes each of these. The messages are AMD's:
+
+| Code | Name | First message | Usual cause |
+| --- | --- | --- | --- |
+| 2 | TIMEOUT | `PL SysRef Timeout - PL SysRef not active: 1000` | `user_sysref_adc` or `user_sysref_dac` never rises |
+| 4 | MARKER_RUN | `Analog SysRef timeout, SysRef not detected on ADC tile 0` | no analog SYSREF at the chip |
+| 8 | MARKER_MISM | `SysRef capture mismatch on ADC tile 1, PL SysRef may not have been captured synchronously` | PL SYSREF caught on one clock, then on the next ([module 2](./02-sysref-and-pl-sysref.mdx)) |
+| 16 | DELAY_OVER | `Alignment correction delay 31 required exceeds maximum (31) for ADC Tile 0` | target too high, or FIFOs too far apart |
+| 32 | TARGET_LOW | `Error : ADC alignment target latency of 96 < minimum possible 96` | target too low. Aligned anyway |
+| 64 | IP_NOT_READY | `ADC tile 3 in Multi-Tile group not started` | a tile without a clock, or still starting |
+| 128 | DTC_INVALID | `No DTC window found for ADC Tile 1 in XRFdc_MTS_Dtc_Calc` | a SYSREF so noisy that no safe window is left. Releases before late 2026 print only `Unable to capture analog SysRef safely on ADC tile 1` |
+| 512 | NOT_ENABLED | `ADC tile 2 is not enabled for MTS, check IP configuration` | the tick box in the IP |
+| 4096 | SYSREF_FREQ_NDONE | `Error : ADC SysRef frequency counter not yet done` | comes with 2 |
+
+Two of these messages hide the number you need. In DELAY_OVER the driver clips the delay before it prints it, so it always says 31. In TARGET_LOW it raises the target first, so both numbers are always equal. At debug level you can see the truth: `Target 160, Tile 2, delta 80`.
+
+<Quiz
+  id="c201-status-bits"
+  title="Take a code apart"
+  questions={[
+    {
+      prompt: "The driver returns 24. What happened, and where do you look first?",
+      choices: [
+        {text: "Code 24 is not in the table, so the driver is a different version", why: "The code is a sum of bits. 24 is 16 + 8."},
+        "DELAY_OVER and MARKER_MISM: look at the PL SYSREF capture first, because a marker one word off can also push a delay over its limit",
+        {text: "DELAY_OVER and MARKER_MISM: lower the target first", why: "The delay is computed from the markers. If they are wrong, so is the delay, and a new target only hides it."},
+      ],
+      answer: 1,
+      explain: "Work in the order of the data: SYSREF, then markers, then delays. A later error is often only the echo of an earlier one.",
+    },
+  ]}
+/>
+
+## From Python
+
+PYNQ's `xrfdc` package has these calls from release 4.1.0 on. Earlier images do not, which is why older examples patch the package.
+
+```python
+import xrfdc
+
+rf = ol.rfdc                                   # the data converter in your overlay
+cfg = rf.MultiConverter_Init(RefTile=2)        # always start from a fresh configuration
+cfg['Tiles'] = 0b1111                          # bit mask: tiles 0 to 3
+cfg['Target_Latency'] = -1                     # -1: use the largest latency of this start
+cfg = rf.MultiConverter_Sync(xrfdc.ADC_TILE, cfg)
+print(cfg['Latency'], cfg['Offset'], cfg['DTC_Set_T1']['DTC_Code'])
+```
+
+Three habits, all from reading the source:
+
+- **Call `MultiConverter_Init` before every sync.** It clears the old codes. You have seen what happens without it.
+- **Expect an exception, not a code.** The Python call raises `RuntimeError` for any code but 0, with the error lines in its text. You then get no results back, not even for the harmless TARGET_LOW.
+- **Silence is not the log.** PYNQ builds the driver to print warnings and errors only, and drops the output when all is well. The script in [module 6](./06-open-mts-example.mdx) turns the full log on.
+
+## Build the measuring half yourself
+
+The marker counter is not magic, and writing one is the fastest way to believe it. In `labs/tile-align`, four simulated tiles start at random, as in module 1. The delay line is given. You write the counter:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="rtl/marker_meter.vhd, the part you finish">{meterVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="verilog" title="rtl/marker_meter.sv, the part you finish">{meterSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd courses/c201-multi-tile-sync/labs/tile-align
+make test HDL=vhdl       # or HDL=verilog
+```
+
+The test starts the tiles 100 times, reads your counts, computes the delays as the driver does and checks every lane of every stream. A second test catches PL SYSREF one clock late on purpose. All four readings drop by 8 samples together, and the tiles stay aligned with each other. That is worth a minute of thought: a late PL SYSREF does not disturb an array on one chip. It moves the whole chip against the outside world.
+
+## What a return code of 0 promises
+
+It promises that SYSREF arrived on both sides, that each tile found a window, that the FIFOs inside each tile agree, and that no delay ran out. It does not promise that:
+
+- all tiles chose the same window (compare the codes),
+- SYSREF has a legal frequency (the driver cannot know),
+- the NCOs are aligned ([module 5](./05-dac-multi-tile-sync.mdx)),
+- your cables, baluns and your own logic behind the FIFO add no skew ([module 4](./04-measuring-alignment.mdx)),
+- it will come out the same after the next restart.
+
+<Ask id="c201-ask-mts-steps" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/driver-sim`, and your counter passes in `labs/tile-align`.
+- [ ] You can point at the safe windows, the chosen code and the SYSREF edge in a scan.
+- [ ] From a count and a lane you can compute a latency and the delay that follows.
+- [ ] You can take the codes 36 and 4098 apart without the table.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `No such file or directory: 'cc'` | No C compiler | Install GCC or Clang, or set `CC` |
+| `a marker never arrived` in `tile-align` | `done` is never set | Store on any clock where `marker` is not zero |
+| Counts grow from start to start | `running` does not restart at SYSREF | The next value is `now + 1`, not `running + 1` |
+| On a board: an `AttributeError` that names `MultiConverter_Init` | The PYNQ image is older than 4.1.0 | Use a newer image |
+
+## What to remember
+
+- The driver finds a safe window for SYSREF, restarts the dividers, measures the FIFOs, and pads the early tiles.
+- In a scan, zeros are safe, islands are edges, and all stars belong in one column.
+- Latency is count × words × decimation + lane × decimation. Only differences between tiles mean anything.
+- A target must lie between the largest latency and the smallest plus 31 steps.
+- 0 means "I finished", not "you are aligned". Measure.
+
+<Sources
+  from={{}}
+  note={<>AMD's RF-DC driver, <code>xrfdc_mts.c</code> and <code>xrfdc.h</code>, in <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a> (the algorithm, limits, messages and return codes; commit 5aebf0defb, MIT license, copied into the lab). AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter/Synchronization-Steps">PG269</a> v2.6, Multi-Tile Synchronization and Advanced Tab. AMD <a href="https://docs.amd.com/r/en-US/xapp1349-rfdc-subsystems">XAPP1349</a> v1.0, Practical Application of MTS (the example log). PYNQ 4.1.0's <a href="https://github.com/Xilinx/PYNQ/tree/v4.1.0/sdbuild/packages/xrfdc">xrfdc package</a>. The latencies of 12, 88, 112 and 120 are in the notebooks of <a href="https://github.com/Xilinx/RFSoC-MTS">Xilinx/RFSoC-MTS</a>.</>}
+/>

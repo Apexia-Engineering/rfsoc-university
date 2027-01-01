@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Apexia LLC
 # SPDX-License-Identifier: MIT
 """Checks on the spur hunt: positions against hand-worked values, then every line's behaviour."""
+import math
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 LAB = Path(__file__).resolve().parents[1]
@@ -37,6 +39,18 @@ def test_the_half_rate_spur_is_the_mirror_of_the_tone():
     for f in (300.0, 1100.0, 2000.0):
         pos = {name: p for name, _, _, p in sh.spur_positions(f)}
         assert pos["gain or time spur, f + 4 fs/8"] - rfs.FS / 4 == pytest.approx(rfs.FS / 4 - f)
+
+
+@pytest.mark.parametrize("f", [500.0, 2000.0])
+def test_gain_images_keep_their_size_and_timing_images_grow_with_frequency(f):
+    n = 1 << 14
+    f = rfs.on_bin(f, rfs.FS, n)
+    image = int(round(rfs.fold(f + rfs.FS / 2) * n / rfs.FS))
+    pattern = np.array([1.0, -1.0] * 4)                 # every other sub-ADC: one image, at f + 4 fs/8
+    for adc, expected in ((rfs.Adc(gains=1 + 1e-3 * pattern), -60.0),
+                          (rfs.Adc(skews_fs=50 * pattern), 20 * math.log10(2 * math.pi * f * 1e6 * 50e-15))):
+        _, p = rfs.spectrum(adc.sample([(f, 0.0)], n))
+        assert rfs.line_level(p, image) == pytest.approx(expected, abs=0.1)
 
 
 @pytest.fixture(scope="module")

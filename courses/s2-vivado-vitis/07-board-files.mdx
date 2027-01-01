@@ -2,10 +2,10 @@
 title: "Board files for the RFSoC 4x2, ZCU208 and ZCU216"
 sidebar_label: "7. Board files"
 sidebar_position: 7
-description: Install the board files for three RFSoC boards, learn exactly what they tell Vivado, and find out why the one for the RFSoC 4x2 names a faster chip than the board carries.
+description: Install the board files for three RFSoC boards, learn exactly what they tell Vivado, and check them against the real chip, down to the speed grade.
 tools: [vivado, python]
 weight: core
-matters: A board file decides which chip your timing report is about, and the most common RFSoC 4x2 one names a speed grade the board's own parts list does not.
+matters: A board file decides which chip your timing report is about, and nothing in Vivado will ever tell you that it describes the wrong one.
 engineer_review: pending
 tool_check: pending
 ---
@@ -13,7 +13,7 @@ tool_check: pending
 import CodeBlock from '@theme/CodeBlock';
 import audit from '!!raw-loader!./labs/board-audit/board_audit.py';
 
-By the end of this module Vivado knows your board, and you know what it knows: the chip, the pins, the processor settings, and one thing that is wrong. You can check any board file against the real chip in a minute.
+By the end of this module Vivado knows your board, and you know what it knows: the chip, the pins and the processor settings. You can check any board file against the real chip in a minute.
 
 **You need:** [Vivado with the RFSoC family installed](./03-unified-installer.mdx) for the steps in the tool. The audit in this module needs only Python.
 
@@ -95,11 +95,11 @@ xilinx.com:zcu208:part0:3.0 xilinx.com:zcu216:part0:3.0
 
 ## Audit the file before you trust it
 
-The lab's script reads a board file and compares it with the ordering code of the real chip. You find that code on the chip, in the schematic, or in the parts list. For the RFSoC 4x2, Real Digital's schematic and parts list both give **XCZU48DR-1FFVG1517E**.
+The lab's script reads a board file and compares it with the ordering code of the real chip. For the RFSoC 4x2, AMD's product page gives **XCZU48DR-2FFVG1517E**.
 
 ```bash
 cd ~/rfsoc-university/courses/s2-vivado-vitis/labs/board-audit
-python3 board_audit.py ~/board_files/rfsoc4x2/1.0 --silicon XCZU48DR-1FFVG1517E
+python3 board_audit.py ~/board_files/rfsoc4x2/1.0 --silicon XCZU48DR-2FFVG1517E
 ```
 
 ```text
@@ -107,21 +107,26 @@ board_part  realdigital.org:rfsoc4x2:part0:1.0
 part        xczu48dr-ffvg1517-2-e
 interfaces  ps8_fixedio, reset, dip_switches_4bits, led_4bits, push_buttons_5bits, rgbled0, rgbled1, pmod0, pmod1, pmod01
 pins        42
-DIFFERENT SPEED GRADE: the board file says -2, the chip is -1. The bitstream loads, but timing was checked for another chip. Build for xczu48dr-ffvg1517-1-e instead.
+the board file and the chip agree
 ```
 
-### The speed grade
+The two codes are written differently and mean the same. AMD's ordering code puts the speed grade **before** the package, and Vivado puts it **after**:
 
-AMD sorts finished chips by how fast they are. The <Term>speed grade</Term> is the digit: **-2 is faster than -1**. Vivado takes every delay in its timing report from the grade in your project. The board file says -2, and so do PYNQ's base overlay and the CASPER tools for this board. The parts list says -1.
+| | Device | Package | Speed grade | Temperature |
+| --- | --- | --- | --- | --- |
+| Ordering code `XCZU48DR-2FFVG1517E` | XCZU48DR | FFVG1517 | 2 | E |
+| Vivado part `xczu48dr-ffvg1517-2-e` | xczu48dr | ffvg1517 | 2 | e |
 
-What does that do? The bitstream loads without complaint, because the IDCODE does not contain the grade. The timing report says that everything is met, for a chip you do not have.
+### Why the speed grade deserves a check
 
-How big is the error? AMD's data sheet allows 775 MHz on the clock network of a -2 and 667 MHz on a -1, a ratio of 1.16. Logic does not scale by exactly the same factor, but it is a fair first guess.
+AMD sorts finished chips by how fast they are. The <Term>speed grade</Term> is the digit, and **-2 is faster than -1**. Vivado takes every delay in its timing report from the grade in your project. If the project says -2 and the chip is a -1, the bitstream loads without complaint, because the IDCODE does not contain the grade. The report says that everything is met, for a chip you do not have.
+
+How big would the error be? AMD's data sheet allows 775 MHz on the clock network of a -2 and 667 MHz on a -1, a ratio of 1.16. Logic does not scale by exactly the same factor, but it is a fair first guess.
 
 <NumericAnswer
   id="s2-grade-scaling"
   title="Met, for somebody else's chip"
-  prompt="A path takes 3.00 ns in a -2 part. The clock is 307.2 MHz, a period of 3.255 ns. If the -1 part is slower by the factor 775/667, how long does the path take there, in ns?"
+  prompt="A path takes 3.00 ns in a -2 part. The clock is 307.2 MHz, a period of 3.255 ns. You load the same bitstream into a board with a -1. If that part is slower by the factor 775/667, how long does the path take there, in ns?"
   answer={3.49}
   tolerance={0.02}
   unit="ns"
@@ -129,24 +134,55 @@ How big is the error? AMD's data sheet allows 775 MHz on the clock network of a 
     {value: 2.58, why: "You divided by the ratio. A slower chip takes longer, so the time goes up."},
     {value: 3.255, why: "That is the time available, not the time the path needs."},
   ]}
-  explain="3.00 × 775 / 667 = 3.49 ns. In the -2 report this path has 0.255 ns to spare. In the real chip it would be 0.23 ns too late."
+  explain="3.00 × 775 / 667 = 3.49 ns. In the -2 report this path has 0.255 ns to spare. In the -1 it would be 0.23 ns too late."
 />
 
 <Limits id="s2-grade-margin" />
 
+### When two documents disagree
+
+Sooner or later two documents about one board will disagree, and this board has a fine example. Its published schematic, drawn in 2021, names a -1. Everything newer says -2.
+
+<GutCheck
+  id="s2-gut-two-documents"
+  title="Two documents, one chip"
+  ask="A colleague wants to change every project for the RFSoC 4x2 to a -1. 'The schematic is what the board was built from, so it is right.' Here is what he has collected. Do you believe him?"
+  call="wrong"
+  callWhy={{believe: "A schematic shows what somebody planned on the day it was drawn. Look at the last two rows together.", check: "Reading the package would settle it, and is always worth doing. But there is already a fact here that only fits one of the two."}}
+  reasons={[
+    "The board is sold with a 9.85 GSPS RF-DAC, and the data sheet allows that rate only in a -2. A -1 stops at 8.92",
+    {text: "Two votes for -2 against one for -1", why: "The board file may simply have been copied from somewhere. Counting documents proves little when they copy each other."},
+    {text: "AMD's web page is always right", why: "Web pages contain mistakes too. What makes this one convincing is that the number fits."},
+  ]}
+  reason={0}
+  tell="Do not count documents. Look for a property that only one answer allows, as the DAC rate does here. Then look at the chip: the marking on the package beats every document, and the date on a drawing tells you how much it has missed."
+>
+
+| Source | What it says |
+| --- | --- |
+| Real Digital's schematic, 2021 | XCZU48DR-**1**FFVG1517E |
+| Real Digital's board file | `xczu48dr-ffvg1517-2-e` |
+| AMD's product page, December 2026 | XCZU48DR-**2**FFVG1517E |
+| AMD's product page, RF-DAC rate | 9.85 GSPS |
+| AMD DS926, fastest RF-DAC rate without clock forwarding | 9.85 GSPS for -2E, **8.92 GSPS for -1E** |
+
+</GutCheck>
+
+So build for `xczu48dr-ffvg1517-2-e`, as the board file, PYNQ and the CASPER tools do. If the marking on your own chip says something else, believe the marking.
+
 <GutCheck
   id="s2-gut-met-for-minus-two"
   title="Timing is met"
-  ask="A colleague built a receiver for the RFSoC 4x2 from the board file. He shows you the result and wants to release it. Do you believe that it is safe on this board?"
+  ask="A lab builds its own board with the same device, and its parts list says XCZU48DR-1FFVG1517E. The project was copied from one for the RFSoC 4x2. The designer shows you these lines and wants to release. Do you believe that it is safe on this board?"
   call="wrong"
-  callWhy={{believe: "The slack is positive. Now read the other line: positive for which chip?", check: "Both facts you need are on the table. The report is for a -2, the board has a -1, and the margin is a tenth of a nanosecond."}}
+  callWhy={{believe: "The slack is positive. Now read the other line: positive for which chip?", check: "Both facts you need are on the table. The report is for a -2, this board has a -1, and the margin is a tenth of a nanosecond."}}
   reasons={[
     "The report is for a -2 chip, and 0.11 ns is far less than the roughly 0.45 ns that a -1 may need at this clock",
     {text: "A slack of 0.11 ns is always too small", why: "For the right part, any positive slack is enough. The tool has already counted the worst temperature and voltage."},
     {text: "Hold slack is smaller than setup slack", why: "Hold slack is nearly always a few hundredths of a nanosecond. That is normal."},
   ]}
   reason={0}
-  tell="Read the part before you read the slack. This one may even work on your bench, because most chips are better than their grade promises. It is the unit that fails in a warm rack, months later, that costs you. Change one line, build again, and you know."
+  tell="Read the part before you read the slack. This build may even work on the bench, because most chips are better than their grade promises. It is the unit that fails in a warm rack, months later, that costs you. Change one line, build again, and you know."
 >
 
 An example of the three lines that matter in a timing report:
@@ -159,13 +195,7 @@ WNS 0.110 ns   WHS 0.014 ns   clock 3.255 ns
 
 </GutCheck>
 
-**What to do about it.** For your own designs on this board, use the -1. Either name the part in your script and skip the board file, as [module 11](./11-smoke-test.mdx) does, or correct your own copy, once:
-
-```bash
-sed -i 's/xczu48dr-ffvg1517-2-e/xczu48dr-ffvg1517-1-e/' ~/board_files/rfsoc4x2/1.0/board.xml
-```
-
-Look at the marking on your own chip if you can. Boards change, and a marking beats every document. This does not mean that PYNQ's designs are broken. They run on many boards. It means that their timing report does not prove it.<FieldNote>Ask the same question about every project you inherit: does the part in the build script match the parts list? It takes a minute, and it is one of the few checks where a wrong answer changes everything that comes after.</FieldNote>
+Ask one question about every project you inherit: does the part in the build script match the chip on the board?<FieldNote>It takes a minute, and it is one of the few checks where a wrong answer changes everything that comes after. Ask it again when a board gets a new revision: parts are swapped for what is in stock.</FieldNote>
 
 ### The pins
 
@@ -214,7 +244,7 @@ Do not worry about which one is right today. Learn the habit: **a version number
 
 - [ ] `make test` passes in `labs/board-audit`.
 - [ ] `get_board_parts *rfsoc4x2*` prints `realdigital.org:rfsoc4x2:part0:1.0`.
-- [ ] You ran the audit on your own copy and know which speed grade it names now.
+- [ ] You ran the audit on your own copy, and it agrees with the chip. If you can see the marking on the package, you compared that too.
 - [ ] Your copy of the board files is in your own repository.
 
 ## If it does not work
@@ -237,12 +267,13 @@ Do not worry about which one is right today. Learn the habit: **a version number
 ## What to remember
 
 - A board file is a claim about a board. Vivado believes it and never checks it.
-- The public RFSoC 4x2 file says -2. The board's schematic and parts list say -1. Build for the chip you have.
+- The RFSoC 4x2 carries an XCZU48DR-2FFVG1517E, and its board file agrees. An old schematic does not.
 - A bitstream for the wrong speed grade loads without a word. Only the timing report's header tells you.
+- When documents disagree, look for a fact that fits only one of them, and then at the chip itself.
 - Read the part before you read the slack.
 - Keep the board file you built with in version control.
 
 <Sources
   from={{}}
-  note={<>Real Digital, <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a> (board files), and the schematic, parts list and manual on its <a href="https://www.realdigital.org/hardware/rfsoc-4x2">RFSoC 4x2 page</a>. AMD, <a href="https://github.com/Xilinx/XilinxBoardStore/tree/2026.1">XilinxBoardStore</a>, branch 2026.1 (names, versions, and that the RFSoC 4x2 is not in it). AMD UG895, <a href="https://docs.amd.com/r/2026.1-English/ug895-vivado-system-level-design-entry">System-Level Design Entry</a> (board repositories, <code>board.repoPaths</code>). AMD UG894, <a href="https://docs.amd.com/r/2026.1-English/ug894-vivado-tcl-scripting">Using Tcl Scripting</a> (<code>Vivado_init.tcl</code>). AMD DS926, <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DC and AC Switching Characteristics</a> (clock buffer limits by speed grade). The audit's output is from running it on the repository's files.</>}
+  note={<>Real Digital, <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a> (board files), and the schematic, parts list and manual on its <a href="https://www.realdigital.org/hardware/rfsoc-4x2">RFSoC 4x2 page</a>. AMD, <a href="https://www.amd.com/en/corporate/university-program/aup-boards/rfsoc4x2.html">RFSoC 4x2 product page</a> (the part number and the converter rates). AMD, <a href="https://github.com/Xilinx/XilinxBoardStore/tree/2026.1">XilinxBoardStore</a>, branch 2026.1 (names, versions, and that the RFSoC 4x2 is not in it). AMD UG895, <a href="https://docs.amd.com/r/2026.1-English/ug895-vivado-system-level-design-entry">System-Level Design Entry</a> (board repositories, <code>board.repoPaths</code>). AMD UG894, <a href="https://docs.amd.com/r/2026.1-English/ug894-vivado-tcl-scripting">Using Tcl Scripting</a> (<code>Vivado_init.tcl</code>). AMD DS926, <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DC and AC Switching Characteristics</a> (clock buffer and RF-DAC limits by speed grade). The audit's output is from running it on the repository's files.</>}
 />

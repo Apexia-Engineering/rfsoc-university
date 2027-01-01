@@ -36,6 +36,7 @@ proc get_property {args} {
   lassign $args name object
   switch -glob $name {
     SLACK               { if {$object eq "-setup"} { return [ask STUB_WNS 8.5] } else { return [ask STUB_WHS 0.05] } }
+    PERIOD              { return [ask STUB_PERIOD 10.000] }
     PART                { return [regsub {_\d+$} $object {}] }
     REGISTER.IR.BIT5*   { return [ask STUB_DONE 1] }
     REGISTER.USERCODE   { return [ask STUB_USERCODE 0xffffffff] }

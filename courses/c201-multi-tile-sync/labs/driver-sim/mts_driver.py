@@ -146,6 +146,7 @@ def no_analog_sysref(c):
     """No edges reach the samplers: every flag reads 0 at every code, and no marker ever arrives."""
     for t in range(4):
         c.set_flags(ADC, t, [0] * 128)
+        c.set_flags(ADC, t, [0] * 128, pll=True)
         c.s.done[ADC][t] = 0
         c.set_marker(ADC, t, 0, 0)
 

@@ -128,11 +128,11 @@ def noise_phase():
     y = rec.capture(x)
     seg = 32
     n = len(x) // seg
-    a, b = (np.fft.fft(v.reshape(seg, n), axis=1) for v in (y[0], y[3]))
+    a, b = (np.fft.fft(v.reshape(seg, n), axis=1) for v in (y[0], y[4]))
     cross = np.fft.fftshift(np.mean(b * np.conj(a), axis=0))
     f = np.fft.fftshift(np.fft.fftfreq(n, 1 / rx.FS))
     keep = np.abs(f) <= 300
-    return {"settings": "NOISE INTO THE SPLITTER · 32 SEGMENTS OF 1024 · CHANNEL 3 AGAINST 0",
+    return {"settings": "NOISE INTO THE SPLITTER · 32 SEGMENTS OF 1024 · CHANNEL 4 AGAINST 0",
             "x": {"label": "RF frequency (MHz)"}, "y": {"label": "Phase (degrees)", "min": -180, "max": 180},
             "series": [{"name": "cross spectrum", "x": r(f[keep] + rx.FC, 1), "y": r(rx.phase(cross[keep]), 1), "style": "points"}],
             "bands": [{"x0": 1800, "x1": 2200, "label": "noise source"}]}

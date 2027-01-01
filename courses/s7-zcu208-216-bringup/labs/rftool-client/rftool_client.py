@@ -11,6 +11,7 @@
 The board runs a program called rftool. It takes one line of text per command on TCP port 8081
 and answers with one line (AMD UG1433, "Protocol Specifications"). Needs only Python 3, on
 any computer that reaches the board. Close AMD's GUI first, so two programs do not talk at once.
+Commands that begin with Get only read. Set commands and RfclkWriteReg change the hardware.
 """
 from __future__ import annotations
 
@@ -85,9 +86,12 @@ def report(tool: Rftool, board: str) -> tuple[str, bool]:
         if not t["enabled"]:
             lines.append(f"{t['tile']}   not in this design")
             continue
-        ok = t["state"] == 15 and bool(t["pll"])
+        # A tile cannot finish its start-up without a clock, so the state decides. A running tile whose
+        # PLL is not locked is one that takes its sample clock from outside or from another tile.
+        ok = t["state"] == 15
         good &= ok
-        lines.append(f"{t['tile']}   state {t['state']:2d}  {explain(t['state'])};  PLL {'locked' if t['pll'] else 'NOT locked'}")
+        pll = "locked" if t["pll"] else "not in use" if ok else "NOT locked"
+        lines.append(f"{t['tile']}   state {t['state']:2d}  {explain(t['state'])};  PLL {pll}")
     lines.append("all tiles running" if good else "NOT READY: fix the first tile above that is not running")
     return "\n".join(lines), good
 
@@ -112,6 +116,12 @@ class FakeBoard:
             if len(args) != 1:
                 return f"ERROR: {cmd}: Invalid Number of Arguments"
             return f"{cmd} 245.760000" if int(args[0]) == BOARD_ID[self.board] else f"ERROR: {cmd}: wrong board"
+        if cmd == "GetPLLLockStatus":                      # type 0 is ADC, 1 is DAC; 2 means locked, 1 unlocked
+            if len(args) != 2:
+                return f"ERROR: {cmd}: Invalid Number of Arguments"
+            kind, tile = int(args[0]), int(args[1])
+            pll = self.states.get(f"DAC {228 + tile}" if kind else f"ADC {224 + tile}", (15, 1))[1]
+            return f"{cmd} {kind} {tile} {2 if pll else 1}"
         if cmd == "GetIPStatus":
             v: list[int] = []
             for name in [f"DAC {n}" for n in range(228, 232)] + [f"ADC {n}" for n in range(224, 228)]:

@@ -195,7 +195,7 @@ def main() -> int:
                 out = args.out or Path(f"LMX2594_{args.retune}.txt")
                 out.write_text(write_lmx(words), encoding="ascii")
                 lines, bad = describe(out, args.osc)
-        except FileError as e:
+        except (FileError, OSError, UnicodeDecodeError) as e:
             lines, bad = [], [f"{path.name}: {e}"]
         print("\n".join([*lines, *(f"  PROBLEM: {b}" for b in bad)]))
         worst |= bool(bad)

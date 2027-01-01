@@ -132,7 +132,7 @@ def judge(h: Host, flow: Flow) -> list[Finding]:
     is_bash = Path(h.sh).name == "bash"
     if flow.needs_bash_sh and not is_bash:
         add("CHECK", "/bin/sh", Path(h.sh).name,
-            "PetaLinux wants bash: sudo dpkg-reconfigure dash, and answer No.")
+            "PetaLinux wants bash: sudo ln -sf bash /bin/sh. Module 2 says why not dpkg-reconfigure.")
     else:
         add("OK", "/bin/sh", Path(h.sh).name)
     add("OK" if h.utf8_locale else "STOP", "locale", "en_US.utf8" if h.utf8_locale else "no en_US.utf8",

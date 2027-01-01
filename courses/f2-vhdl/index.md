@@ -23,6 +23,8 @@ Take them in order: each builds on the one before.
 
 **How the labs work:** module 2 explains the layout once. In short: edit the files in `rtl/`, run `make test`, and compare with `make solution` when you are done. Labs need the virtual environment from [S1 module 4](../s1-free-sim-tools/04-python-and-cocotb.mdx) to be active.
 
+**How to judge a result:** every module also trains the eye. *Gut checks* show you a waveform, a log or a report, and you decide whether to believe it before you read why. *Left and right limits* say which values are normal, suspicious or impossible. The output in the gut checks is real. `labs/gut-checks` takes the finished designs, makes one mistake in each and runs them, and you can do the same: `make show CASE=latch` prints one case and leaves the broken file in `build/` for you to look at.
+
 **Already know some VHDL?** Do the labs for modules 5, 8, 9 and 13 first. If they are easy, go straight to [module 15](./15-modern-vhdl.mdx) and the capstone.
 
 ## Credits

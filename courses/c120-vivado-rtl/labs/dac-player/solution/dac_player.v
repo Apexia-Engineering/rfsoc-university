@@ -21,7 +21,11 @@ module dac_player #(
   parameter integer ADDR_WIDTH   = 14,
   parameter integer READ_LATENCY = 2     // clocks from ram_addr to ram_data, 2 with the output register
 ) (
+  (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 aclk CLK" *)
+  (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_axis, ASSOCIATED_RESET aresetn" *)
   input  wire                  aclk,
+  (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 aresetn RST" *)
+  (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)
   input  wire                  aresetn,
 
   input  wire                  enable,

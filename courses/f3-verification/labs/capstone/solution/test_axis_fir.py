@@ -26,9 +26,13 @@ def with_last(x, rng=None):
     return [(int(v) & 0xFFFF, t) for v, t in zip(x, last)]
 
 
+def start_clock(dut):
+    """Once per test. A second clock on the same pin would fight with the first."""
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+
+
 async def filter_it(dut, x, gap=0.0, stall=0.0, packets=None):
     """Reset, send x, check every output against the model. Returns the output monitor."""
-    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
     source, sink = AxisSource(AxisBus(dut, "s"), dut.clk, gap), AxisSink(AxisBus(dut, "m"), dut.clk, stall)
     dut.rst.value = 1
     await ClockCycles(dut.clk, 2)
@@ -51,12 +55,14 @@ async def filter_it(dut, x, gap=0.0, stall=0.0, packets=None):
 @cocotb.test(timeout_time=1, timeout_unit="ms")
 async def impulse(dut):
     """One sample of -32768 among zeros reads the taps out, one per beat, with the sign turned."""
+    start_clock(dut)
     await filter_it(dut, [0, -32768] + [0] * 12)
 
 
 @cocotb.test(timeout_time=1, timeout_unit="ms")
 async def worst_case(dut):
     """Full-scale samples whose signs match the taps: the largest and the smallest sum there can be."""
+    start_clock(dut)
     top = np.where(TAPS[::-1] > 0, 32767, -32768)
     bottom = np.where(TAPS[::-1] > 0, -32768, 32767)
     assert model(top)[-1] == 32767 and model(bottom)[-1] == -32768, "this test does not reach the clip"
@@ -66,6 +72,7 @@ async def worst_case(dut):
 @cocotb.test(timeout_time=1, timeout_unit="ms")
 async def full_speed(dut):
     """One beat per clock. Two clocks from the first beat in to the first beat out."""
+    start_clock(dut)
     out = await filter_it(dut, np.random.default_rng(1).integers(-32768, 32768, 300))
     assert out.clocks[-1] - out.clocks[0] == 299, f"300 beats took {out.clocks[-1] - out.clocks[0] + 1} clocks"
 
@@ -73,6 +80,7 @@ async def full_speed(dut):
 @cocotb.test(timeout_time=5, timeout_unit="ms")
 async def backpressure(dut):
     """2,000 random samples in random packets, with gaps and stalls. The model knows of neither."""
+    start_clock(dut)
     rng = random.Random(cocotb.RANDOM_SEED)
     x = [rng.choice([-32768, 32767, rng.randint(-32768, 32767)]) for _ in range(2000)]
     out = await filter_it(dut, x, gap=0.3, stall=0.5, packets=rng)
@@ -82,5 +90,6 @@ async def backpressure(dut):
 @cocotb.test(timeout_time=1, timeout_unit="ms")
 async def reset_in_stream(dut):
     """Loud samples, then a reset, then a quiet stream that must not hear them."""
+    start_clock(dut)
     await filter_it(dut, [30000] * 20)
     await filter_it(dut, [100] * 20)

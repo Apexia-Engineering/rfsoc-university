@@ -55,6 +55,8 @@ def test_length_is_written_before_the_start_bit_changes():
     ("late", "longer than the buffer"),
     ("never", "no TLAST reached the DMA"),
     ("silent", "no samples reached the packetizer"),
+    ("dead", "the packetizer never started"),
+    ("stalls", "the packet stopped after 128 of 256 beats"),
     ("lost", "beats were lost"),
     ("gap", "had no sample"),
 ])

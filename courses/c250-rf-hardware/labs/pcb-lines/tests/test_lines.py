@@ -57,6 +57,12 @@ def test_amds_sample_stackup_is_100_ohms():
     assert 2 * zo == pytest.approx(100, rel=0.07)
 
 
+def test_near_end_crosstalk_peaks_and_vanishes():
+    quarter = lines.C0 / 2e9 / 4
+    assert lines.near_end_db(-38, quarter, 2e9, 1.0) == pytest.approx(-38, abs=0.01)
+    assert lines.near_end_db(-38, 2 * quarter, 2e9, 1.0) < -120
+
+
 def test_width_solver():
     w = lines.width_for(50, lambda w: lines.microstrip(w, 1.5, 4.4)[0])
     assert w == pytest.approx(2.87, abs=0.01)

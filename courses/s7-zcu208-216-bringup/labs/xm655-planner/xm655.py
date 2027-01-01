@@ -42,6 +42,7 @@ TILES = {"DAC": (228, 229, 230, 231), "ADC": (224, 225, 226, 227)}
 
 ADC_FULL_SCALE_DBM = 1.0                   # DS926, ZU4xDR, attenuator at 0 dB
 DAC_MAX_DBM, DAC_MAX_MA = 6.5, 40.5        # DS926, ZU4xDR, below 200 MHz
+COMPLEX_DB = 20 * math.log10(0.5)          # PG269, real to I/Q: cos x cos keeps half the amplitude
 
 
 def jhc(kind: str, tile: int, channel: int, board: str) -> tuple[str, int]:
@@ -81,9 +82,10 @@ def sinc_db(f_mhz: float, fs_msps: float) -> float:
 
 def budget(f_mhz: float, amplitude: float, fs_msps: float = 4915.2, current_ma: float = 20.0,
            circuits: tuple[str, ...] = (), cable_db: float = 0.5) -> tuple[float, float, list[tuple[str, float, float]]]:
-    """Level at the ADC in dBFS of a real full-scale tone: (best, worst, the steps).
+    """Level at the ADC in dBFS of a real tone: (best, worst, the steps).
 
-    amplitude is the tone's peak as a fraction of the DAC's full scale.
+    amplitude is the tone's peak as a fraction of the DAC's full scale. A capture of complex
+    samples, such as PYNQ's base overlay gives, reads COMPLEX_DB lower than this.
     """
     by_name = {c.name: c for c in CIRCUITS}
     steps = [(f"DAC full scale at {current_ma:g} mA (dBm)", *[dac_full_scale_dbm(current_ma)] * 2),
@@ -128,7 +130,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"loopback at {a.freq:g} MHz, gain {a.gain:g}, path {' + '.join(a.path) or 'direct'}")
         for name, b, w in steps:
             print(f"  {name:34s} {b:+6.2f}" + (f"  to {w:+6.2f}" if abs(b - w) > 1e-9 else ""))
-        print(f"  {'at the ADC (dBFS)':34s} {best:+6.2f}" + (f"  to {worst:+6.2f}" if abs(best - worst) > 1e-9 else ""))
+        for name, extra in (("at the ADC (dBFS)", 0.0), ("in a complex capture (dBFS)", COMPLEX_DB)):
+            print(f"  {name:34s} {best + extra:+6.2f}" + (f"  to {worst + extra:+6.2f}" if abs(best - worst) > 1e-9 else ""))
     return 0
 
 

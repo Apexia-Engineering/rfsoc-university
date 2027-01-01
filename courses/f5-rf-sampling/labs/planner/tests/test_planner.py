@@ -98,9 +98,39 @@ def test_pll_rates_obey_the_limits():
 
 def test_search_puts_the_smallest_spur_first():
     found = p.search(3400, 3600)
-    assert found[0].fs == pytest.approx(4096.0)
+    assert found[0].fs == pytest.approx(4915.2)             # nothing of the converter's own in the band
+    assert found[0].own is None and found[0].clock.level == pytest.approx(-80 + 20 * math.log10(3.5))
     assert [round(a.worst) for a in found] == sorted(round(a.worst) for a in found)
     assert all(a.ratio >= 1.3 and a.one_zone for a in found)
+
+
+@pytest.mark.parametrize("fs", [4915.2, 4096.0, 4669.44])
+def test_reference_spurs_agree_with_brute_force(fs):
+    # Sweep a tone through the band, move it by every multiple of the reference below fs, and fold.
+    b = p.plan(3400, 3600, fs)
+    a0, a1 = b.lands[0]
+    want = sorted(h for s in b.in_band if s.name.startswith("PLL") for h in s.hits)
+    for i in range(2001):
+        f = 3400 + i * 0.1
+        for k in range(1, math.ceil(fs / 491.52)):
+            for x in (fold(f + k * 491.52, fs), fold(f - k * 491.52, fs)):
+                if a0 + 0.05 < x < a1 - 0.05:
+                    assert any(lo - 0.1 <= x <= hi + 0.1 for lo, hi in want), (f, k, x)
+
+
+def test_a_reference_harmonic_beyond_half_the_rate_still_lands_in_the_band():
+    # At 4096 MSPS the sixth harmonic is 2949 MHz from the clock. 3450 MHz less that is 500.9 MHz.
+    names = [s.name for s in p.plan(3400, 3600, 4096.0).in_band]
+    assert "PLL reference, f - 6 x 491.52 MHz" in names
+
+
+def test_a_real_band_pass_filter_is_slower_above_the_band():
+    f0 = math.sqrt(3300 * 4200)
+    assert p.bandpass_ratio(3300, 4200, 3300) == pytest.approx(1)       # both edges
+    assert p.bandpass_ratio(3300, 4200, 4200) == pytest.approx(1)
+    assert p.bandpass_ratio(3300, 4200, 2000) == pytest.approx(p.bandpass_ratio(3300, 4200, f0**2 / 2000))
+    assert p.bandpass_ratio(3300, 4200, 5630.4) == pytest.approx(3.52, abs=0.01)    # filter_ratio says 4.18
+    assert p.filter_ratio(3300, 4200) == pytest.approx(4.18, abs=0.01)
 
 
 def test_reference_spurs_grow_with_the_input_frequency():

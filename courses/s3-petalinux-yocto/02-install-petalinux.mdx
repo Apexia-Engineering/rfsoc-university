@@ -1,0 +1,241 @@
+---
+title: "Install PetaLinux and its host dependencies"
+sidebar_label: "2. Install PetaLinux"
+sidebar_position: 2
+description: Prepare Ubuntu for PetaLinux, install the release that matches your Vivado, and tell the warnings that matter from the three it always prints.
+tools: [petalinux, vivado]
+weight: useful
+matters: You will meet PetaLinux in every company that started before EDF, and its installer fails on things you can fix in two minutes.
+engineer_review: pending
+tool_check: pending
+---
+
+By the end of this module you have PetaLinux installed on a prepared Ubuntu machine, and you know which of its opening messages to act on and which to ignore.
+
+**You need:** the machine from [module 1](./01-why-a-vm.mdx), an AMD account, and the release number of the Vivado you use. Only going to use EDF? Do steps 1 and 2, then skip to [module 4](./04-yocto-and-edf.mdx).
+
+## The rule that decides the version
+
+AMD's guide says it in one line: a PetaLinux release works only with hardware designs exported from the Vivado release with the same number. Vivado describes the chip's settings in the <Term>XSA</Term> it exports, and PetaLinux's start-up code is written against exactly that description.
+
+So find your Vivado version first, then download the PetaLinux with the same one. The stamp at the top of this page shows the pair this course uses.
+
+<Quiz
+  id="s3-version-pair"
+  title="Which PetaLinux?"
+  questions={[
+    {
+      prompt: "A colleague sends you an XSA made with last year's Vivado. You have this year's Vivado and PetaLinux installed. What is the safe way to build Linux for it?",
+      choices: [
+        {text: "Use this year's PetaLinux, since newer tools read older files", why: "AMD supports only matching releases. It may appear to work, and then a clock or a DDR setting is wrong."},
+        "Install last year's PetaLinux next to this year's, or open the design in this year's Vivado and export it again",
+        {text: "Rename the XSA so that the version check passes", why: "The version inside the file does not change, and the check is there because the contents differ."},
+      ],
+      answer: 1,
+      explain: "Either make the tools match the file or make a new file with your tools. Several PetaLinux releases can live side by side, each in a folder of its own.",
+    },
+  ]}
+/>
+
+## 1. Install the host packages
+
+The Yocto Project's manual lists what a build needs on Ubuntu, for the series that PetaLinux is built on:
+
+```bash
+sudo apt update
+sudo apt install build-essential chrpath cpio debianutils diffstat file gawk gcc git \
+    iputils-ping libacl1 liblz4-tool locales python3 python3-git python3-jinja2 \
+    python3-pexpect python3-pip python3-subunit socat texinfo unzip wget xz-utils zstd
+```
+
+PetaLinux needs some more of its own. AMD keeps that list in the release notes, as a file attached to answer record 000037095, and it changes with each release, so take it from there and not from an old blog post. If you miss one, the installer says so by name:
+
+```text
+ERROR: You are missing the following system tools required by PetaLinux:
+```
+
+That message is good news: it costs you one `apt install`, and it comes in the first seconds.
+
+## 2. Change three settings
+
+**A UTF-8 locale.** BitBake refuses to start without one.
+
+```bash
+sudo locale-gen en_US.UTF-8
+echo 'export LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8' >> ~/.bashrc
+```
+
+**bash as `/bin/sh`.** PetaLinux's scripts were written for bash, and Ubuntu's `/bin/sh` is a smaller shell called dash. AMD's guide and most web pages tell you to run `sudo dpkg-reconfigure dash` and answer No. On current Ubuntu that command asks nothing and changes nothing, because the question was removed from the package. Make the link yourself, and look at it:
+
+```bash
+sudo ln -sf bash /bin/sh
+ls -l /bin/sh                 # should end in: /bin/sh -> bash
+```
+
+An update of the `dash` package can put the old link back, so check again if the warning returns. This is a system-wide change, and one more reason to do it in a virtual machine.
+
+<FieldNote>A command that prints nothing has told you nothing. After you change a setting, read the setting back. Half of all set-up time is lost to steps that looked as if they worked.</FieldNote>
+
+**User namespaces, on Ubuntu 24.04.** BitBake cuts build tasks off from the network, so that a package cannot quietly download something. It does that with a kernel feature that Ubuntu now restricts for ordinary programs. When the two meet, the build stops with `Operation not permitted` and a path that ends in `uid_map`. AMD's workaround lifts the restriction until the next restart:
+
+```bash
+echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+```
+
+To keep it, put `kernel.apparmor_restrict_unprivileged_userns = 0` in a file under `/etc/sysctl.d/`. You are switching off a protection that Ubuntu added on purpose, so do it on the build machine and not on the laptop you browse with.
+
+<Quiz
+  id="s3-uid-map"
+  title="A build that cannot start"
+  questions={[
+    {
+      prompt: "On a fresh Ubuntu 24.04 machine the first task of every build fails with `PermissionError: [Errno 1] Operation not permitted`, and the last line of the traceback writes to `/proc/self/uid_map`. What is the right fix?",
+      choices: [
+        {text: "Run the build with `sudo`", why: "BitBake refuses to build as root, and files owned by root in the build folder will break the next normal build too."},
+        {text: "`chmod -R 777` the build folder", why: "The path in the message is not in the build folder. It belongs to the kernel."},
+        "Allow unprivileged user namespaces on this machine",
+      ],
+      answer: 2,
+      explain: "The path tells you: /proc/self/uid_map is how a process sets up a user namespace, and AppArmor said no. Permissions on your own files have nothing to do with it.",
+    },
+  ]}
+/>
+
+## 3. Download and install
+
+From AMD's [embedded software downloads](https://www.amd.com/en/support/downloads/adaptive-socs-and-fpgas/embedded-software.html), take the PetaLinux installer for your release. It is one file, named `petalinux-v<release>-final-installer.run`. While you are there, get the board support package if you have a ZCU208 or ZCU216 ([module 3](./03-project-from-xsa.mdx)).
+
+Compare its checksum with the one on the page before you run it. A download of several gigabytes that stopped early is a common cause of strange installer errors.
+
+Install it as a normal user, into a folder you own, for 64-bit Arm only. An RFSoC needs nothing else, and you save the space of the other architecture:
+
+```bash
+sha256sum petalinux-v2026.1-final-installer.run       # or md5sum: use the one the page gives
+chmod 755 petalinux-v2026.1-final-installer.run
+mkdir -p ~/petalinux/2026.1
+./petalinux-v2026.1-final-installer.run --dir ~/petalinux/2026.1 --platform "aarch64"
+```
+
+It shows the license agreements and asks you to accept them.
+
+**Do not move or copy the folder afterwards.** Its full path is written into the files. If you put it in the wrong place, install it again.
+
+<Parsons
+  id="s3-install-order"
+  title="Put the installation in order"
+  prompt="Put these steps in an order that works the first time. Two lines do not belong."
+  lines={[
+    "sudo apt install build-essential chrpath ...",
+    "sudo ln -sf bash /bin/sh",
+    "sha256sum petalinux-...-installer.run",
+    "./petalinux-...-installer.run --dir ~/petalinux/...",
+    "source ~/petalinux/.../settings.sh",
+    "echo $PETALINUX",
+  ]}
+  distractors={[
+    {text: "sudo ./petalinux-...-installer.run", why: "The installer does not run as root, and root-owned tools would be useless to your normal account."},
+    {text: "mv ~/petalinux /opt/petalinux", why: "The installed path is stored inside the files. Moved tools fail in odd ways."},
+  ]}
+  swappable={[[0, 1], [1, 2]]}
+/>
+
+## 4. Source it and read what it says
+
+Every new terminal needs the settings:
+
+```bash
+source ~/petalinux/2026.1/settings.sh
+echo $PETALINUX
+```
+
+The second command must print the folder you installed into. Each session starts with a block of messages. This is AMD's own example, shortened:
+
+```text
+PetaLinux environment set to '/proj/petalinux/2026.2/.../petalinux-v2026.2-final'
+WARNING: /bin/sh is not bash!
+bash is PetaLinux recommended shell. Please set your default shell to bash.
+[WARNING] The PetaLinux toolset is scheduled for deprecation in the 2026.2 release. Users are advised to adopt AMD EDF and its Yocto Project based workflows.
+[INFO] Checking free disk space
+[INFO] Checking installed tools
+[INFO] Checking installed development libraries
+[INFO] Checking network and other services
+[WARNING] No tftp server found - please refer to "UG1144 2026.2 PetaLinux Tools Documentation Reference Guide" for its impact and solution
+```
+
+Read it with one question in mind: *what would I do differently because of this line?*
+
+| Line | What to do |
+| --- | --- |
+| `/bin/sh is not bash!` | Fix it, with step 2. AMD lists it as a requirement |
+| `scheduled for deprecation` | Nothing. It is an announcement, and module 1 covered it |
+| `No tftp server found` | Nothing, unless you will boot the board over the network ([module 6](./06-serial-network-nfs.mdx)) |
+| `Checking installed tools`, then silence | Good. It would name anything missing |
+
+<GutCheck
+  id="s3-gut-warnings"
+  title="Three warnings and a prompt"
+  call="believe"
+  callWhy={{
+    check: "Read each line again. None of them names something you need for an SD card build.",
+    wrong: "Nothing failed. The tool printed its name, its announcements, and no missing packages.",
+  }}
+  reasons={[
+    "The only warnings are announcements and a missing TFTP server, and no tool or library is reported missing",
+    {text: "Warnings never matter", why: "Two lines up in this lesson is one that does: /bin/sh is not bash. Read them, then decide."},
+    {text: "It printed the PetaLinux path, so everything is installed", why: "The path only shows that the script ran. The silent checks after it are what clear the tools and libraries."},
+  ]}
+  reason={0}
+  tell="Experienced users stop seeing these lines, and that is the risk. The useful habit is to know the block by heart, so that you notice the day it gains a new line."
+>
+
+The same block on a machine where `/bin/sh` has been fixed, for someone who will boot from an SD card:
+
+```text
+[WARNING] The PetaLinux toolset is scheduled for deprecation in the 2026.2 release. ...
+[INFO] Checking free disk space
+[INFO] Checking installed tools
+[INFO] Checking installed development libraries
+[INFO] Checking network and other services
+[WARNING] No tftp server found - please refer to "UG1144 2026.2 ..."
+$
+```
+
+</GutCheck>
+
+## 5. Keep a copy of everything
+
+The downloads will matter in a few years. In a folder that gets backed up, keep the installer, the board support package, the release notes with their package list, and the cache bundles if you can spare the space. AMD says it will keep the files available. Your network, your account and your company's firewall may have other plans.
+
+<Ask id="s3-ask-build-host" />
+
+## Check your work
+
+- [ ] `ls -l /bin/sh` ends in `bash`.
+- [ ] `locale -a` lists `en_US.utf8`.
+- [ ] `echo $PETALINUX` prints your installation folder, and the version in it is the same as your Vivado's.
+- [ ] `petalinux-create --help` prints its usage.
+- [ ] `labs/host-check` from module 1 says `READY`.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `ERROR: You are missing the following system tools required by PetaLinux:` | A host package is not installed | `apt install` the ones it names, and run it again |
+| `petalinux_installation_log: Permission denied` | You started the installer in a folder you cannot write to | `cd` to your home folder first, and check the `--dir` folder is yours |
+| `petalinux-create: command not found` | This terminal has not sourced the settings | `source ~/petalinux/2026.1/settings.sh` |
+| `Please use a locale setting which supports UTF-8` | `LC_ALL` is not set in this terminal | Step 2, then open a new terminal |
+| `Failed to open PetaLinux lib` | The settings were not sourced, or SELinux blocks a library | Source them again. On AlmaLinux or Rocky Linux, look at SELinux next |
+| Odd errors with a path that is not yours when you source the settings | A variable in your `.bashrc` has the same name as one of PetaLinux's | Try again with a clean `.bashrc`, then put lines back one at a time |
+
+## What to remember
+
+- One PetaLinux release goes with one Vivado release. Check the pair before you download.
+- Take the package list from the Yocto manual and AMD's release notes, not from a blog.
+- On current Ubuntu, `dpkg-reconfigure dash` does nothing. Make the link, then read it back.
+- Never install or build as root, and never move the installed folder.
+- Know the three usual warnings, so that a fourth one stands out.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1144, <a href="https://docs.amd.com/r/en-US/ug1144-petalinux-tools-reference-guide/Installation-Requirements">Installation Requirements</a>, Installing the PetaLinux Tool, Steps to Set Up PetaLinux Working Environment, and the troubleshooting tables (source of every quoted message). Yocto Project Reference Manual 5.0, <a href="https://docs.yoctoproject.org/scarthgap/ref-manual/system-requirements.html">Required Packages for the Build Host</a>. The dash package's own changelog and installation script on Ubuntu 24.04, for the removed question. BitBake's source, <code>lib/bb/utils.py</code>, for the use of user namespaces. AMD's package list is attached to answer record 000037095; its contents are not repeated here.</>}
+/>

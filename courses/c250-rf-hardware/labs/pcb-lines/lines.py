@@ -6,6 +6,7 @@
     python3 lines.py                 widths for 50 and 100 ohms on four stack-ups
     python3 lines.py --amd           AMD's sample RFSoC stack-up, by formula and by field solver
     python3 lines.py --isolation     how fast coupling falls with spacing
+    python3 lines.py --board         two traces on a two-layer board, 10 mm apart and 70 mm long
 
 Lengths may be in any unit, as long as all of them are in the same one.
 
@@ -66,6 +67,12 @@ def coupling_db(zeven, zodd):
     return 20 * math.log10((zeven - zodd) / (zeven + zodd))
 
 
+def near_end_db(k_db, length_m, hz, ee):
+    """Near-end crosstalk at one frequency, all ports matched. It has nulls every half wavelength."""
+    k, turn = 10 ** (k_db / 20), 2 * math.pi * hz * math.sqrt(ee) / C0 * length_m
+    return 20 * math.log10(abs(1j * k * math.sin(turn) / (math.sqrt(1 - k * k) * math.cos(turn) + 1j * math.sin(turn))) + 1e-9)
+
+
 def amd_rule_db(s, h):
     """UG583's guide for coupling against spacing: 1 / (1 + (s/h)^2)."""
     return -20 * math.log10(1 + (s / h) ** 2)
@@ -122,5 +129,14 @@ def isolation():
         print(f"{s:14d}{amd_rule_db(s, 1):10.0f}{c:11.0f}{m:16.0f}")
 
 
+def board():
+    import field
+    ze, zo = field.microstrip_pair(1.8, 6.4, 1.0, 4.4)       # in units of the board's 1.5 mm
+    k, ee = coupling_db(ze, zo), microstrip(1.8, 1.0, 4.4)[1]
+    print("two 50 ohm traces on 1.5 mm FR-4, about 10 mm apart, 70 mm side by side")
+    for ghz in (0.1, 0.5, 1.0, 2.0, 3.0, 3.4, 3.5, 3.6, 4.0):
+        print(f"  {ghz:4.1f} GHz   isolation {-near_end_db(k, 0.070, ghz * 1e9, ee):5.1f} dB")
+
+
 if __name__ == "__main__":
-    {"--amd": amd, "--isolation": isolation}.get((sys.argv[1:] or [""])[0], widths)()
+    {"--amd": amd, "--board": board, "--isolation": isolation}.get((sys.argv[1:] or [""])[0], widths)()

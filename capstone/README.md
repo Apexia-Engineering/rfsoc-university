@@ -123,7 +123,7 @@ Timing at 307.2 MHz leaves 3.26 ns per clock. To help a −1 part meet it, every
 
 | Resource | `spectrum_core`, N = 4096 | Share of an XCZU48DR | Where it goes |
 | --- | --- | --- | --- |
-| LUTs | 5,630 | 1.3% | 943 of them are memory: short delays and the small feedback RAMs |
+| LUTs | 5,631 | 1.3% | 943 of them are memory: short delays and the small feedback RAMs |
 | Flip-flops | 9,148 | 1.1% | Pipeline registers |
 | Block RAM (36 Kb) | 20.5 | 1.9% | Average 8, window 2, FFT feedback 6.5, twiddles 4 |
 | DSP slices | 46 | 1.1% | Ten FFT stages × 4, window 2, power 4 |
@@ -179,7 +179,7 @@ From C, `fwrite` the window to `tone.u64`, `two_tones.u64`, `floor_1.u64` and `f
 - Frames back to back, gaps of any length, a run that starts in a moving stream, runs one after another, and a soft reset at four points of a run.
 - 65536 frames of the largest possible power, in the averager alone.
 - Every register, byte strobes, write address and data in either order, and a slow master.
-- `make mutate` makes 32 separate changes to the RTL, one at a time. MUTATION_RESULT
+- `make mutate` makes 32 separate changes to the RTL, one at a time, and the tests catch all of them. They did not at first: a start written during a run slipped through, because the test wrote it before the averager had begun.
 
 **Testing your own RTL.** The tests in `tests/tb_core.py` touch only the ports of `spectrum_core`, so they work on anything with the same ports. Point them at another folder of Verilog or SystemVerilog with `RTL=path/to/your/rtl python3 -m pytest tests/test_rtl.py -k test_core`.
 

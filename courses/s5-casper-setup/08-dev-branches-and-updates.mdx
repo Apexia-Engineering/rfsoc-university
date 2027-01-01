@@ -1,0 +1,215 @@
+---
+title: "When to use a -dev branch, and how to update with update_casper_blocks"
+sidebar_label: "8. -dev branches, updates"
+sidebar_position: 8
+description: Find out which branch holds the fix you need, decide whether to move, and bring your models along without losing your work.
+tools: [casper]
+tool_check: pending
+weight: reference
+matters: Updating a library under a working design is a small operation with a large blast radius, and every team does it badly once.
+engineer_review: pending
+---
+
+By the end of this module you can find out which branch of the CASPER library contains a given fix, decide whether it is worth moving, and update your models in an order that lets you go back.
+
+**You need:** the clone from [module 5](./05-clone-and-configure.mdx) and Git. You need MATLAB only for the last part.
+
+## Old advice, new facts
+
+Search the CASPER mailing list for RFSoC trouble, and you will soon read: use the `-dev` branch. When that was written, in 2023, it was right. Fixes for the RFDC <Term>yellow block</Term> landed in `m2021a-dev` first and took months to reach `m2021a`.
+
+Look at the repository today and the picture is different:
+
+| Branch | State on 31 December 2026 |
+| --- | --- |
+| `m2021a` | The repository's default. Last change in May 2026, for the RFSoC 4x2's memory |
+| `m2021a-dev` | Has 27 commits that `m2021a` lacks: options for UltraRAM, and boards such as SKARAB and Alveo. It *lacks* five that `m2021a` has. **Nothing in it is for the RFDC** |
+| `m2022a` | Last change in September 2025. There is **no** `m2022a-dev` |
+| `m2025a` | The most active. New RFSoC work lands here first. No `-dev` branch either |
+
+So the honest rule for an RFSoC is: **stay on `m2022a`, without `-dev`**. Move only when you can name the change you need. CASPER's installation page still says that new features appear in a `-dev` branch first. That is how the project means to work. What the branches hold is how it works now.<FieldNote>Advice has a date. A forum answer from three years ago describes a repository that no longer exists. The repository itself is never out of date, so learn the two or three Git commands that let you ask it.</FieldNote>
+
+## Ask the repository
+
+Your clone from module 5 has no history, so it cannot answer questions about the past. Make a second one that has the history and no files:
+
+```bash
+git clone --bare --filter=blob:none https://github.com/casper-astro/mlib_devel ~/casper/mlib_history
+cd ~/casper/mlib_history
+```
+
+**How far apart are two branches?**
+
+```bash
+git rev-list --left-right --count m2021a...m2021a-dev
+```
+
+```text
+5	27
+```
+
+Left: commits that only `m2021a` has. Right: commits that only `m2021a-dev` has. The word `-dev` promises that the left number is zero. Here it is not.
+
+**Which branches contain this fix?** Somebody tells you that commit `5e29bc20e` cured your problem, and that `ed27b0306` added the memory block:
+
+```bash
+git branch --contains 5e29bc20e
+git branch --contains ed27b0306
+```
+
+```text
+* m2021a
+  m2021a-dev
+  m2021a-merge
+  m2022a
+  m2022a-merge
+  m2025a
+  scilab-m2025a
+```
+
+```text
+* m2021a
+```
+
+The first is everywhere that matters, so you have it. (The star only marks the default branch.) The second is only in `m2021a`. Be careful with that kind of answer: a commit number names one commit, not one idea. `m2025a` has the memory block too, under other numbers. So when a fix seems to be missing, look for its words as well:
+
+```bash
+git log --oneline -3 m2025a -- jasper_library/yellow_blocks/rfdc.py     # what changed in this file?
+git log --oneline -i --grep=ddr m2025a | head                            # who mentions DDR?
+```
+
+<GutCheck
+  id="s5-gut-dev-is-newer"
+  title="Dev must be newer"
+  ask="Your RFDC block misbehaves on m2021a. Should you switch to m2021a-dev?"
+  call="wrong"
+  callWhy={{
+    believe: "The name says newer. Read the two numbers, and then the list under them.",
+    check: "You have checked. The list shows what the move would bring, and the RFDC is not in it.",
+  }}
+  reasons={[
+    "Moving would lose five commits, and nothing it gains is about the RFDC",
+    {text: "A -dev branch is always unstable", why: "Often, but that is a reason for care, not against a fix that you need. Here there is no fix."},
+    {text: "27 commits are too many to trust", why: "The number says nothing about quality. What the commits touch is what counts."},
+  ]}
+  reason={0}
+  tell="Never move to a branch. Move to a change. If you cannot name the commit that solves your problem, switching only trades a problem you know for some that you do not."
+>
+
+```text
+$ git rev-list --left-right --count m2021a...m2021a-dev
+5	27
+$ git log --oneline m2021a..m2021a-dev | head -5
+e564a537 Updates to include alveo 100g and uram
+bf8edcdf Added new script folders for 40GbE and 1GbE SKARAB tests
+9c258c9c Cleaned up ADC and flash reconfig script folders Removed fpg and other files ...
+b47b7589 removing old slx files from the test_models directory
+8077c117 Added 'Ultra RAM' option to top level parameters of 'delay_wideband_prog' block.
+```
+
+</GutCheck>
+
+<Quiz
+  id="s5-need-ddr4"
+  title="I need the memory block"
+  questions={[
+    {
+      prompt: "You are on m2022a and your design needs the DDR4 block for the RFSoC 4x2. What is the best first step?",
+      choices: [
+        {text: "Copy the block's files from m2021a into your clone", why: "The block depends on library and Python changes that came with it. You would own a branch that nobody else has."},
+        {text: "Switch to m2022a-dev", why: "No such branch exists."},
+        "Decide whether the project can live with m2021a and its older tools, and ask on the mailing list whether m2022a will get the block",
+      ],
+      answer: 2,
+      explain: "Changing branch here also changes MATLAB and Vivado, because each branch belongs to one set of tools. That is a decision for the project, not for an afternoon.",
+    },
+  ]}
+/>
+
+## What an update does to your models
+
+A Simulink model does not contain the CASPER blocks. It contains *links* to the library and your settings for each block. When the library changes, old links can point at something that has moved or has new settings. `update_casper_blocks` repairs that. From its source, it does this:
+
+1. It finds every block in your model that comes from CASPER's two libraries.
+2. It replaces each one with the library's present version.
+3. It copies your settings into the new block, **where the names still match**.
+
+```matlab
+update_casper_blocks(bdroot)      % bdroot is the model in front of you
+```
+
+It prints each step. Count what it finds:
+
+<Limits id="s5-blocks-found" />
+
+CASPER's platform tutorial for the RFSoC 4x2 has eight such blocks: the platform block, five registers and two for the LEDs. So `found 8` is the right answer there, and the blue AMD blocks are not counted.
+
+Two things can be lost. A setting whose name changed in the library goes back to its default, without a word. And if you opened a library block and changed what is inside it, your change disappears. Simulink calls that a *disabled link*, and the script replaces such a block like any other. If you need a changed block, copy it into a library of your own, under your own name.
+
+<NumericAnswer
+  id="s5-count-blocks"
+  title="What should it find?"
+  prompt="Your model has the platform block, 6 software registers, 1 RFDC block, 2 snapshot blocks, 1 CASPER FFT, and 14 blue AMD blocks. What number should follow 'found'?"
+  answer={11}
+  tolerance={0.1}
+  traps={[
+    {value: 25, why: "The blue blocks belong to AMD's library. This script leaves them alone."},
+    {value: 8, why: "That leaves out the snapshot blocks and the FFT. Green blocks come from CASPER's library too."},
+  ]}
+  explain="1 + 6 + 1 + 2 + 1 = 11. If it says 9, two of your blocks are no longer linked to the library, and they will not be updated."
+/>
+
+## An update you can undo
+
+<Parsons
+  id="s5-update-order"
+  title="The safe order"
+  prompt="Put the steps in order, so that you can go back at any point. One step throws your safety net away."
+  lines={[
+    "Commit your models, and note the library's commit number",
+    "Close MATLAB and pull the library",
+    "Run the doctor and the dry run",
+    "Open the model and run update_casper_blocks(bdroot)",
+    "Look through the settings of each block, then save",
+    "Build, and compare the register map with the old one",
+  ]}
+  distractors={[{text: "Delete the old build folder first, to save space", why: "It holds the last files that worked. Keep them until the new build has passed the smoke test."}]}
+/>
+
+Why compare the register map? Each build writes `core_info.tab`, with every register and its address. If a register is gone or has a new name, every script that uses it will fail, and this file tells you first:
+
+```bash
+diff old_build/core_info.tab new_build/core_info.tab
+```
+
+And one rule that has nothing to do with updates, but ends the same way: **never rename a `.slx` file in a file manager.** Use **Save as** in Simulink. Names inside the model are built from the file's name, and CASPER users report strange failures late in the build, in the middle of Vivado, after a plain `mv`.
+
+<Ask id="s5-ask-library-update" />
+
+## Check your work
+
+- [ ] `git rev-list --left-right --count m2021a...m2021a-dev` prints two numbers, and you can say what each means. They may have changed since this page was written.
+- [ ] You can say which branches contain commit `5e29bc20e`.
+- [ ] If you have MATLAB: on a *copy* of the platform tutorial, `update_casper_blocks(bdroot)` says `found 8`.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `fatal: ambiguous argument 'm2021a'` or `error: malformed object name` | The clone has no history | Use the second clone from this page |
+| `found 0` | The wrong model is in front, or you started `matlab` instead of `./startsg` | Click the model, and check `bdroot` |
+| `... is not a linked library block` | Somebody broke that block's link to the library | Replace it by hand with a fresh one from the library |
+| The model opens with red, unresolved blocks after the update | You changed branch, not only version | Check that MATLAB, Vivado and the branch still belong together, with the doctor |
+
+## What to remember
+
+- For RFSoC work today, `-dev` is not where the fixes are. Check, because that can change again.
+- Move to a change that you can name, never to a branch because of its name.
+- `git branch --contains` answers "do I have this fix?" in a second.
+- `update_casper_blocks` keeps settings whose names still match, and drops changes you made inside library blocks.
+- Commit first, build last, and compare the register maps.
+
+<Sources
+  from={{}}
+  note={<>The <a href="https://github.com/casper-astro/mlib_devel">mlib_devel</a> repository: its branches and history as of 31 December 2026, and the source of <code>update_casper_blocks.m</code>, <code>update_casper_block.m</code> and <code>gen_block_file.m</code>. All Git commands on this page were run on it. CASPER, <a href="https://casper-toolflow.readthedocs.io/en/latest/">Updating an existing toolflow installation</a>. The CASPER mailing list on <a href="https://www.mail-archive.com/casper@lists.berkeley.edu/msg09097.html">-dev branches</a> (November 2023) and on <a href="https://www.mail-archive.com/casper@lists.berkeley.edu/msg09298.html">renamed .slx files</a> (February 2025). The count of eight blocks was read out of CASPER's tutorial model. The MATLAB steps have not been run for this course yet.</>}
+/>

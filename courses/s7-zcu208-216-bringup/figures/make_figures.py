@@ -56,7 +56,7 @@ def noise_only():
         print(f"{label}: level {c.level_db:.1f}, floor {c.level_db - c.snr_db:.1f} dBFS per bin")
     save("noise-only", {"settings": "CF 1228.8 MHz · SPAN 2457.6 MHz · N 4096 · SIMULATED",
                         "x": {"label": "RF frequency (MHz)", "min": 0, "max": 2457.6},
-                        "y": {"label": "dBFS per bin", "min": -110, "max": 0}, "series": series})
+                        "y": {"label": "dBFS per bin", "min": -120, "max": 0}, "series": series})
 
 
 def alias_4700():

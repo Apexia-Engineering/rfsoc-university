@@ -33,8 +33,8 @@ architecture rtl of sysref_monitor is
   signal s3    : std_logic;
   signal rise  : std_logic;
   signal count : unsigned(15 downto 0);
-  signal same  : natural range 0 to 16;                     -- equal periods in a row, up to 16
-  signal first : std_logic;                                 -- the first edge after reset ends no period
+  signal same  : natural range 0 to 16; -- equal periods in a row, up to 16
+  signal first : std_logic;             -- the first edge after reset ends no period
 
 begin
 

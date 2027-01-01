@@ -5,10 +5,15 @@ sidebar_position: 6
 description: Logical, relational, shift, adding, multiplying and miscellaneous operators, their precedence, the traps in each, and an 8-bit ALU to build with them.
 tools: [ghdl]
 image: /img/social/f2.png
+weight: useful
+matters: "Comparing raw vectors and losing a sign both compile without a word, and both give wrong numbers only for some inputs."
+engineer_review: pending
 ---
 
 import CodeBlock from '@theme/CodeBlock';
 import factsVhd from '!!raw-loader!./labs/operators/tb/operator_facts.vhd';
+import evRaw from '!!raw-loader!./labs/gut-checks/expected/raw-compare.txt';
+import evWrap from '!!raw-loader!./labs/gut-checks/expected/wrap.txt';
 
 VHDL's operators look like the ones in any language, and most behave the way you expect. This module is about the ones that do not: logical operators that refuse to mix, comparisons that ignore the numbers, a minus sign that binds more loosely than you think. Every result quoted on this page is checked by a testbench in the lab, so if one ever changes, CI fails.
 
@@ -34,7 +39,7 @@ Higher classes are evaluated first, so `a + b * c` multiplies first, as in arith
 
 `and`, `or`, `nand`, `nor`, `xor` and `xnor` work on `std_logic`, `boolean` and on whole vectors bit by bit, as long as both sides have the same length.
 
-Unlike most languages, VHDL gives all the logical operators the **same** precedence and then refuses to guess. `y <= a and b or c;` is an error:
+Unlike most languages, VHDL gives all the logical operators the **same** <Term>precedence</Term> and then refuses to guess. `y <= a and b or c;` is an error:
 
 ```text
 error: only one type of logical operators may be used to combine relation
@@ -51,6 +56,28 @@ Write `(a and b) or c`, which is what you almost certainly meant. A chain of the
 
 That is a quiet source of bugs. A `std_logic_vector` carries no number, so never compare one as if it did: convert it to `unsigned` or `signed` first.
 
+<GutCheck
+  id="f2-gut-raw-compare"
+  title="Less than"
+  ask="One operation of the ALU in this module's lab gives 1 when `a` is less than `b`, as signed numbers. Would you accept this version?"
+  call="wrong"
+  callWhy={{
+    believe: "Read it again with the signs in mind. Is -3 less than 5?",
+    check: "You can check it in your head, row by row. Is -3 less than 5?",
+  }}
+  reasons={[
+    "It is right when both numbers have the same sign and wrong when the signs differ, so the sign bit is being read as part of the size",
+    {text: "It is right for positive numbers and wrong for negative ones", why: "Look at rows 3 and 4. Both numbers are negative, and both answers are right."},
+    {text: "`a` and `b` are swapped", why: "Then 3 and 5 would come out wrong as well."},
+  ]}
+  reason={0}
+  tell="Test every comparison with one number of each sign. As plain bits, -3 is 11111101, and that is larger than 5, which is 00000101. Two negative numbers still compare correctly among themselves, so a test with only positive or only negative values passes. The line in this design reads `if a < b` on two `std_logic_vector`s, and it should read `if signed(a) < signed(b)`."
+>
+
+<CodeBlock language="text">{evRaw}</CodeBlock>
+
+</GutCheck>
+
 ## Shift operators
 
 | Operator | `"1011"` shifted by 1 | What it does |
@@ -64,13 +91,35 @@ For numbers, use `numeric_std`'s `shift_left` and `shift_right` instead. They re
 
 ## Adding and concatenation
 
-`+` and `-` on `unsigned` and `signed` wrap at the width of the result: in four bits, `"1111" + 1` is `"0000"`. Module 8 shows how to widen operands so nothing is lost.
+`+` and `-` on `unsigned` and `signed` <Term id="overflow">wrap</Term> at the width of the result: in four bits, `"1111" + 1` is `"0000"`. Module 8 shows how to widen operands so nothing is lost.
+
+<GutCheck
+  id="f2-gut-wrap"
+  title="200 + 100 = 44"
+  ask={"The same ALU, with unsigned numbers. The specification says: `op` 000 is a + b and 001 is a - b, both \"wrapping at 8 bits\". Do you accept these four results?"}
+  call="believe"
+  callWhy={{
+    check: "One subtraction settles it. How far is 44 from 300?",
+    wrong: "Before you call it broken, work out how far off it is. How far is 44 from 300, and 254 from -2?",
+  }}
+  reasons={[
+    {text: "An adder must report an error when the result does not fit", why: "Some have an overflow flag. This one's specification does not ask for one, and hardware never stops by itself."},
+    "Both odd results are off by exactly 256, one full turn of 8 bits, and that is what \"wrapping at 8 bits\" means",
+    {text: "200 and 100 are too large for 8 bits", why: "Both fit: 8 unsigned bits hold 0 to 255. It is the sum that does not."},
+  ]}
+  reason={1}
+  tell="When a result looks absurd, work out how far off it is. Exactly 256 means that one carry fell off the end of 8 bits, and everything else is right. An error of 255 or 250 would be a real bug. Whether wrapping is acceptable is a question for the specification. For an address or a phase it is exactly what you want. For a signal it is not, and module 8 builds an adder that stops at the largest value instead."
+>
+
+<CodeBlock language="text">{evWrap}</CodeBlock>
+
+</GutCheck>
 
 `&` joins vectors: `"10" & "011"` is `"10011"`, and the result is as long as both inputs together. You will use it for shifting by hand (`q(6 downto 0) & sin`) and for building wide words from narrow ones.
 
 ## Multiplying: mod and rem
 
-`*` on `unsigned` or `signed` gives a result as wide as both operands together. `/`, `mod` and `rem` are fine on constants and in testbenches; in hardware they are slow and large, so FPGA designs avoid dividing except by powers of two, which are just shifts.
+`*` on `unsigned` or `signed` gives a result as wide as both operands together. `/`, `mod` and `rem` are fine on constants and in testbenches; in hardware they are slow and large, so FPGA designs avoid dividing except by powers of two, which are just shifts. <FieldNote>Almost. For negative numbers the two round differently: `(-7) / 2` is -3, but `shift_right` of -7 by one place is -4, because a shift always rounds down. If your software model divides and your hardware shifts, they will differ by one for every odd negative input.</FieldNote>
 
 `mod` and `rem` agree for positive numbers and differ for negative ones:
 
@@ -170,6 +219,8 @@ cd ~/rfsoc-university/courses/f2-vhdl/labs/operators
 make facts
 make test      # every op code on 349 operand pairs, against a Python model
 ```
+
+<Ask id="f2-ask-signed-compare" />
 
 ## What to remember
 

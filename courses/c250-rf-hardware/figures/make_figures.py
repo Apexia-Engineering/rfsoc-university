@@ -116,6 +116,14 @@ def coupling():
             "lines": [{"y": -70, "label": "AMD's target for converter pairs"}]}
 
 
+def isolation_sweep():
+    f = np.linspace(0.05, 6, 239)
+    k, ee = -37.6, lines.microstrip(1.8, 1.0, 4.4)[1]                             # k from lines.py --board
+    return {"settings": "COMPUTED · TWO 50 OHM TRACES ON 1.5 mm FR-4 · 10 mm APART · 70 mm LONG",
+            "x": {"label": "Frequency (GHz)", "min": 0, "max": 6}, "y": {"label": "Near-end crosstalk (dB)", "min": -80, "max": -30},
+            "series": [{"name": "trace to trace", "x": r(f, 3), "y": r(np.maximum([lines.near_end_db(k, 0.070, x * 1e9, ee) for x in f], -80), 1)}]}
+
+
 def die_flow():
     q = np.linspace(8, 40, 65)
     def t(room, k):
@@ -158,7 +166,7 @@ def deembedded():
 
 
 FIGURES = {"bandpass": bandpass, "overload": overload, "hd2-balance": hd2_balance, "skew-cmrr": skew_cmrr, "clock-budget": clock_budget, "decoupling": decoupling,
-           "coupling": coupling, "die-flow": die_flow, "fan": fan, "box": box, "deembedded": deembedded}
+           "coupling": coupling, "isolation-sweep": isolation_sweep, "die-flow": die_flow, "fan": fan, "box": box, "deembedded": deembedded}
 
 if __name__ == "__main__":
     for name in sys.argv[1:] or FIGURES:

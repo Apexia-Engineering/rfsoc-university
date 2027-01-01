@@ -70,6 +70,12 @@ def test_direct_loopback_budget():
     assert best == pytest.approx(sum(s[1] for s in steps))
 
 
+def test_budget_is_close_to_amds_own_measurement():
+    # AMD's quick start screenshots read -1.54 dBFS (ZCU208) and -1.80 dBFS (ZCU216) at 200 MHz.
+    best, _, _ = xm655.budget(200, 1.0, fs_msps=7864.32, circuits=("low", "low"))
+    assert best == pytest.approx(-1.67, abs=1.5)
+
+
 def test_baluns_only_ever_lower_the_level():
     direct, _, _ = xm655.budget(1000, 0.5)
     best, worst, _ = xm655.budget(1000, 0.5, circuits=("low", "low"))
@@ -83,4 +89,6 @@ def test_command_line(capsys):
     assert "pad JHC7, pair 2" in capsys.readouterr().out
     assert xm655.main(["--channel", "ADC", "224", "1"]) == 1
     assert xm655.main(["--freq", "1000", "--budget"]) == 0
-    assert "at the ADC (dBFS)" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "at the ADC (dBFS)                   -4.74" in out
+    assert "in a complex capture (dBFS)        -10.76" in out       # half the amplitude, 6.02 dB less

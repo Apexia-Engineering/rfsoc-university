@@ -1,0 +1,328 @@
+---
+title: "Synthesizable code and linting: what the tools build, and what they warn about"
+sidebar_label: "10. Synthesizable code and linting"
+sidebar_position: 10
+description: Know which SystemVerilog becomes hardware, which is ignored and which changes meaning. Sort lint warnings into bugs and noise, waive the noise properly, and recognize the bugs that lint cannot see.
+tools: [iverilog, verilator, cocotb]
+weight: core
+matters: A lint run takes two seconds and finds bugs that a simulation hides, but only if you can tell the warning that matters from the noise around it.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import meter from '!!raw-loader!./labs/lint/rtl/meter.sv';
+import bothV from '!!raw-loader!./labs/lint/mismatch/both.v';
+
+By the end of this module you can look at a line of SystemVerilog and say whether it becomes hardware, disappears, or means something different to the synthesizer than to the simulator. You can take a page of warnings and find the one that is a bug.
+
+**You need:** modules 1 to 9.
+
+## One language, two jobs
+
+Verilog was made for simulation. Synthesis came later and uses a part of the language. So every construct falls into one of four groups:
+
+| What synthesis does | Constructs | What it means for you |
+| --- | --- | --- |
+| **Builds it** | `assign`, `always_ff`, `always_comb`, instances, functions, generate, `if`, `case`, `+ - *`, `for` with constant bounds | The design language |
+| **Refuses it** | `while` that depends on data, `wait`, `real` signals, `$fopen`, classes, `fork` | The build stops. Annoying, and safe |
+| **Ignores it** | `#5` delays, `$display`, most `initial` blocks | Your simulation has something that the hardware will not have |
+| **Reads it differently** | an incomplete sensitivity list, X and Z in comparisons, `casex` | Simulation and hardware disagree, and nobody tells you |
+
+The last two groups are the ones to fear. When a tool refuses, you find out in a second. When it ignores or reinterprets, you find out on the board.
+
+**Delays are ignored.** `assign #5 q = d;` is five nanoseconds late in simulation, and a plain wire in hardware. Yosys drops the delay without comment. You cannot make a delay by writing one. Time in hardware is counted in clocks, with registers.
+
+**Some things build, and you would rather they did not.** `assign q = a / b;` with two 16-bit inputs is legal. Yosys makes it from 262 LUTs and 100 carry blocks in one long chain, with no register inside, and neither Icarus nor Verilator says a word about it. Dividing by a power of two is free, since it is only wiring. <FieldNote>The habit that saves you is to ask of every operator what it costs. `+` is about one LUT per bit, `*` is a DSP slice, `>>` by a constant is nothing, and `/` or `%` by a variable is a project. A surprising number of timing failures start with an innocent percent sign in a counter.</FieldNote>
+
+### When the two disagree
+
+This module describes an AND gate the way people used to write it, with a mistake in the list after the `@`:
+
+<CodeBlock language="verilog" title="labs/lint/mismatch/both.v">{bothV}</CodeBlock>
+
+The simulator takes the list at its word. Synthesis does not: it looks at the logic and builds an AND gate. `make mismatch` runs the code and the gates made from it, with the same inputs:
+
+<GutCheck
+  id="f1-gut-two-answers"
+  title="Same file, two answers"
+  ask="You have been simulating `your code` for a week, and it behaves. Is your simulation telling you what the chip will do?"
+  call="wrong"
+  callWhy={{
+    believe: "Compare the two columns. In two of the five rows they differ, and the chip is the right-hand one.",
+    check: "The check has been done for you: the right-hand column is the same file after synthesis.",
+  }}
+  reasons={[
+    "When only b changes, the code keeps its old output: the simulator was told to look at a alone",
+    {text: "Synthesis made a mistake in rows 2 and 5", why: "An AND of 1 and 1 is 1, and of 1 and 0 is 0. The gates are right, both times."},
+    {text: "The gates are faster than the code", why: "There is no delay in either. The left column never catches up until a changes."},
+  ]}
+  reason={0}
+  tell="The left column has memory, and an AND gate has none. Whenever an output depends on what happened before, in something that should be pure logic, look for a latch or a bad sensitivity list. In new code, `always_comb` ends the problem: it works out the list by itself."
+>
+
+```text
+a b | your code  the gates
+1 0 |   0        0
+1 1 |   0        1
+0 1 |   0        0
+1 1 |   1        1
+1 0 |   1        0
+```
+
+</GutCheck>
+
+You will meet such lists in old code. If you see `always @(a or b or sel)`, compare the list with the signals that the block reads. Better still, change it to `always @*` or `always_comb`.
+
+### Keeping the two apart
+
+Synthesis tools define a name, `SYNTHESIS`, that simulators do not. So you can mark code as simulation-only:
+
+```systemverilog
+`ifndef SYNTHESIS
+  always_ff @(posedge clk)
+    if (!rst && wr_en && full) $error("write into a full FIFO");
+`endif
+```
+
+Use it for checks and messages, as here. Never use it to give the two tools different **logic**. Then the thing you tested is not the thing you built.
+
+<Quiz
+  id="f1-what-is-built"
+  title="What becomes of it?"
+  questions={[
+    {
+      prompt: "A colleague cures a race in simulation by writing `q <= #1 d;` in every register. What does the hardware get?",
+      choices: [
+        {text: "Registers that are 1 ns slower", why: "Synthesis ignores the delay. The registers are ordinary ones."},
+        "Ordinary registers. The delay exists only in simulation",
+        {text: "The build fails, because # cannot be synthesized", why: "It is ignored, not refused. You will see this style in a lot of older code, and it builds."},
+      ],
+      answer: 1,
+      explain: "The delay can hide a mixed-up clock or a blocking assignment in simulation, while the hardware still has the fault. Find the cause of the race instead.",
+    },
+    {
+      prompt: "Which of these can go into a design file for synthesis? Choose all that apply.",
+      choices: [
+        "`for (int i = 0; i < 8; i++) n = n + 4'(a[i]);` in `always_comb`",
+        {text: "`while (a != 0) begin ... end` in `always_comb`", why: "How many copies should it build? That depends on a, which is not known until the circuit runs. Yosys stops with an error."},
+        "`initial $readmemh(\"coeffs.mem\", rom);` for a memory",
+        {text: "`real gain = 0.7;` multiplied by a sample", why: "There is no circuit for a real number. Scale the gain to an integer, as module 5 does."},
+      ],
+      answer: [0, 2],
+      explain: "A loop is fine when the number of passes is fixed, because it becomes that many copies. Loading a memory is one of the few uses of `initial` that synthesis honors.",
+    },
+  ]}
+/>
+
+## Lint: a second pair of eyes
+
+<Term>Lint</Term> reads your code without running it and points at what looks wrong. It costs seconds, needs no testbench, and sees every line, also those that no test reaches. Run it every time you save. In the labs that is `make lint`, which runs:
+
+```bash
+verilator --lint-only -Wall --top-module meter rtl/meter.sv
+```
+
+Icarus has warnings too, with `-Wall`, and it stayed silent for most of the examples below. Verilator is much stricter, so use it even if you simulate with something else.
+
+Here is what its warnings mean. Each one on this list was produced by running Verilator on a small example.
+
+**Stop and fix. These are bugs nearly every time.**
+
+| Warning | What it saw | What it usually is |
+| --- | --- | --- |
+| `LATCH`, `CASEINCOMPLETE` | A path through combinational logic that sets no value | An accidental latch (module 3) |
+| `UNSIGNED`, `CMPCONST` | A comparison that can only have one answer | A missing `signed`, or a signal that is too narrow |
+| `BLKSEQ`, `COMBDLY` | `=` in clocked code, or `<=` in combinational code | A race, or a value that arrives a step late (module 4) |
+| `UNDRIVEN`, `IMPLICIT`, `PINMISSING` | A wire with no source, a name nobody declared, a port nobody connected | A typing mistake (module 2) |
+| `SELRANGE` | An index outside the vector | Off by one |
+| `UNOPTFLAT` | Logic that feeds itself with no register in between | A combinational loop. Its value may never settle |
+| `MULTIDRIVEN` | Two blocks with different clocks, or two `assign` lines, drive one signal | Two owners for one wire |
+
+**Look. Could be either.**
+
+| Warning | When it is a bug | When it is fine |
+| --- | --- | --- |
+| `WIDTHTRUNC` | The bits that were cut off could hold something | You meant to cut them. Then say so with a cast: `12'(x)` |
+| `WIDTHEXPAND` | A signed value is made wider as if it were unsigned | A small unsigned number is added to a wider one |
+| `UNUSEDSIGNAL` | You computed something and forgot to connect it | Spare bits of a bus, or a signal kept for debugging |
+
+**Tidy up when you pass by.** `UNUSEDPARAM`, `PINCONNECTEMPTY`, `GENUNNAMED`, `VARHIDDEN`, `DECLFILENAME`. None of these changes the circuit. They make it harder to read, and noise hides signal: nobody finds the one warning that matters under two hundred that do not.
+
+<GutCheck
+  id="f1-gut-one-bit-wider"
+  title="A warning on a counter"
+  ask="The counter counts valid samples. Verilator complains about its widths. Do you believe the counter?"
+  call="believe"
+  callWhy={{
+    wrong: "Which value could go wrong? in_valid is 0 or 1, and it has no sign. What does it become when it is made 16 bits wide?",
+    check: "Good habit. The check takes five seconds: is the narrow one signed? It is not, so zeros go in on the left, and 1 stays 1.",
+  }}
+  reasons={[
+    "The narrow operand is unsigned, so widening it puts zeros on the left and keeps its value",
+    {text: "Verilator warnings about widths can be ignored in general", why: "No. Two other width warnings in this same design are real bugs. You have to read each one."},
+    {text: "A 1-bit number is always safe to add", why: "Not if both numbers are signed. A 1-bit signed number that holds a 1 is worth −1, and then a counter counts down."},
+  ]}
+  reason={0}
+  tell="For `WIDTHEXPAND`, ask one question: is the narrow one signed? Unsigned and narrow is safe. Then still fix the line, with `16'(in_valid)`, so that the next person does not have to ask."
+>
+
+```text
+%Warning-WIDTHEXPAND: rtl/meter.sv:60:25: Operator ADD expects 16 bits on the RHS, but RHS's VARREF 'in_valid' generates 1 bits.
+   60 |     else count <= count + in_valid;
+      |                         ^
+```
+
+`count` is `logic [15:0]`, and `in_valid` is `logic`.
+
+</GutCheck>
+
+<NumericAnswer
+  id="f1-truncated-gain"
+  title="What the missing bits do"
+  prompt="In the same design, `size` and `scaled` are both 12 bits wide, and for a gain of 4 the code says `scaled = {size, 2'b00};`. Verilator warns that 14 bits go into 12. What does `scaled` hold when `size` is 1500?"
+  answer={1904}
+  tolerance={0.1}
+  traps={[
+    {value: 6000, why: "That is the right answer to the multiplication, and it needs 13 bits. scaled has 12."},
+    {value: 4095, why: "Hardware does not limit a number unless you build the logic that does. It drops the top bits."},
+    {value: 2000, why: "You kept the decimal digits that fit. The cut is in binary: take 6000 modulo 4096."},
+  ]}
+  hint="12 bits keep the remainder after dividing by 4096."
+  explain="1500 × 4 = 6000, and 6000 − 4096 = 1904. A louder input gives a smaller reading. At exactly 1024 the meter reads 0. This warning was a bug."
+/>
+
+## What lint does not see
+
+<GutCheck
+  id="f1-gut-clean-and-wrong"
+  title="Zero warnings"
+  ask="A colleague fixed every warning in the meter. Verilator is silent now. With x = −5 and offset = 0, the level should be 5. Do you sign off?"
+  call="wrong"
+  callWhy={{
+    believe: "Lint is clean, and one test fails. Which of the two knows what the meter is for?",
+    check: "The measurement is in front of you, and it is not close. Look at the number 4091.",
+  }}
+  reasons={[
+    "4091 is 4096 − 5: the negative number was read as unsigned, because one operand of the subtraction is unsigned",
+    {text: "The level should be limited to 4095, and 4091 is nearly that", why: "It is not at the limit. It is 5 below 4096, and the input was −5. That is no coincidence."},
+    {text: "Verilator has missed a width problem", why: "All the widths agree now, and it checked them. The problem is the sign, which it does not report."},
+  ]}
+  reason={0}
+  tell="4091. When an answer is a power of two minus the number you expected, you are looking at a negative number without its sign. Here y is declared signed, x is signed and offset is not. In SystemVerilog, one unsigned operand makes the whole expression unsigned. The cast `12'(offset)` made the warning go away and left that untouched."
+>
+
+```text
+$ verilator --lint-only -Wall --top-module meter rtl/meter.sv
+$ echo $?
+0
+```
+
+```systemverilog
+logic signed [12:0] y;
+assign y = x - 12'(offset);     // x is signed [11:0], offset is unsigned [10:0]
+```
+
+```text
+x=-5, offset=0, gain=0: level should be 5, got 4091
+```
+
+</GutCheck>
+
+Lint knows the language. It does not know what you wanted. These faults leave it silent:
+
+- **Signed and unsigned in one expression**, as above, once the widths match.
+- **Two `always_ff` blocks with the same clock that both write one register.** Verilator warns only when the clocks differ, and Icarus runs it. Yosys reports `multiple conflicting drivers`. Read the synthesis log, too.
+- **A wrong number**: a counter that stops at 9 and should stop at 10.
+- **A path that is too slow**, such as the divider above. Only timing analysis sees it.
+- **A signal that crosses from one clock to another with no synchronizer.** [F6](../f6-fpga-engineering) is about finding those.
+
+So a clean lint is where verification starts. It removes the cheap bugs, so that your tests can find the expensive ones.
+
+<FieldNote>Look at how each warning was fixed, not only at whether it is gone. A cast is a promise: I know that these bits do not matter. When you review a change whose title is "fix lint", read every new cast and ask who checked the promise.</FieldNote>
+
+<Limits id="f1-lint-left" />
+
+## Waiving a warning
+
+Sometimes the warning is right and you still want the line. Then write a <Term>waiver</Term>, in the code, next to the line:
+
+```systemverilog
+// Waiver: seen_any is there for a logic analyzer, so nothing in the design reads it.
+// verilator lint_off UNUSEDSIGNAL
+logic seen_any;
+// verilator lint_on UNUSEDSIGNAL
+```
+
+Four rules keep waivers honest:
+
+1. One warning, **by name**. Never turn off a whole family.
+2. Around **one line**, and turn it back on afterwards.
+3. With the **reason**, on a line of its own. Verilator reads everything after `lint_off` as the warning's name, so the reason cannot share that line.
+4. Only for warnings from the last two groups. A waived `LATCH` is a bug with a signature.
+
+A project that starts with a clean lint can stay clean, because every new warning is news. A project with 300 warnings has no lint, because nobody reads them. If you inherit one, fix or waive the first group this week, and make the build fail on any warning that is new.
+
+## Lab: which warnings are bugs?
+
+`meter` measures the level of a signed sample stream. It compiles on both simulators, and it gives the right answer for the first sample that anyone tries.
+
+<CodeBlock language="systemverilog" title="labs/lint/rtl/meter.sv">{meter}</CodeBlock>
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/lint
+make lint      # nine warnings
+make test      # which of them matter?
+```
+
+1. Run `make lint`, and go through the nine warnings **before** you change anything. For each, write down "bug" or "untidy", and an input that would show the bug.
+2. Run `make test`, and compare. Each failing test prints the input and both values.
+3. Fix the bugs. Give `seen_any` a waiver, because the team wants to keep it.
+4. When lint is clean, run `make test` again. If you only followed the warnings, one test still fails.
+
+<details>
+<summary>The nine, sorted (open this after step 2)</summary>
+
+| Line | Warning | Verdict |
+| --- | --- | --- |
+| 37 | `WIDTHEXPAND` on `offset` | The widening is harmless. The line is not: it mixes signed and unsigned, and lint says nothing about that |
+| 38 | `UNSIGNED` on `y < 0` | Bug. `y` was not declared signed, so it is never negative |
+| 41 | `CASEINCOMPLETE` | Bug. With gain 3, `scaled` keeps its old value |
+| 43, 44 | `WIDTHTRUNC`, twice | Bug. The result wraps before it can be limited, and `clipped` can never be 1 |
+| 52, 53 | `BLKSEQ`, twice | Bug. `peak` changes before `new_peak` compares with it, or after, depending on the simulator |
+| 60 | `WIDTHEXPAND` on `in_valid` | Untidy |
+| 35 | `UNUSEDSIGNAL` on `seen_any` | Untidy. Waive it, with the reason |
+
+</details>
+
+## Check your work
+
+- [ ] `make lint` prints `clean`, with exactly one waiver in the file.
+- [ ] `make test` passes.
+- [ ] You can explain the last failure in one sentence that contains the word "unsigned".
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `x=-5 ... level should be 5, got 4091` | One operand of the subtraction is unsigned | Make both signed: `13'(x) - $signed({2'b00, offset})` |
+| `x=1024 ... gain=2: level should be 4095, got 0` | `scaled` is too narrow | Give it 15 bits, and limit afterwards |
+| `new_peak should be 1, got 0` | `peak` is written with `=` in a clocked block | Use `<=` |
+| `Unknown verilator lint message code` | The reason is on the same line as `lint_off` | Put the reason on the line above |
+| `Unknown verilator comment` | An ordinary comment begins with the word Verilator, which makes it a command | Start the comment with another word |
+| `Use --timing or --no-timing` from Verilator | There is a `#` delay in the file | Remove it from the design. In a testbench, add `--timing` |
+
+<Ask id="f1-ask-lint-warnings" />
+
+## What to remember
+
+- Synthesis builds some of the language, refuses some, ignores some, and reads some differently. The quiet groups are the dangerous ones.
+- Use `always_comb`, and the sensitivity list cannot be wrong.
+- Run lint every time you save. Read every warning once, and sort it: stop, look, or tidy.
+- For a width warning, ask what was in the bits that went, or whether the narrow number has a sign.
+- A power of two minus the right answer is a negative number that lost its sign. Lint will not tell you.
+- Waive by name, around one line, with a reason.
+
+<Sources
+  from={{}}
+  note={<>The <a href="https://verilator.org/guide/latest/warnings.html">Verilator User's Guide</a> (errors and warnings). IEEE Std 1800-2017, <i>SystemVerilog</i> (expression signedness, always_comb). AMD UG901, <i>Vivado Design Suite User Guide: Synthesis</i> (supported constructs). Every warning, count and mismatch on this page was produced by running this course's versions of Verilator, Icarus Verilog and Yosys.</>}
+/>

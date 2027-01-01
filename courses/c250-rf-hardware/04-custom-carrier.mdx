@@ -1,0 +1,396 @@
+---
+title: "Custom carrier design: power, decoupling and RF routing"
+sidebar_label: "4. Custom carrier"
+sidebar_position: 4
+description: Switch on an RFSoC's supplies in the order the data sheet demands, keep the converter rails quiet enough, and route 100 ohm pairs with the right geometry, loss and isolation, checked with a calculator and a small field solver.
+weight: useful
+matters: Most RFSoC products end up on their own board. These are the rules that cost a respin when they are missed, and the sums that let you argue with a layout before it is built.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import powerSrc from '!!raw-loader!./labs/power/work/power.py';
+import linesSrc from '!!raw-loader!./labs/pcb-lines/lines.py';
+import fieldSrc from '!!raw-loader!./labs/pcb-lines/field.py';
+import decoupling from './figures/decoupling.json';
+import coupling from './figures/coupling.json';
+import sweep from './figures/isolation-sweep.json';
+
+By the end of this module you can write the power-up order for a Gen 3 RFSoC and say which steps are law and which are advice, judge whether a converter supply is quiet enough and whether your measurement can even tell, and check the impedance, loss and isolation of RF traces before the board is made. You will not design a whole carrier here. You will learn to review one.
+
+**You need:** modules [1](./01-front-ends.mdx) to [3](./03-clock-hardware.mdx), Python 3 with NumPy and SciPy, and the labs in `labs/power` and `labs/pcb-lines`. AMD's Power Design Manager, which estimates the current on each rail, runs on a PC without a board. We name what it is for, and have not run it for this page.
+
+## Two documents
+
+Everything about the board around an RFSoC comes from two AMD documents. **DS926**, the data sheet, says what the chip needs: voltages, limits, the power-up order. **UG583**, the PCB design guide, says how to give it that on copper. It has a chapter of its own for the RFSoC. This page explains the reasons behind their numbers. When you design, work from the documents, because they change.
+
+## Switch it on in the right order
+
+A Gen 3 RFSoC has more than twenty supplies. Only a few lines of the order are strict. Learn which.
+
+| Group | Order | How strict |
+| --- | --- | --- |
+| RF-ADC | `ADC_AVCCAUX` (1.8 V), then `ADC_AVCC` (0.925 V) | **Required** on Gen 3. Off in reverse |
+| RF-DAC | any | no requirement |
+| Logic | `VCCINT`, then `VCCINT_IO` with `VCCBRAM`, then `VCCAUX`, then `VCCO` | Recommended: lowest current, and outputs stay off |
+| Processor | its own order, before or after the logic | the two sides are independent |
+| Every rail | rises in 0.2 to 40 ms | Required |
+| Clocks at the converter tiles | after the tile's 1.8 V supply | Required |
+| RF input | after both ADC supplies | **Required.** Otherwise the input limits do not hold |
+
+The first row is a trap for anyone who copies an older design. On Gen 1 and Gen 2 parts the ADC supplies had no order at all.
+
+The last row concerns the world outside the board. Your sequencer cannot switch off someone's signal generator. An RF switch or an amplifier without power can: an LNA whose supply comes up last lets little through until then.
+
+<Parsons
+  id="c250-power-order"
+  title="Build the sequence"
+  prompt="Put the power-up steps of a Gen 3 RFSoC in order. One line does not belong."
+  lines={[
+    "VCCINT, VCCINT_IO and VCCBRAM (0.85 V)",
+    "VCCAUX and ADC_AVCCAUX (1.8 V)",
+    "VCCO and ADC_AVCC (0.925 V)",
+    "program the clock chips, now that every converter supply is up",
+    "power the LNA in front of the ADC",
+  ]}
+  distractors={[
+    {text: "ADC_AVCC together with VCCINT", why: "Both are near 0.9 V, so it is tempting. But on Gen 3 ADC_AVCC must wait for ADC_AVCCAUX."},
+  ]}
+  swappable={[[3, 4]]}
+/>
+
+`labs/power` asks you for a function that reads a power-up log and lists what is wrong with it:
+
+```bash
+cd courses/c250-rf-hardware/labs/power
+make test
+python3 work/power.py --order
+```
+
+```text
+bench supply, all at once: 
+    ADC_AVCC is up before ADC_AVCCAUX: required order
+sequencer, as designed: ok
+sequencer, generator left on: 
+    RF input is up before ADC_AVCCAUX: can damage the input
+    RF input is up before ADC_AVCC: can damage the input
+```
+
+## How quiet is quiet?
+
+UG583 gives the most ripple each converter supply may carry between 0.1 and 15 MHz. For Gen 3:
+
+| Supply | Nominal | Ripple, peak to peak | As a fraction |
+| --- | --- | --- | --- |
+| `ADC_AVCC` | 0.925 V | **0.25 mV** | 270 ppm |
+| `DAC_AVCC` | 0.925 V | 0.32 mV | 350 ppm |
+| `DAC_AVCCAUX` | 1.8 V | 1.0 mV | 560 ppm |
+| `ADC_AVCCAUX` | 1.8 V | 1.2 mV | 670 ppm |
+| `DAC_AVTT` | 2.5 or 3.0 V | 2.0 mV | 670 ppm |
+| `VCCINT_AMS` | 0.85 V | 20 mV | 2.4% |
+
+Compare the first and last row. The analog core wants eighty times less ripple than the digital supply beside it. Ripple on an analog supply modulates the converter's gain and its clock path, and comes out as a pair of spurs around every signal, at a distance equal to the regulator's switching frequency.
+
+<NumericAnswer
+  id="c250-ripple-filter"
+  title="From a switching regulator to ADC_AVCC"
+  prompt="A switching regulator leaves 20 mV peak to peak of ripple at 600 kHz. How much attenuation do you need, in dB, to meet the ADC_AVCC limit?"
+  answer={38.1}
+  tolerance={0.2}
+  unit="dB"
+  traps={[
+    {value: 19, why: "Ripple is a voltage, so use 20 log10, not 10."},
+    {value: 36.0, why: "That is for DAC_AVCC's 0.32 mV. The ADC's core supply allows 0.25 mV."},
+  ]}
+  explain="20 log10(20 / 0.25) = 38.1 dB at 600 kHz. Either a linear regulator with that much rejection at 600 kHz, and many have far less there than at 1 kHz, or a second LC filter, or a regulator made for this. AMD's ZCU208 and ZCU216 use switching supplies throughout and publish the schematics."
+/>
+
+<GutCheck
+  id="c250-gut-ripple-probe"
+  title="Forty-eight times over the limit"
+  ask="A new board, first measurement of ADC_AVCC. The engineer wants to replace the regulator. Do you agree that the rail fails?"
+  call="check"
+  callWhy={{believe: "First ask what the same setup shows when the probe touches ground with its own ground lead.", wrong: "The rail may really be bad. This measurement cannot tell either way."}}
+  reasons={[
+    "A 10:1 probe with a long ground lead picks up several millivolts from any switching board. The setup cannot see 0.25 mV",
+    {text: "12 mV is a normal value for a switching regulator", why: "It may be, at the regulator. At the converter's pins it would be far over the limit."},
+    {text: "The bandwidth should be 500 MHz, not 20 MHz", why: "The limit holds from 0.1 to 15 MHz, so a 20 MHz limit is right. It was even the one good choice here."},
+  ]}
+  reason={0}
+  tell="Before you believe a small voltage, measure zero. Put the probe tip on the same ground point as its clip: if it still reads 11 mV, you have measured the ground loop. For a quarter of a millivolt, solder a coax cable across a capacitor at the pins, terminate it in the scope's 50 Ω input through a blocking capacitor, or use a spectrum analyzer. And look for the symptom too: no spurs at the switching frequency around a strong tone means that the converter is content."
+>
+
+```text
+ADC_AVCC at C412, oscilloscope, 10:1 probe with a 10 cm ground lead
+  coupling AC, 5 mV per division, 20 MHz bandwidth limit
+  ripple      12 mV peak to peak
+  limit       0.25 mV                 FAIL
+```
+
+An example, not a measurement.
+
+</GutCheck>
+
+<Limits id="c250-adc-avcc-ripple" />
+
+## Decoupling: a capacitor is mostly an inductor
+
+A supply has to look like a low resistance to the chip at every frequency. Find the **target impedance** from the ripple you may have and the current step you must expect: $Z = \Delta V / \Delta I$. If `ADC_AVCC` carries steps of 10 mA, the target is 0.25 mV / 10 mA = 25 mΩ. The real current comes from AMD's Power Design Manager, which also proposes the capacitors. So use the sum to understand its answer, not to replace it.
+
+A real capacitor is three parts in series: the capacitance, a few milliohms of resistance, and an inductance. The inductance is that of its body **plus the loop through pads, vias and planes**, and the loop is often the larger part. UG583 works an example: 10 nF with 0.9 nH of its own resonates at 53 MHz. Mounted with another 0.8 nH, at 38 MHz. Above that it is an inductor, and its capacitance no longer matters. Two rules follow:
+
+- **Choose the package first, then the largest value that fits it.** The package and its vias fix the inductance.
+- **Lower inductance comes from more capacitors side by side, and from vias close to the pads.** A 10 nF part is no better at 200 MHz than a 1 µF part in the same package.
+
+### More capacitors, more trouble
+
+<GutCheck
+  id="c250-gut-antiresonance"
+  title="It got worse when we added capacitors"
+  ask="A board has ten 10 µF capacitors on a rail. To help at high frequency, ten 10 nF capacitors are added next to them. Spurs near 32 MHz grow by more than 20 dB. Do you believe that the new parts did it?"
+  call="believe"
+  callWhy={{wrong: "Work out what each group looks like at 32 MHz. One is above its resonance and the other below.", check: "Removing two of them and measuring again is a good experiment. But the calculation already predicts this."}}
+  reasons={[
+    "At 32 MHz the large capacitors are inductive and the small ones capacitive. Together they form a parallel resonance with a high impedance",
+    {text: "Ten more parts add ten more solder joints, and one is bad", why: "An open capacitor does nothing at all. It cannot make a rail worse."},
+    {text: "10 nF capacitors have a high resistance", why: "If they did, the peak would be lower. It is their low resistance that makes the resonance sharp."},
+  ]}
+  reason={0}
+  tell="Two capacitor values far apart, each with little resistance, and a gap between their resonances: expect a peak in between. Fewer different values, more parts of the same kind, or a capacitor with some resistance in it gives a flatter line. Anything added to a supply 'because it cannot hurt' should be calculated first."
+>
+
+```text
+impedance in milliohms      10 uF only   with ten 10 nF added
+      1.0 MHz                 0.8          0.8
+     15.0 MHz                13.9         16.2
+     32.6 MHz                30.4        489.6
+     52.0 MHz                48.6          2.0
+    200.0 MHz               187.1         67.3
+```
+
+Computed by the model in `labs/power`.
+
+</GutCheck>
+
+<Plot data={decoupling} alt="Supply impedance against frequency on logarithmic axes. With ten 10 microfarad capacitors it dips near 1.3 MHz and rises steadily. Adding ten 10 nanofarad capacitors creates a dip at 53 MHz and a sharp peak of half an ohm at 33 MHz" caption="Computed with the lab's model. The bump at 0.1 MHz is the regulator's own inductance against the large capacitors, the same effect at a lower frequency." />
+
+Two rules from UG583 about what the capacitors stand on. Use **one ground plane, without slots**, for analog and digital together. And keep the noisy regulators at the digital end and the quiet ones at the RF end. The separation comes from where the currents flow, not from a cut in the copper.<FieldNote>A slot in the ground plane looks like a wall on the drawing. To the return current of a trace that crosses it, it is a detour, and the loop around it is an antenna. If someone proposes a split ground, ask to see the return path of every trace that crosses the split.</FieldNote>
+
+## Traces of the right shape
+
+An RF trace on a board is a transmission line. Its impedance depends on its width, the distance to the ground plane and the material. There are two kinds:
+
+- **Microstrip** runs on the surface, over one plane. Easy to reach, and open to the air, where it radiates and listens.
+- **Stripline** runs inside, between two planes. Closed, and quieter by far. UG583 puts all converter pairs there.
+
+`labs/pcb-lines/lines.py` has the formulas: Hammerstad and Jensen for microstrip, and Cohn's exact solution for stripline. Beside it, `field.py` is a small field solver that knows none of them. It lays a grid over the cross-section and solves for the electric field. The tests hold the formulas against published tables and against the solver. They agree within 1 to 2%.
+
+```bash
+cd courses/c250-rf-hardware/labs/pcb-lines
+make test
+python3 lines.py
+```
+
+```text
+width in mm for 50 ohms, single trace
+  microstrip, FR-4, 1.5 mm, two layers    2.87   effective permittivity 3.33
+  microstrip, FR-4, 0.2 mm prepreg        0.40   effective permittivity 3.20
+  microstrip, low-loss, 0.254 mm core     0.58   effective permittivity 2.74
+  stripline,  0.28 mm between planes     0.177
+  stripline,  0.50 mm between planes     0.286
+  100 ohm pair in the 0.28 mm stripline, gap 0.10: width 0.143, even mode 62.3 ohms
+  100 ohm pair in the 0.28 mm stripline, gap 0.20: width 0.167, even mode 53.3 ohms
+  100 ohm pair in the 0.28 mm stripline, gap 0.40: width 0.176, even mode 50.3 ohms
+```
+
+The first line is the one to remember. On an ordinary two-layer board, 50 Ω is a trace nearly **3 mm** wide. That is why an RF input on a hobby board with its 0.4 mm traces is not 50 Ω. It is 118 Ω.
+
+### A pair: 100 Ω between, 50 Ω each
+
+Drive two traces with opposite signals, and the plane halfway between them stays at zero. Each trace then sees its own line to ground with the **odd-mode** impedance, and the differential impedance is twice that:
+
+$$
+Z_\text{diff} = 2 Z_\text{odd}
+$$
+
+Move the two closer and each one's odd-mode impedance falls, so the traces must get narrower. UG583 asks for **loose coupling**: a gap of 2.5 times the height to the plane. Then each half is close to an independent 50 Ω line. The pair does not change when the two split up to reach a balun or a capacitor, and small errors in the gap do no harm.
+
+Its sample stack-up has 5.8 mil traces, a 15 mil gap, and 5.5 and 5.0 mil of dielectric with a permittivity near 3.1. Check it:
+
+```bash
+python3 lines.py --amd
+```
+
+```text
+AMD's sample stack-up: 5.8 mil traces, 15 mil gap, 5.5 and 5.0 mil of dielectric
+  thin traces, Cohn:       107.2 ohms differential
+  one thick trace, twice:   99.0 ohms
+  field solver, no guard traces:   98.1 ohms differential, 24.8 common mode
+  field solver, guards 15 mil away:   98.1 ohms differential, 24.8 common mode
+```
+
+Three lessons in four lines. AMD's numbers are right. **Trace thickness matters**: the exact formula assumes infinitely thin copper, and 0.6 mil of real copper takes off 8 Ω. And guard traces at this distance change the impedance by nothing you could measure, so you can add them for isolation without a new calculation.
+
+<NumericAnswer
+  id="c250-odd-mode"
+  title="From a data sheet to a trace"
+  prompt="Your board house reports an even-mode impedance of 56 Ω and an odd-mode impedance of 46 Ω for a pair. What is its differential impedance, in Ω?"
+  answer={92}
+  tolerance={0.1}
+  unit="Ω"
+  traps={[
+    {value: 102, why: "That adds the two modes. Opposite signals excite only the odd mode."},
+    {value: 28, why: "That is the common-mode impedance, half of the even mode."},
+    {value: 112, why: "That is twice the even mode. The even mode is for equal signals on both traces."},
+  ]}
+  explain="2 × 46 = 92 Ω. UG583 asks for 100 Ω within 7%, so 93 is the lowest that passes. Ask for slightly narrower traces."
+/>
+
+<Limits id="c250-pair-impedance" />
+
+## How much of the signal arrives?
+
+UG583 wants less than 1.5 dB between the chip's ball and the balun. It lists the loss per inch for six materials and five widths. Here are three materials for a 6 mil trace at 6 GHz:
+
+| Material | Loss at 6 GHz, 6 mil wide | Length for 1.5 dB | Cost against plain FR-4 |
+| --- | --- | --- | --- |
+| Megtron 6 | 0.683 dB/inch | 56 mm | 3.5 times |
+| FR408HRIS | 0.832 dB/inch | 46 mm | 1.7 times |
+| Standard FR-4, smooth copper | 1.085 dB/inch | 35 mm | 1.2 times |
+
+<NumericAnswer
+  id="c250-trace-loss"
+  title="Does it pass?"
+  prompt="A converter pair runs 45 mm on the FR408HRIS material with 6 mil traces. What is its loss at 6 GHz, in dB?"
+  answer={1.474}
+  tolerance={0.01}
+  unit="dB"
+  traps={[
+    {value: 37.4, why: "The table is per inch. 45 mm is 1.77 inches."},
+    {value: 1.8, why: "That is for a 4 mil trace, 1.018 dB per inch. Narrow traces lose more."},
+    {value: 2.95, why: "A pair does not lose twice. Each half loses the same fraction, and so does the pair."},
+  ]}
+  explain="45 / 25.4 × 0.832 = 1.47 dB. It passes by 0.03 dB, which is no margin: a capacitor, a via and the board's tolerance will use it up. Shorten the trace, widen it, or pay for the better material."
+/>
+
+Loss before the converter works like loss before any amplifier: it raises the noise figure decibel for decibel. But put the priorities in order. Ten millimetres less trace is free, and it is worth more than the next grade of laminate.
+
+## Isolation
+
+DS926 gives about −75 dBc of crosstalk between RF-ADC channels inside the chip, up to 4 GHz. UG583 asks the board to stay below −70 dBc, so that the board does not become the limit. How far apart must two traces be?
+
+UG583 offers a rule: coupling falls as $1 / (1 + (s/h)^2)$, where $s$ is the distance between traces and $h$ the height to the plane. The ratio counts, not the millimetres. Compare it with calculated values:
+
+<Plot data={coupling} alt="Coupling in dB against gap in dielectric heights. AMD's rule falls from minus 6 to minus 52 dB at 20 heights. Field-solver points for microstrip on FR-4 lie slightly below it. Ideal stripline falls in a straight line to minus 100 dB at under 7 heights" caption="Computed. The stripline curve is for two perfect planes and nothing else. On a real board, vias and the space between the planes take over long before −100 dB." />
+
+On the surface, the rule is a fair description, and it is bad news: it takes more than 50 heights to reach −70 dB. Between two planes the field dies off exponentially, 27 dB for every plane spacing. That is the real reason to put RF pairs on an inner layer. What remains there travels by other routes, and UG583's list is about those routes: guard traces stitched to ground every 3 mm (10 dB), plated via-in-pad instead of a surface trace (5 dB), microvias (3 dB), short vias (1 dB for each 5 mil).
+
+<GutCheck
+  id="c250-gut-two-layer-isolation"
+  title="60 dB from a two-layer board"
+  ask="A small breakout board for two receivers: 1.5 mm FR-4, two layers, two 50 Ω traces 10 mm apart that run side by side for 70 mm. The report concludes: 'The receivers are isolated by 60 dB.' Do you accept the conclusion?"
+  call="wrong"
+  callWhy={{believe: "The gap is less than 7 times the board's thickness. What does the plot above give for that?", check: "Checking is how it should have been done, with a sweep. But geometry alone rules the conclusion out: about 38 dB is what this board can promise."}}
+  reasons={[
+    "A gap of 6.4 heights couples at about −38 dB. One frequency can sit in a null, where two contributions cancel",
+    {text: "60 dB is below the noise floor of a network analyzer", why: "Any decent analyzer measures 60 dB, and most reach 90 dB or more."},
+    {text: "FR-4 cannot be used at 3.5 GHz", why: "It is lossy, and it works. Loss is not isolation."},
+  ]}
+  reason={0}
+  tell="The reading may well be true, at 3500 MHz. Near-end crosstalk has a null whenever the coupled length is a whole number of half wavelengths, and 70 mm is three of them at 3.5 GHz. Isolation is a promise about a band, so it must be swept. Ask for the worst point, not for a good one. As a reflex: two layers, surface traces, centimetres apart, means 30 to 40 dB."
+>
+
+```text
+isolation test, far ends terminated in 50 ohms
+  port 1: receiver A input     port 2: receiver B input
+  3500 MHz      59.8 dB
+```
+
+Computed from the board's geometry by `lines.py --board`.
+
+</GutCheck>
+
+<Plot data={sweep} alt="Near-end crosstalk from 0 to 6 GHz. It touches minus 38 dB again and again and drops into narrow nulls, one of them at 3.5 GHz" caption="The same board, swept. The report happened to quote one of the nulls." />
+
+<Limits id="c250-trace-isolation" />
+
+## The stack-up, and what hides in it
+
+UG583's sample stack puts the outer row of converter pairs on layer 2 and the inner row on layer 4, each between ground planes, and the clocks on layer 6 or on any of these where there is space. Four details in it are easy to skip and expensive to miss:
+
+- **Vias end where the signal leaves.** A via that continues below the signal layer is a dead-end stub, and a quarter wavelength of stub is a short circuit. A 2.5 mm stub in a material with a permittivity of 3.5 does that at 16 GHz, and it already spoils the match well below. So use microvias for layer 2 and drill out the rest from behind for layer 4.
+- **Glass is not resin.** A trace over a glass bundle is slower than one over the gap between bundles. UG583 puts that at 0.7 to 0.9 ps of skew per inch even with spread glass. The remedies are better glass, and turning the artwork by 12° on the panel.
+- **Each signal via needs ground vias beside it**, within 1 mm, when a pair changes layers. The return current has to change layers too.
+- **Each RF chain gets its own cell.** UG583 fits capacitors, balun and filter of one channel into a 4 mm wide strip under a shield can, with ground vias every 3 mm. [Module 6](./06-emi-fixtures.mdx) shows why narrow cells isolate so well.
+
+And the small print that holds up a bring-up: a 2.49 kΩ resistor to ground on each of the two calibration pins. ADC inputs that you will never use go to ground, and unused DAC outputs stay open.
+
+<Quiz
+  id="c250-layout-review"
+  title="Review comments"
+  questions={[
+    {
+      prompt: "A layout has the ADC's P and N traces 6 mil apart to save space, widened by the designer's tool to 'keep 100 Ω'. What do you say?",
+      choices: [
+        {text: "Closer is always better for a pair, leave it", why: "For a serial link across a noisy board there is a case for it. Here UG583 asks for loose coupling, and the pair must split up at the capacitors and the balun anyway."},
+        "Traces closer together need to be narrower for 100 Ω, not wider. And UG583 asks for a gap of 2.5 heights. Check the numbers and move them apart",
+        {text: "Only the length matters for an analog pair", why: "Length matching sets the skew. The gap and width set the impedance."},
+      ],
+      answer: 1,
+      explain: "Coupling lowers the odd-mode impedance. To bring it back up you make the traces narrower, which costs loss. Loose coupling avoids all of that.",
+    },
+    {
+      prompt: "You reuse the supply design of a Gen 1 RFSoC board for a Gen 3 part. Which change is mandatory in the sequencer?",
+      choices: [
+        "ADC_AVCCAUX must now come up before ADC_AVCC, and go down after it",
+        {text: "All DAC supplies must come up before the ADC supplies", why: "The DAC supplies have no order on either generation."},
+        {text: "None, the voltages are the same", why: "The voltages are. The order is not."},
+      ],
+      answer: 0,
+      explain: "DS926 lists the ZU2xDR and ZU39DR parts with no requirement, and the ZU4xDR and ZU6xDR parts with a required order for the two ADC supplies.",
+    },
+  ]}
+/>
+
+<Ask id="c250-ask-carrier-review" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/power` and `labs/pcb-lines`.
+- [ ] You changed one number in `lines.py`, such as an exponent, and a test caught it.
+- [ ] You can write the strict steps of the power-up order from memory. There are four.
+- [ ] You can say, without a calculator, roughly how wide a 50 Ω trace is on a two-layer board, and how well two of them are isolated.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The combined impedance has no peaks | You added magnitudes | Keep the numbers complex until the end, then take the magnitude |
+| `field.py` stops with "is not a whole number of cells" | The solver's grid cannot hold that dimension | Use a smaller `cell`, or round the dimension |
+| The solver's answer moves by a few percent when you change `cell` | The grid is coarse compared with the trace | Use at least five cells across the smallest dimension |
+| Your fab's calculator differs from `lines.py` by 5% | Trace thickness, solder mask, or the glass and resin mix of the prepreg | Believe the fab's stack-up data and ask for a test coupon |
+
+<details>
+<summary>The labs: <code>power.py</code> (starter), <code>lines.py</code> and <code>field.py</code></summary>
+
+<CodeBlock language="python" title="labs/power/work/power.py">{powerSrc}</CodeBlock>
+
+<CodeBlock language="python" title="labs/pcb-lines/lines.py">{linesSrc}</CodeBlock>
+
+<CodeBlock language="python" title="labs/pcb-lines/field.py">{fieldSrc}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- On Gen 3, ADC_AVCCAUX comes before ADC_AVCC. Clocks wait for the 1.8 V, and RF waits for both.
+- 0.25 mV of ripple on ADC_AVCC. Prove that your probe can see it before you blame the regulator.
+- Above its resonance a capacitor is an inductor. Two values can make a peak between them: calculate before you add.
+- 50 Ω on a two-layer board is about 3 mm wide. A 100 Ω pair is twice the odd mode, loosely coupled.
+- Isolation depends on gap over height. On the surface, 10 heights give about 40 dB. Inside, between planes, far more.
+- One frequency is not an isolation figure. Sweep it and quote the worst point.
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/ug583-ultrascale-pcb-design">UG583</a>: PCB guidelines for Zynq UltraScale+ RFSoCs (grounding, routing, isolation, skew, stack-up, supply ripple), basic PDS principles (capacitor example), material properties and insertion losses. AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a>: power supply sequencing, ramp times, absolute maximum ratings, RF-ADC crosstalk. E. Hammerstad and O. Jensen, "Accurate models for microstrip computer-aided design", IEEE MTT-S, 1980. S. B. Cohn, "Shielded coupled-strip transmission line", IRE Trans. MTT, 1955, as given in <a href="https://www.rogerscorp.com/-/media/project/rogerscorp/documents/advanced-electronics-solutions/english/electrical-design-data/design-equations-for-broadside-and-edgewise-stripline.pdf">Rogers' design note 3.2.1</a>. H. A. Wheeler, "Transmission-line properties of a strip line between parallel planes", IEEE Trans. MTT, 1978. M. Steer, <a href="https://eng.libretexts.org/Bookshelves/Electrical_Engineering/Electronics/Microwave_and_RF_Design_II_-_Transmission_Lines_(Steer)">Microwave and RF Design II</a> (the microstrip tables used in the tests).</>}
+/>

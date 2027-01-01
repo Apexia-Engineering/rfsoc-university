@@ -1,0 +1,317 @@
+---
+title: "The RF data converter tiles: a preview"
+sidebar_label: "15. Converter tiles"
+sidebar_position: 15
+description: What the RF data converters look like from the fabric. How many samples arrive per clock and in which order, which clock they arrive on, and why this source never waits.
+tools: [python, pytest]
+weight: core
+matters: This is where the RF meets your logic. A wrong word order or a wrong clock here looks like an RF problem, and people look for it with a spectrum analyzer.
+engineer_review: pending
+rfsoc_book:
+  chapters: [9, 11]
+  note: "The RF-ADC in chapter 9 and the RF-DAC in chapter 11, both seen from the converter's side."
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import orderFig from './figures/word-order.json';
+import wordsPy from '!!raw-loader!./labs/rfdc-words/work/words.py';
+import planPy from '!!raw-loader!./labs/rfdc-words/plan.py';
+
+By the end of this lesson you can work out the width and the clock of any converter stream, turn its words into samples in the right order, and recognize the two mistakes that look most like bad RF: swapped words and a clock that drifts.
+
+**You need:** modules [6](./06-clocking-resources.mdx) and [8](./08-axi4-stream.mdx), and the virtual environment. You need no board. What happens inside the converters, from the input pin to the filters, is the subject of 101, [Inside the Gen 3 RF data converters](../c101-first-light/03-gen3-converters.mdx). Here we stand on the other side and look at what comes out.
+
+## Two kinds of tile
+
+The converters sit in tiles at the edge of the chip, each with its own clock input and PLL. Vivado's RF Data Converter IP is a shell around them. The XCZU48DR has four ADC tiles and four DAC tiles:
+
+| | Package bank | In the IP and the driver | Converters per tile |
+| --- | --- | --- | --- |
+| ADC tiles | 224 to 227 | ADC tile 0 to 3 | 2 in the XCZU48DR, 4 in the XCZU49DR |
+| DAC tiles | 228 to 231 | DAC tile 0 to 3 | 2 in the XCZU48DR, 4 in the XCZU49DR |
+
+So "ADC tile 2" in software and "tile 226" on a schematic are the same thing. An ADC tile with two converters is called **dual**, one with four is called **quad**, and they hand over their samples differently, as you will see in a moment.
+
+## Width times clock
+
+A converter at 4,915.2 MSPS makes a sample every 0.2 ns, and no fabric can run at that clock. So several samples travel side by side in each clock, and each fills a 16-bit word. PG269 gives the rule, which is nothing but bookkeeping:
+
+$$
+\text{clock} = \frac{f_s \cdot q}{D \cdot w}
+$$
+
+$f_s$ is the sample rate, $D$ the decimation and $w$ the number of words per clock. $q$ is 2 if I and Q share one stream, and otherwise 1.
+
+You choose $w$, and the clock follows. Here are all the options for one ADC stream of the RFSoC 4x2 base overlay, which samples at 4,915.2 MSPS and decimates by 2:
+
+```bash
+cd ~/rfsoc-university/courses/f7-building-blocks/labs/rfdc-words
+make plan
+```
+
+```text
+2457.6 million words a second, 4915.2 MB/s on each stream
+  5 words    80 bits   491.520 MHz
+  6 words    96 bits   409.600 MHz
+  7 words   112 bits   351.086 MHz
+  8 words   128 bits   307.200 MHz
+  9 words   144 bits   273.067 MHz
+ 10 words   160 bits   245.760 MHz
+ 11 words   176 bits   223.418 MHz
+ 12 words   192 bits   204.800 MHz
+```
+
+That is arithmetic within two limits. A Gen 3 ADC stream carries at most 12 words, and its interface runs at 614 MHz at most. Four words would need 614.4 MHz, which misses by a hair. The IP's own menu may offer fewer options than this list, and the menu decides.
+
+The overlay takes 8 words at 307.2 MHz. Fewer words would mean a faster clock for everything behind it, and more words would mean twice as much parallel logic. Powers of two are popular, because a filter or an FFT for 8 parallel samples is much easier to build than one for 7.
+
+<Limits id="f7-converter-clock" />
+
+<NumericAnswer
+  id="f7-dac-clock"
+  title="The other direction"
+  prompt="The base overlay's DAC also runs at 4,915.2 MSPS, and interpolates by 2. A DAC stream always carries I and Q together, here with 16 words per clock. At what clock must it be fed, in MHz?"
+  answer={307.2}
+  tolerance={0.05}
+  unit="MHz"
+  traps={[
+    {value: 153.6, why: "You forgot that each sample needs two words, one for I and one for Q."},
+    {value: 614.4, why: "That is with 8 words. A DAC stream can be 16 words wide."},
+  ]}
+  explain="4915.2 x 2 / 2 = 4915.2 million words a second. Divided by 16 words, that is 307.2 MHz, the same clock as on the ADC side."
+/>
+
+<NumericAnswer
+  id="f7-quad-words"
+  title="A quad tile"
+  prompt="An XCZU49DR has quad ADC tiles, in which I and Q share a stream. A channel samples at 2,457.6 MSPS and decimates by 8. Your fabric runs at 307.2 MHz. How many words per clock do you set?"
+  answer={2}
+  tolerance={0}
+  unit="words"
+  traps={[
+    {value: 1, why: "One word per clock carries 307.2 million words a second. You need that for I and the same again for Q."},
+    {value: 4, why: "That would be right for a decimation by 4."},
+  ]}
+  explain="2457.6 x 2 / 8 = 614.4 million words a second, over 307.2 MHz is 2: one I and one Q in every clock. Here you have only one sample per clock, and your DSP becomes much simpler."
+/>
+
+## Which word is which?
+
+Two questions decide whether your samples make sense, and the tools cannot check either of them for you.
+
+**In which order are the samples within a beat?** The oldest sample is in the lowest 16 bits. With 8 words, `tdata[15:0]` is the first sample and `tdata[127:112]` the last.
+
+**Where are I and Q?**
+
+| Tile | I | Q |
+| --- | --- | --- |
+| Dual ADC (XCZU48DR) | its own stream, with an even number: `m00_axis` | its own stream, the next one: `m01_axis` |
+| Quad ADC (XCZU49DR) | the even words of the stream | the odd words of the same stream |
+| DAC, both devices | the even words | the odd words |
+
+In the base overlay, the stream `m00_axis` therefore goes to an input called `RE`, and `m01_axis` to one called `IM`.
+
+Each word is a signed number. The converter has 14 bits and sits at the **top** of the 16, so full scale is 32,768 steps in every generation, and the lowest two bits are empty when the samples come straight from the converter.
+
+<Quiz
+  id="f7-word-order"
+  title="Read a beat"
+  questions={[
+    {
+      prompt: "A dual tile with 4 words per clock delivers the beat 0xFF38_0190_012C_00C8. What are its samples, in time order?",
+      choices: [
+        "200, 300, 400, -200",
+        {text: "-200, 400, 300, 200", why: "You read it from left to right. The oldest sample is in the lowest bits, which are on the right."},
+        {text: "200, 300, 400, 65336", why: "The order is right, but the words are signed. 0xFF38 is 65336 - 65536 = -200."},
+      ],
+      answer: 0,
+      explain: "From the right: 0x00C8 = 200, 0x012C = 300, 0x0190 = 400, 0xFF38 = -200.",
+    },
+    {
+      prompt: "You swap I and Q by mistake. What do you see for a tone 100 MHz above the NCO frequency?",
+      choices: [
+        {text: "Nothing at all", why: "All of the samples are still there."},
+        {text: "Eight tones", why: "That is what a wrong order in time within a beat does, as you will see below."},
+        "A clean tone, 100 MHz below the NCO frequency",
+      ],
+      answer: 2,
+      explain: "Swapping I and Q mirrors the spectrum. One tone stays one tone with the same level, and only the sign of its frequency is wrong. That is why you test with a tone that is not in the middle.",
+    },
+  ]}
+/>
+
+<GutCheck
+  id="f7-gut-eight-tones"
+  title="One tone in, eight lines out"
+  ask="The generator delivers one clean tone at +300 MHz from the NCO. The user suspects the mixer and the amplifier. Do you?"
+  call="wrong"
+  callWhy={{
+    believe: "Eight lines of this strength are not a tone with a few spurs. Look at how they are spaced.",
+    check: "Measure the spacing in the plot. Does this number occur in the digital design?",
+  }}
+  reasons={[
+    "The lines are 307.2 MHz apart, the clock of the stream, so the damage repeats in every beat: the words inside it are in the wrong order",
+    {text: "An amplifier in compression makes harmonics", why: "Harmonics lie at multiples of the tone, folded into the band. They are not evenly spaced around it at the fabric clock."},
+    {text: "The ADC's interleaving makes spurs at regular places", why: "It does, and they are tens of dB below the tone. Here several lines are as strong as the tone itself."},
+  ]}
+  reason={0}
+  tell="Before you suspect the analog side, compare the spacing of the lines with your digital numbers: the fabric clock, the packet rate, the burst length. Analog parts do not know your fabric clock. If lines sit at exactly that spacing, something repeats in each beat."
+>
+
+<Plot data={orderFig} alt="Spectrum over 2457.6 MHz with eight strong lines, all 307.2 MHz apart: at minus 928.8, minus 621.6, minus 314.4, minus 7.2, 300.0, 607.2, 914.4 and 1221.6 MHz." caption="Simulated: one tone at +300 MHz, 8 samples per beat, the samples of each beat taken in reverse order." />
+
+</GutCheck>
+
+## Lab: from words to samples
+
+Your starter makes this very mistake, and another one:
+
+```bash
+make test
+```
+
+Repair `work/words.py`:
+
+<CodeBlock language="python" title="labs/rfdc-words/work/words.py (the starter)">{wordsPy}</CodeBlock>
+
+One of the tests sends a tone through your function for different numbers of words, and looks for a second line in the spectrum. Take this test with you: it works for the real hardware too. A tone that comes back as one line, at the right frequency **and** with the right sign, tests order, sign and I/Q at once.
+
+<GutCheck
+  id="f7-gut-multiples-of-four"
+  title="Every sample is a multiple of four"
+  ask="Somebody prints the first samples of a capture and is alarmed: two bits seem to be stuck. Are they?"
+  call="believe"
+  callWhy={{
+    wrong: "How many bits does a Gen 3 RF-ADC have, and how many does a word have?",
+    check: "You could look at more samples. They will show the same, and it is easy to say why.",
+  }}
+  reasons={[
+    "A 14-bit converter at the top of a 16-bit word leaves the lowest two bits at 0, and here nothing in between has done any arithmetic",
+    {text: "The driver rounds the samples to save memory", why: "It copies them as they are. All 16 bits are still stored."},
+    {text: "The attenuator shifts all samples by two bits", why: "It works in the analog domain, before there are any bits."},
+  ]}
+  reason={0}
+  tell="Know what healthy raw data looks like. A Gen 3 ADC in real mode without decimation delivers only multiples of 4, and a Gen 1 ADC with its 12 bits only multiples of 16. As soon as the mixer and the filters are on, the results are 16 bits long and the low bits come alive. If they stay at 0 then, something is switched differently than you think."
+>
+
+The configuration, and ten samples of a tone at half of full scale (calculated, rounded to 14 bits as the converter does):
+
+```text
+mixer off, real output, decimation 1
+samples:  0  1184  2360  3524  4668  5792  6880  7936  8952  9920
+all divisible by 4: yes
+```
+
+</GutCheck>
+
+## The clock has to match exactly
+
+Between each converter and your logic sits a small FIFO with two clocks, the <Term>gearbox FIFO</Term>. One side runs on the converter's sample clock, divided down. You supply the clock for the other side, `m0_axis_aclk` for ADC tile 0, and its frequency has to be the one from the equation. Not nearly. Exactly.
+
+Suppose you take a 307.2 MHz clock from a different crystal, and it is 20 ppm too slow. That is 6,144 beats per second too few. Even if the FIFO had room for 64 beats, it would run over after 10 ms, and then again and again.
+
+The safe solution is the one in the base overlay: each tile also **gives out** a clock that is derived from its sample clock, `clk_adc0`, and the design connects it straight back to `m0_axis_aclk`. Two clocks with one source can never drift apart.<FieldNote>When you see small phase jumps at a steady pace, work out the rate. A pace of some hundreds or thousands per second that changes as the board warms up is two oscillators that are not locked to each other.</FieldNote>
+
+The alternative is a clock from the board's clock chips, derived from the same reference as the sample clock. You need it when several tiles must be aligned to each other, as in [course 201](../c201-multi-tile-sync).
+
+The IP watches this FIFO and reports two kinds of overflow. *Actual* means that the two sides have collided and data is no longer safe. *Marginal* means that they have come close. According to PG269, neither happens in a healthy design: if you see one, the clocking is set up wrongly. Do not clear the flag and carry on.
+
+<NumericAnswer
+  id="f7-gearbox-drift"
+  title="How long until it slips?"
+  prompt="Your stream clock is 307.2 MHz from its own crystal, and it is 5 ppm slower than the one derived from the sample clock. After how many microseconds has the FIFO gained one beat?"
+  answer={651}
+  tolerance={2}
+  unit="µs"
+  traps={[
+    {value: 1536, why: "That is the number of beats it gains per second. You were asked for the time of one."},
+    {value: 130.2, why: "That is for 25 ppm."},
+  ]}
+  explain="307.2e6 x 5e-6 = 1,536 beats per second, so one beat every 651 µs. Even the best ordinary crystal only moves the problem. It does not remove it."
+/>
+
+## A source that never waits
+
+The stream from an ADC has a `tready` input, and PG269 says of it that the core does not use it. The port is there so that you can connect the stream to standard blocks. If your logic pulls it low, the converter keeps going, and the beat is gone.
+
+The DAC side is the mirror image. The IP does not look at `tvalid`. It takes a word on every clock, whether yours was valid or not. It does drive `tready`, which goes high once the tile has started.
+
+Everything in this course about FIFOs, bursts and memory shares comes together here. A converter is the one part of your system that sets the pace, and everything behind it has to keep up **on every single clock**, or you have to decide where to lose data and say so with a flag.
+
+<NumericAnswer
+  id="f7-stall-fifo"
+  title="A FIFO for a stall"
+  prompt="One channel arrives as 256 bits per clock (I and Q together) at 307.2 MHz. The memory behind it does not answer for up to 2 µs. How many beats must the FIFO hold, at least, to lose nothing?"
+  answer={615}
+  tolerance={1}
+  unit="beats"
+  traps={[
+    {value: 600, why: "That is at 300 MHz, the clock of the memory side. The FIFO fills at the converter's clock."},
+    {value: 1229, why: "I and Q are both in the 256 bits already."},
+  ]}
+  explain="2 µs x 307.2 MHz = 614.4, so 615 beats, and the next sensible depth is 1,024. That covers one stall. Afterwards the memory has to be faster than the converter, or the FIFO never empties again before the next one."
+/>
+
+<Ask id="f7-ask-adc-tready" />
+
+## Starting up
+
+A tile goes through a fixed series of steps when it starts: supplies, clock detection, PLL, calibration. A state number shows how far it has come, and 15 means that it is done. In PYNQ it is the `TileState` in the data converter's `IPStatus`, and in the register map it is the tile's Current State Register. A tile that hangs at a lower number is usually waiting for its clock.
+
+That makes the order of things on a real board important, because the clock that runs your logic comes out of the tile:
+
+<Parsons
+  id="f7-tile-startup"
+  title="From power to samples"
+  prompt="Put the start of a receive path in order. One line does not belong."
+  lines={[
+    "Program the board's clock chips, so that the tile gets its reference clock",
+    "Start the tile, and wait until its state is 15",
+    "The tile's output clock is now stable, and the stream's clock with it",
+    "Release the reset of the logic on the stream clock",
+    "Arm the DMA, then start the capture",
+  ]}
+  distractors={[
+    {text: "Wait for tvalid before you program the clock chips", why: "Without a clock there is no tvalid. You would wait for ever."},
+  ]}
+/>
+
+This is why the reset block from [module 12](./12-ps-pl-interfaces.mdx) belongs on the stream clock: it holds your logic until the clock is really running. And it is why the ILA from [module 13](./13-debug-cores.mdx) is invisible until the clock chips are set up.
+
+## Check your work
+
+- [ ] `make test` passes in `labs/rfdc-words`.
+- [ ] You can work out width and clock for 4,096 MSPS, decimation 4, on a dual tile with 4 words. (256 MHz.)
+- [ ] You know which two bits are empty in raw Gen 3 data, and when they stop being empty.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| A tone becomes several lines at the spacing of the stream clock | The samples within a beat are in the wrong order | The lowest 16 bits come first |
+| The spectrum is mirrored | I and Q are swapped, or the sign of the NCO | Test with a tone that is off centre |
+| Huge jumps between large positive values | Signed words read as unsigned | `int16`, not `uint16` |
+| On a board: a FIFO overflow flag from the converter | The stream clock does not match the sample clock | Use the tile's own output clock, or a clock with the same reference |
+| On a board: the tile state stays below 15 | No clock at the tile, or a supply problem | Check the clock chips first |
+
+<details>
+<summary>The stream planner: <code>labs/rfdc-words/plan.py</code></summary>
+
+<CodeBlock language="python" title="labs/rfdc-words/plan.py">{planPy}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Clock times words per clock equals the data rate. You choose the split.
+- The oldest sample is in the lowest bits. Dual ADC tiles have I and Q on two streams, quad tiles and DACs in even and odd words of one.
+- Lines at the spacing of the stream clock come from your logic and not from the RF.
+- The stream clock has to come from the same source as the sample clock. Nearly equal is not enough.
+- An ADC ignores TREADY. Your design has to take every beat.
+
+Next: [module 16](./16-closing-lab.mdx), all of it together.
+
+<Sources
+  from={{}}
+  note={<>AMD PG269 (tile names, interface equations, stream widths and word order, port descriptions, FIFO overflow, power-up states) and DS926 (interface clock limits). Base overlay settings and connections from <code>base.tcl</code> in the RFSoC-PYNQ repository. The converters themselves are covered in course 101 and in chapters 9 and 11 of the RFSoC Book.</>}
+/>

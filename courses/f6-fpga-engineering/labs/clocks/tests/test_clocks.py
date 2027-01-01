@@ -33,8 +33,7 @@ PUBLISHED = [(300, 120.125, 30, 3.875, 310.0), (300, 96, 25, 3.75, 307.2), (200,
 
 @pytest.mark.parametrize("fin, m, d, o, fout", PUBLISHED)
 def test_planner_accepts_real_designs(fin, m, d, o, fout):
-    grade = "-2" if fin > 450 and d == 1 else "-1"
-    assert mmcm.check(fin, m, d, o, grade) == []
+    assert mmcm.check(fin, m, d, o) == []
     assert fin * m / d / o == pytest.approx(fout, rel=1e-9)
 
 
@@ -43,6 +42,8 @@ def test_planner_limits():
     best = mmcm.search(200, 307.2)[0]
     assert (best["m"], best["d"], best["o"]) == (24, 5, 3.125)
     assert mmcm.search(122.88, 307.2)[0]["d"] == 1
+    # A 500 MHz phase detector is for the -2 grade only.
+    assert mmcm.check(500, 3, 1, 3, "-2") == [] and any("phase detector" in b for b in mmcm.check(500, 3, 1, 3, "-1"))
 
 
 def test_uncertainty_matches_ug949():

@@ -1,0 +1,63 @@
+# Left and right limits for 201. Each can be worked out from the numbers in its lesson.
+- id: c201-phase-drift
+  quantity: Change in the phase between two tiles from one reading to the next, no restart between them
+  context: strong 1 GHz tone split to both tiles at 4915.2 MSPS, readings a few minutes apart, size only
+  unit: degrees
+  zones:
+    - {upto: 0.5, verdict: normal, says: "Noise and a slow drift. Both channels warm up together, so most of it cancels."}
+    - {upto: 5, verdict: check, says: "About 1 to 14 ps. Somebody moved a cable, or one path warmed up and the other did not. Read again with your hands off."}
+    - {upto: 36, verdict: check, says: "Too much for a cable on a bench and less than half a sample. Look for a loose connector, or a tone so weak that the reading is noise."}
+    - {verdict: wrong, says: "36.6 degrees is half a sample and 73.2 a whole one. A tile restarted or lost its clock between the readings. Read the tile's reset count."}
+  basis: arithmetic
+  why: "At 1 GHz, 1 ps is 0.36 degrees and 1 mm of cable about 1.7. So the first two zones are fractions of a millimetre and up to 3 mm of path change. Half a sample at 4915.2 MSPS is 101.7 ps, or 36.6 degrees: nothing outside the chip moves that far by itself."
+  lesson: c201-multi-tile-sync/why-tiles-start-unaligned
+- id: c201-sysref-frequency
+  quantity: SYSREF frequency
+  context: RFSoC Gen 3, 500 MHz AXI4-Stream clock, and it also divides every clock it meets
+  unit: MHz
+  zones:
+    - {upto: 0.399, verdict: wrong, says: "Below the data sheet's minimum of 0.4 MHz."}
+    - {upto: 1.95, verdict: check, says: "Legal. But the driver reads an ADC tile's marker count from an 8-bit field, 0 to 255 stream clocks, and one SYSREF period is now longer than that. Prefer a faster one."}
+    - {upto: 9.99, verdict: normal, says: "The range everybody uses. AMD's examples sit at 5 and 7.68 MHz. Now check that it divides the sample rate over 16 and every PL clock."}
+    - {verdict: wrong, says: "PG269 wants less than 10 MHz. If this is exactly 10, somebody has used the reference clock as SYSREF."}
+  basis: datasheet
+  source: AMD DS926 (Analog_SYSREF Clocking Characteristics) and PG269 v2.6 (SYSREF Signal Requirements)
+  why: "The ends come from AMD. The inner line is arithmetic: 500 MHz / 256 = 1.95 MHz, and the 8 bits are the marker mask in AMD's driver source. A legal frequency can still be the wrong one for your clocks, so this bar is only half of the check."
+  lesson: c201-multi-tile-sync/sysref-and-pl-sysref
+- id: c201-sysref-arrival
+  quantity: Arrival of PL SYSREF after the PL clock edge, at the package pins
+  context: 500 MHz PL clock, with the 0.965 ns setup and 0.285 ns hold of PG269's example. Use your own build's report_datasheet numbers
+  unit: ps
+  zones:
+    - {upto: 285, verdict: wrong, says: "Inside the hold time of the edge that has just passed. It may work on this board and not on the next."}
+    - {upto: 400, verdict: check, says: "Safe by less than 115 ps. Trace length, connector and clock chip skew have to fit into that."}
+    - {upto: 920, verdict: normal, says: "Comfortable. 660 ps is the middle."}
+    - {upto: 1035, verdict: check, says: "Safe by less than 115 ps on the setup side."}
+    - {verdict: wrong, says: "Inside the setup time of the next edge. Some starts will catch it there and some one clock later."}
+  basis: datasheet
+  source: AMD PG269 v2.6, PL SYSREF Capture, example setup and hold report for a -1 part
+  why: "Safe is from the hold time to the period minus the setup time: 285 to 2000 - 965 = 1035 ps. The 115 ps margins are ours: 50 ps for the clock chip's output skew and about 10 mm of unequal trace."
+  lesson: c201-multi-tile-sync/sysref-and-pl-sysref
+- id: c201-code-spread
+  quantity: Largest difference between the T1 codes of two tiles in one group
+  context: as a fraction of the distance between two islands in the same scan, which is one sample clock
+  unit: of one T1
+  zones:
+    - {upto: 0.25, verdict: normal, says: "All tiles chose the same window. The rest is the difference in when SYSREF reaches each tile, and the code is there to absorb it."}
+    - {upto: 0.5, verdict: check, says: "Still the same window, but SYSREF reaches these tiles far apart. Look at the clock distribution: is one tile fed by another path?"}
+    - {verdict: wrong, says: "Nearer to the neighbouring window than to the same one. Those tiles catch SYSREF one sample clock apart, and the driver still returns 0. Call Init and sync again, then measure."}
+  basis: arithmetic
+  why: "Delaying SYSREF by one whole T1 lands on the next sample clock edge, so codes repeat with that period. More than half a period apart means the other window is closer. The limit at a quarter is ours: it leaves as much room again for temperature."
+  lesson: c201-multi-tile-sync/mts-ip-and-driver
+- id: c201-reported-latency
+  quantity: Latency the driver reports for a tile after sync
+  context: open MTS design, 4000 MSPS, no decimation, SYSREF 5 MHz, which is 800 T1
+  unit: T1
+  zones:
+    - {upto: -1, verdict: wrong, says: "The goal is never below the first tile's latency, which cannot be negative. You are reading the wrong field or an old result."}
+    - {upto: 300, verdict: normal, says: "AMD's published examples read 12, 88, 112, 116, 120 and 280. What counts is that all tiles of the group show the same number."}
+    - {upto: 831, verdict: check, says: "Possible. The two SYSREFs arrive far apart in phase, so the count starts long before the sample comes out. Legal, but one careless change from wrapping round."}
+    - {verdict: wrong, says: "More than one SYSREF period plus the 31 samples of delay. The counter restarts at every SYSREF, so it cannot get there unless PL SYSREF is missing edges."}
+  basis: arithmetic
+  why: "The count starts again at every PL SYSREF, so it stays below 800 T1 here. The delay line adds 31 at most. The middle line is only where published examples stop. It says nothing about the real delay through the converter."
+  lesson: c201-multi-tile-sync/mts-ip-and-driver

@@ -14,7 +14,7 @@ use work.hex_pkg.all;
 entity fm_mixer is
   generic (
     INC       : std_logic_vector(31 downto 0) := x"DEAAAAAB"; -- -250 kHz at 1.92 MSPS
-    SINE_FILE : string := "tables/sine.hex"
+    SINE_FILE : string                        := "tables/sine.hex"
   );
   port (
     clk     : in    std_logic;

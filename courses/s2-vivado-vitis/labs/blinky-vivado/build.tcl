@@ -7,7 +7,7 @@
 # Settings, from the environment:
 #   HDL     vhdl (default) or sv
 #   BOARD   4x2 (default): pins, bitstream.  any: the core only, no bitstream
-#   PART    the part. Default for 4x2: the chip on the board, a -1. Default for any: a small
+#   PART    the part. Default for 4x2: the chip on the board, a -2. Default for any: a small
 #           MPSoC that Vivado's free tier covers.
 #
 # The script refuses to write a bitstream it does not trust. Each check below names a way a
@@ -27,7 +27,7 @@ set board [setting BOARD 4x2]
 
 if {$board eq "4x2"} {
   set top  blinky_4x2
-  set part [setting PART xczu48dr-ffvg1517-1-e]
+  set part [setting PART xczu48dr-ffvg1517-2-e]
   set xdc  $here/blinky_4x2.xdc
   set names {blinky blinky_4x2}
 } else {
@@ -66,10 +66,13 @@ write_checkpoint -force $top.dcp
 # ---------------------------------------------------------------- do not trust, check
 set clocks [llength [get_clocks -quiet]]
 if {$clocks == 0} { fail "no clock is defined, so timing was never checked. Did create_clock apply?" }
+# A wrong period is worse than none: every number looks right. This design is written for 100 MHz.
+set period [get_property PERIOD [lindex [get_clocks] 0]]
+if {abs($period - 10.0) > 0.001} { fail "the clock period is $period ns, and this design needs 10 ns (100 MHz)" }
 
 set wns [get_property SLACK [get_timing_paths -setup -max_paths 1 -nworst 1]]
 set whs [get_property SLACK [get_timing_paths -hold  -max_paths 1 -nworst 1]]
-say "$clocks clock(s), worst setup slack $wns ns, worst hold slack $whs ns"
+say "$clocks clock(s) of $period ns, worst setup slack $wns ns, worst hold slack $whs ns"
 # An unconstrained path has an infinite slack. Tcl counts "inf" as a number, so test for digits.
 foreach slack [list $wns $whs] {
   if {![regexp {^-?[0-9]+(\.[0-9]+)?$} $slack]} { fail "the worst slack is '$slack', so that path is not constrained" }

@@ -6,6 +6,7 @@
     python3 pfb.py                        a tone in the middle of channel 3
     python3 pfb.py --tone 3.5             halfway between channels 3 and 4
     python3 pfb.py --tone 3 --no-scaling  the FFT without its divide-by-two at every stage
+    python3 pfb.py --tone 3.2 --dbfs 6    a tone 6 dB too strong for 16 bits, so it clips before the filter bank
     python3 pfb.py --isolation            sweep a tone through every frequency and report the worst leak
     python3 pfb.py --write-mem            rebuild mem/coefs.mem and mem/twiddles.mem
 
@@ -127,7 +128,7 @@ def channelize(xi: np.ndarray, xq: np.ndarray, scaling: bool = True) -> tuple[np
 # ------------------------------------------------------------------ measurements
 def tone(channel: float, frames: int, dbfs: float = -1.0) -> tuple[np.ndarray, np.ndarray]:
     z = 32767 * 10 ** (dbfs / 20) * np.exp(2j * np.pi * channel / M * np.arange(frames * M))
-    return z.real.round().astype(np.int64), z.imag.round().astype(np.int64)
+    return tuple(sat(v.round().astype(np.int64), 16) for v in (z.real, z.imag))
 
 
 def levels(channel: float, scaling: bool = True, frames: int = 256, dbfs: float = -1.0) -> np.ndarray:
@@ -152,6 +153,7 @@ def isolation(step: float = 1 / 16, scaling: bool = True) -> tuple[float, float,
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tone", type=float, default=3.0)
+    ap.add_argument("--dbfs", type=float, default=-1.0)
     ap.add_argument("--no-scaling", action="store_true")
     ap.add_argument("--isolation", action="store_true")
     ap.add_argument("--write-mem", action="store_true")
@@ -167,8 +169,8 @@ def main() -> None:
         worst, at, _, _ = isolation()
         print(f"{M} channels, {T} taps a branch: the worst leak is {worst:.1f} dB, with the tone at channel {at:.2f}")
         return
-    print(f"tone at channel {a.tone:g}, -1.0 dBFS" + (", FFT stages not scaled" if a.no_scaling else ""))
-    for k, v in enumerate(levels(a.tone, not a.no_scaling)):
+    print(f"tone at channel {a.tone:g}, {a.dbfs:+.1f} dBFS" + (", FFT stages not scaled" if a.no_scaling else ""))
+    for k, v in enumerate(levels(a.tone, not a.no_scaling, dbfs=a.dbfs)):
         print(f"  channel {k:2d}  {v:7.1f} dBFS  {'#' * max(0, round((v + 100) / 4))}")
 
 

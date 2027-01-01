@@ -14,7 +14,7 @@ BEAT = 16                                       # bytes
 
 
 class Packetizer:
-    """`fault`: early, late, never, silent, lost, gap. None is a working packetizer."""
+    """`fault`: early, late, never, silent, stalls, dead, lost, gap. None is a working packetizer."""
 
     def __init__(self, fault=None):
         self.fault, self.control, self.status = fault, 0, 0
@@ -35,8 +35,13 @@ class Packetizer:
             self._packet(value & 0xFFFFFF)
 
     def _packet(self, beats):
+        if self.fault == "dead":                # no clock: the start is never seen
+            return
         if self.fault == "silent":
             self.status = 1 << 31
+            return
+        if self.fault == "stalls":              # the samples stop half way
+            self.status = 1 << 31 | beats // 2
             return
         count = {"early": beats // 2, "late": beats + 8}.get(self.fault, beats)
         n = np.arange(self.next, self.next + 4 * count)

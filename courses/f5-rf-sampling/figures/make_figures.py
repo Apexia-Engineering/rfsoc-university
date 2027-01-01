@@ -228,11 +228,11 @@ def sa_attenuator():
 def capstone_ghost():
     """The output of a one-filter plan with the right gain: five lines, and only three signals."""
     p = check_plan.Plan(LABS / "receiver-plan" / "solution" / "plan.json")
-    s = check_plan.Setting("whole band", (3290, 4210), 5, 1165.2, 4, True)
+    s = check_plan.Setting("whole band", (3290, 4210), 6, 1165.2, 4, True)
     n, a = 1 << 14, 16
     to_dbfs = p.gain - ds926.FULL_SCALE_DBM
     tones = [(f, dbm - s.rejection_db(f) + to_dbfs, 0.3 + i) for i, (f, dbm, _) in enumerate(check_plan.SCENE)]
-    nsd = rfs.power_sum(cascade.friis(p.stages) + cascade.KT_DBM_HZ + to_dbfs, ds926.NSD_IDLE)
+    nsd = rfs.power_sum(cascade.dbv(cascade.lin(cascade.friis(p.stages)) + p.folded_noise()) + cascade.KT_DBM_HZ + to_dbfs, ds926.NSD_IDLE)
     x = rfs.Adc(bits=14, nsd=nsd, jitter_fs=75, hd2=ds926.at(ds926.HD2, 4150) + 1, hd3=ds926.at(ds926.HD3, 4150) + 2,
                 ref_spur=(p.ref, ds926.PLL_REF_SPUR_NEAR), seed=8).sample(tones, n * a)
     _, pw = rfs.spectrum(x, a)

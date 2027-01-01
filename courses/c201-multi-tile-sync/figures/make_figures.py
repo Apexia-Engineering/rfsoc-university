@@ -30,9 +30,10 @@ def r(x, nd=3):
 
 def captures():
     """Module 1: the same 250 MHz tone in two tiles, without and with MTS."""
-    off = mm.power_ups(OPEN, boots=3, mts=False, seed=1)
+    off = mm.power_ups(OPEN, boots=6, mts=False, seed=1)
+    assert off.skew[0, 2] == 11  # the lesson quotes it
     n = 48
-    x = mm.capture(off, 1, [250.0], n=n, snr_db=45)
+    x = mm.capture(off, 0, [250.0], n=n, snr_db=45)
     return {"settings": "4000 MSPS · 250 MHz TONE · NO MTS",
             "x": {"label": "sample number", "min": 0, "max": n - 1}, "y": {"label": "fraction of full scale", "min": -1, "max": 1},
             "series": [{"name": "tile 0", "x0": 0, "dx": 1, "y": r(x[0]), "style": "line"},

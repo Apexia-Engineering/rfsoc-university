@@ -32,6 +32,7 @@ HEARD_DBFS = -60.0            # a level this low is a noise bin or a leak, whate
 NORMAL_DB = 1.5               # same source, same kind of path: channels agree to about this
 CHECK_DB = 4.0
 ONE_LEG_DB = (-7.5, -4.5)     # half the voltage is -6.02 dB
+OVERLOAD_DB = (-16.5, -13.5)  # DS926: after an overload the ADC sets 15 dB of attenuation by itself
 TOO_EQUAL_DB = 0.02           # real channels never match this well
 FULL_SCALE = 0.999
 
@@ -101,6 +102,8 @@ def _one(c: Channel, ref: float | None) -> tuple[str, str]:
         return "normal", ""
     if ONE_LEG_DB[0] <= d <= ONE_LEG_DB[1]:
         return "wrong", f"{d:+.1f} dB: about half the voltage, so one lead of the pair is probably open"
+    if OVERLOAD_DB[0] <= d <= OVERLOAD_DB[1]:
+        return "wrong", f"{d:+.1f} dB: the ADC sets 15 dB itself after an overload and keeps it; reload the overlay"
     if abs(d) <= CHECK_DB:
         return "check", f"{d:+.1f} dB from the others: loose connector, or a different path"
     return "wrong", f"{d:+.1f} dB from the others: wrong balun band, bad cable or wrong port"
@@ -164,20 +167,25 @@ FAULTS = {
     "open": "a channel with no cable",
     "zeros": "a tile that gives no data",
     "wrong-band": "one channel goes through the wrong balun",
+    "overload": "one ADC still holds the 15 dB it set itself after an overload",
     "one-channel": "the code reads the same ADC every time",
     "stale": "the code returns the same buffer every time",
     "hot": "one channel gets 20 dB too much",
 }
 OFFSETS = [0.0, 0.45, -0.38, 0.12, -0.22, 0.31, -0.51, 0.08]    # invented: a believable set of differences
-NSD_DBFS_HZ = -152.5                                            # DS926, dual tile at 1.9 GHz
+NSD_DBFS_HZ = -152.5        # DS926, dual tile on its own PLL: between -154 at 240 MHz and -151 at 1.9 GHz
+COMPLEX_DB = 20 * np.log10(0.5)     # making complex samples halves the tone and the noise alike (PG269, mixer)
 
 
 def simulate(fault: str = "healthy", n_ch: int = 4, level_db: float = -10.5, n: int = st.N, seed: int = 7) -> list[Channel]:
-    """Pretend captures from a ZCU208. Nothing here is a measurement of real hardware."""
+    """Pretend captures from a ZCU208. Nothing here is a measurement of real hardware.
+
+    level_db is the level in the complex capture. The noise is the ADC's alone: no DAC noise, no spurs.
+    """
     if fault not in FAULTS:
         raise ValueError(f"unknown fault '{fault}'")
     rng = np.random.default_rng(seed)
-    sigma = np.sqrt(10 ** (NSD_DBFS_HZ / 10) * st.FS / 2)       # noise in each of I and Q
+    sigma = np.sqrt(10 ** ((NSD_DBFS_HZ + COMPLEX_DB) / 10) * st.FS / 2)       # noise in each of I and Q
     t = np.arange(n) / st.FS
 
     def capture(offset_db: float, silent: bool = False) -> np.ndarray:
@@ -190,7 +198,7 @@ def simulate(fault: str = "healthy", n_ch: int = 4, level_db: float = -10.5, n: 
     out, first = [], None
     for i in range(n_ch):
         bad = i == n_ch // 2
-        extra = {"one-leg": 20 * np.log10(0.5), "wrong-band": -12.0, "hot": 20.0}.get(fault, 0.0) if bad else 0.0
+        extra = {"one-leg": 20 * np.log10(0.5), "wrong-band": -12.0, "overload": -15.0, "hot": 20.0}.get(fault, 0.0) if bad else 0.0
         if fault in ("one-channel", "stale"):
             x = capture(OFFSETS[0]) if fault == "one-channel" or first is None else first
         else:

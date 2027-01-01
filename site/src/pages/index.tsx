@@ -63,6 +63,12 @@ export default function Home(): React.ReactElement {
         <PathFinder />
         <LabRunner />
         <CourseMap />
+        <p className={styles.reference}>
+          <strong>Keep at hand:</strong> <Link to="/limits">left and right limits</Link> for every number in the course,{' '}
+          <Link to="/judging-results">how to judge a result</Link>, the <Link to="/glossary">glossary</Link>,{' '}
+          <Link to="/interview">interview questions</Link>, <Link to="/what-matters">what matters for a job</Link> and{' '}
+          <Link to="/without-a-board">learning without a board</Link>.
+        </p>
 
         <section className={styles.units} aria-labelledby="units-title">
           <h2 id="units-title" className={styles.unitsTitle}>

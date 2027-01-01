@@ -1,0 +1,391 @@
+---
+title: "Sources of phase, gain and delay mismatch"
+sidebar_label: "1. Where mismatch comes from"
+sidebar_position: 1
+description: Turn cables, tiles, baluns, filters and temperature into picoseconds, degrees and decibels, and tell a delay from a phase and from compression by looking at one plot.
+tools: [python, pytest]
+weight: core
+matters: Anyone who works with more than one channel is asked every week why two of them disagree, and the shape of the error names the cause faster than any tool.
+engineer_review: pending
+rfsoc_book:
+  chapters: [18]
+  note: MIMO and beamforming, two of the jobs that need aligned channels.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import signatures from './figures/signatures.json';
+import degreesToDb from './figures/degrees-to-db.json';
+import budget from '!!raw-loader!./labs/mismatch/budget.py';
+
+By the end of this module you can take any part that sits between a signal and two channels, say how many degrees of difference it can make, how that changes across the band and with temperature, and how many decibels it costs you. You will also be able to look at one plot of phase against frequency and name the cause.
+
+**You need:** Python 3 with NumPy. The lab is in `labs/mismatch`. Nothing in this module needs a board. [Course 201](../c201-multi-tile-sync) explains why the tiles of an RFSoC start unaligned and how <Term>MTS</Term> repairs that. This course starts where MTS stops.
+
+## One channel is one complex number per frequency
+
+Send the same signal into eight channels. What comes out of each is the same signal, a little louder or softer, a little later, and turned by some angle. At one RF frequency $f$ all of that fits in one complex number:
+
+$$
+H_i(f) = g_i\, e^{-j 2\pi f \tau_i}\, e^{j\varphi_i}
+$$
+
+Here $g_i$ is the gain of channel $i$, $\tau_i$ its delay and $\varphi_i$ a phase that does not depend on frequency. Two channels are <Term>phase coherent</Term> if the ratio $H_i/H_0$ stays put over time. They are **aligned** once you have measured that ratio and removed it. Coherence is a property of the hardware. Alignment is something you do, and you can only do it if the hardware is coherent.
+
+The conversion you will use most in this course follows from the exponent. A delay of 1 ps holds $10^{-12} f$ cycles of a signal at $f$, and each cycle is 360 degrees:
+
+$$
+\Delta\varphi = -360 \times f \times \tau \qquad\Rightarrow\qquad 1\ \text{ps at } 1\ \text{GHz} = 0.36\ \text{degrees}
+$$
+
+Say it once out loud. At 2 GHz a picosecond is 0.72 degrees, and at 3.5 GHz it is 1.26.
+
+## Three errors, three shapes
+
+Measure the phase between two channels at one frequency and you learn one number. Measure it at many, and the shape tells you where the number comes from:
+
+| What is different | Phase against frequency | Typical causes | What repairs it |
+| --- | --- | --- | --- |
+| **Delay** | A straight line. Its slope is the delay | Cable length, board traces, filters, a tile that is some samples late | A delay |
+| **Constant phase** | The same at every frequency | <Term>NCO</Term> start phase, an analog mixer's oscillator | One complex number |
+| **Gain** | Nothing in the phase; the level differs | Amplifier and balun spread, cable loss, the converter itself | One real number, or a filter if it changes across the band |
+| **Something that follows the level** | Changes when you change the input power | A part near compression | Less signal. Calibration cannot repair it |
+
+<Plot data={signatures} alt="Phase of three channels against channel 0 from 1800 to 2200 MHz. Channel 1 falls in a straight line from plus 4 to minus 4 degrees, channel 2 stays at plus 25 degrees, channel 3 rises from minus 28 to minus 23 degrees." caption="Three channels measured against channel 0 (simulated). Before you read on: which one has only a phase error, and which one is earlier than channel 0?" />
+
+Channel 2 has a phase error and nothing else. Channel 1 falls with frequency, so it is later than channel 0. Channel 3 rises, so it is earlier. To get the delay, take the change in phase over the change in frequency:
+
+$$
+\tau = -\frac{\varphi(f_2) - \varphi(f_1)}{360\,(f_2 - f_1)}
+$$
+
+<NumericAnswer
+  id="c210-slope-to-delay"
+  title="Delay from a slope"
+  prompt="The phase of a channel against channel 0 is −12.0 degrees at 1800 MHz and −40.8 degrees at 2200 MHz, with a straight line between. How late is the channel, in ps?"
+  answer={200}
+  tolerance={0.5}
+  unit="ps"
+  traps={[
+    {value: 51.5, why: "That divides the phase at 2200 MHz by 2200 MHz. It assumes that the line passes through zero at 0 Hz, and this one does not: there is a constant phase as well."},
+    {value: -200, why: "The size is right. A phase that falls with frequency means the channel is late, and a late channel has a positive delay."},
+    {value: 72, why: "28.8 degrees in 400 MHz is 0.072 degrees per MHz. Divide by 360 to get cycles per MHz, which are microseconds."},
+  ]}
+  explain="(−40.8 − (−12.0)) / (360 × 400 MHz) = −28.8 / 144000 = −0.0002 µs, so τ = 200 ps. At 1800 MHz 200 ps is −129.6 degrees, but the channel reads −12.0, so there is also a constant phase of 117.6 degrees. One frequency alone could never have told you that."
+/>
+
+A measured angle only says where the arrow points, so it jumps from −180 to +180 when it passes the bottom. Before you fit a line you have to remove those jumps, which is called <Term>unwrapping</Term>. That works as long as the phase moves less than 180 degrees from one measured frequency to the next. [Module 5](./05-calibration-signals.mdx) turns that into a rule for choosing calibration tones.
+
+<Quiz
+  id="c210-name-the-error"
+  title="Name the error"
+  questions={[
+    {
+      prompt: "You repair a channel by multiplying its samples by one complex number, chosen so that the phase against channel 0 is exactly 0 at 2000 MHz. At 1800 MHz you now read +9 degrees and at 2200 MHz −9 degrees. What is left?",
+      choices: [
+        {text: "A gain error", why: "Gain changes the level. The phase here changes with frequency."},
+        "A delay of 125 ps",
+        {text: "A phase error of 9 degrees", why: "A phase error is the same at every frequency. This one changes sign in the middle of the band, because you forced it to zero there."},
+        {text: "Noise", why: "Noise scatters the points. It does not draw a straight line through the one frequency you corrected."},
+      ],
+      answer: 1,
+      explain: "−18 degrees over 400 MHz is 18 / (360 × 400) µs = 125 ps. This picture, a line through zero at exactly the frequency you calibrated, is the mark of a delay that was treated as a phase.",
+    },
+  ]}
+/>
+
+## Cables
+
+A signal needs about 4.3 ns for each metre of a common microwave cable. HUBER+SUHNER gives exactly that number for SUCOFLEX 104, a cable found in many labs. So:
+
+- 1 mm of cable is **4.3 ps**.
+- 1 mm of cable is **1.55 degrees per gigahertz**: 3.1 degrees at 2 GHz and 5.4 at 3.5 GHz.
+
+<NumericAnswer
+  id="c210-cable-mm"
+  title="Five millimetres"
+  prompt="Two channels use SUCOFLEX 104 cables of 500 mm and 505 mm. How many degrees apart are they at 3500 MHz because of that?"
+  answer={27.1}
+  tolerance={0.2}
+  unit="degrees"
+  traps={[
+    {value: 21, why: "That is 5 mm at the speed of light in air, 16.7 ps. In the cable the signal is slower: 4.3 ps per millimetre."},
+    {value: 7.7, why: "That is the value at 1 GHz. Multiply by 3.5."},
+    {value: 2709, why: "That is the whole 500 mm cable. Only the difference counts."},
+  ]}
+  explain="5 mm × 4.3 ps/mm = 21.5 ps, and 360 × 3500 MHz × 21.5 ps = 27.1 degrees. Cutting cables to a millimetre by hand is careful work, and it still leaves 5 degrees at this frequency. That is why nobody aligns channels with a ruler alone."
+/>
+
+**Temperature** changes the length that the signal sees. Two things happen at once: the metal gets longer, and the plastic between the conductors gets less dense, which makes the signal faster. In many cables the second effect wins, so a warmer cable is electrically *shorter*. Cable makers quote the change in parts per million of the electrical length.
+
+There is a trap in that number. Most microwave cables use PTFE, and PTFE changes its crystal structure between 18 and 20 °C. Around there the electrical length jumps, which is called the <Term>PTFE knee</Term>. Smiths Interconnect's chart for its LL142 cable shows about 1700 ppm between 10 and 22 °C, and then only 212 ppm between 22 and 80 °C. For one metre of that cable, which is 4.06 ns long:
+
+- from 10 to 22 °C: 6.9 ps, or **8.7 degrees** at 3.5 GHz;
+- from 22 to 80 °C: 0.9 ps, or **1.1 degrees** at 3.5 GHz.
+
+A lab that is heated in the morning passes right through the knee.<FieldNote>If a phase measurement is worst in the first hour of a winter morning and good after lunch, look at the cables before the electronics. HUBER+SUHNER sells a test cable whose main selling point is that it has no knee at 19 °C.</FieldNote> And bending counts too: the data sheet of SUCOFORM 86, a cable you shape by hand, allows 5 degrees per gigahertz for a bend. At 3.5 GHz that is 17 degrees for touching a cable.
+
+`labs/mismatch/budget.py` puts these parts in one table for any frequency:
+
+```bash
+cd courses/c210-coherence/labs/mismatch
+python3 budget.py --freq 3500
+```
+
+```text
+at 3500 MHz, 1 ps is 1.26 degrees
+  2 mm of cable, SUCOFLEX 104                   8.60 ps    10.84 deg
+  MTS, general: 1 sample                      203.45 ps   256.35 deg
+  MTS with a forwarded clock: 10 ps            10.00 ps    12.60 deg
+  1 m of LL142, 10 to 22 deg C                  6.89 ps     8.69 deg
+  1 m of LL142, 22 to 80 deg C                  0.86 ps     1.08 deg
+  bending a SUCOFORM 86 cable                              17.50 deg
+  8-way splitter, port to port, typical                     5.00 deg
+  8-way splitter, port to port, maximum                    12.00 deg
+```
+
+## Tiles
+
+MTS makes the tiles of one chip agree on which sample is which. How well do they agree after that? AMD's data sheet for the Gen 3 parts answers with two numbers:
+
+- In general, channels in different tiles are within **±1 sample** of each other.
+- If one of the center tiles forwards its sample clock to the other tiles, they are within **±10 ps**.
+
+Read the first one again at RF. One sample at 4915.2 MSPS is 203 ps, and at 3.5 GHz that is 256 degrees. So a receiver can pass every MTS check there is, and its channels can still point anywhere. MTS counts samples. At RF you care about thousandths of a sample. What MTS does give you is a difference that is the *same* after every restart, and that is what makes calibration worth doing.
+
+<Limits id="c210-tile-delay" />
+
+<GutCheck
+  id="c210-gut-mts-41"
+  title="MTS passed, and yet"
+  call="believe"
+  callWhy={{
+    check: "You can, but there is nothing here that does not fit together. A delay of 32.5 ps is a sixth of a sample, far inside what MTS promises.",
+    wrong: "MTS works in whole samples. 41 degrees at 3.5 GHz is 0.16 of a sample, and MTS neither sees it nor claims to remove it.",
+  }}
+  reasons={[
+    "41 degrees at 3.5 GHz is only 32.5 ps, which is 0.16 of a sample or 7.6 mm of cable",
+    {text: "Phase does not matter as long as the latency is equal", why: "For most multichannel work the phase is the whole point. It is just not MTS's job."},
+    {text: "MTS guarantees 45 degrees", why: "It guarantees samples, not degrees. The same 32.5 ps would be 12 degrees at 1 GHz."},
+  ]}
+  reason={0}
+  tell="I turn the degrees into picoseconds, and then into samples and millimetres. 32.5 ps is a sixth of a sample and less than a centimetre of cable, so nothing is broken: this board is synchronized and not yet calibrated. I would only start to worry if the 41 came back as another number after a restart."
+>
+
+A new receiver, two channels in different tiles, one 3500 MHz tone through a splitter (an example):
+
+```text
+MTS: all tiles report the same latency, five restarts out of five
+channel 4 against channel 0 at 3500 MHz:  41.2  41.1  41.3  41.2  41.2 degrees
+```
+
+</GutCheck>
+
+## Baluns, filters and amplifiers
+
+A <Term>balun</Term> data sheet lists "phase balance", a few degrees. Be careful with that number: it compares the **two outputs of one balun** with each other. It does not say how much two baluns of the same type differ, and most data sheets say nothing about that. Two parts from one reel are usually close, and "usually close" is a reason to measure.
+
+Filters delay a signal by their <Term>group delay</Term>, and a narrow filter delays it more. When a filter warms up, its whole response slides along the frequency axis by some parts per million per degree. For a filter with group delay $\tau_g$ at frequency $f$ and a temperature coefficient $k$, the phase then moves by
+
+$$
+\frac{d\varphi}{dT} = 360\, \tau_g\, f\, k
+$$
+
+With 20 ppm per °C at 2 GHz, a wide filter with 2 ns of group delay moves by 0.03 degrees per °C, and a narrow one with 20 ns by 0.3 degrees per °C. That is why the narrowest filter in a front end is usually its thermometer.
+
+Now the good news. You compare channels with each other, and what they all do together cancels. If channel $i$ moves by $k_i$ degrees per °C and has temperature $T_i$, the difference between two channels changes by
+
+$$
+\Delta\varphi_{01} \approx \bar{k}\,(\delta T_1 - \delta T_0) + (k_1 - k_0)\,\overline{\delta T}
+$$
+
+where $\delta T$ is the temperature rise of each channel, and the bars mean the average of the two. The first term needs one channel to warm up *more* than the other. The second needs the channels to *react* differently.
+
+<NumericAnswer
+  id="c210-thermal-two-terms"
+  title="Warm, but not equally"
+  prompt="Two channels move by 0.45 and 0.55 degrees of phase per °C. The board warms up by 23 °C at the first and by 27 °C at the second. How far apart do they drift, in degrees?"
+  answer={4.5}
+  tolerance={0.05}
+  unit="degrees"
+  traps={[
+    {value: 2.5, why: "That is the second term only: 0.1 degrees per °C times 25 °C. The second channel also got 4 °C warmer than the first."},
+    {value: 2, why: "That is the first term only: 0.5 degrees per °C times 4 °C. The channels also react differently to the 25 °C they share."},
+    {value: 25.2, why: "That adds the two drifts. What counts is the difference: 14.85 − 10.35."},
+  ]}
+  explain="0.55 × 27 − 0.45 × 23 = 14.85 − 10.35 = 4.5 degrees: 2.0 from the 4 °C gradient and 2.5 from the difference in sensitivity. Each channel alone moved by 10 to 15 degrees, and most of it cancelled."
+/>
+
+So there are two ways to make a receiver steadier without calibrating it at all: use the same parts in every channel, and keep the channels at the same temperature. A fan that blows across the channels from one side makes a gradient. A fan that blows along them does not.
+
+## When the phase follows the level
+
+One error does not belong with the others, because no calibration removes it. An amplifier close to its limit does not only lose gain. Its phase moves too, and the movement depends on the level at that moment. This is <Term>AM-to-PM conversion</Term>. A channel that is calibrated at −20 dBFS is then wrong at −3 dBFS.
+
+A cousin of it is easier to handle: if you change the <Term>DSA</Term> in front of an RF-ADC, the signal takes another way through the attenuator. AMD's data sheet gives the range and the size of its steps, and no figure for the phase of a step. So treat each setting as a new channel until you have measured otherwise, and calibrate at the setting you will use.
+
+<GutCheck
+  id="c210-gut-am-pm"
+  title="Replace the cable?"
+  call="wrong"
+  callWhy={{
+    believe: "A cable does not know how strong the signal is. This phase does, so the cable is the one part it cannot be.",
+    check: "More readings of the same kind will show the same curve. What is wrong is the conclusion, and the table already says so.",
+  }}
+  reasons={[
+    "The phase depends on the level, and a cable is the same at every level",
+    {text: "3 degrees is too little to matter", why: "It may matter or not. Either way a new cable will not change it."},
+    {text: "Channel 2 is the faulty one, since it never changes", why: "A phase that stays the same while the level changes is exactly what a good channel does."},
+  ]}
+  reason={0}
+  tell="Each 3 dB of extra level doubles the shift: 1, 2, and nearly 4 degrees. Something in channel 5 is being driven into compression, and the next step is to take out 10 dB in front of it and see whether the phase comes back. Cables, filters and baluns are linear: their phase is the same at every level."
+>
+
+Phase against channel 0 while the generator is turned up, in degrees (simulated, with a simple compression model in channel 5). The note says: *channel 5 is unstable, replace its cable.*
+
+```text
+level at the ADC    channel 2    channel 5
+     -40 dBFS          25.0         -7.0
+     -20 dBFS          25.0         -7.0
+     -10 dBFS          25.0         -7.4
+      -6 dBFS          25.0         -8.0
+      -3 dBFS          25.0         -9.0
+      -1 dBFS          25.0        -10.2
+```
+
+</GutCheck>
+
+## What a degree costs
+
+Is 10 degrees a lot? It depends on whether you **add** channels or **subtract** them.
+
+**Adding.** Draw each channel as an arrow of length 1, turned by its phase error. In phase, eight arrows make one of length 8. With errors the sum is shorter. For random errors with an rms value of $\sigma$ radians, the average power of the sum, compared with the perfect one, works out as
+
+$$
+\frac{P}{P_0} = e^{-\sigma^2} + \frac{1 - e^{-\sigma^2}}{N}
+$$
+
+<details>
+<summary>Where that comes from</summary>
+
+The power of the sum is $\sum_i \sum_k e^{j(\varphi_i - \varphi_k)}$. The $N$ terms with $i = k$ are all 1. For each of the other $N(N-1)$ terms the two errors are independent, and for a Gaussian error the average of $e^{j\varphi}$ is $e^{-\sigma^2/2}$. So each of those terms averages to $e^{-\sigma^2}$. Dividing $N + N(N-1)e^{-\sigma^2}$ by $N^2$ gives the formula. Radio astronomers and antenna engineers know the first term as the loss of a dish with a rough surface.
+
+</details>
+
+| rms phase error | Lost when adding 8 channels | Left when subtracting two channels that differ by this much |
+| --- | --- | --- |
+| 1 degree | 0.001 dB | −35.2 dB |
+| 5 degrees | 0.03 dB | −21.2 dB |
+| 10 degrees | 0.12 dB | −15.2 dB |
+| 20 degrees | 0.46 dB | −9.2 dB |
+| 30 degrees | 1.0 dB | −5.7 dB |
+
+**Subtracting.** To remove a strong signal, or to put a null in some direction, you subtract channels from each other. Two arrows of length 1 with an angle $\Delta$ between them leave $2\sin(\Delta/2)$. That is about $\Delta$ in radians, so every factor of ten in the phase error is 20 dB.
+
+<Plot data={degreesToDb} alt="Two curves against phase error from 0.1 to 60 degrees. The loss when adding stays at 0 dB until about 10 degrees. What is left when subtracting climbs in a straight line from minus 55 dB at 0.1 degrees to 0 dB at 60 degrees." caption="The same phase error, two very different prices (computed). Adding forgives almost everything. Subtracting forgives nothing." />
+
+This is the first question to ask about any requirement. "Align the channels to 1 degree" for a receiver that only adds them is wasted money. For one that cancels interference it may not be enough.
+
+<NumericAnswer
+  id="c210-null-depth"
+  title="How deep a null?"
+  prompt="Two channels have equal gain and differ by 0.5 degrees. You subtract one from the other. How strong is what remains, in dB relative to one channel?"
+  answer={-41.2}
+  tolerance={0.2}
+  unit="dB"
+  traps={[
+    {value: -20.6, why: "That is 10 log10. Phase errors act on the amplitude, so use 20 log10."},
+    {value: -6, why: "0.5 degrees, not 0.5 radians. Convert first: 0.5 degrees is 0.00873 radians."},
+  ]}
+  explain="2 sin(0.25°) = 0.00873, and 20 log10(0.00873) = −41.2 dB. A gain error of 0.075 dB would leave just as much, so for a deep null you have to match both."
+/>
+
+<Limits id="c210-subtract" />
+
+## The gain you can and cannot get
+
+Add $N$ aligned channels. The signals are in phase, so their amplitudes add: the signal is $20\log_{10}N$ dB stronger. The noise of each channel is independent, so the noise *powers* add: the noise is $10\log_{10}N$ dB stronger. What you gain in <Term>SNR</Term> is the difference, $10\log_{10}N$. This is the <Term>combining gain</Term>, and it is a ceiling:
+
+| Channels | Signal level rises by | Noise rises by | SNR improves by, at most |
+| --- | --- | --- | --- |
+| 2 | 6.0 dB | 3.0 dB | 3.0 dB |
+| 8 | 18.1 dB | 9.0 dB | 9.0 dB |
+| 16 | 24.1 dB | 12.0 dB | 12.0 dB |
+
+<GutCheck
+  id="c210-gut-18db"
+  title="Eighteen decibels"
+  call="wrong"
+  callWhy={{
+    believe: "Eight channels cannot improve the SNR by more than 9.03 dB as long as each has noise of its own. This report claims twice that, in decibels.",
+    check: "There is nothing left to check: 18 dB is more than the law allows. What you can look for is the line of code that did it.",
+  }}
+  reasons={[
+    "The signal in the sum is compared with the noise of one channel: 20 log10(8) instead of 10 log10(8)",
+    {text: "The channels are not aligned", why: "Misalignment makes the result smaller, never larger."},
+    {text: "The input SNR of 30 dB is too high for combining to work", why: "Combining works at any SNR, and it always gives 10 log10 N at most."},
+  ]}
+  reason={0}
+  tell="I know two numbers by heart for eight channels: 9 and 18. 9 dB is the SNR gain, 18 dB is how much the level rises. When somebody reports an SNR gain of 18, they have measured the signal after the sum and the noise before it. The ten-second check is to measure the noise floor of the sum: it must be 9 dB higher than that of one channel."
+>
+
+A combining test with eight aligned channels (simulated):
+
+```text
+SNR of channel 0            30.1 dB
+SNR after combining         48.2 dB
+combining gain              18.1 dB
+```
+
+</GutCheck>
+
+<Limits id="c210-combine-snr" />
+
+<Ask id="c210-ask-signature" />
+
+## The lab
+
+`labs/mismatch/work/mismatch.py` holds five short functions with gaps: phase from a delay, a fit that splits measured phases into a delay and a constant, the loss of a sum, the expected loss for random errors, and what a subtraction leaves. The rest of the course uses them.
+
+```bash
+cd courses/c210-coherence/labs/mismatch
+make test
+```
+
+The tests start with cases you can do by hand and end with the simulated eight-channel receiver that you will align in [module 7](./07-align-lab.mdx). Its model is in `labs/rx.py`. It is worth reading now, because every number you meet later in this course comes out of it.
+
+<details>
+<summary><code>labs/mismatch/budget.py</code></summary>
+
+<CodeBlock language="python" title="labs/mismatch/budget.py">{budget}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes in `labs/mismatch`.
+- [ ] You can say, without a calculator, what 1 mm of cable does at 2 GHz.
+- [ ] You ran `budget.py` for the frequency you care about and know which line is the largest.
+- [ ] You can explain to somebody else why MTS is necessary and not enough.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `test_fit_finds_a_pure_delay` is wrong by a large amount | The phases are wrapped, and the fit draws a line through the jumps | `np.unwrap` before `np.polyfit`. It works in radians |
+| The delay has the right size and the wrong sign | A late channel has a phase that falls with frequency | `delay = -slope / 360` |
+| The delay is a million times too large or too small | MHz times ps is $10^{-6}$ of a cycle | Multiply by `1e-6` on the way to degrees and by `1e6` on the way back |
+| `combining_loss_db` of two opposite channels gives `inf` | They cancel perfectly and the logarithm of 0 is infinite | Correct: the test accepts any loss above 200 dB |
+
+## What to remember
+
+- 1 ps is 0.36 degrees at 1 GHz. 1 mm of cable is 4.3 ps, or 1.55 degrees per gigahertz.
+- Phase that grows with frequency is a delay. Phase that is the same everywhere is a phase. Phase that follows the level is compression.
+- MTS aligns samples, not phases. Channels can be 200 degrees apart at RF and pass every MTS check.
+- What all channels do together cancels. Gradients and differences between parts are what you see.
+- Adding channels forgives 10 degrees. Subtracting them does not forgive 1.
+- $N$ channels give at most $10\log_{10}N$ dB of SNR.
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a>, RF Converters Clocking Characteristics for ZU4xDR (channel to channel delay skew with MTS) and the RF-ADC electrical characteristics (DSA range and step). HUBER+SUHNER data sheets for SUCOFLEX 104 (4.3 ns/m), SUCOFORM 86 (4.2 ns/m, 5 degrees per GHz for bending) and the SUCOFLEX 500 catalogue (cable without a knee at 19 °C). Smiths Interconnect, <i>Phase stability over temperature</i>, cable LL142: the 1700 ppm value is read from its chart. <a href="https://www.microwavejournal.com/articles/27954-minimizing-temperature-induced-phase-errors-in-coaxial-cables">Minimizing temperature induced phase errors in coaxial cables</a>, Microwave Journal (why cables get electrically shorter, and the PTFE transition between 18 and 20 °C). Mini-Circuits ZN8PD-642W-S+ data sheet. J. Ruze, <i>Antenna tolerance theory: a review</i>, Proceedings of the IEEE, 1966 (the loss for random phase errors). The filter and temperature examples use round numbers chosen for the arithmetic.</>}
+/>

@@ -3,7 +3,7 @@
 """Plan an UltraScale+ MMCM by hand: what can it make, and is a setting legal?
 
     python mmcm.py 200 307.2                 settings that turn 200 MHz into 307.2 MHz
-    python mmcm.py 200 307.2 --grade -2      for the faster speed grade
+    python mmcm.py 200 307.2 --grade -1      for the slower speed grade
     python mmcm.py --check 200 24 5 3.125    is M = 24, D = 5, O = 3.125 legal for 200 MHz in?
     python mmcm.py --uncertainty 0.145 0     clock uncertainty for 145 ps of jitter and no phase error
 
@@ -23,7 +23,7 @@ M_RANGE, D_RANGE, O_RANGE, STEP = (2.0, 128.0), (1, 106), (2.0, 128.0), 0.125
 TSJ = math.hypot(0.050, 0.050)      # UG835: 50 ps of system jitter on each of two clocks, in ns
 
 
-def check(fin: float, m: float, d: int, o: float, grade: str = "-1") -> list[str]:
+def check(fin: float, m: float, d: int, o: float, grade: str = "-2") -> list[str]:
     """Everything that is wrong with a setting, or an empty list."""
     lim, bad = GRADES[grade], []
     pfd = fin / d
@@ -40,7 +40,7 @@ def check(fin: float, m: float, d: int, o: float, grade: str = "-1") -> list[str
     return bad
 
 
-def search(fin: float, fout: float, grade: str = "-1", count: int = 5) -> list[dict]:
+def search(fin: float, fout: float, grade: str = "-2", count: int = 5) -> list[dict]:
     """The best legal settings: smallest error, then fastest phase detector, then fastest VCO."""
     lim, found = GRADES[grade], []
     for d in range(1, D_RANGE[1] + 1):
@@ -73,7 +73,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("fin", nargs="?", type=float, help="input clock in MHz")
     ap.add_argument("fout", nargs="?", type=float, help="output clock in MHz")
-    ap.add_argument("--grade", choices=GRADES, default="-1")
+    ap.add_argument("--grade", choices=GRADES, default="-2", help="the RFSoC 4x2 has a -2 part")
     ap.add_argument("--check", nargs=4, type=float, metavar=("FIN", "M", "D", "O"))
     ap.add_argument("--uncertainty", nargs=2, type=float, metavar=("JITTER_NS", "PHASE_ERROR_NS"))
     # "--grade -1" looks like a negative number to argparse; join the two words.

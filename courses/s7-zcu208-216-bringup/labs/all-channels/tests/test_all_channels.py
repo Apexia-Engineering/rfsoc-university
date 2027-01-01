@@ -25,7 +25,7 @@ def test_healthy_board_passes(n, seed):
 
 @pytest.mark.parametrize("fault,word", [
     ("one-leg", "one lead of the pair"), ("open", "noise only"), ("zeros", "every sample is zero"),
-    ("wrong-band", "wrong balun band"), ("hot", "clipping"), ("one-channel", "one channel several times"),
+    ("wrong-band", "wrong balun band"), ("overload", "15 dB itself"), ("hot", "clipping"), ("one-channel", "one channel several times"),
     ("stale", "identical samples")])
 def test_each_fault_is_named(fault, word):
     text, good = run(fault)
@@ -33,7 +33,7 @@ def test_each_fault_is_named(fault, word):
     assert word in text, text
 
 
-@pytest.mark.parametrize("fault", ["one-leg", "open", "zeros", "wrong-band", "hot"])
+@pytest.mark.parametrize("fault", ["one-leg", "open", "zeros", "wrong-band", "overload", "hot"])
 def test_only_the_bad_channel_is_blamed(fault):
     rows, _ = ac.judge(ac.simulate(fault))
     assert [c.name for c, v, _ in rows if v != "normal"] == ["ADC 226 ch 0"]
@@ -53,6 +53,19 @@ def test_level_scatter_is_what_the_lesson_derives():
     c = ac.simulate("healthy", n_ch=1)[0]
     mean_snr = c.snr_db + 10 * np.log10(np.log(2))         # the helper uses the median, 1.6 dB below the mean
     assert levels.std() == pytest.approx(6.14 * 10 ** (-mean_snr / 20), rel=0.2)
+
+
+def test_noise_floor_matches_the_data_sheet():
+    # -152.5 dBFS/Hz in a 1.2 MHz wide bin, less 6.02 dB for complex samples, less 1.59 dB from mean to median.
+    c = ac.simulate("healthy", n_ch=1)[0]
+    assert c.level_db - c.snr_db == pytest.approx(-152.5 + 60.79 - 6.02 - 1.59, abs=0.4)
+
+
+@pytest.mark.parametrize("d,word", [(-3.0, "loose connector"), (-6.0, "one lead"), (-10.0, "wrong balun band"),
+                                    (-15.0, "15 dB itself"), (-20.0, "wrong balun band"), (5.0, "wrong balun band")])
+def test_each_size_of_drop_has_its_own_name(d, word):
+    rows, _ = ac.judge([ac.Channel(f"c{i}", -10 + 0.1 * i, 80) for i in range(3)] + [ac.Channel("bad", -9.9 + d, 80)])
+    assert word in rows[3][2], rows[3]
 
 
 def test_stuck_data():

@@ -1,0 +1,354 @@
+---
+title: "AXI DMA, BRAM controllers and stream FIFOs"
+sidebar_label: "7. DMA, BRAM and stream FIFOs"
+sidebar_position: 7
+description: Choose between a BRAM controller, a stream FIFO and a DMA engine, set each one up in Vivado, put TLAST on the right beat, and read a stuck or short transfer from two registers.
+tools: [vivado, ghdl, iverilog, cocotb]
+weight: core
+matters: Every capture and every playback on an RFSoC goes through these three blocks, and "the DMA hangs" is the first real bug nearly everybody meets.
+engineer_review: pending
+tool_check: pending
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import framerV from '!!raw-loader!./labs/dma-packets/rtl/axis_framer.v';
+import framerVhd from '!!raw-loader!./labs/dma-packets/rtl/axis_framer.vhd';
+import modelPy from '!!raw-loader!./labs/dma-packets/s2mm_model.py';
+import gapPy from '!!raw-loader!./labs/dma-packets/gap_check.py';
+import tlastPuzzle from './exercises/tlast-stalls.wave.json';
+import lostFig from './figures/one-beat-lost.json';
+
+By the end of this module you can pick the right block to move samples, configure AMD's AXI DMA without the two defaults that break captures, generate TLAST, say from two registers why a transfer hangs or comes up short, and work out whether the path to memory keeps up with the converter.
+
+**You need:** [module 6](./06-smartconnect-and-address-map.mdx), and [F7 module 10](../f7-building-blocks/10-dma.mdx), which explains how a DMA engine works and how to program one. The labs run without Vivado.
+
+## Three ways to move samples
+
+| | AXI BRAM Controller | AXI4-Stream Data FIFO | AXI DMA |
+| --- | --- | --- | --- |
+| What it is | A bridge: the processor reads and writes a block RAM as if it were memory | A queue between two streams, also between two clocks | An engine that copies a stream into DDR, or DDR into a stream |
+| Who does the work | The processor, word by word | Nobody: it just stores | The engine, after three register writes |
+| Good for | Results and tables: an averaged spectrum, filter coefficients, a waveform | Short stalls, and crossing from the converter's clock to the memory's | Everything larger than a few tens of kilobytes |
+| Limit | The size of the BRAM | It hides a stall. It does not raise the average rate | The width and clock of the memory port |
+
+The spectrum analyzer of this course uses the first two: samples run through the logic at full speed, and the result of each run, 4096 words of 64 bits, waits in a BRAM for the processor. That is 32 KB. A <Term>BRAM</Term> controller with a 64-bit port needs eight block RAMs for it, whatever the data is.
+
+One detail of the BRAM controller costs people an afternoon. Its address is a **byte** address. On a 64-bit port, the three lowest bits are always zero, and your own logic on the other port of the same memory must count in steps of 8, or leave those three bits out.
+
+## Two defaults to change
+
+These are the settings of AXI DMA that matter for a capture, with the values the 4x2 base overlay uses:
+
+| Parameter | Default | Base overlay | What it does |
+| --- | --- | --- | --- |
+| `c_include_sg` | 1 | 0 | 0 gives simple mode: one transfer, three registers. 1 adds the scatter-gather engine and its descriptors |
+| `c_include_mm2s` | 1 | 0 | The playback half. Leave it out if you do not use it |
+| `c_sg_length_width` | **14** | 26 | Bits in the length register, also in simple mode, in spite of its name |
+| `c_s2mm_burst_size` | 16 | 256 | Longest burst to memory, in beats |
+| `c_addr_width` | **32** | 64 | 32 bits cannot name an address in `DDR_HIGH` |
+| `c_s_axis_s2mm_tdata_width` | 32 | follows the stream | Width of the stream. In a block design it is set from the connection |
+
+Fourteen bits of length allow 16,383 bytes. Write 65,536 to that register and the one bit that is set does not exist: the engine sees a length of zero, and a length of zero does nothing at all. There is no error bit for it. PYNQ's driver knows the width and raises an error before it writes. Your own C code does not.
+
+<NumericAnswer
+  id="c120-dma-max-beats"
+  title="The largest packet"
+  prompt="An AXI DMA has the default length width of 14 bits and a 128-bit stream. How many whole beats can its largest transfer have?"
+  answer={1023}
+  tolerance={0.1}
+  unit="beats"
+  traps={[
+    {value: 1024, why: "1024 beats are 16,384 bytes, and the largest number in 14 bits is 16,383. One byte too many."},
+    {value: 16383, why: "That is the limit in bytes. A beat of a 128-bit stream has 16 of them."},
+    {value: 511, why: "That would be a 256-bit stream."},
+  ]}
+  explain="2^14 - 1 = 16,383 bytes, and 16,383 / 16 = 1023.9, so 1023 whole beats. A capture of 1024 beats is the first that fails, which is a cruel place for a limit."
+/>
+
+## TLAST ends the transfer
+
+The engine does not end a receive transfer because the buffer is full. It ends when a beat arrives with <Term>TLAST</Term> high. The RF Data Converter never sends one: its streams start when the tile starts, and have no end. So between the converter and the DMA there has to be a block that counts beats and raises TLAST on the last one.
+
+Two things go wrong in that counter again and again. It counts clocks instead of beats, so that every stall makes the packet shorter. Or it is off by one.
+
+<WaveDraw puzzle={tlastPuzzle} />
+
+### Lab: frame the stream
+
+The starter has both mistakes. Correct them, in the language you use:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/dma-packets/rtl/axis_framer.vhd (the starter)">{framerVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="v" label="Verilog">
+
+<CodeBlock language="verilog" title="labs/dma-packets/rtl/axis_framer.v (the starter)">{framerV}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd courses/c120-vivado-rtl/labs/dma-packets
+make test HDL=vhdl       # or HDL=v
+```
+
+The test connects your framer to a model of the DMA engine and runs four transfers in a row. When something is wrong, it prints what the real engine's status register would show.
+
+## Five ways to get it wrong
+
+`s2mm_model.py` models the registers of the receive side as AMD's guide describes them. Run it, and compare the six rows. The buffer has 65,536 bytes, and the stream has 16 bytes in each beat:
+
+```bash
+python3 s2mm_model.py
+```
+
+```text
+scenario                                 DMASR  LENGTH  written
+packet and length agree             0x00001002   65536    65536
+TLAST one beat early                0x00001002   65520    65520
+TLAST one beat late                 0x00004011   65536    65536
+no TLAST, endless stream            0x00004011   65536    65536
+no TLAST, stream stops in time      0x00000000   65536    65536
+LENGTH register only 14 bits wide   0x00000000       0        0
+```
+
+Read the status register, `S2MM_DMASR` at offset `0x34`, first. Three bits say nearly everything:
+
+- **Bit 1, idle.** The transfer is over. Now read `S2MM_LENGTH` at `0x58`: it holds the number of bytes that arrived. If that is less than you asked for, TLAST came early.
+- **Bits 4 to 6, error.** Bit 4: the packet was longer than the buffer, or never ended. Bit 5: the memory refused. Bit 6: the address is not in this DMA's map ([module 6](./06-smartconnect-and-address-map.mdx)). Any of them halts the channel, and only a reset of the engine starts it again.
+- **None of them.** The engine is healthy, and it waits. Either no beats arrive, or they do and the last one does not say so.
+
+A word of caution about the third and fourth row. AMD's guide says in one place that a packet longer than the buffer sets bit 4, and in another that the result is undefined. Believe the error if you see it. Never build something that relies on it.
+
+<Limits id="c120-dma-length-gap" />
+
+<GutCheck
+  id="c120-gut-all-data-there"
+  title="All the data is there"
+  ask="wait() has been running for ten seconds. You interrupt it and look. The buffer holds all 65,536 bytes, in order and correct to the last one. A colleague says: then the transfer has worked, ignore the wait. Right?"
+  call="wrong"
+  callWhy={{
+    believe: "The bytes arrived, but the engine does not know that it is finished. What happens to the next transfer?",
+    check: "You have the status register in front of you. Which of its bits would be set if this transfer were over?",
+  }}
+  reasons={[
+    "The idle bit is 0: the engine has every byte and still waits for a beat with TLAST",
+    {text: "The status register is all zero, so the engine was never started", why: "Then bit 0, halted, would be 1. All zero means running."},
+    {text: "LENGTH still reads 65536, so nothing was transferred", why: "While it runs, LENGTH shows what you wrote. It changes to the received count at the end."},
+  ]}
+  reason={0}
+  tell="Zero in DMASR is not 'nothing happened', it is 'still going'. All the data and no end means that the source counted its beats and forgot to say which one was last. I would put an ILA on TVALID, TREADY and TLAST and expect to see TLAST low for ever. The next start would be refused, because this transfer never ended."
+>
+
+```text
+S2MM_DMASR   0x00000000
+S2MM_LENGTH  65536
+buffer       4096 beats, every one correct
+```
+
+Produced by `s2mm_model.py`, the fifth scenario.
+
+</GutCheck>
+
+## Arm first, then fire
+
+The order of the steps matters, because a converter does not wait for you:
+
+1. Write the address and the length. The engine is now ready and takes beats.
+2. Tell the framer to start. It waits for a beat, calls it number 0, and counts from there.
+3. Wait for idle.
+
+Do it the other way round and the capture begins in the middle of a packet. The first transfer comes out short, and every later one too, by the same amount. The RF Data Converter does not even notice a stall: it ignores TREADY, and the samples that nobody took are gone. [Module 11](./index.md) builds a capture block with an arm input, and a flag that says when a sample was lost.
+
+<Quiz
+  id="c120-packet-mode"
+  title="What does a FIFO fix?"
+  questions={[
+    {
+      prompt: "A stream FIFO sits between the converter and the DMA. The memory port delivers 95% of the rate that the converter needs. What does a deeper FIFO change?",
+      choices: [
+        {text: "It makes up for the missing 5%", why: "A FIFO stores. It cannot make the far side take more on average."},
+        "It takes longer until samples are lost",
+        {text: "Nothing: a FIFO only crosses clocks", why: "It also absorbs bursts. Here it fills up slowly, and the capture works until it is full."},
+      ],
+      answer: 1,
+      explain: "With 5% too much arriving, a FIFO of N bytes is full after N / 0.05 bytes: twenty times its depth. So a short capture is complete and a long one is not, from the same design.",
+    },
+    {
+      prompt: "You switch on packet mode in the AXI4-Stream Data FIFO, 1024 beats deep, and send packets of 4096 beats through it. What is packet mode good for here?",
+      choices: [
+        {text: "It guarantees that each packet leaves without a gap", why: "Only if the whole packet fits. This one is four times too long."},
+        "Nothing: it holds data until TLAST or until it is full, and here it is always full first",
+        {text: "It generates TLAST for the DMA", why: "It needs a TLAST that somebody else made. It never creates one."},
+      ],
+      answer: 1,
+      explain: "Packet mode stores a packet completely before it forwards it. For that the FIFO must be deeper than the longest packet.",
+    },
+  ]}
+/>
+
+## Will it keep up?
+
+Multiply width by clock on both sides of the path and compare. `rates.py` does the sums. First the capture of this course: one channel, decimated by 16, one 32-bit complex sample per 307.2 MHz clock, into one memory port of 128 bits at 310 MHz.
+
+```bash
+python3 rates.py --source 1x32@307.2 --path 128@310
+```
+
+```text
+source 1.229 GB/s, path 4.960 GB/s at best
+keeps up for ever: the path is busy 24.8% of the time
+```
+
+<GutCheck
+  id="c120-gut-idle-bus"
+  title="A bus that mostly does nothing"
+  ask="In an ILA on the DMA's memory side, WVALID is high for one clock in four. Somebody concludes that the DMA is badly configured and wants to spend a day on it. Is this a healthy capture?"
+  call="believe"
+  callWhy={{
+    wrong: "What would the bus look like if it were faster than the data? Compare the two rates before you call it slow.",
+    check: "The two lines above are the check. The source delivers 1.229 GB/s, and no DMA can write samples that do not exist yet.",
+  }}
+  reasons={[
+    "The source makes a quarter of what the bus can carry, so the bus must be idle three clocks out of four",
+    {text: "ILAs often miss events, so the picture cannot be trusted", why: "An ILA samples every clock. The picture is right, and so is the design."},
+    {text: "Short bursts waste three clocks out of four", why: "Then the share would depend on the burst size. Here it equals the ratio of the two rates, 24.8%."},
+  ]}
+  reason={0}
+  tell="Before I call something slow I ask who sets the pace. Here the converter does. A bus that is busy 25% of the time is what headroom looks like. I would worry at 90%, because then the first stall of the memory overflows something."
+>
+
+```text
+source 1.229 GB/s, path 4.960 GB/s at best
+keeps up for ever: the path is busy 24.8% of the time
+```
+
+Output of `rates.py` for this design.
+
+</GutCheck>
+
+<NumericAnswer
+  id="c120-channels-per-port"
+  title="How many channels?"
+  prompt="Each channel needs 1.2288 GB/s. One 128-bit memory port at 300 MHz reaches about 90% of its peak in practice. How many whole channels fit?"
+  answer={3}
+  tolerance={0.1}
+  traps={[
+    {value: 4, why: "4 x 1.2288 = 4.915 GB/s is more than the 4.8 GB/s peak, and you only get about 90% of that."},
+    {value: 3.5, why: "4.32 / 1.2288 = 3.5, and half a channel does not help anybody."},
+  ]}
+  explain="16 bytes x 300 MHz = 4.8 GB/s, 90% of it is 4.32 GB/s, and 4.32 / 1.2288 = 3.5. Three fit. The 4x2 has four ADCs, so a continuous capture of all of them needs a second port."
+/>
+
+Now the base overlay's own receiver. It decimates only by 2, so each channel sends I and Q on two 128-bit streams at 307.2 MHz, and they share one port:
+
+```bash
+python3 rates.py --source 2x128@307.2 --path 128@310 --burst 131072
+```
+
+```text
+source 9.830 GB/s, path 4.960 GB/s at best
+does not keep up: 4.870 GB/s too much
+a burst of 131072 bytes lasts 13.33 us and needs 64939 bytes of buffer
+```
+
+A capture of the maximum length, 32,768 samples, brings in twice what the port can take. About 65 KB would have to wait inside the FPGA. The Tcl shows FIFOs of 8 KB in front of some of the DMA engines, and each engine has a store of its own that AMD does not state in bytes. We have not measured whether that is enough. It is a fair question to put to your board, and the next section has the tool for it.
+
+## Did I lose a beat?
+
+A lost beat leaves no hole. The samples before and after it sit next to each other in memory, and the count is right. What gives it away is the phase of a steady tone: it jumps.
+
+<Plot data={lostFig} alt="Two spectra of the same tone over 20 MHz. The complete capture has a narrow line down to a floor near minus 100 dBFS. With one beat missing the line stands on wide skirts that fall from about minus 26 dBFS near the tone to minus 54 dBFS at 5 MHz." caption="Simulated: a tone in 32,768 samples, complete, and with one beat of 8 samples missing near the middle." />
+
+<GutCheck
+  id="c120-gut-lost-beat"
+  title="Is the clock that bad?"
+  ask="Somebody shows you the line with the wide skirts from the figure above and says: that is phase noise, the clock chip must be faulty. Would you order a new board?"
+  call="wrong"
+  callWhy={{
+    believe: "Phase noise of this size would be −39 dBc at 1 MHz in a 75 kHz bin. No clock chip on the market is that bad and still locked.",
+    check: "A second look is right, but you can rule out the clock now. Is every capture like this, or only the long ones?",
+  }}
+  reasons={[
+    "One phase jump in the capture spreads the tone just like this, and it needs only eight missing samples",
+    {text: "The window function was forgotten", why: "Without a window the skirts are there too, and then the complete capture would show them as well."},
+    {text: "The tone is too strong and the ADC clips", why: "Clipping makes harmonics, far away from the tone. It does not widen the line."},
+  ]}
+  reason={0}
+  tell="Skirts that fall 6 dB for each doubling of the distance, with nothing else wrong, are a step somewhere in the record. I look at the phase, not at the spectrum: take out the tone's own rotation, and plot what is left. A straight line with one step in it is a lost beat, and the place of the step tells me when it happened."
+>
+
+```text
+at 1 MHz from the tone    complete: -96 dBFS    this one: -39 dBFS
+at 2 MHz                  complete: -101 dBFS   this one: -46 dBFS
+at 5 MHz                  complete: -101 dBFS   this one: -54 dBFS
+```
+
+Read from the simulated spectra in the figure.
+
+</GutCheck>
+
+`gap_check.py` finds the place. On a capture from a board, save the samples with `numpy.save` and give it the file:
+
+```bash
+python3 gap_check.py --simulate
+```
+
+```text
+sample 20480: the phase jumps by -159 degrees
+1 gap(s) in 32768 samples
+```
+
+Feed one ADC with a clean tone, capture 1,024 samples, then 8,192, then 32,768, and run it on each. If gaps appear only in the long captures, and at about the same place, a FIFO has filled up.<FieldNote>Make this test part of every new capture design, before anybody uses it for a measurement. A counter in place of the samples is even better, because it finds a single lost beat with no doubt at all. Many designs keep a switch for it in a register.</FieldNote>
+
+<Ask id="c120-ask-dma-hang" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/dma-packets` for the language you use.
+- [ ] You can name the cause from `DMASR` 0x00000000, 0x00001002 with a short length, and 0x00004011.
+- [ ] You know the width of the length register in your design, and the largest transfer it allows.
+- [ ] You worked out the rate of your source and of your memory port, and how busy the port is.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `wait()` never returns, `DMASR` is 0 | No beats, or no TLAST | ILA on TVALID, TREADY, TLAST |
+| The same, and only for 16 KB and more | The length register has 14 bits | Set `c_sg_length_width` to 26 |
+| The last 16 bytes of the buffer are old data | TLAST is one beat early | Correct the counter, and read `S2MM_LENGTH` after each transfer |
+| `DMA Internal Error (transfer length 0?)` from PYNQ | Bit 4: a packet longer than the buffer, or no TLAST in an endless stream | Compare the framer's length with the buffer's |
+| `DMA channel not idle` from PYNQ | The last transfer never ended | Find out why. Then reset the engine |
+| The first transfer is short, later ones too | The source ran before the DMA was ready | Arm first, then fire |
+
+## What to remember
+
+- TLAST ends a receive transfer. The converter never sends it, so you have to.
+- All zero in `DMASR` means it is still waiting. Idle with a short length means TLAST came early.
+- Set the length width to 26 and the address width to match your memory. Both defaults are too small.
+- A FIFO hides a stall. It never raises the average rate.
+- A lost beat looks like a bad clock. Check the phase of a tone, or send a counter.
+
+<Sources
+  from={{}}
+  note={<>AMD PG021, <i>AXI DMA</i> (registers, length width, TLAST, errors, defaults). AMD PG078, <i>AXI Block RAM Controller</i> (memory sizes, byte address). AMD PG085, <i>AXI4-Stream Infrastructure IP Suite</i> (Data FIFO, packet mode). AMD PG059, <i>AXI Interconnect</i> (512-deep data FIFO). AMD PG269 (RF-ADC streams ignore TREADY). Settings of the base overlay: <code>base.tcl</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>. Error texts: <code>pynq/lib/dma.py</code> in <a href="https://github.com/Xilinx/PYNQ">PYNQ</a>.</>}
+/>
+
+<details>
+<summary>The DMA model: <code>labs/dma-packets/s2mm_model.py</code></summary>
+
+<CodeBlock language="python" title="labs/dma-packets/s2mm_model.py">{modelPy}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The gap finder: <code>labs/dma-packets/gap_check.py</code></summary>
+
+<CodeBlock language="python" title="labs/dma-packets/gap_check.py">{gapPy}</CodeBlock>
+
+</details>

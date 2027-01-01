@@ -67,7 +67,9 @@ class Spur:
 def spurs(lo: float, hi: float, fs: float = FS, ref: float | None = REF, m: int = SUB_ADCS) -> list[Spur]:
     """Every spur the RF-ADC makes from signals in the band, and how much of it lands in the band.
 
-    `ref` is the tile PLL's reference. Give None for an external sample clock."""
+    `ref` is the tile PLL's reference. Give None for an external sample clock. DS926 puts reference
+    spurs at every multiple of the reference from the clock and names no last one. Offsets beyond fs/2
+    fold back like anything else, so every multiple below fs is counted here."""
     wanted = fold_span(lo, hi, fs)
     mid = (lo + hi) / 2
     todo = [("HD2", ds926.at(ds926.HD2, mid), "dBc", (2 * lo, 2 * hi)),
@@ -75,7 +77,7 @@ def spurs(lo: float, hi: float, fs: float = FS, ref: float | None = REF, m: int 
     for k in range(1, m):
         step = f"f + {k} fs/{m}" if k <= m // 2 else f"f - {m - k} fs/{m}"
         todo.append((f"interleaving, {step}", ds926.at(ds926.GTIS, mid), "dBc", (lo + k * fs / m, hi + k * fs / m)))
-    for k in range(1, int(fs / 2 / ref) + 1) if ref else ():        # the PLL's reference leaks into the clock
+    for k in range(1, math.ceil(fs / ref)) if ref else ():          # the PLL's reference leaks into the clock
         for sign in (1, -1):
             todo.append((f"PLL reference, f {'+' if sign > 0 else '-'} {k} x {ref:g} MHz", ds926.ref_spur_dbc(mid, k * ref), "dBc",
                          (lo + sign * k * ref, hi + sign * k * ref)))
@@ -91,8 +93,9 @@ def spurs(lo: float, hi: float, fs: float = FS, ref: float | None = REF, m: int 
             lands = fold_span(*span, fs)
             hits = [o for s in lands for w in wanted if (o := overlap(s, w))]
             same = [(round(a, 3), round(b, 3)) for a, b in lands]
-            if any(s.level == level and [(round(a, 3), round(b, 3)) for a, b in s.lands] == same for s in out):
-                continue                                # two steps, up and down, that fold to the same place
+            if any(s.level >= level and s.name.split(",")[0] == name.split(",")[0]
+                   and [(round(a, 3), round(b, 3)) for a, b in s.lands] == same for s in out):
+                continue                                # two steps that fold to the same place: keep the bigger
         out.append(Spur(name, level, unit, tuple(lands), tuple(hits)))
     return out
 
@@ -108,6 +111,14 @@ def filter_ratio(lo: float, hi: float, fs: float = FS) -> float:
     if z > 0:
         reject.append(2 * below - lo)                   # and of the bottom edge
     return min(abs(r - mid) for r in reject) / hb
+
+
+def bandpass_ratio(lo: float, hi: float, f: float) -> float:
+    """The same distance as a real band-pass filter for lo to hi sees it. Its response is symmetric
+    about the geometric centre f0 on a log scale: f and f0^2 / f are stopped equally well. So it falls
+    faster below the band than above it. Close to filter_ratio's measure for a narrow band only."""
+    f0 = math.sqrt(lo * hi)
+    return abs(f / f0 - f0 / max(f, 1e-3 * f0)) * f0 / (hi - lo)
 
 
 def filter_sections(ratio: float, rejection_db: float = 60.0, ripple_db: float = 0.1) -> float:
@@ -158,6 +169,16 @@ class Plan:
         """Typical level of the biggest spur that lands in the band."""
         return max((s.level for s in self.in_band), default=-300.0)
 
+    @property
+    def own(self) -> Spur | None:
+        """The biggest in-band spur the converter makes itself, with any clock."""
+        return max((s for s in self.in_band if not s.name.startswith("PLL")), key=lambda s: s.level, default=None)
+
+    @property
+    def clock(self) -> Spur | None:
+        """The biggest in-band spur that comes from the PLL's reference."""
+        return max((s for s in self.in_band if s.name.startswith("PLL")), key=lambda s: s.level, default=None)
+
 
 def plan(lo: float, hi: float, fs: float = FS, ref: float | None = REF) -> Plan:
     if not 0 < lo < hi:
@@ -195,10 +216,11 @@ def report(p: Plan) -> str:
 
 def search(lo: float, hi: float, ref: float = REF, min_ratio: float = 1.3) -> list[Plan]:
     """Plans for every PLL rate that keeps the band in one zone with room for a filter, best first:
-    the smallest in-band spur wins, then the easiest filter. Spurs are counted with the PLL on."""
+    the smallest in-band spur wins, then the smallest of the converter's own, then the easiest filter.
+    Spurs are counted with the PLL on."""
     plans = [plan(lo, hi, fs, ref) for fs in pll_rates(ref)]
     plans = [p for p in plans if p.one_zone and p.ratio >= min_ratio]
-    return sorted(plans, key=lambda p: (round(p.worst), -p.ratio))
+    return sorted(plans, key=lambda p: (round(p.worst), round(p.own.level) if p.own else -300, -p.ratio))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -217,12 +239,12 @@ def main(argv: list[str] | None = None) -> int:
     rates = pll_rates(args.ref)
     found = search(*args.band, args.ref)
     print(f"{len(rates)} rates from a {args.ref} MHz reference, {len(found)} usable. Best first:")
-    print("     fs MSPS    N   M  zone   lands at, MHz      filter ratio   biggest spur in band")
+    print("     fs MSPS    N   M  zone   lands at, MHz      filter ratio   clock spur   converter's own biggest")
     for p in found[:8]:
         n, m = rates[round(p.fs, 6)]
-        top = max(p.in_band, key=lambda s: s.level, default=None)
-        spur = "none" if top is None else f"{top.level:.0f} {top.unit}, {top.name}"
-        print(f"  {p.fs:9.2f}  {n:3d}  {m:2d}  {p.zone:4d}   {p.lands[0][0]:6.1f} to {p.lands[0][1]:6.1f}   {p.ratio:12.2f}   {spur}")
+        clock = f"{p.clock.level:.0f} dBc" if p.clock else "none"
+        own = f"{p.own.level:.0f} {p.own.unit}, {p.own.name}" if p.own else "none"
+        print(f"  {p.fs:9.2f}  {n:3d}  {m:2d}  {p.zone:4d}   {p.lands[0][0]:6.1f} to {p.lands[0][1]:6.1f}   {p.ratio:12.2f}   {clock:>10}   {own}")
     return 0
 
 

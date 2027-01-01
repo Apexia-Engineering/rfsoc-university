@@ -49,6 +49,10 @@ class Bench:
         self.dut.rst.value = 1
         await ClockCycles(self.dut.clk, 2)
         self.dut.rst.value = 0
+        self.watch()
+
+    def watch(self):
+        """Fresh monitors, which take the FIFO to be empty now."""
         self.inp, self.out = AxisMonitor(self.s, self.dut.clk), AxisMonitor(self.m, self.dut.clk)
         self.watcher = cocotb.start_soon(self._watch_level())
 
@@ -125,12 +129,12 @@ async def reset_in_traffic(dut):
     await ClockCycles(dut.clk, 40)
     for task in (b.watcher, b.inp.task, b.out.task):     # the monitors may not judge a reset
         task.cancel()
-    dut.rst.value = 1                                    # the source keeps offering a beat
+    dut.rst.value = 1                                    # and the source keeps offering a beat
     await ClockCycles(dut.clk, 2)
     first.cancel()
     b.source.bus.tvalid.value = 0
-    await b.start()
-    assert dut.m_tvalid.value == 0, "a beat from before the reset is still there"
+    dut.rst.value = 0                                    # one reset only: a second, quiet one would hide fifo_f
+    b.watch()
     beats = packets(random.Random(4), 30)
     await b.source.send(beats)
     await b.finish(beats)

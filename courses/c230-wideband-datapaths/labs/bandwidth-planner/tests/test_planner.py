@@ -53,3 +53,14 @@ def test_fifo_rides_through_a_refresh():
     assert 3400 < level.max() < 4200
     _, over = fifo.fill_levels(150.0, 153.6)
     assert over[-1] > 5 * level.max()           # the average does not fit, so it never stops growing
+
+
+def test_capture_check():
+    import capture_check as c
+
+    assert c.find_repeat(c.demo("good")) is None
+    assert c.find_repeat(c.demo("repeat")) == 8192
+    assert c.counter_holes(c.demo("counter")) == [(40000, 4096)]
+    stuck = c.demo("good").copy()
+    stuck[5::8] = 0
+    assert c.stuck_lanes(stuck) == [5]

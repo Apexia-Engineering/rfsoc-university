@@ -35,7 +35,7 @@ def levels() -> None:
         "x": {"label": "Logic levels (LUTs) between two registers", "min": 0, "max": 20},
         "y": {"label": "Highest clock (MHz)", "min": 50, "max": 2600, "log": True, "ticks": [100, 200, 307.2, 500, 1000, 2000]},
         "series": series,
-        "lines": [{"y": 667, "label": "Clock buffer limit, -1 grade: 667 MHz"}, {"y": 307.2, "label": "307.2 MHz"}],
+        "lines": [{"y": 775, "label": "Clock buffer limit, -2 grade: 775 MHz"}, {"y": 307.2, "label": "307.2 MHz"}],
     })
 
 

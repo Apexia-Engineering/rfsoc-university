@@ -6,7 +6,7 @@
 #
 #   make test                                    VHDL, for a part the no-cost license covers
 #   make test HDL=sv                             SystemVerilog
-#   make test PART=xczu48dr-ffvg1517-1-e         an RFSoC (needs a license that covers it)
+#   make test PART=xczu48dr-ffvg1517-2-e         the RFSoC 4x2 (needs a license that covers it)
 
 set here  [file dirname [file normalize [info script]]]
 set lab   [file dirname $here]

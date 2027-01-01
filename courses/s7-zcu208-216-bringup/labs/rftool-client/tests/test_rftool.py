@@ -50,6 +50,22 @@ def test_no_clock_is_reported(board):
     assert text.endswith("not running")
 
 
+def test_a_bypassed_pll_is_not_a_fault(board):
+    # AMD's second clock setting for the ZCU216 runs one PLL for each kind and hands its output to the others.
+    with connect(board(states={"ADC 225": (15, 0), "DAC 229": (14, 0)})) as t:
+        text, good = rc.report(t, "zcu208")
+    assert "ADC 225   state 15  running;  PLL not in use" in text
+    assert "DAC 229   state 14  waiting for the stream clock and reset;  PLL NOT locked" in text and not good
+    with connect(board(states={"ADC 225": (15, 0)})) as t:
+        assert rc.report(t, "zcu208")[1]
+
+
+def test_lock_status_uses_the_drivers_codes(board):
+    with connect(board(states={"ADC 226": (6, 0)})) as t:
+        assert t.send("GetPLLLockStatus 0 2") == ["0", "2", "1"]
+        assert t.send("GetPLLLockStatus 1 2") == ["1", "2", "2"]
+
+
 def test_wrong_board_id_is_an_error(board):
     with connect(board("zcu216")) as t, pytest.raises(rc.RftoolError, match="wrong board"):
         rc.report(t, "zcu208")

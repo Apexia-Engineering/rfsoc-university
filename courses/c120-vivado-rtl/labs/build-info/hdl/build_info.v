@@ -20,7 +20,7 @@
 
 module build_info #(
   parameter [31:0] GIT_HASH = 32'h00000000,
-  parameter [0:0]  DIRTY    = 1'b0,
+  parameter integer DIRTY   = 0,
   parameter integer WINDOW  = 100000                 // clocks of aclk in a millisecond
 ) (
   (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 aclk CLK" *)
@@ -80,7 +80,7 @@ module build_info #(
     case (rd_addr)
       8'h00:   rd_data = 32'h424C4431;
       8'h04:   rd_data = GIT_HASH;
-      8'h08:   rd_data = {31'd0, DIRTY};
+      8'h08:   rd_data = {31'd0, DIRTY != 0};
       8'h0C:   rd_data = stamp;
       8'h10:   rd_data = {8'd0, adc_khz};
       8'h14:   rd_data = {8'd0, dac_khz};

@@ -5,10 +5,14 @@ sidebar_position: 10
 description: Build designs out of other designs. Component and entity instantiation, port maps and generic maps, the top level, and the constraints file that ties it to pins.
 tools: [ghdl, vivado]
 image: /img/social/f2.png
+weight: useful
+matters: "Large designs are mostly wiring. A wrong connection compiles without a word, and you find it by the pattern in the wrong results."
+engineer_review: pending
 ---
 
 import CodeBlock from '@theme/CodeBlock';
 import faVhd from '!!raw-loader!./labs/structural/rtl/full_adder.vhd';
+import evCarry from '!!raw-loader!./labs/gut-checks/expected/carry.txt';
 
 So far every design has been one entity. Real designs are a tree of them: a top level that instantiates a few large blocks, each of which instantiates smaller ones, down to counters and registers. Writing VHDL that connects existing blocks is called **structural** design, and it is the VHDL version of drawing a schematic.
 
@@ -16,7 +20,7 @@ So far every design has been one entity. Real designs are a tree of them: a top 
 
 ## Instantiating an entity
 
-An instance is a copy of an entity, placed in another architecture and wired up with a **port map**:
+An <Term>instance</Term> is a copy of an entity, placed in another architecture and wired up with a **<Term>port map</Term>**:
 
 ```vhdl
 fa0 : entity work.full_adder
@@ -51,11 +55,11 @@ end component;
 fa0 : full_adder port map (...);
 ```
 
-The component is a socket, and the entity is bound to it at elaboration. It still has uses: instantiating a block whose VHDL source is not available when you analyze, such as vendor IP, or a Verilog module in a mixed-language Vivado project, which the tool binds at elaboration. For your own VHDL, **direct entity instantiation** (`entity work.full_adder`) is shorter and catches a mismatched port at analysis rather than elaboration. This course uses it.
+The component is a socket, and the entity is bound to it at elaboration. It still has uses: instantiating a block whose VHDL source is not available when you analyze, such as vendor <Term>IP</Term>, or a Verilog module in a mixed-language Vivado project, which the tool binds at elaboration. For your own VHDL, **direct entity instantiation** (`entity work.full_adder`) is shorter and catches a mismatched port at analysis rather than elaboration. This course uses it.
 
 ## Generics
 
-A **generic** is a parameter of an entity, fixed when the entity is instantiated. You have met them already: `blinker`'s `HALF_PERIOD` in module 1. The **generic map** sets them, and it comes before the port map:
+A **<Term id="generic-vhdl">generic</Term>** is a parameter of an entity, fixed when the entity is instantiated. You have met them already: `blinker`'s `HALF_PERIOD` in module 1. The **generic map** sets them, and it comes before the port map:
 
 ```vhdl
 blink : entity work.blinker
@@ -100,7 +104,7 @@ Generics make one entity serve many uses: a counter of any width, a FIFO of any 
 
 ## The top level and its constraints
 
-The entity at the root of the tree is the **top level**. Its ports are not wires to another block; they are the FPGA's pins. First Steps makes the point that the HDL alone cannot say which pin each port uses or how fast each clock runs. That information lives in a separate **constraints file**, which for AMD tools is an XDC file written in Tcl commands:
+The entity at the root of the tree is the **top level**. Its ports are not wires to another block; they are the FPGA's pins. First Steps makes the point that the HDL alone cannot say which pin each port uses or how fast each clock runs. That information lives in a separate **<Term>constraints file</Term>**, which for AMD tools is an XDC file written in Tcl commands:
 
 ```tcl
 # Which pin, and what voltage standard
@@ -111,11 +115,11 @@ set_property -dict {PACKAGE_PIN <pin> IOSTANDARD LVCMOS18} [get_ports tx]
 create_clock -name clk -period 10.000 [get_ports clk]
 ```
 
-The pin and voltage come from the board's schematic. The lines are repetitive, which makes them easy to write by copying. Board vendors usually supply a master XDC with every pin listed; you uncomment the ones you use. The capstone in module 17 builds with a constraints file like this.
+The pin and voltage come from the board's schematic. The lines are repetitive, which makes them easy to write by copying. Board vendors usually supply a master XDC with every pin listed; you uncomment the ones you use. The capstone in module 17 builds with a constraints file like this. <FieldNote>A missing clock is worse than a wrong pin. With no `create_clock`, timing analysis has nothing to compare the paths with, so it reports no failures and the build looks perfect. When a timing report is clean, check first that it lists your clock, at the frequency you meant.</FieldNote>
 
 ## Lab: a 4-bit adder from full adders
 
-A **ripple-carry adder** chains full adders: each bit adds its two inputs and the carry from the bit below, and passes its own carry up. The building block is given:
+A **<Term>ripple-carry adder</Term>** chains full adders: each bit adds its two inputs and the carry from the bit below, and passes its own carry up. The building block is given:
 
 <CodeBlock language="vhdl" title="labs/structural/rtl/full_adder.vhd">{faVhd}</CodeBlock>
 
@@ -126,7 +130,32 @@ cd ~/rfsoc-university/courses/f2-vhdl/labs/structural
 make test      # all 512 combinations of a, b and cin
 ```
 
+<GutCheck
+  id="f2-gut-off-by-four"
+  title="How wrong is it?"
+  ask="A test of somebody's `adder4` prints a few of the wrong sums and a total. What is your call?"
+  call="wrong"
+  callWhy={{
+    believe: "Half of all results are wrong. Work out how far off each one is.",
+    check: "The table already tells you where to look. Work out how far off each result is.",
+  }}
+  reasonPrompt="Where is the mistake, and how do you know?"
+  reasons={[
+    {text: "The `full_adder` itself is broken", why: "All four instances use the same `full_adder`. A mistake inside it would spoil every bit position, and the errors would have different sizes."},
+    {text: "The sum has too few bits", why: "Losing the top bit costs 16, not 4."},
+    "Each of these sums is exactly 4 too small, and 4 is what a carry into bit 2 is worth",
+  ]}
+  reason={2}
+  tell="Subtract before you search. Bit 2 is worth 4, so an error of 4, always in the same direction, is one lost carry into bit 2. (It is 4 for all 256 of them: the testbench checks.) That is a single wire: the `cin` of `fa2`, which is tied to `'0'` in this version. It also explains the total, because half of all sums need that carry. You have found the line without opening the file. An error of 8 would point to `fa3`, and errors of many different sizes would point into the adder itself."
+>
+
+<CodeBlock language="text">{evCarry}</CodeBlock>
+
+</GutCheck>
+
 Module 12 shows how a `for ... generate` writes the same chain for any width in five lines. Writing it out once by hand first is the best way to see what generate saves you.
+
+<Ask id="f2-ask-named-association" />
 
 ## What to remember
 

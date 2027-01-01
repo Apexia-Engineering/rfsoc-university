@@ -17,4 +17,4 @@ score:
 weigh:
 	@$(PYTHON) weigh.py
 clean:
-	rm -rf build .yosys-*
+	rm -rf build __pycache__

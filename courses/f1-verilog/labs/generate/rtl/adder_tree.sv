@@ -33,7 +33,7 @@ module adder_tree #(
 
   // ------------------------------------------------ refuse an N that the tree cannot do
   if (N < 2 || (N & (N - 1)) != 0) begin : g_check
-    $error("adder_tree: N must be a power of two, 2 or more");  // synthesis and Verilator stop here
+    $error("adder_tree: N must be a power of two, 2 or more");  // stops Yosys, and Verilator when it lints
   end
 
 `ifndef SYNTHESIS

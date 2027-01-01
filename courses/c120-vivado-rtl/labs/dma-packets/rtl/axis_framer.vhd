@@ -4,7 +4,7 @@
 -- axis_framer: cut an endless stream into packets by adding TLAST.
 -- RFSoC University, 120 module 7 (your turn).
 --
---   beats   packet length, 1 to 65536. Write beats - 1, so that 16 bits are enough
+--   beats_minus_1   packet length minus one: 0 is one beat, 65535 is 65,536 beats
 --
 -- TLAST is high together with the last beat of each packet. Data, TVALID and TREADY
 -- pass straight through, so this adds no latency and no bubbles.
