@@ -1,0 +1,278 @@
+---
+title: "Kit contents and where a balun card fits"
+sidebar_label: "1. Kit contents"
+sidebar_position: 1
+description: Name every card and cable in the ZCU208 and ZCU216 kits, follow one RF channel from the chip to an SMA, and choose the right balun circuit on the XM655 from its data sheet instead of its label.
+tools: [pynq]
+weight: core
+matters: On these boards the path between the converter and your cable is something you build by hand, and most bad first measurements are a patching mistake.
+board_check: pending
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import planner from '!!raw-loader!./labs/xm655-planner/xm655.py';
+
+By the end of this module you can name every card in the box, follow any converter channel from the chip to a cable in your hand, and pick the balun circuit that suits your frequency. That last skill matters more here than on the RFSoC 4x2. There, each SMA has its own balun and you only choose a port. Here you build the RF path yourself from pads, leads and circuits, and the board will happily let you build the wrong one.
+
+**You need:** the kit if you have it, and Python 3 on your laptop. Nothing is powered in this module.
+
+## Two boards, one design
+
+The ZCU208 and the ZCU216 are nearly the same circuit board with a different chip on it. The kits hold the same cards and cables.
+
+| | ZCU208 | ZCU216 |
+| --- | --- | --- |
+| Chip | XCZU48DR, speed grade -2 | XCZU49DR, speed grade -2 |
+| RF-ADCs | 8, up to 5 GSPS | 16, up to 2.5 GSPS |
+| RF-DACs | 8, up to 9.85 GSPS | 16, up to 9.85 GSPS |
+| Channels in each <Term>tile</Term> | 2 | 4 |
+| Clock inputs from the CLK104's cables | ADC tile 225, DAC tile 230 | ADC tile 225, DAC tile 229 |
+| PYNQ image from AMD | yes | no ([module 4](./04-pynq-zcu208.mdx)) |
+
+The trade is plain: the ZCU216 has twice the channels, each at half the sample rate. Both chips have eight converter tiles, four of ADCs (224 to 227) and four of DACs (228 to 231).
+
+AMD's kit flyers list the same box for both:
+
+| Item | What it is for |
+| --- | --- |
+| **<Term>CLK104</Term>** clock card | Makes the clocks the converters run from ([module 5](./05-clock-module.mdx)) |
+| **<Term>XM655</Term>** breakout card | Brings every channel out to cables, with balun circuits beside them |
+| **<Term>XM650</Term>** loopback card | Joins every DAC to an ADC at 4.4 to 5.0 GHz with no cables |
+| 2 Carlisle 8-lead cables | One pad on the XM655 to eight SMA leads |
+| 2 SMA cables | Between balun circuits |
+| 4 short SSMP cables | Clocks from the CLK104 to the board |
+| 6 filters | Two each: low pass to 2500 MHz, band pass 3000 to 4300 MHz, band pass 4900 to 6200 MHz |
+| The rest | 12 V supply, Ethernet and USB cables, microSD card, hand tools, a voucher for a Vivado license locked to the kit's chip |
+
+AMD ships neither board until you have returned an end-use statement, so allow for that in your schedule.
+
+## One channel, from the chip to your hand
+
+Every converter input and output on the chip is a <Term>differential pair</Term>: two pins, P and N, that carry equal and opposite signals. Most test equipment has one coax connector. Something has to convert between them, and that is the <Term>balun</Term>.
+
+On the XM655 the two halves of that job are separate. This is the idea to take from this module.
+
+```mermaid
+flowchart LR
+  A["Chip: P and N of one channel"] --> B["Gold pad on the XM655, JHC1 to JHC8"]
+  B --> C["CoreHC2 cable: one SMA lead for P, one for N"]
+  C --> D["A balun circuit that you choose: P and N in, one SMA out"]
+  D --> E["Your cable, filter or instrument"]
+  C -. "or straight across, with DC blocks" .-> F["P and N leads of another converter"]
+```
+
+- The **pads** come straight from the chip. There is no balun, no capacitor and no protection on them. Each pad holds four channels, and the <Term>CoreHC2</Term> cable splits it into eight leads.
+- The **balun circuits** are sixteen islands on the lower half of the card, eight on the DAC side and eight on the ADC side. Each has two SMAs for P and N, two capacitors, a balun under a metal lid, and one SMA for the single-ended side. They are connected to nothing until you connect them.
+
+So a channel does not belong to a frequency band. Any channel can use any circuit. What you get is the channel you picked at the pad and the band you picked at the circuit.
+
+### Which pad
+
+The silkscreen next to each pad gives the channel and the tile, such as `0_224` for channel 0 of tile 224. In AMD's figures the pads divide up like this:
+
+| | Tiles 228 and 229 (DAC) | Tiles 230 and 231 (DAC) | Tiles 224 and 225 (ADC) | Tiles 226 and 227 (ADC) |
+| --- | --- | --- | --- | --- |
+| Channels 0 and 2 | JHC1 | JHC3 | JHC5 | JHC7 |
+| Channels 1 and 3 | JHC2 | JHC4 | JHC6 | JHC8 |
+
+The ZCU208's chip has two channels in each tile, and they come out as channels 0 and 2. **On a ZCU208 the pads JHC2, JHC4, JHC6 and JHC8 reach nothing.** AMD's evaluation tool calls the same two ADCs `ADC 01` and `ADC 23`, and PYNQ calls them blocks 0 and 1. All three names mean the same two inputs.<FieldNote>Three names for one pin is normal on evaluation boards, because three teams wrote the schematic, the tool and the driver. Make your own table once, from a tone you can see, and stop translating in your head.</FieldNote>
+
+<Quiz
+  id="s7-which-pad"
+  title="Find the pad"
+  questions={[
+    {
+      prompt: "You want ADC tile 226, channel 2, on a ZCU208. Which pad takes the Carlisle cable?",
+      choices: [
+        "JHC7",
+        {text: "JHC8", why: "JHC8 carries channels 1 and 3 of tiles 226 and 227. The ZCU208 has neither."},
+        {text: "JHC5", why: "JHC5 has the right channels but the wrong tiles: 224 and 225."},
+        {text: "JHC3", why: "JHC3 is on the DAC side, tiles 230 and 231."},
+      ],
+      answer: 0,
+      explain: "Tiles 226 and 227 use JHC7 and JHC8, and the even channels are on the odd-numbered pad. `python3 xm655.py --channel ADC 226 2` gives the same answer and tells you which pair of leads it is.",
+    },
+  ]}
+/>
+
+<GutCheck
+  id="s7-gut-dead-channel"
+  title="A dead converter?"
+  call="wrong"
+  callWhy={{
+    believe: "The capture is real, but the conclusion is not. Before you blame a converter, ask whether the pad is connected to one.",
+    check: "You could check, but the table above already answers it: this pad cannot work on this board.",
+  }}
+  reasons={[
+    "Channel 1 does not exist on the ZCU208, so the JHC6 pad leads nowhere",
+    {text: "The level is too low for 1000 MHz", why: "There is no level. The tone is absent, and the two other rows show the setup works."},
+    {text: "ADC tile 224 has no clock", why: "Channel 0 of the same tile gives a clean tone, and both channels share one clock."},
+  ]}
+  reason={0}
+  tell="Two good channels and one silent one on a brand new board: a senior engineer suspects the connection, not the chip, and looks up the pad before touching anything. The ZCU208 uses JHC1, 3, 5 and 7 only."
+>
+
+A bring-up note from a ZCU208 (an example, not a measurement):
+
+```text
+JHC5 pair 1   -10.9 dBFS   tone at 1000 MHz
+JHC5 pair 2   -10.4 dBFS   tone at 1000 MHz
+JHC6 pair 1   noise only
+Conclusion: ADC 224 channel 1 is faulty. Return the board.
+```
+
+</GutCheck>
+
+## Which balun circuit
+
+The silkscreen divides the circuits into four bands. The label is a guide. The balun's data sheet is the specification, and the two do not quite agree:
+
+| Label on the card | Balun | Data sheet band | <Term>Insertion loss</Term>, typical to worst |
+| --- | --- | --- | --- |
+| 10 MHz to 1 GHz | Mini-Circuits TCM2-33WX+ | 10 to 3000 MHz | 0.8 dB mid-band, up to 3.8 dB at the ends |
+| 1 to 4 GHz | Anaren BD1631J50100AHF | **1600 to 3100 MHz** | 0.7 to 1.0 dB |
+| 4 to 5 GHz | Anaren BD3150N50100AHF | **3100 to 5000 MHz** | 0.7 to 0.9 dB |
+| 5 to 6 GHz | Anaren BD4859N50100AHF | 4800 to 5900 MHz | 0.6 to 0.8 dB |
+
+Read the second and third rows again. The circuit labelled 1 to 4 GHz holds a part that is specified from 1.6 to 3.1 GHz. At 1.2 GHz or 3.5 GHz the label says yes and the data sheet says nothing at all. Meanwhile the "low" circuit's balun is good to 3 GHz, and the "4 to 5 GHz" circuit's works from 3.1 GHz. So:
+
+- At **1.0 to 1.6 GHz**, use the low circuit.
+- At **3.1 to 4.0 GHz**, use the 4 to 5 GHz circuit.
+- At **5.9 to 6.0 GHz**, no circuit is at its best. The top one's balun stops at 5.9 GHz. The data sheet of the 4 to 5 GHz circuit's balun has a second column that reaches 7 GHz, with poorer balance.
+- Everywhere else, the label is right.
+
+What happens outside the data sheet band? Loss rises, and so does imbalance: the two halves are no longer equal and opposite. You see the loss as a low level. You do not see the imbalance until you look at the second harmonic.<FieldNote>A balun used out of band rarely fails outright. It gives you a tone at the right frequency that is a few decibels low with a worse second harmonic, and that looks exactly like a problem in the converter. Check the part number before you check the chip.</FieldNote>
+
+The planner in `labs/xm655-planner` holds this table, so you can ask it:
+
+```bash
+cd courses/s7-zcu208-216-bringup/labs/xm655-planner
+python3 xm655.py --freq 3500
+```
+
+```text
+3500 MHz
+  mid  label 1000-4000  BD1631J50100AHF  specified 1600-3100 MHz  label yes data sheet NO
+  high label 4000-5000  BD3150N50100AHF  specified 3100-5000 MHz  label no  data sheet yes
+```
+
+<Quiz
+  id="s7-which-circuit"
+  title="Pick the circuit"
+  questions={[
+    {
+      prompt: "You need to receive a signal at 1.3 GHz. Which circuit do you patch the ADC's two leads to?",
+      choices: [
+        {text: "The one labelled 1 to 4 GHz", why: "Its balun is specified from 1.6 GHz. At 1.3 GHz nobody promises you its loss or its balance."},
+        "The one labelled 10 MHz to 1 GHz",
+        {text: "None: 1.3 GHz needs an external balun", why: "The TCM2-33WX+ in the low circuit is specified up to 3 GHz, so it covers 1.3 GHz with room to spare."},
+      ],
+      answer: 1,
+      explain: "The low circuit's balun runs from 10 MHz to 3 GHz. The label is narrower than the part.",
+    },
+  ]}
+/>
+
+<NumericAnswer
+  id="s7-two-baluns"
+  title="Budget for two baluns"
+  prompt="You loop a DAC to an ADC at 1.8 GHz through two 1 to 4 GHz circuits, one at each end. In the worst case the data sheet allows, how much loss do the two baluns add, in dB?"
+  answer={2}
+  tolerance={0.01}
+  unit="dB"
+  traps={[
+    {value: 1, why: "That is one balun. The signal goes through two: one on the DAC side and one on the ADC side."},
+    {value: 1.4, why: "That is twice the typical loss, 0.7 dB. The question asks for the worst case, 1.0 dB each."},
+  ]}
+  explain="2 × 1.0 = 2.0 dB. Typical parts give 1.4 dB, so about 0.6 dB of a low reading can be nothing but luck with the parts."
+/>
+
+<Limits id="s7-balun-loss" />
+
+<GutCheck
+  id="s7-gut-low-circuit"
+  title="The wrong label"
+  call="believe"
+  callWhy={{
+    check: "You can, but the numbers already add up. 2400 MHz is inside both baluns' data sheet bands, and the difference is within what those data sheets allow.",
+    wrong: "The label says 10 MHz to 1 GHz, but the part in that circuit is specified to 3000 MHz. A tone at 2400 MHz should get through it.",
+  }}
+  reasons={[
+    "The low circuit's balun works to 3 GHz, with a loss that grows toward the ends of its band",
+    {text: "Baluns do not care about frequency", why: "They care a great deal. This works because 2400 MHz is inside both parts' specified bands."},
+    {text: "1.6 dB is too small to matter", why: "It matters if you quote an absolute level. It is believable here because the data sheets predict it."},
+  ]}
+  reason={0}
+  tell="The label on the card is not the specification. TCM2-33WX+: 10 to 3000 MHz, 0.8 dB in the middle and 1.5 dB more than that on average across the band. About 2.3 dB against the other circuit's 0.7 dB is 1.6 dB, which is what the table shows."
+>
+
+One 2400 MHz tone, one channel, two circuits (worked out from the data sheets' typical figures, not measured):
+
+| Circuit used | Level |
+| --- | --- |
+| labelled 1 to 4 GHz | −9.1 dBFS |
+| labelled 10 MHz to 1 GHz | −10.7 dBFS |
+
+</GutCheck>
+
+## The XM650, and where another card would fit
+
+Both RF cards plug into the same two connectors on the main board, which AMD calls RFMC 2.0. You use one card at a time.
+
+The **XM650** is the quick one. It wires all its DAC outputs to ADC inputs through baluns and band-pass filters for the <Term>N79</Term> band, 4.4 to 5.0 GHz. There is nothing to patch and nothing to get wrong, and no way to connect anything of your own. [Module 3](./03-evaluation-tool.mdx) uses it to test every channel in one go.
+
+The **XM655** is the flexible one, and the one the rest of this course uses. Its price is the patching: with two balun circuits per band on each side, you can run two channels at once in any one band, and moving to the next channel means moving two leads.
+
+A third-party balun card would take the XM655's place on those two connectors; Apexia, which publishes this course, is developing one, but it is not a product you can buy, and nothing in this course needs it.
+
+## What the kit does not include
+
+Buy or borrow these before you start, or module 4 will stop on its first step:
+
+- **DC blocks**, SMA, rated past your highest frequency. A direct DAC-to-ADC loopback needs one in every lead. [Module 2](./02-power-fans-levels.mdx) explains why leaving them out gives you a capture of zeros.
+- **Female-to-female SMA adapters**, one for each DC block. Both ends of a direct loopback are male leads, so you need one to join them.<FieldNote>AMD's PYNQ notebook calls this a "male to male" adapter, and AMD's multi-tile sync notebook calls it female to female. Look at the leads in your hand: both are male, so the part between them has two female ends.</FieldNote>
+- **Fixed SMA attenuators**, 10 and 20 dB, for anything that is not the board's own DAC ([S4 module 1](../s4-pynq-bringup/01-kit-power-rf-safety.mdx)).
+- **An SMA torque wrench**, or a light hand.
+
+<NumericAnswer
+  id="s7-dc-block-count"
+  title="Shopping list"
+  prompt="You will loop two DAC channels straight into two ADC channels, lead to lead, with no balun. How many DC blocks do you need?"
+  answer={4}
+  tolerance={0}
+  traps={[
+    {value: 2, why: "That is one per channel. Each channel is a pair, and both P and N need a block."},
+    {value: 8, why: "That puts a block at both ends of every lead. One in each path is enough."},
+  ]}
+  explain="Two channels × two leads = 4 DC blocks, and 4 adapters to go with them."
+/>
+
+<Ask id="s7-ask-balun" />
+
+## Check your work
+
+- [ ] You can point to the CLK104, the XM655 and the XM650 and say what each does.
+- [ ] You can name the pad and the pair of leads for any channel you will use.
+- [ ] You have chosen a balun circuit for your first frequency from the data sheet band, not the label.
+- [ ] You have DC blocks and adapters, or a plan that does not need them.
+
+## What to remember
+
+- On the XM655, the pad picks the channel and the balun circuit picks the band. You join them.
+- The pads are the chip's own pins. The balun circuits are connected to nothing until you patch them.
+- On a ZCU208 only JHC1, JHC3, JHC5 and JHC7 are live.
+- Trust the balun's data sheet, not the label: 1.6 to 3.1 GHz for the circuit marked 1 to 4 GHz.
+- Typical against worst-case balun loss explains a few tenths of a decibel, never six.
+
+<details>
+<summary>The planner: <code>labs/xm655-planner/xm655.py</code></summary>
+
+<CodeBlock language="python" title="labs/xm655-planner/xm655.py">{planner}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>AMD, <a href="https://docs.amd.com/v/u/en-US/ug1410-zcu208-eval-bd">UG1410 v1.0</a> (ZCU208) and <a href="https://docs.amd.com/r/en-US/ug1390-zcu216-eval-bd">UG1390</a> (ZCU216), the appendices on the XM650 and XM655: connector figures, balun part numbers and their specifications. AMD's kit flyers and product briefs for the <a href="https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu208.html">ZCU208</a> and <a href="https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu216.html">ZCU216</a> (box contents, filters). AMD, <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/769228974">XM650, XM655 and CLK104 hardware description</a> (the bands on the silkscreen). DS926 (sample rates). The setup notebooks in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> and <a href="https://github.com/Xilinx/RFSoC-MTS">RFSoC-MTS</a> (adapters, DC blocks, pad photographs).</>}
+/>

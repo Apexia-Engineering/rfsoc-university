@@ -1,0 +1,335 @@
+---
+title: "Gain staging and front ends"
+sidebar_label: "8. Gain staging"
+sidebar_position: 8
+description: Work out the noise figure, intercept point and headroom of a receiver from connector to RF-ADC, and choose the gain that serves the weakest and the strongest signal.
+weight: core
+matters: Between the antenna and the converter somebody has to choose a gain. Too little and weak signals drown, too much and strong ones clip. This is the arithmetic, and it is asked in almost every RF interview.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/cascade/work/cascade.py';
+import chain from '!!raw-loader!./labs/cascade/chain.json';
+import gainTradeoff from './figures/gain-tradeoff.json';
+
+By the end of this module you can take a list of parts, filters, amplifiers and an RF-ADC, and say how weak a signal the receiver can hear, how strong a signal it can stand, and which part to change to move either number. You can also look at a noise floor and tell whether the front end is doing its job.
+
+**You need:** [module 3](./03-converter-specs.mdx) for noise density, Python 3, and the lab in `labs/cascade`. Pure Python, no board.
+
+## The floor under everything
+
+A resistor at a temperature $T$ produces noise, because its electrons are warm. Into a matched load it delivers a power of
+
+$$
+P = k T B
+$$
+
+with $k = 1.38 \times 10^{-23}$ J/K. At 290 K, in one hertz, that is $4.0 \times 10^{-21}$ W, or **−174 dBm**. An antenna port, a terminator and a cable all deliver about this much. In a wider band there is more: −114 dBm in 1 MHz, −94 dBm in 100 MHz. No receiver connected to them can see less <Term>thermal noise</Term> than that.
+
+The <Term>noise figure</Term> says how much worse a real part is. It is the number of decibels by which the signal-to-noise ratio drops from input to output, when the noise at the input is $kT$. A perfect part has 0 dB. Nothing has less.
+
+### The RF-ADC's noise figure
+
+An RF-ADC is a part like any other, so it has one too, although the data sheet does not print it. Its noise density is −154 dBFS/Hz and full scale is +1 dBm. So referred to its input it makes −153 dBm in every hertz. The source delivers −174. The difference is the noise figure:
+
+$$
+\text{NF} = P_\text{FS} + \text{NSD} + 174 = 1 - 154 + 174 = \mathbf{21 \text{ dB}}
+$$
+
+That is a very noisy receiver. A good amplifier has 1 dB. This is not a criticism of the RF-ADC. A converter is built to take a volt, and it pays for that with noise. It is the reason why there is always an amplifier in front of it.
+
+<NumericAnswer
+  id="f5-adc-noise-figure"
+  title="A quad tile"
+  prompt="The quad RF-ADC tiles of the same family run at up to 2.5 GSPS, with −150.5 dBFS/Hz of idle noise and the same full scale of +1 dBm. What is their noise figure, in dB?"
+  answer={24.5}
+  tolerance={0.1}
+  unit="dB"
+  traps={[
+    {value: 22.5, why: "Full scale is above 0 dBm, so add 1 dB instead of taking it off."},
+    {value: 23.5, why: "That leaves out the full-scale level. dBFS/Hz becomes dBm/Hz when you add +1 dBm."},
+  ]}
+  explain="1 − 150.5 + 174 = 24.5 dB. Half the sample rate, half the sub-ADCs, and 3.5 dB more noise in every hertz."
+/>
+
+## Friis: the first stages decide
+
+Put an amplifier with gain $G_1$ and noise figure $F_1$ in front of a part with noise figure $F_2$, all as plain ratios. Count the noise at the amplifier's input, in units of $kT$. The source and the amplifier give $F_1$. The second part adds $F_2 - 1$ at **its** input, and seen from the front that is divided by the gain:
+
+$$
+F = F_1 + \frac{F_2 - 1}{G_1} + \frac{F_3 - 1}{G_1 G_2} + \dots
+$$
+
+This is the <Term>Friis formula</Term>. It says that the noise of each stage is hidden by all the gain before it. Two rules follow, and they explain most receiver block diagrams:
+
+- **The first amplifier decides**, if it has enough gain.
+- **Loss before the first amplifier cannot be hidden.** A passive part with 2 dB of loss has a noise figure of 2 dB and a gain of −2 dB. Work it through the formula and you find that the 2 dB adds to everything behind it, in full.
+
+<NumericAnswer
+  id="f5-friis"
+  title="Two stages"
+  prompt="A front end with 3 dB of noise figure and 20 dB of gain feeds an RF-ADC with a noise figure of 21 dB. What is the noise figure of the whole, in dB?"
+  answer={5.1}
+  tolerance={0.05}
+  unit="dB"
+  traps={[
+    {value: 4.0, why: "21 − 20 = 1 dB, added in decibels. The formula adds ratios, not decibels."},
+    {value: 3.0, why: "20 dB is not enough to hide a 21 dB converter. It adds as much as half of the front end's own noise."},
+    {value: 24.0, why: "Noise figures do not add up like losses when there is gain in between."},
+  ]}
+  explain="F = 10^0.3 + (10^2.1 − 1)/10^2 = 1.995 + 1.249 = 3.244, which is 5.11 dB. The front end alone would give 3 dB, so the converter costs 2.1 dB."
+/>
+
+### A worked receiver
+
+Here is a chain for a band near 3.5 GHz. The parts are examples with ordinary numbers, not recommendations. The lab prints this table from `chain.json`:
+
+```text
+stage             gain     NF    IIP3    gain so far   NF so far
+band filter 1     -1.0    1.0       -          -1.0        1.00
+LNA               20.0    1.5    12.0          19.0        2.50
+band filter 2     -2.0    2.0       -          17.0        2.52
+driver amp        14.0    4.0    21.0          31.0        2.59
+balun and pad     -4.0    4.0       -          27.0        2.59
+RF-ADC             0.0   21.0    30.0          27.0        3.15
+whole receiver: NF 3.15 dB, input IP3 0.2 dBm
+full scale at the connector: -26.0 dBm
+RF-ADC floor rises 9.2 dB when the front end is connected
+weakest signal with 10 dB SNR in 1 MHz: -100.8 dBm
+```
+
+Read the last column from top to bottom, because that is where the lesson is. The filter costs its full 1 dB. The <Term>LNA</Term> brings it to 2.5, the sum of the two. After that, a second filter with twice the loss adds **0.02 dB**, and an amplifier with a poor 4 dB noise figure adds 0.07. Behind 20 dB of gain hardly anything matters. Then the RF-ADC, with 21 dB, still manages to add more than half a decibel, in spite of 27 dB of gain.
+
+<GutCheck
+  id="f5-gut-impossible-nf"
+  title="A record noise figure"
+  ask="A contractor delivers a front end: a band filter with 1.2 dB of loss at the connector, then an LNA with 0.9 dB of noise figure and 22 dB of gain, then the RF-ADC. The report quotes 1.9 dB for the whole receiver. Do you accept it?"
+  call="wrong"
+  callWhy={{believe: "Add up what comes before any gain: the loss of the filter and the noise figure of the LNA.", check: "You can reject this without measuring. Two numbers in the report already add up to more than the total."}}
+  reasons={[
+    "1.2 dB of loss in front of a 0.9 dB amplifier is 2.1 dB already, before the RF-ADC adds anything",
+    {text: "An LNA cannot have a noise figure below 1 dB", why: "Good ones do at these frequencies. That number is believable."},
+    {text: "22 dB of gain is too much", why: "It is rather too little, as the RF-ADC's share shows. It does not make the result impossible, though."},
+  ]}
+  reason={0}
+  tell="Loss before the LNA adds dB for dB: 1.2 + 0.9 = 2.1, and nothing later can take it back. With the RF-ADC behind 20.8 dB of net gain the true figure is about 4.2 dB. Ask how the 1.9 was measured. A forgotten cable loss in the calibration would do it."
+>
+
+```text
+Receiver noise figure
+  measured at 3500 MHz, high gain, DSA 0 dB:   1.9 dB
+  band filter insertion loss:                  1.2 dB
+  LNA noise figure (data sheet):               0.9 dB
+  LNA gain:                                   22.0 dB
+```
+
+</GutCheck>
+
+<Limits id="f5-receiver-nf" />
+
+## How much gain?
+
+More gain hides the converter better. It also brings strong signals closer to full scale, one dB for one dB. So there is a best amount, and it is easy to see:
+
+<Plot data={gainTradeoff} alt="Two curves against front-end gain from 0 to 50 dB. Noise figure falls from 21 dB to 5 dB at 20 dB of gain and flattens near 3 dB. The distance from noise to full scale in 1 MHz stays near 94 dB up to 10 dB of gain and then falls by one dB for each dB" caption="Computed, for a front end with a 3 dB noise figure and an RF-ADC with 21 dB." />
+
+Up to about 15 dB, each dB of gain buys nearly a dB of sensitivity and costs almost no range. Beyond about 30 dB, each dB costs a dB of range and buys nothing. The useful region is in between:
+
+| Front-end gain | Noise figure of the receiver | RF-ADC floor rises by | Full scale at the connector |
+| --- | --- | --- | --- |
+| 10 dB | 11.6 dB | 0.6 dB | −9 dBm |
+| 18 dB | 6.0 dB | 3.0 dB | −17 dBm |
+| 24 dB | 4.0 dB | 7.0 dB | −23 dBm |
+| 30 dB | 3.3 dB | 12.3 dB | −29 dBm |
+| 40 dB | 3.0 dB | 22.1 dB | −39 dBm |
+
+The third column is the one to take to the bench, because you can **see** it. Note the RF-ADC's noise floor with its input terminated, then connect the front end with *its* input terminated. The floor should come up. If the rise is $r$ decibels, the converter spoils the sensitivity by
+
+$$
+-10 \log_{10}\left(1 - 10^{-r/10}\right) \text{ dB}
+$$
+
+A rise of 3 dB means the converter is half of the noise and costs 3 dB. A rise of 10 dB means it costs 0.5 dB.
+
+<Limits id="f5-floor-rise" />
+
+<GutCheck
+  id="f5-gut-dead-lna"
+  title="The front end is on. Is it?"
+  ask="You built the worked receiver above and terminated its input. This is what you read. Would you go on to test sensitivity?"
+  call="check"
+  callWhy={{believe: "The table above says what the rise should be for this chain. How far off is 0.8 dB?", wrong: "The readings themselves are possible: some noise arrived. What they say about the front end is the worrying part."}}
+  reasons={[
+    "The floor rose by 0.8 dB where this chain should give about 9. The gain is missing",
+    {text: "The floor should not move at all", why: "It should: the front end's amplified noise is supposed to be above the converter's own."},
+    {text: "−94.5 dBFS per bin is too high for an RF-ADC", why: "With 8192 samples and a Hann window it is exactly what −154 dBFS/Hz looks like."},
+  ]}
+  reason={0}
+  tell="Measure the supply current of the LNA before you do anything else. An amplifier without power does not disappear: it turns into an attenuator, and the rest of the chain still delivers a little noise. Ten seconds with a meter, or with a finger on a warm amplifier, saves an afternoon of tuning."
+>
+
+```text
+8192 samples, Hann window, averaged, DSA 0 dB
+RF-ADC input terminated:                 floor -94.5 dBFS per bin
+front end connected, its input terminated: floor -93.7 dBFS per bin
+```
+
+</GutCheck>
+
+<GainChainExplorer />
+
+## The strong end
+
+Full scale is +1 dBm **at the RF-ADC**. With 27 dB of gain in front, full scale at the connector is −26 dBm. Write that number on the block diagram. Whoever connects an antenna needs it more than anything else you have computed.
+
+Before the converter clips, the amplifiers bend. [Module 5](./05-spurs.mdx) introduced the intercept point, <Term>IP3</Term>. To find it for a chain, move each stage's input IP3 to the connector by taking off the gain in front of it, and add the inverses, as you add resistors in parallel:
+
+$$
+\frac{1}{\text{IIP3}} = \frac{1}{\text{IIP3}_1} + \frac{G_1}{\text{IIP3}_2} + \frac{G_1 G_2}{\text{IIP3}_3} + \dots \qquad \text{in milliwatts}
+$$
+
+Compare it with Friis. There, gain in front **hides** the noise of later stages. Here, gain in front **exposes** their nonlinearity. The first stage decides the noise and the last stages decide the linearity. That is the whole conflict of receiver design in two formulas.
+
+In the worked chain the contributions, referred to the connector, are +13 dBm for the LNA, +4 for the driver and +3 for the RF-ADC. The driver and the converter share the blame.<FieldNote>A well-balanced chain looks like this: no single stage is far worse than the others. If one amplifier's intercept is 15 dB better than the rest at the connector, you are paying for current that buys nothing. If one is 15 dB worse, you know what to change.</FieldNote>
+
+For a smooth third-order curve, the gain drops by 1 dB at a level 9.6 dB below the intercept point. That is the <Term>1 dB compression point</Term>. Keep peaks well below it.
+
+### The attenuator
+
+Gen 3 RF-ADCs have a step attenuator, the <Term>DSA</Term>, from 0 to 27 dB. It is the last thing before the converter, so it trades in the friendliest way: 10 dB more headroom, and the noise figure of the **converter** goes up by 10 dB while the front end's stays hidden in front. The worked receiver with the DSA at 10 dB:
+
+```text
+whole receiver: NF 6.35 dB, input IP3 3.0 dBm
+full scale at the connector: -16.0 dBm
+RF-ADC floor rises 2.4 dB when the front end is connected
+```
+
+10 dB of headroom for 3.2 dB of noise figure. That is a good bargain when a strong signal is on the air, and a bad one when it is not, which is why receivers switch it.
+
+One limit is not about performance. DS926 allows more than full scale at the RF-ADC's pins, up to **+14.6 dBm**, only while the DSA is at 15 dB or more. At less attenuation, stay at or below full scale. An amplifier that can deliver +20 dBm into the RF-ADC is a plan for replacing the RFSoC.
+
+<NumericAnswer
+  id="f5-connector-full-scale"
+  title="What can arrive?"
+  prompt="A receiver has 24 dB of net gain in front of an RF-ADC with full scale at +1 dBm, and the DSA is set to 6 dB. What level at the connector, in dBm, drives the converter to full scale?"
+  answer={-17}
+  tolerance={0.1}
+  unit="dBm"
+  traps={[
+    {value: -29, why: "The attenuator makes room. It raises the level the connector can take."},
+    {value: -23, why: "That is with the DSA at 0 dB."},
+    {value: 31, why: "Gain in front lowers the level that the connector can take. Subtract it."},
+  ]}
+  explain="+1 − 24 + 6 = −17 dBm. At the pins that is +7 dBm, which is above full scale with less than 15 dB of attenuation, so the data sheet does not promise it is safe. Treat it as a limit not to be reached."
+/>
+
+## Signals are not sine waves
+
+Full scale is about **peaks**. A sine's peaks are 3 dB above its average power. A wide modulated signal is different. An OFDM signal is the sum of many carriers, and now and then they line up. Its <Term>peak-to-average ratio</Term> is 10 dB or more, and it behaves like Gaussian noise. For such a signal at an average level of $L$ dBFS, the fraction of samples beyond full scale is
+
+$$
+p = \operatorname{erfc}\left(10^{-L/20}\right)
+$$
+
+```python
+import math
+for level in (-6, -9, -12, -15):
+    p = math.erfc(10 ** (-level / 20))
+    print(f"{level:4d} dBFS average: one sample in {1 / p:,.0f} clips, {p * 4915.2e6:,.0f} a second")
+```
+
+```text
+  -6 dBFS average: one sample in 209 clips, 23,477,854 a second
+  -9 dBFS average: one sample in 14,869 clips, 330,569 a second
+ -12 dBFS average: one sample in 55,518,479 clips, 89 a second
+ -15 dBFS average: one sample in 548,007,821,746,307 clips, 0 a second
+```
+
+Three dB of average level separate "never" from "every 0.01 seconds", and three more separate that from "all the time". So set the average of a wide signal near −12 dBFS and not higher.
+
+<Limits id="f5-average-level" />
+
+And add up **everything** in the band, not only your signal. Two equal tones have peaks twice as high as one, 6 dB. In a direct sampling receiver the converter sees the whole band filter's width, so the sum of all strangers in that width counts as well.
+
+## Where the filter goes
+
+A band filter has loss, and its place in the chain decides what that loss costs:
+
+| | Noise figure of the chain | What is protected |
+| --- | --- | --- |
+| 3 dB filter, then a 30 dB LNA, then the RF-ADC | 4.9 dB | LNA and RF-ADC |
+| 30 dB LNA, then the 3 dB filter, then the RF-ADC | 2.2 dB | RF-ADC only |
+
+The second order is 2.7 dB more sensitive, and a strong station outside the band can overload the LNA. Most receivers split the work: a gentle low-loss filter in front, and a sharp one behind the first amplifier. That is what the worked chain does. The anti-alias job from [module 6](./06-frequency-planning.mdx) belongs to both together, and it includes the amplifier's own noise: without a filter **after** the last amplifier, its noise from every other Nyquist zone folds into your band.
+
+<Quiz
+  id="f5-noise-folding"
+  title="The filter that looks unnecessary"
+  questions={[
+    {
+      prompt: "A receiver has a sharp band filter in front, then 40 dB of wideband gain, then the RF-ADC. A reviewer says the second filter, just before the RF-ADC, can be left out because nothing from outside the band is left. What happens if you follow the advice?",
+      choices: [
+        {text: "Nothing: the first filter has removed the other zones", why: "It removed the signals from outside. The amplifiers behind it make new noise at all frequencies."},
+        "The amplifiers' noise from every zone within their bandwidth folds onto the band, and the noise figure gets several dB worse",
+        {text: "The RF-ADC clips", why: "Possible if the noise is strong enough, but the first effect is a higher floor."},
+      ],
+      answer: 1,
+      explain: "If the amplifiers and the RF-ADC pass 0 to 6 GHz, about two and a half zones of noise add up where one should be: 10 log10(2.5) = 4 dB. The filter before the RF-ADC is there for the noise, not for the signals.",
+    },
+  ]}
+/>
+
+## The lab: a receiver budget
+
+`labs/cascade/work/cascade.py` leaves five functions to you: the RF-ADC's noise figure, Friis, the cascaded intercept point, IM3 from an intercept point, and sensitivity.
+
+```bash
+cd courses/f5-rf-sampling/labs/cascade
+make test
+python3 work/cascade.py
+python3 work/cascade.py --dsa 10
+python3 work/cascade.py --bypass LNA
+```
+
+Then make it yours. Copy `chain.json`, put in real parts from real data sheets, and find the chain that hears −100 dBm in 1 MHz and survives −15 dBm with the DSA on. You will meet that receiver again in [module 10](./10-receiver-plan.mdx).
+
+<Ask id="f5-ask-gain" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/cascade`.
+- [ ] You can estimate a chain's noise figure in your head: losses in front, plus the LNA, plus a bit for the converter.
+- [ ] You can say what full scale is at the connector of any chain, with and without the DSA.
+- [ ] You know how far the noise floor should rise when you connect your front end, before you connect it.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `test_loss_in_front_adds_to_the_noise_figure_decibel_for_decibel` fails | The running gain was not updated with the loss | Multiply by every stage's gain, including gains below 1 |
+| `test_two_equal_ip3s_cost_three_db` fails | Intercepts were added in dB, or only the lowest was kept | Add the inverses in milliwatts |
+| On a bench, the floor rises by 20 dB or more | Too much gain, or an amplifier oscillates | Look at a wide spectrum for a hump or a line that moves when you touch the board |
+| On a bench, weak signals are fine until a strong one appears | A stage compresses, or the strong signal's phase noise skirt covers the channel | Raise the DSA. If that helps, it was the converter. If not, look at the amplifiers and at [module 4](./04-clock-jitter.mdx) |
+
+<details>
+<summary>The starter and the chain</summary>
+
+<CodeBlock language="python" title="labs/cascade/work/cascade.py">{starter}</CodeBlock>
+
+<CodeBlock language="json" title="labs/cascade/chain.json">{chain}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Thermal noise is −174 dBm/Hz. An RF-ADC by itself has a noise figure of about 21 dB.
+- Loss before the first amplifier adds to the noise figure in full. Everything behind enough gain hardly counts.
+- Gain hides noise and exposes nonlinearity. Choose it so the RF-ADC's floor rises by 6 to 10 dB, and stop there.
+- Write full scale at the connector on the drawing. Count peaks, not averages, and every signal in the band.
+- Put a filter after the last amplifier too. Its noise folds like anything else.
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a>: RF-ADC full scale, maximum input with the DSA, attenuation range, idle noise density for dual and quad tiles, IM3 at 3.5 GHz. H. T. Friis, "Noise Figures of Radio Receivers", Proc. IRE 32(7), 1944. W. Kester, <a href="https://www.analog.com/media/en/training-seminars/tutorials/MT-006.pdf">MT-006, ADC Noise Figure</a>, Analog Devices. The parts in the worked chain are examples with round numbers, not products. The cascades, the clipping rates and the gain table are computed here.</>}
+/>

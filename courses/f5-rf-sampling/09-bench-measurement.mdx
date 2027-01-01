@@ -1,0 +1,356 @@
+---
+title: "Bench measurement: analyzers and generators"
+sidebar_label: "9. Bench measurement"
+sidebar_position: 9
+description: What a spectrum analyzer's settings really do, how to tell your circuit's spurs from the instrument's, and how to keep a signal generator from ruining a converter measurement.
+weight: core
+matters: A measurement is a claim, and the instrument is part of it. Engineers who can say "that line is the analyzer's" in ten seconds are trusted with the hard measurements.
+engineer_review: pending
+rfsoc_book:
+  chapters: [5]
+  notebooks: [C2]
+  note: Notebook C2 turns an RFSoC into a spectrum analyzer. Resolution, windows and averaging are the same ideas there, in FFT form.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import analyzerLab from '!!raw-loader!./labs/analyzer/analyzer.py';
+import saRbw from './figures/sa-rbw.json';
+import saAttenuator from './figures/sa-attenuator.json';
+
+By the end of this module you can set up a spectrum analyzer on purpose instead of by habit, turn its noise reading into dBm/Hz, prove whether a spur belongs to your circuit, to the analyzer or to the generator, and plan a setup that measures an RF-ADC and not the equipment around it.
+
+**You need:** [modules 3](./03-converter-specs.mdx) and [5](./05-spurs.mdx), and Python 3 with NumPy for the virtual analyzer in `labs/analyzer`. No bench. If you have one, every test here can be done on it.
+
+## The analyzer is a receiver
+
+Open the block diagram of any spectrum analyzer and you find module 2 again:
+
+```mermaid
+flowchart LR
+  A[Input attenuator] --> P[Preamplifier, on or off] --> M((Mixer)) --> R[RBW filter] --> D[Detector] --> V[VBW filter] --> S[Screen]
+  L[Sweeping LO] --> M
+```
+
+It is a superheterodyne whose LO sweeps. Everything you know about receivers applies: it has a noise figure, an intercept point and a full scale, and the attenuator trades between them. The maker has added one convenience that causes half of the confusion. The screen shows the level **at the connector**. Whatever the attenuator takes away, the display adds back.
+
+Modern instruments digitize the IF, and many use an FFT instead of a swept filter for narrow spans. The settings keep their names and their meaning.
+
+## RBW: two jobs in one knob
+
+The <Term>RBW</Term> is the width of the filter that the analyzer looks through. It does two things at once.
+
+**It decides what you can tell apart.** Two lines closer together than the RBW become one. A weak line beside a strong one needs an RBW much narrower than the distance between them, because the filter's skirts are wide.
+
+**It decides how much noise gets in.** Noise power goes with bandwidth, so ten times less RBW is 10 dB less noise on the screen. A tone does not change, because all its power goes through any filter that is centred on it.
+
+<Plot data={saRbw} alt="Two analyzer traces of the same two tones at 2400 and 2401 MHz. With 100 kHz RBW the noise is near minus 90 dBm and the lines are wide. With 10 kHz it is near minus 100 dBm, the lines are narrow, and small lines beside the tones stand out" caption="Simulated analyzer: same signal, two RBW settings." />
+
+That gives you the fastest test in this module. Is the thing you see a line or noise? Change the RBW by ten.
+
+<Limits id="f5-rbw-step" />
+
+The price of a narrow RBW is time. A filter of width RBW needs about 1/RBW seconds to respond, and the sweep takes span/RBW steps, so the sweep time goes as
+
+$$
+t \sim \frac{\text{span}}{\text{RBW}^2}
+$$
+
+Ten times narrower is a hundred times slower. Instruments that use an FFT do many RBWs at once and escape most of this.
+
+### From the screen to dBm/Hz
+
+To compare noise with a data sheet, take the RBW out again:
+
+$$
+\text{density} = \text{reading} - 10 \log_{10}(\text{RBW in Hz}) - \text{small corrections}
+$$
+
+<NumericAnswer
+  id="f5-noise-density-reading"
+  title="Read a density"
+  prompt="An analyzer shows noise at −95.0 dBm with a 30 kHz RBW, using its RMS detector. Ignoring the small corrections, what is the noise density, in dBm/Hz?"
+  answer={-139.8}
+  tolerance={0.1}
+  unit="dBm/Hz"
+  traps={[
+    {value: -50.2, why: "Going from 30 kHz to 1 Hz lets in less noise. Subtract."},
+    {value: -109.8, why: "That divides by 30, not by 30000. The RBW must be in hertz."},
+    {value: -184.5, why: "Noise is a power, so it is 10 log10, not 20."},
+  ]}
+  explain="−95.0 − 44.8 = −139.8 dBm/Hz. The corrections are fractions of a dB to 2.5 dB, and the next section says where they come from. The analyzer's noise marker does all of this for you."
+/>
+
+## VBW, detectors and averaging
+
+<Term>VBW</Term> smooths the trace **after** the detector. It makes the noise look like a line instead of grass. It does not lower the noise. If you can see the trace getting lower as you narrow the VBW, you are seeing the next effect.
+
+A screen has a thousand points and the analyzer has far more readings than that. The <Term>detector</Term> decides which reading to draw. For a steady tone every detector gives the same answer. For noise they do not:
+
+```bash
+cd courses/f5-rf-sampling/labs/analyzer
+python3 analyzer.py --detectors
+```
+
+```text
+noise of -140.0 dBm/Hz in a 30 kHz RBW: -95.2 dBm expected
+  RMS detector           -95.0 dBm    +0.2 dB
+  sample detector        -95.0 dBm    +0.2 dB
+  log (video) average    -97.5 dBm    -2.3 dB
+  peak detector          -90.7 dBm    +4.5 dB
+  negative peak         -107.4 dBm   -12.2 dB
+```
+
+The same noise, 17 dB apart. The 0.2 dB is real: a filter's **noise bandwidth** is a little wider than its −3 dB width, 6% for this one. The −2.5 dB between the log average and the RMS is arithmetic: the average of the logarithm of noise power is 2.51 dB below the logarithm of its average. Averaging in dB reads noise low, always by this amount. The peak detector's excess grows with the number of readings in each point, so it changes with span and sweep time.<FieldNote>Most analyzers start up with a peak detector, because it never misses a narrow line. That is right for finding spurs and wrong for measuring noise. Before you write a noise number down, look for the words RMS, average or noise marker on the screen.</FieldNote>
+
+<Quiz
+  id="f5-detector-choice"
+  title="Choose the detector"
+  questions={[
+    {
+      prompt: "You want the noise density of an RF-DAC, to compare with the data sheet. Which settings?",
+      choices: [
+        {text: "Peak detector, maximum hold over 100 sweeps", why: "That shows the highest noise ever seen. It climbs for as long as you let it run."},
+        "RMS detector or the noise marker, in a place with no lines, and a reading long enough to settle",
+        {text: "Peak detector with a very narrow VBW", why: "Smoothing follows the detector, so you would smooth the peaks. It still reads high."},
+      ],
+      answer: 1,
+      explain: "Noise is an average power, so average the power. Stay away from the tone's skirt and from spurs.",
+    },
+    {
+      prompt: "Two engineers measure the same noise. One gets −97.5 dBm, the other −95.0. Same RBW, same instrument. Most likely reason?",
+      choices: [
+        "One averaged the trace in dB and the other averaged power",
+        {text: "One analyzer is out of calibration", why: "It is the same instrument."},
+        {text: "The noise changed", why: "Possible, but a difference of exactly 2.5 dB has a well-known cause."},
+      ],
+      answer: 0,
+      explain: "2.51 dB is the signature of log averaging. Numbers like this one are worth recognizing: they turn an argument into a setting.",
+    },
+  ]}
+/>
+
+<WindowExplorer />
+
+## What you cannot see
+
+With nothing connected the analyzer shows its own noise, the <Term>DANL</Term>. An analyzer that reads −110 dBm in a 10 kHz RBW has −150 dBm/Hz, or a noise figure of 24 dB. Compare that with the RF-DAC in module 7, whose noise goes down to −166 dBm/Hz. Connect it and you will see −150: the analyzer, not the DAC.
+
+Two things help. Take the attenuator to 0 dB, because every dB of attenuation raises the displayed noise by a dB. And switch on the **preamplifier**, which hides the mixer's noise as an LNA does in any receiver. Both make the analyzer easier to overload, and that is the next section.
+
+<Limits id="f5-analyzer-floor" />
+
+<NumericAnswer
+  id="f5-hidden-noise"
+  title="What does it read?"
+  prompt="An RF-DAC makes −160 dBm/Hz of noise, and the analyzer itself has −150 dBm/Hz. What density do you read with the DAC connected, in dBm/Hz?"
+  answer={-149.6}
+  tolerance={0.1}
+  unit="dBm/Hz"
+  traps={[
+    {value: -160, why: "You cannot see below the analyzer's own noise. The two add."},
+    {value: -140, why: "Powers add, not decibels."},
+    {value: -155, why: "Adding powers never gives something between the two. The sum is above the larger."},
+  ]}
+  explain="10^(−15) + 10^(−16) = 1.1×10⁻¹⁵, which is −149.6 dBm/Hz. The DAC moved the trace by 0.4 dB. If connecting your device moves the floor by less than 3 dB, you are mostly measuring the instrument."
+/>
+
+## Whose spur is it?
+
+Turn the signal up and the analyzer's own mixer starts to make harmonics and intermodulation. They look exactly like your circuit's, in the same places, because they are made from the same signal. What matters is the level at the mixer, the <Term>mixer level</Term>: the input level minus the attenuation.
+
+The attenuator is how you find out. Add 10 dB of attenuation and work out what each kind of line does on the **screen**, where 10 dB is added back:
+
+| The line is | At the mixer it falls by | On the screen it moves by |
+| --- | --- | --- |
+| A real signal from your circuit | 10 dB | 0 dB |
+| The analyzer's second harmonic or second-order product | 20 dB | −10 dB |
+| The analyzer's third-order product | 30 dB | −20 dB |
+| The analyzer's own residual line, or its noise | 0 dB | +10 dB |
+
+A real signal is the only thing that does not move. Here is the virtual analyzer in the lab, looking at two tones of −10 dBm:
+
+```bash
+python3 analyzer.py --attenuator-test --rbw 3
+```
+
+```text
+3 kHz RBW. Readings in dBm at the connector:
+attenuator             0 dB    10 dB    20 dB    30 dB
+tone 1                -10.0    -10.0    -10.0    -10.0
+tone 2                -10.0    -10.0    -10.0    -10.0
+IM3, low side         -61.7    -82.2    -75.5    -74.6
+IM3, high side        -61.7    -82.2    -75.5    -74.6
+line at 2404.5        -82.0    -82.0    -81.8    -80.3
+line at 2396.7        -97.9    -87.9    -77.9    -67.9
+noise, no line       -115.0   -105.0    -95.0    -85.0
+```
+
+Name them before you read on. The line at 2404.5 MHz stays at −82: it is real. At 30 dB it reads a little high because the noise is coming up underneath. The line at 2396.7 rises by 10 dB each time, together with the noise: the analyzer makes it. And the two IM3 lines do something odd.
+
+<GutCheck
+  id="f5-gut-best-reading"
+  title="The best number on the page"
+  ask="From the table above, an engineer writes in the report: 'IM3 of the device at two tones of −10 dBm: −72.2 dBc, measured with 10 dB of attenuation, where the analyzer adds the least.' Would you let it stand?"
+  call="check"
+  callWhy={{believe: "Look at the next column. If 10 dB were enough attenuation, what should 20 dB have changed?", wrong: "You may be right, but one row of one table cannot prove it yet. What would settle it is more attenuation."}}
+  reasons={[
+    "The reading still changed from 10 to 20 dB, and it went up. At 10 dB the analyzer's product was still there, and it was partly cancelling the device's",
+    {text: "10 dB of attenuation is not allowed for IM3 tests", why: "There is no such rule. What counts is whether the reading has stopped changing."},
+    {text: "−72 dBc is too good for a real device", why: "Plenty of devices do that. It is the trend that gives the reading away."},
+  ]}
+  reason={0}
+  tell="A reading is finished when more attenuation stops changing it. Here it settles near −75 dBm, which is −65 dBc: 7 dB worse than the report. Two products at the same frequency add like arrows, and when they point opposite ways they cancel. So the lowest reading is not the best one. It is the one most likely to be an accident."
+>
+
+```text
+attenuator             0 dB    10 dB    20 dB    30 dB
+IM3, low side         -61.7    -82.2    -75.5    -74.6     dBm
+each tone at -10 dBm
+```
+
+</GutCheck>
+
+<Plot data={saAttenuator} alt="Two analyzer traces of the same two tones with 0 dB and 20 dB of attenuation. At 0 dB the third-order lines at 2399 and 2402 MHz stand at minus 62 dBm. At 20 dB they are near minus 75 and the noise floor is 20 dB higher" caption="Simulated analyzer: the same device at two attenuator settings. Less attenuation shows less noise and more of the analyzer's own distortion." />
+
+<Limits id="f5-attenuator-step" />
+
+How sure can you be when two products share a frequency? If the analyzer's is $d$ dB below the device's, the reading can be off by $20 \log_{10}(1 \pm 10^{-d/20})$. At $d$ = 10 dB that is +2.4 or −3.3 dB. At 20 dB it is less than 1 dB either way. So aim to have the instrument's own products 20 dB below what you are measuring.
+
+More ways to unmask a line, for when the attenuator is not conclusive:
+
+- **Terminate the input.** What is left is the instrument's.
+- **Change the span or the centre frequency.** A residual that depends on the analyzer's LO jumps. A real line keeps its frequency.
+- **Switch the preamplifier off.** It overloads first.
+- **Put a fixed pad at the input.** It does what the attenuator does, and it cannot be undone by an automatic setting.
+- **Filter the strong signal out.** If the spur goes with it, something after the filter was making it.
+
+## The generator has faults too
+
+Now turn round. You want to measure an RF-ADC, so the generator is the reference. Is it good enough? Take a real one: the specifications of the R&S SMB100A, a common mid-range generator, give for a 3.5 GHz output:
+
+| | Generator | What you want to measure on the RF-ADC |
+| --- | --- | --- |
+| Harmonics | below −30 dBc | second harmonic, −59 dBc |
+| Nonharmonic lines | below −58 dBc, −72 typical | SFDR, 82 dBc |
+| Wideband noise | below −142 dBc/Hz at 10 MHz offset | noise, −151 dBFS/Hz |
+
+On every row the generator is **worse** than the converter. This is normal. The converter is not bad at its job, and neither is the generator. But connect them with a cable and you have measured the generator.
+
+<NumericAnswer
+  id="f5-generator-noise"
+  title="Whose noise is it?"
+  prompt="A generator has −142 dBc/Hz of wideband noise, flat and at every offset. Feed it straight into an RF-ADC at 4915.2 MSPS. What SNR does that noise alone allow over the first Nyquist zone, in dB? Count only the noise within one zone."
+  answer={48.1}
+  tolerance={0.1}
+  unit="dB"
+  traps={[
+    {value: 142, why: "That is the noise in one hertz. Add it up over 2457.6 MHz."},
+    {value: 45.1, why: "The zone is fs/2 wide, not fs."},
+    {value: 56, why: "That is what the RF-ADC can do by itself. The generator sets a lower limit here."},
+  ]}
+  explain="142 − 10 log10(2457.6×10⁶) = 142 − 93.9 = 48.1 dB. And it is worse in practice: noise from the other zones folds in as well. The RF-ADC's own 56 dB is nowhere to be seen."
+/>
+
+<GutCheck
+  id="f5-gut-failing-adc"
+  title="A converter 9 dB below its data sheet"
+  ask="Incoming inspection of an RFSoC board. The data sheet's numbers work out to 56 dB of SNR for this test. Do you reject the board?"
+  call="check"
+  callWhy={{believe: "Before you blame the board, ask what else is in the measurement. What does the generator add?", wrong: "The reading is genuine. The question is which box it describes."}}
+  reasons={[
+    "Nothing filters the generator, and its wideband noise alone limits the result to about 48 dB",
+    {text: "−1 dBFS is too close to full scale", why: "It is the data sheet's own test level."},
+    {text: "3500 MHz is outside the first Nyquist zone", why: "So is the data sheet's test. The RF-ADC is specified there."},
+  ]}
+  reason={0}
+  tell="Put a band-pass filter between the generator and the board and measure again. If the SNR jumps by 8 dB, the board is fine. A converter test without a filter on the generator is a generator test. Every data sheet plot of a fast ADC was made with one, often with several."
+>
+
+```text
+setup:    generator, 3500 MHz -> 1 m cable -> ADC_A
+level:    -1.0 dBFS
+SNR:      47.3 dB over 0 to 2457.6 MHz
+expected: 56 dB
+```
+
+</GutCheck>
+
+So the setup for an honest converter measurement looks like this:
+
+```mermaid
+flowchart LR
+  G[Generator] --> F[Band-pass filter] --> P[Fixed pad, 3 to 6 dB] --> A[RF-ADC]
+  G -.->|10 MHz reference| B[Board clock]
+```
+
+- The **band-pass filter** removes harmonics, nonharmonic lines and wideband noise outside its width. It must reject the harmonics by 50 dB or more to get from −30 to below −80 dBc.
+- The **pad** after the filter gives the filter and the converter a good match, and it keeps the filter's out-of-band reflections from standing in front of the converter.
+- The **shared reference** keeps the tone on one FFT bin. Choose the frequency so that a whole, odd number of cycles fits into the capture, and you need no window at all. At 4915.2 MSPS and 32768 samples the bins are 150 kHz apart, so 3499.95 MHz, which folds to bin 9435, is a better test frequency than 3500.
+
+What the filter cannot remove is the noise **close** to the tone, inside its passband. That is the generator's phase noise, and only a better generator helps.
+
+<Parsons
+  id="f5-measure-order"
+  prompt="You have to measure a weak spur of an RF-DAC with a spectrum analyzer. Put the steps in order. Two do not belong."
+  lines={[
+    "Terminate the analyzer's input and look at what it shows by itself",
+    "Set the attenuator high, connect the DAC and find its strongest signal",
+    "Lower the RBW until the noise is well below the spur",
+    "Change the attenuator by 10 dB and check that the spur's reading stays",
+    "Write down the level, with RBW, attenuator, detector and preamplifier setting",
+  ]}
+  distractors={[
+    {text: "Switch the preamplifier on so the spur is as large as possible on the screen", why: "The preamplifier does not make the reading larger, and with a strong signal present it overloads first."},
+    {text: "Use the lowest attenuator setting that shows no overload warning", why: "The warning comes long after the analyzer has started to add its own distortion."},
+  ]}
+  explain="Know the instrument, protect it, get the noise out of the way, prove the line is real, and record the settings. A level without its settings cannot be repeated."
+/>
+
+## The lab: interrogate the instrument
+
+`labs/analyzer/analyzer.py` is a spectrum analyzer with the usual faults. Besides the two tests above, try these and predict the answer before you press return:
+
+```bash
+python3 analyzer.py --rbw 3                  # which lines stay, and what moves by 10 dB?
+python3 analyzer.py --preamp                 # the noise drops. What else happens?
+python3 analyzer.py --atten 30 --preamp
+python3 analyzer.py --answers
+```
+
+<Ask id="f5-ask-analyzer" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/analyzer`, and you named every line in the attenuator test.
+- [ ] You can turn any noise reading into dBm/Hz and say which detector it came from.
+- [ ] You can list three ways to show that a spur is the instrument's.
+- [ ] Before a converter test, you compare the generator's specification with the number you hope to measure.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The noise floor jumps when you change the level of the signal | Automatic attenuation is following the signal | Set the attenuator by hand |
+| Every line has a copy 10 MHz either side | The generator or the analyzer has a reference problem, or one is overloaded | Terminate, then change one instrument at a time |
+| The reading drops by several dB at some frequencies and not at others | A poor match: cable, connector or a missing pad | Add a 3 to 6 dB pad and measure again |
+| The noise marker and your own sum disagree by 2.5 dB | You averaged in dB | Use power averaging, or add 2.51 dB |
+
+<details>
+<summary>The lab: <code>labs/analyzer/analyzer.py</code></summary>
+
+<CodeBlock language="python" title="labs/analyzer/analyzer.py">{analyzerLab}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- RBW sets resolution and noise. Ten times narrower: noise falls 10 dB, tones stay.
+- Detectors agree on tones and disagree on noise. RMS for noise, peak for finding spurs. Averaging in dB reads noise 2.5 dB low.
+- Add 10 dB of attenuation. What does not move is real. What falls by 20 is the analyzer's third-order product, and what rises by 10 is its own noise or residual.
+- The lowest reading is not the best one. Two products can cancel.
+- A generator is usually worse than the converter. Filter it, or you are testing the generator.
+
+<Sources
+  from={{}}
+  note={<>Keysight, <i>Spectrum Analysis Basics</i>, Application Note 150 (5952-0292): RBW and noise, sweep time, attenuator test, preamplifiers and DANL. Agilent, <i>Spectrum Analyzer Measurements and Noise</i>, Application Note 1303 (5966-4008E): noise bandwidth of RBW filters, the 2.51 dB of log averaging, detectors. Rohde &amp; Schwarz, <a href="https://scdn.rohde-schwarz.com/ur/pws/dl_downloads/pdm/cl_brochures_and_datasheets/specifications/3609_4761_22/SMB100A_specs_en_3609-4761-22_v0300.pdf">SMB100A specifications</a>, version 03.00 (harmonics, nonharmonics, wideband noise). AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a> (the RF-ADC figures). All traces and tables on this page come from the virtual analyzer, whose numbers are round examples and not any model's.</>}
+/>

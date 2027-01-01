@@ -1,0 +1,235 @@
+---
+title: "Direct RF sampling versus heterodyne"
+sidebar_label: "2. Direct or heterodyne"
+sidebar_position: 2
+description: What a receiver has to do, how a superheterodyne, a zero-IF and a direct RF sampling receiver each do it, and how to tell which one a job needs.
+weight: core
+matters: The first question in any radio design review is which architecture and why. This gives you the reasons instead of the fashion.
+engineer_review: pending
+rfsoc_book:
+  chapters: [8, 10]
+  note: Chapter 8 compares radio architectures at length, and chapter 10 draws complete RFSoC receivers block by block.
+---
+
+import mirrorLine from './figures/mirror-line.json';
+
+By the end of this module you can draw the three receivers that matter today, say what goes wrong in each, and choose between them for a given band, a given strong neighbour and a given power budget. You will also see that a sampler is a <Term>mixer</Term> in disguise, which makes everything you know about one useful for the other.
+
+**You need:** [module 1](./01-nyquist-zones.mdx), and Python with NumPy if you want to run the checks.
+
+## The job
+
+Every receiver does three things to a radio channel: it **selects** it from everything else on the air, it **moves** it down to a low frequency, and it **digitizes** it. Architectures differ in the order, and in which of the three are done with analog parts.
+
+```mermaid
+flowchart LR
+  subgraph S["Superheterodyne"]
+    a1[Band filter] --> a2[LNA] --> a3[Image filter] --> a4((Mixer)) --> a5[IF filter] --> a6[ADC]
+  end
+  subgraph Z["Zero-IF"]
+    b1[Band filter] --> b2[LNA] --> b3((I and Q mixers)) --> b4[Two low-pass filters] --> b5[Two ADCs]
+  end
+  subgraph D["Direct RF sampling"]
+    c1[Band filter] --> c2[LNA] --> c3[RF-ADC] --> c4((Digital mixer)) --> c5[Digital filter]
+  end
+```
+
+## The superheterodyne and its image
+
+A mixer multiplies the signal by a tone from a <Term>local oscillator</Term>, the LO. Multiplying two cosines gives their sum and difference frequencies:
+
+$$
+\cos(2\pi f_\text{RF} t) \cos(2\pi f_\text{LO} t) = \tfrac{1}{2} \cos\left(2\pi (f_\text{RF} - f_\text{LO}) t\right) + \tfrac{1}{2} \cos\left(2\pi (f_\text{RF} + f_\text{LO}) t\right)
+$$
+
+A filter keeps the difference, and the signal now sits at a fixed, low <Term>intermediate frequency</Term>, the IF. For a 3500 MHz channel, an LO of 3250 MHz gives an IF of 250 MHz. Two good things follow. A sharp filter is easy to make at a fixed 250 MHz, so the **IF filter** can cut everything but your channel. And an ordinary ADC can digitize 250 MHz.
+
+The price is the <Term>image frequency</Term>. A cosine has no sign, so an input 250 MHz **below** the LO, at 3000 MHz, also lands on 250 MHz. After the mixer, nothing can tell them apart. The image has to be filtered out before the mixer, by the **image filter**. It sits two IFs away from the signal.
+
+<NumericAnswer
+  id="f5-image-frequency"
+  title="Find the image"
+  prompt="A receiver tunes 3500 MHz with a 3320 MHz LO, so its IF is 180 MHz. What other input frequency, in MHz, lands on the same IF?"
+  answer={3140}
+  tolerance={0.5}
+  unit="MHz"
+  traps={[
+    {value: 3320, why: "That is the LO. An input at the LO frequency lands at 0 Hz, not at the IF."},
+    {value: 3680, why: "That is 180 MHz above the signal. The image is 180 MHz on the other side of the LO."},
+    {value: 2960, why: "That is two IFs below the LO. The image is one IF below it: the signal and its image are two IFs apart."},
+  ]}
+  explain="3320 − 180 = 3140 MHz. It is 2 × 180 = 360 MHz below the wanted channel. A lower IF makes the IF filter easier and the image filter harder, which is why some receivers convert twice."
+/>
+
+## Zero-IF and its imperfect pair
+
+Set the LO to the channel itself and the IF is zero. The image is now the channel's own other half, so the receiver needs a way to tell above from below. It uses **two** mixers driven by the same LO a quarter of a turn apart, which gives <Term>I/Q</Term> samples. Then the filters are low-pass, small and cheap, and each ADC needs only half the channel's bandwidth. Most phones and most low-cost software radios work this way.
+
+What goes wrong is always the same list:
+
+- **LO leakage.** A little of the LO reaches the input, mixes with itself and becomes a steady offset: a line at the centre of the spectrum that never goes away.
+- **I/Q imbalance.** The two paths are separate analog circuits. If their gains differ by a ratio $g$ and their phases are off by $\phi$, a copy of each signal appears mirrored about the centre, weaker by
+
+$$
+\text{image rejection} = 10 \log_{10} \frac{1 + 2 g \cos\phi + g^2}{1 - 2 g \cos\phi + g^2}
+$$
+
+<NumericAnswer
+  id="f5-image-rejection"
+  title="A small mismatch"
+  prompt="The Q path has 0.5 dB more gain than the I path, and the phase between them is off by 3 degrees. What is the image rejection, in dB?"
+  answer={28.2}
+  tolerance={0.2}
+  unit="dB"
+  traps={[
+    {value: 30.8, why: "Close: that is 0.5 dB with no phase error. Put the 3 degrees in as well."},
+    {value: 23.99, why: "0.5 dB is an amplitude ratio here, so g = 10^(0.5/20) = 1.059, not 10^(0.5/10)."},
+  ]}
+  hint="First turn 0.5 dB into an amplitude ratio: g = 10^(0.5/20)."
+  explain="g = 1.059 and cos 3° = 0.99863. The top is 4.238 and the bottom is 0.00641, a ratio of 661, or 28.2 dB. Half a decibel and three degrees sound small, and they leave an image only 28 dB down. This is why zero-IF receivers need digital correction."
+/>
+
+<Limits id="f5-iq-image" />
+
+## Direct RF sampling: the sampler is the mixer
+
+Now leave the analog mixer out. Filter the band, amplify it, and give it to an RF-ADC at its real frequency. In an RFSoC the rest is digital: the fine mixer multiplies the samples by an <Term>NCO</Term>, and the decimation filter selects the channel. Together they are a <Term>DDC</Term>. Nothing in that part drifts, and every copy of the chip gives the same answer.
+
+Here is the thought that ties the architectures together. [Module 1](./01-nyquist-zones.mdx) said that sampling moves an input at $f$ to its distance from the nearest multiple of $f_s$. That is exactly what a mixer does with its LO. **A sampler is a mixer with an LO at every multiple of the sample rate at once:** 0, $f_s$, $2 f_s$ and so on. So:
+
+| In a superheterodyne | In a direct sampling receiver |
+| --- | --- |
+| LO frequency | The nearest multiple of $f_s$ |
+| Image frequency | Every other frequency that folds onto your band |
+| Image filter | The band filter, also called the anti-alias filter |
+| LO phase noise | Sample clock phase noise |
+| Choose the LO to dodge a spur | Choose $f_s$ to dodge a spur |
+
+The image has not gone away. It has changed its name to alias, and the analog filter still has to remove it.<FieldNote>This is the quickest way to check a direct sampling block diagram. Find the filter in front of the ADC and ask what it rejects. If there is no filter, every Nyquist zone the input can pass is added together, noise included.</FieldNote>
+
+What **has** gone away is the imperfect pair. I and Q are made by multiplying one stream of samples by a digital cosine and a digital sine. There are not two analog paths to mismatch.
+
+<GutCheck
+  id="f5-gut-mirror-line"
+  title="A mirror image in a digital receiver"
+  ask="This is a complex capture from an RFSoC that samples a real signal at 4915.2 MSPS and mixes it down with its NCO at 1228.8 MHz. The report says: 'The receiver has I/Q imbalance. The image of the 1500 MHz tone is 81 dB down.' Would you accept that explanation?"
+  call="wrong"
+  callWhy={{believe: "Where could the imbalance come from? One ADC makes one stream, and the cosine and sine are computed.", check: "You can rule it out without the board. Think about how many analog paths I and Q have here."}}
+  reasons={[
+    "I and Q come from one ADC and a digital oscillator, so there is no pair of paths to be unequal",
+    {text: "81 dB is too good for any receiver", why: "It is too good for an analog I/Q pair, which is a fair clue. But the line is real and has to come from somewhere."},
+    {text: "An image cannot appear below the centre frequency", why: "I/Q imbalance would put it exactly there: mirrored about the centre."},
+  ]}
+  reason={0}
+  tell="The line is real and the name is wrong. With the NCO at fs/4, the mirror of a tone about the centre sits at fs/2 − f, and that is precisely where an interleaving spur of the ADC lands. Move the NCO to 1300 MHz and look again: an I/Q image would stay mirrored about the new centre, and this line stays at 957.6 MHz. Module 5 is about telling such lines apart."
+>
+
+<Plot data={mirrorLine} alt="Spectrum of a complex capture: a tone at 1500 MHz at minus 3 dBFS and a small line at 957.6 MHz at minus 84 dBFS, equally far from the centre at 1228.8 MHz" caption="Simulated RF-ADC with timing mismatch between its sub-ADCs, mixed down and decimated by 2." />
+
+</GutCheck>
+
+## What direct sampling costs
+
+Nothing is free. Four costs decide most arguments:
+
+1. **The clock is stressed.** Jitter turns into noise in proportion to the *input* frequency, as module 4 derives. Digitizing 3500 MHz needs a clock 14 times better than digitizing a 250 MHz IF for the same SNR.
+2. **Everything in the band shares one converter.** A superheterodyne's IF filter removes a strong neighbour before the ADC. In a direct sampler the neighbour goes through the ADC with your signal, and its level sets how much gain you may use. A digital filter removes it later, but it cannot give the lost gain back.
+3. **The data rate.** 4915.2 million samples of 16 bits each second is 78.6 Gb/s, per converter, before the DDC reduces it.
+4. **Power.** Gigasample converters and the logic behind them run hot compared with a small mixer chip.
+
+And four gains: bandwidth, one piece of hardware for many bands, no LO leakage or I/Q imbalance, and many channels whose phase stays aligned because they share a digital design.
+
+There is one more thing in direct sampling's favour that surprises people. The RF-ADC's SNR over its whole band is modest, under 60 dB. But a narrow channel holds only a small part of that noise. Filtering from $f_s/2$ down to a channel of width $B$ removes the rest, a <Term>processing gain</Term> of
+
+$$
+10 \log_{10} \frac{f_s / 2}{B}
+$$
+
+```python
+import math
+fs = 4915.2e6
+for B in (100e6, 20e6, 1e6):
+    gain = 10 * math.log10(fs / 2 / B)
+    print(f"{B / 1e6:5.0f} MHz channel: {gain:4.1f} dB of processing gain, SNR {56 + gain:4.1f} dB from a 56 dB converter")
+```
+
+```text
+  100 MHz channel: 13.9 dB of processing gain, SNR 69.9 dB from a 56 dB converter
+   20 MHz channel: 20.9 dB of processing gain, SNR 76.9 dB from a 56 dB converter
+    1 MHz channel: 33.9 dB of processing gain, SNR 89.9 dB from a 56 dB converter
+```
+
+<NumericAnswer
+  id="f5-processing-gain"
+  title="From the whole band to one channel"
+  prompt="An RF-ADC at 4915.2 MSPS gives 55 dB of SNR over its whole first Nyquist zone. What SNR is left in a 40 MHz channel that contains the signal, in dB? The noise is flat."
+  answer={72.88}
+  tolerance={0.1}
+  unit="dB"
+  traps={[
+    {value: 75.9, why: "That uses fs. Real samples hold noise from 0 to fs/2, so start from 2457.6 MHz."},
+    {value: 90.8, why: "That is 20 log10. Noise power goes with bandwidth, so use 10 log10."},
+    {value: 37.1, why: "Wrong direction: a narrower channel holds less noise, so the SNR goes up."},
+  ]}
+  explain="10 log10(2457.6 / 40) = 17.88 dB, and 55 + 17.88 = 72.88 dB. Spurs do not get this gain: a spur inside the channel is still there at full size."
+/>
+
+## Which one for this job?
+
+| The job | Usual choice | The reason that decides it |
+| --- | --- | --- |
+| Watch 1 GHz of spectrum below 6 GHz at once | Direct RF sampling | An analog IF that wide and that clean is hard to build |
+| Many coherent channels below 6 GHz | Direct RF sampling | Phase alignment is digital, and there are no LOs to distribute |
+| A phone or a battery-powered sensor | Zero-IF | Power and cost |
+| A carrier at 28 GHz or 77 GHz | Superheterodyne, often into an RF-ADC | The carrier is beyond the converter's input bandwidth |
+| A weak narrow channel 1 MHz from a very strong one | Superheterodyne | Only an analog IF filter protects the ADC from the neighbour |
+
+The fourth row is worth a second look. An RF-ADC also makes an excellent IF converter: mix 28 GHz down to 3.5 GHz, far from its image, and let the RFSoC do the rest. Architectures combine.
+
+<Quiz
+  id="f5-which-architecture"
+  title="Make the call"
+  questions={[
+    {
+      prompt: "A monitoring receiver must show 800 MHz of spectrum around 3.7 GHz continuously. Signals in it are between −90 and −40 dBm. Which architecture, and why?",
+      choices: [
+        {text: "Superheterodyne, because 3.7 GHz is above the Nyquist frequency of an RF-ADC", why: "Being above fs/2 is not a reason. A filter and the second Nyquist zone handle it."},
+        "Direct RF sampling: the band fits in one Nyquist zone, and 50 dB between strongest and weakest is within one converter's reach after filtering to channels",
+        {text: "Zero-IF, because it needs the slowest ADCs", why: "800 MHz would need two 800 MSPS paths matched over 400 MHz each. The image would sit 30 to 40 dB down, on top of real signals."},
+      ],
+      answer: 1,
+      explain: "Wide and moderate dynamic range is the home ground of direct sampling. The 50 dB spread is less than the SNR the converter gives in any channel of a few tens of MHz.",
+    },
+    {
+      prompt: "In a direct sampling receiver, which part does the job of the superheterodyne's image filter?",
+      choices: [
+        "The analog band filter in front of the ADC",
+        {text: "The digital decimation filter", why: "By then the alias is already on top of the signal. No digital filter can part them."},
+        {text: "The NCO", why: "The NCO moves the channel. It rejects nothing."},
+      ],
+      answer: 0,
+      explain: "Aliases are the sampler's images, and like all images they must be removed before the conversion that creates them.",
+    },
+  ]}
+/>
+
+<Ask id="f5-ask-architecture" />
+
+## Check your work
+
+- [ ] You can draw each architecture from memory and mark where its image is removed.
+- [ ] You can say why I/Q imbalance cannot happen behind a single real-sampling RF-ADC.
+- [ ] You can turn an SNR over the whole band into an SNR in a channel.
+
+## What to remember
+
+- Every receiver selects, moves and digitizes. Architectures differ in the order and in what is analog.
+- A sampler is a mixer with an LO at every multiple of `fs`. Aliases are its images.
+- Analog I/Q pairs give 25 to 40 dB of image rejection uncorrected. A digital mixer has no such image.
+- Direct sampling shares one converter among everything in the band. The strongest signal sets the gain for all.
+- Filtering to a channel gives back 10 log10(`fs/2` ÷ channel width). Spurs do not get that gain.
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269</a> (RF-ADC mixer, decimation filters, interleaving factors). AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a> (RF-ADC bandwidth and noise density, from which the SNR figures are worked out in module 3). The mixing products, the image rejection formula and the processing gain are derived on the page. The architecture table is engineering judgement, not a standard.</>}
+/>

@@ -1,0 +1,484 @@
+---
+title: "Block RAM and UltraRAM"
+sidebar_label: "3. Block RAM and UltraRAM"
+sidebar_position: 3
+description: How many memory blocks a buffer should take, why the report sometimes says double, and the two lines of code that turn a RAM into thirty thousand flip-flops.
+tools: [ghdl, iverilog, cocotb]
+weight: core
+matters: Memory is what most RFSoC designs run out of first, and a memory written one line wrong can fill the chip with registers.
+engineer_review: pending
+tool_check: pending
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import ramVhd from '!!raw-loader!./labs/block-ram/rtl/ram_sdp.vhd';
+import ramSv from '!!raw-loader!./labs/block-ram/rtl/ram_sdp.sv';
+import variantsSv from '!!raw-loader!./labs/block-ram/rtl/ram_variants.sv';
+import bramPy from '!!raw-loader!./labs/block-ram/bram_count.py';
+import latencyPuzzle from './exercises/ram-latency.wave.json';
+import stairFig from './figures/bram-staircase.json';
+
+By the end of this lesson you can say how many memory blocks a buffer should take before any tool runs, write a memory that synthesis recognizes, and find the reason when a report says two blocks, or none, where you expected one.
+
+**You need:** [lesson 2](./02-luts-flip-flops-and-carry.mdx) and its tools.
+
+## One block RAM
+
+An XCZU48DR has 1,080 <Term>block RAM</Term> blocks. Each one is 36 Kb of memory with an address register on the way in, so it can only be read on a clock edge. It has **two ports**, and each port can read or write one address per clock. It can also split into two separate 18 Kb halves, and reports then count it as 0.5.
+
+You choose its shape, from tall and thin to short and wide:
+
+| Words | Bits per word, both ports reading and writing | Bits per word, one port writes and one reads |
+| --- | --- | --- |
+| 32,768 | 1 | 1 |
+| 16,384 | 2 | 2 |
+| 8,192 | 4 | 4 |
+| 4,096 | 9 | 9 |
+| 2,048 | 18 | 18 |
+| 1,024 | 36 | 36 |
+| 512 | not possible | 72 |
+
+The last column is <Term>simple dual port</Term>, which is what almost every buffer and FIFO needs. The middle one is <Term>true dual port</Term>. An 18 Kb half has the same shapes at half the depth, down to 512 words of 36 bits.
+
+The ninth bit of each byte was made for parity. Synthesis is happy to use it for data, so 36 bits cost the same as 32.
+
+### Count by hand
+
+To count the blocks for $D$ words of $W$ bits, pick a shape and tile it over the memory:
+
+$$
+\text{blocks} = \left\lceil \frac{D}{D_\text{shape}} \right\rceil \times \left\lceil \frac{W}{W_\text{shape}} \right\rceil
+$$
+
+Try the shapes near your depth and keep the smallest answer. A 4,096 × 32 buffer with the 4,096 × 9 shape takes 1 × 4 = 4 blocks. The same buffer with the 1,024 × 36 shape takes 4 × 1 = 4 as well, plus a multiplexer on the output, so a tool prefers the first.
+
+<NumericAnswer
+  id="f7-bram-count-buffer"
+  title="A capture buffer"
+  prompt="You need 8,192 samples of 16-bit I and 16-bit Q, written by one side and read by the other. How many 36 Kb blocks?"
+  answer={8}
+  tolerance={0.01}
+  unit="blocks"
+  traps={[
+    {value: 4, why: "That is the I half alone. Each sample is 32 bits."},
+    {value: 7.11, why: "That divides the total bits by 36 Kb. Blocks come in fixed shapes: at 8,192 deep each one is 4 bits wide, so 32 bits need eight."},
+    {value: 7.5, why: "No shape fits 7.5 blocks here. At this depth each block is 4 bits wide."},
+  ]}
+  explain="At 8,192 words a block is 4 bits wide, so 32 / 4 = 8 blocks. Two rows of the 4,096 x 9 shape also give 2 x 4 = 8. The blocks are 89 % full, because the parity bits are not used at that width."
+/>
+
+`bram_count.py` does the same sum for every shape:
+
+```bash
+cd courses/f7-building-blocks/labs/block-ram
+python3 bram_count.py 1024 36
+python3 bram_count.py 1024 37
+python3 bram_count.py 1025 36
+```
+
+```text
+1024 x 36 = 36.0 Kb, simple dual port
+  block RAM     1.0 of 1080  1 x RAMB36 as 1024 x 36, 100% full
+  UltraRAM        1 of 80    1 x URAM288 as 4096 x 72, 12% full
+1024 x 37 = 37.0 Kb, simple dual port
+  block RAM     1.5 of 1080  3 x RAMB18 as 1024 x 18, 69% full
+  UltraRAM        1 of 80    1 x URAM288 as 4096 x 72, 13% full
+1025 x 36 = 36.0 Kb, simple dual port
+  block RAM     1.5 of 1080  3 x RAMB18 as 512 x 36, 67% full
+  UltraRAM        1 of 80    1 x URAM288 as 4096 x 72, 13% full
+```
+
+**One bit too wide or one word too deep costs half a block more**, and for deep memories it costs a whole row or column of blocks.
+
+<Plot
+  data={stairFig}
+  alt="Staircase plot of 36 Kb blocks against the number of words for three widths. At 36 bits wide the count rises by one for each 1,024 words. At 37 bits the steps are higher: 1.5 blocks at 1,024 words and 2.5 at 2,048. At 18 bits it is half of the 36-bit line."
+  caption="Counted by hand for a simple dual-port memory. Every step is a place where one more word costs a whole block."
+/>
+
+Then let Yosys count the same memories, and compare:
+
+```text
+@@BRAM_TABLE@@
+```
+
+<Limits id="f7-bram-fill" />
+
+## Why is it double?
+
+When a report shows twice the blocks you counted, it is nearly always one of these:
+
+| Cause | Why it doubles | Fix |
+| --- | --- | --- |
+| One bit too wide: 37 instead of 36, 73 instead of 72 | A whole extra column | Drop a bit, or pack differently |
+| One word too deep: 1,025 instead of 1,024 | A whole extra row | Check the `<=` in your address test |
+| A third port | The block has two ports in all, so the contents are stored twice | Share a port, or accept it |
+| True dual port at 72 bits | Each port is 36 bits wide at most | Use one port to write and one to read |
+| A second write to the array in the same clock | Two addresses at once need two ports | Write one, or split the memory into banks |
+
+<GutCheck
+  id="f7-gut-two-brams"
+  title="Twice what you counted"
+  ask="You wrote a 1,024 x 32 table that one process writes and two blocks read, each at its own address. By hand that is one block RAM. The tool says two. Is the tool right?"
+  call="believe"
+  callWhy={{
+    check: "Count the ports, not the bits. How many addresses does this memory need in one clock?",
+    wrong: "The bits fit in one block. The ports do not.",
+  }}
+  reasons={[
+    "One write address and two read addresses are three ports, and a block RAM has two, so the table is stored twice",
+    {text: "32 bits do not fit in one block at 1,024 words", why: "They do: the shape is 1,024 x 36."},
+    {text: "The tool added an output register", why: "The output register is inside the block and costs nothing. It does not change the count."},
+  ]}
+  reason={0}
+  tell="Ports before bits. Three addresses in the same clock cannot fit two ports, so both copies get every write and each reader gets its own copy. It is the right answer to the code as written. If 1,024 x 32 twice is too much, the question to ask is whether the two readers could take turns."
+>
+
+```text
+@@TWO_READS@@
+```
+
+</GutCheck>
+
+## Write one that is recognized
+
+You describe a memory as an array, and <Term>inference</Term> turns it into a block. It works when the code does what the block can do, and the block can do very little:
+
+1. **The read happens on a clock edge.** The output is a register, or the address is.
+2. **Nothing clears the array.** There is no wire that resets 36,864 bits at once.
+3. **One address per port per clock.**
+
+The heart of every block RAM in HDL is this:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+```vhdl
+type mem_t is array (0 to 1023) of std_logic_vector(31 downto 0);
+signal mem : mem_t;
+...
+process (clk)
+begin
+  if rising_edge(clk) then
+    if we = '1' then
+      mem(to_integer(unsigned(waddr))) <= wdata;
+    end if;
+    rdata <= mem(to_integer(unsigned(raddr)));   -- the read waits for the edge
+  end if;
+end process;
+```
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+```systemverilog
+logic [31:0] mem [1024];
+
+always_ff @(posedge clk) begin
+  if (we) mem[waddr] <= wdata;
+  rdata <= mem[raddr];          // the read waits for the edge
+end
+```
+
+</TabItem>
+</Tabs>
+
+### Two clocks, not one
+
+Inside the block, the data appears 1.11 ns after the clock edge on a -1 part. At 491.52 MHz that is more than half of the clock period gone before the data leaves the memory. So the block has an optional **output register**, which brings that down to 0.30 ns and adds one clock of <Term>read latency</Term>. Any design above about 200 MHz should use it. You get it by adding one more register to the output in your code:
+
+```text
+raddr --> [RAM, 1 clock] --> ram_out --> [output register, 1 clock] --> rdata
+```
+
+Draw it. The two collisions in this puzzle are the other thing people get wrong:
+
+<WaveDraw puzzle={latencyPuzzle} />
+
+**Everything that travels with the data has to wait just as long.** If a `valid` bit goes beside the address, delay it by two clocks too. A filter that is off by one sample, and only when it reads coefficients from memory, has this mistake.
+
+### When a read meets a write
+
+What should a read return when the same address is written at the same edge? The block can do three things:
+
+| Mode | The read returns | On a -1 part |
+| --- | --- | --- |
+| Read first | The old word | up to 575 MHz |
+| Write first | The new word | up to 645 MHz |
+| No change | Whatever it showed before | up to 645 MHz |
+
+The code above asks for the old word, because both lines read the array as it was before the edge. That is the slowest of the three. If your design never uses a word it reads during a collision, as in a FIFO that is only read when it is not empty, the answer does not matter. Say so, with the attribute `rw_addr_collision = "no"` on the array or with `WRITE_MODE_B` in an XPM macro, and the tool can use the faster mode.<FieldNote>A collision between two different clocks is a different animal. If one clock writes an address while another clock reads it, the data that comes out is not defined at all. No mode fixes that. A dual-clock FIFO is built so that it never happens.</FieldNote>
+
+## When it does not become a RAM
+
+Break one of the three rules and your code still simulates perfectly. It just becomes something else:
+
+| You wrote | It becomes | For 1,024 × 32 bits |
+| --- | --- | --- |
+| A read on a clock edge | Block RAM | 1 block |
+| A read without a clock edge | <Term>distributed RAM</Term>, in LUTs | About 1,100 LUTs |
+| A reset that clears every word | Flip-flops | 32,768 flip-flops and a 1,024-way multiplexer for each bit |
+
+The third row is how a design that should use 5 % of the chip suddenly uses 40 %. There is no error. There is one line in the synthesis log, and a run that takes an hour instead of a minute.
+
+<GutCheck
+  id="f7-gut-registers-not-ram"
+  title="A small memory"
+  ask="This is a 64-word memory of 32 bits, synthesized with Yosys. The author says it is fine because it passes every test. Would you accept it?"
+  call="wrong"
+  callWhy={{
+    believe: "Multiply the words by the bits, then look at the flip-flop column.",
+    check: "You can already name the cause. What does 64 x 32 come to?",
+  }}
+  reasons={[
+    "64 x 32 = 2,048: every bit of the memory is a flip-flop, and the LUTs are there to choose among them",
+    {text: "A memory this small should be a block RAM", why: "It should be about 40 LUTs of distributed RAM. Size is not what is wrong here."},
+    {text: "It uses no DSP slices", why: "A memory never does."},
+  ]}
+  reason={0}
+  tell="Flip-flops equal to words times bits. Once you have seen 2,048 flip-flops for a 64 x 32 memory, the search is short: a reset that clears the array, or something that reads every word at once. At 1,024 words the same line costs 32,768 flip-flops, and it is the usual answer to why a small change doubled the size of a design."
+>
+
+```text
+@@CLEARED@@
+```
+
+</GutCheck>
+
+<Limits id="f7-ram-ffs" />
+
+<Quiz
+  id="f7-ram-or-not"
+  title="RAM or not?"
+  questions={[
+    {
+      prompt: "A block RAM must start with a table of coefficients in it, and later be set back to zero while the design runs. How?",
+      choices: [
+        "Load the table with an initial value in the code, and clear it later by writing zero to one address per clock",
+        {text: "Add a reset that sets every word", why: "No block RAM can clear all its words at once. This is the line that turns it into flip-flops."},
+        {text: "It is not possible; use registers", why: "Initial contents come with the bitstream, and a counter that writes zeros does the clearing."},
+      ],
+      answer: 0,
+      explain: "Block RAM contents can be part of the bitstream. Clearing takes one clock per word: 1,024 clocks for 1,024 words, about 3 µs at 307.2 MHz. If that is too slow, keep a valid bit for each block of data and clear the valid bits.",
+    },
+    {
+      prompt: "Simulation shows `rdata` changing in the same cycle as `raddr`. What will synthesis build?",
+      choices: [
+        {text: "A block RAM with an extra clock", why: "Synthesis never adds a clock of latency on its own. It would change what your design does."},
+        "Distributed RAM, in LUTs",
+        {text: "An error", why: "It is valid code for a valid kind of memory. Nothing warns you unless you forced ram_style to block."},
+      ],
+      answer: 1,
+      explain: "A read without a clock edge is exactly what LUT memory does. For 32 words that is a good choice, and for 4,096 it is a mistake.",
+    },
+  ]}
+/>
+
+## UltraRAM
+
+<Term>UltraRAM</Term> blocks are eight times bigger and much less flexible. Each is **4,096 words of 72 bits**, always.
+
+| | Block RAM | UltraRAM |
+| --- | --- | --- |
+| Size | 36 Kb | 288 Kb |
+| On an XCZU48DR | 1,080 | 80 |
+| Shape | You choose | 4,096 × 72 only |
+| Clocks | One for each port | One for both ports |
+| Contents at power-up | Anything you put in the bitstream | Zero |
+| Limit on a -1 part, output register in use | 645 MHz | 575 MHz |
+
+So UltraRAM suits large sample buffers on one clock. It cannot hold a coefficient table that has to be there at power-up, and it cannot carry data between two clocks.
+
+You ask for it with an attribute on the array, with the same code as before:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+```vhdl
+attribute ram_style : string;
+attribute ram_style of mem : signal is "ultra";   -- or "block", "distributed", "registers"
+```
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+```systemverilog
+(* ram_style = "ultra" *) logic [63:0] mem [8192];   // or "block", "distributed", "registers"
+```
+
+</TabItem>
+</Tabs>
+
+Large UltraRAMs are stacks of blocks, and the data has to climb through the stack. Vivado can place pipeline registers between them, but only if your code has them: the synthesis guide's rule is one output register for each row plus one for each column of the stack.
+
+<NumericAnswer
+  id="f7-uram-count"
+  title="Count UltraRAMs"
+  prompt="A buffer holds 32,768 words of 128 bits. How many UltraRAMs?"
+  answer={16}
+  tolerance={0.01}
+  unit="blocks"
+  traps={[
+    {value: 14.2, why: "That divides the bits by 288 Kb. The shape is fixed at 4,096 x 72, so you have to round rows and columns up separately."},
+    {value: 15, why: "That divides the bits by 288 Kb and rounds up. Rows and columns have to be rounded separately."},
+    {value: 8, why: "One column is 72 bits wide. 128 bits need two columns."},
+  ]}
+  explain="32,768 / 4,096 = 8 rows. 128 / 72 = 1.8, so 2 columns. 8 x 2 = 16 blocks, a fifth of the chip. The second column is used for 56 of its 72 bits. In block RAM the same buffer takes 120 blocks."
+/>
+
+<NumericAnswer
+  id="f7-uram-pipeline"
+  title="Registers for the stack"
+  prompt="How many pipeline registers should the output of that 8-row buffer have in your code, by the synthesis guide's rule? For this rule the width does not count: the matrix is 8 rows by 1 column, repeated to get the width."
+  answer={9}
+  tolerance={0.01}
+  unit="registers"
+  traps={[
+    {value: 10, why: "The guide counts a wider word as a second copy of the matrix, not as a second column of it."},
+    {value: 1, why: "One output register covers the block itself. Each row the data climbs through can use one more."},
+    {value: 8, why: "Add the columns as well: 8 rows plus 1 column."},
+  ]}
+  explain="8 + 1 = 9. That is nine more clocks of latency, which is why a large UltraRAM buffer needs a valid signal that is delayed with the data. It is also why nobody puts a small, fast lookup table in UltraRAM."
+/>
+
+## Three ways to get one
+
+| Way | Use it when | Price |
+| --- | --- | --- |
+| **Inference**, as above | Nearly always. Simulates anywhere, reads like a description | You have to check what you got |
+| **<Term>XPM macro</Term>** | You need the count, the latency and the type to be exactly what you wrote | Needs AMD's simulation library |
+| **IP core**, the Block Memory Generator | You work in a block design, or need an AXI port on the memory | One more generated file to keep |
+
+An XPM macro is a parameterized memory that ships with Vivado. Asking for 1,024 × 32 with two clocks of latency:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+```vhdl
+library xpm;
+use xpm.vcomponents.all;
+...
+ram : xpm_memory_sdpram
+  generic map (
+    MEMORY_SIZE        => 1024 * 32,       -- in bits, not in words
+    MEMORY_PRIMITIVE   => "block",         -- "ultra", "distributed" or "auto"
+    CLOCKING_MODE      => "common_clock",
+    ADDR_WIDTH_A       => 10,
+    ADDR_WIDTH_B       => 10,
+    WRITE_DATA_WIDTH_A => 32,
+    BYTE_WRITE_WIDTH_A => 32,
+    READ_DATA_WIDTH_B  => 32,
+    READ_LATENCY_B     => 2,               -- 2 uses the output register
+    WRITE_MODE_B       => "read_first"
+  )
+  port map (
+    clka   => clk, ena => '1', wea(0) => we, addra => waddr, dina => wdata,
+    clkb   => clk, enb => '1', addrb => raddr, doutb => rdata,
+    rstb   => '0', regceb => '1', sleep => '0',
+    injectsbiterra => '0', injectdbiterra => '0',
+    sbiterrb => open, dbiterrb => open
+  );
+```
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+```systemverilog
+xpm_memory_sdpram #(
+    .MEMORY_SIZE       (1024 * 32),      // in bits, not in words
+    .MEMORY_PRIMITIVE  ("block"),        // "ultra", "distributed" or "auto"
+    .CLOCKING_MODE     ("common_clock"),
+    .ADDR_WIDTH_A      (10),
+    .ADDR_WIDTH_B      (10),
+    .WRITE_DATA_WIDTH_A(32),
+    .BYTE_WRITE_WIDTH_A(32),
+    .READ_DATA_WIDTH_B (32),
+    .READ_LATENCY_B    (2),              // 2 uses the output register
+    .WRITE_MODE_B      ("read_first")
+) ram (
+    .clka(clk), .ena(1'b1), .wea(we), .addra(waddr), .dina(wdata),
+    .clkb(clk), .enb(1'b1), .addrb(raddr), .doutb(rdata),
+    .rstb(1'b0), .regceb(1'b1), .sleep(1'b0),
+    .injectsbiterra(1'b0), .injectdbiterra(1'b0),
+    .sbiterrb(), .dbiterrb()
+);
+```
+
+</TabItem>
+</Tabs>
+
+These two are written from AMD's libraries guide and have not been run here, because the macros only come with Vivado. `MEMORY_SIZE` in bits is the parameter people get wrong first: give it 1024 and you have a 32-word memory whose addresses wrap.
+
+## Lab: a RAM that became registers
+
+`ram_sdp` in the lab simulates, and breaks two of the three rules. Turn it back into one block RAM with two clocks of read latency.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/block-ram/rtl/ram_sdp.vhd">{ramVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/block-ram/rtl/ram_sdp.sv">{ramSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+make test HDL=vhdl      # or HDL=sv
+make report             # your count by hand beside Yosys, a few minutes
+```
+
+One of the tests synthesizes your SystemVerilog and fails if it is not exactly one block RAM. A test like that belongs in real projects. A memory that quietly turns into registers is found by the next commit instead of the next month.
+
+In Vivado, `report_utilization` has a BLOCKRAM section, and `report_ram_utilization` lists every memory with its type, size and how well it fills its blocks. Look at the second one whenever a design is larger than you expected.
+
+<Ask id="f7-ask-ram-inference" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/block-ram`.
+- [ ] You can count 4,096 × 18, 2,048 × 40 and 512 × 72 in your head. (2, 2.5 and 1.)
+- [ ] You can name four reasons for a count that is double what you expected.
+- [ ] You know how many clocks after `raddr` your `rdata` is valid, and so does your `valid` bit.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `Count the clocks from raddr to rdata: it should be two` | The read has no clock edge, or only one | One register for the RAM's own read and one for the output |
+| The test fails just after clock 400 | `rst` still clears the array, or does not clear `rdata` | `rst` may touch the output register and nothing else |
+| `expected one block RAM, got {...}` with thousands in `ff` | The array is still cleared somewhere | Remove the reset and the loop from the array |
+| The same with `lutram` above zero | The read is still asynchronous | Move the read inside the clocked process |
+
+## What to remember
+
+- Blocks = rows × columns, each rounded up. 1,024 × 36 or 512 × 72 fill one block exactly.
+- Count ports before bits. Three addresses in one clock means two copies.
+- A block RAM reads on a clock edge and is never cleared. Break either rule and it becomes LUTs or flip-flops, without an error.
+- Use the output register, and delay everything beside the data by the same two clocks.
+- UltraRAM: 4,096 × 72, one clock, zero at power-up. Eighty of them.
+- Flip-flops equal to words times bits is a RAM that failed.
+
+<Sources
+  from={{}}
+  note={<>AMD UG573, <i>UltraScale Architecture Memory Resources</i> (shapes, ports, write modes, UltraRAM differences). AMD UG901, <i>Vivado Design Suite User Guide: Synthesis</i> (RAM inference, <code>ram_style</code>, UltraRAM power-up contents and the pipeline rule). AMD DS926 (maximum frequencies and clock-to-output at 0.85 V). AMD UG974, <i>UltraScale Architecture Libraries Guide</i> (XPM_MEMORY_SDPRAM). AMD DS889 (block counts).</>}
+/>
+
+<details>
+<summary>The memories behind the counts: <code>labs/block-ram/rtl/ram_variants.sv</code></summary>
+
+<CodeBlock language="systemverilog" title="labs/block-ram/rtl/ram_variants.sv">{variantsSv}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The hand count: <code>labs/block-ram/bram_count.py</code></summary>
+
+<CodeBlock language="python" title="labs/block-ram/bram_count.py">{bramPy}</CodeBlock>
+
+</details>

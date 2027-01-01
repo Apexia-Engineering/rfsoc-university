@@ -1,0 +1,315 @@
+---
+title: "Spurs and where they fold"
+sidebar_label: "5. Spurs"
+sidebar_position: 5
+description: Every kind of spur an RF-ADC shows, where each one comes from and lands, and how to name an unknown line by making it move.
+weight: core
+matters: Someone will point at a line in a spectrum and ask what it is. This is the method for answering, and it works on lines you have never seen before.
+engineer_review: pending
+rfsoc_book:
+  chapters: [12]
+  notebooks: [F1]
+  note: Notebook F1 builds a nonlinear interleaved ADC in Python and overlays the predicted spurs on its spectrum.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import hunt from '!!raw-loader!./labs/spur-hunt/spur_hunt.py';
+import spurMap from './figures/spur-map.json';
+import im3Levels from './figures/im3-levels.json';
+
+By the end of this module you can list the spurs an RF-ADC will make from any input and say where each one lands, and you can take an unknown line and name its cause with four small experiments. A spur is any narrow line that should not be there. Each kind has its own behavior, and behavior is much easier to recognize than position.
+
+**You need:** [module 1](./01-nyquist-zones.mdx) for folding, Python 3 with NumPy, and the lab in `labs/spur-hunt`. No board.
+
+## Harmonics: the shape of the curve
+
+No amplifier or converter is a perfect straight line. Its output is close to $y = x + a_2 x^2 + a_3 x^3$, with small $a_2$ and $a_3$. Put in a sine of amplitude $A$ and use the identities for its square and cube:
+
+$$
+A^2 \cos^2 \theta = \frac{A^2}{2} + \frac{A^2}{2} \cos 2\theta
+\qquad
+A^3 \cos^3 \theta = \frac{3A^3}{4} \cos \theta + \frac{A^3}{4} \cos 3\theta
+$$
+
+The square makes a line at twice the frequency, the cube at three times. Those are the <Term>harmonics</Term>. The same two lines of algebra give both of their signatures:
+
+- **Move:** when the input moves by 1 MHz, the second harmonic moves by 2 MHz and the third by 3.
+- **Level:** the second grows as $A^2$ and the third as $A^3$. Raise the input by 1 dB and they rise by 2 and 3 dB.
+
+Then they fold, by the rule of module 1, like everything else.<FieldNote>A nonlinearity with no memory gives the same answer before or after sampling, because each sample is bent on its own. So you can work out a harmonic at its true frequency and fold it, or bend the samples and look at the spectrum. Both agree, and the labs here use the second.</FieldNote>
+
+## Interleaving: eight converters pretending to be one
+
+No single converter core runs at 5 GSPS. Each RF-ADC in a dual tile is **eight** slower ones, called <Term>sub-ADCs</Term>, that take turns: the first takes sample 0, the second sample 1, and after sample 7 the first is back. In a quad tile there are four. If all eight were identical you could never tell. They are not, and the differences repeat every eight samples. A pattern that repeats every eight samples has lines at multiples of $f_s/8$. Everything else follows.
+
+**Offsets.** Each sub-ADC adds its own small constant. That pattern is added to the signal, so it makes lines by itself, at
+
+$$
+k \, \frac{f_s}{8}, \qquad k = 0, 1, \dots, 4
+$$
+
+At 4915.2 MSPS: 0, 614.4, 1228.8, 1843.2 and 2457.6 MHz. They are there with no input at all, they never move, and their level is fixed in dBFS.
+
+**Gains.** Each sub-ADC multiplies by a slightly different gain. Multiplying the signal by a repeating pattern is mixing. So every signal gets copies, at
+
+$$
+\pm f + k \, \frac{f_s}{8}, \qquad \text{folded}
+$$
+
+**Timing.** Each sub-ADC samples a little early or late. That is an error of the slope times the delay, so it is also a product of the signal and a repeating pattern, and lands in the same places. Unlike a gain error it grows with the input frequency.
+
+AMD's data sheet calls the first kind OIS and the other two together GTIS. Here is the complete list for a 1500 MHz tone at 4915.2 MSPS, from `python3 spur_hunt.py --where 1500`:
+
+| Lands at | What |
+| --- | --- |
+| 271.2 MHz | image, $f - 2 f_s/8$ |
+| 343.2 MHz | image, $f - 3 f_s/8$ |
+| 415.2 MHz | third harmonic |
+| 614.4 MHz | offset line |
+| 885.6 MHz | image, $f - f_s/8$ |
+| 957.6 MHz | image, $f + 4 f_s/8$ |
+| 1228.8 MHz | offset line |
+| 1572.0 MHz | image, $f + 3 f_s/8$ |
+| 1843.2 MHz | offset line |
+| 1915.2 MHz | second harmonic |
+| 2114.4 MHz | image, $f + f_s/8$ |
+| 2186.4 MHz | image, $f + 2 f_s/8$ |
+| 2457.6 MHz | offset line |
+
+Thirteen lines from one tone, and the converter is working perfectly. Most are so small that you will not see them without averaging.
+
+<NumericAnswer
+  id="f5-gain-image"
+  title="Find the image"
+  prompt="A 1100 MHz tone goes into a dual-tile RF-ADC at 4915.2 MSPS. Where does the interleaving image f + 4 fs/8 land, in MHz?"
+  answer={1357.6}
+  tolerance={0.1}
+  unit="MHz"
+  traps={[
+    {value: 3557.6, why: "That is where it is made. It still has to fold into the first zone."},
+    {value: 1100, why: "Adding fs/2 does move the tone: to 3557.6 MHz, which folds to somewhere else."},
+    {value: 485.6, why: "That is f − fs/8. Four eighths of fs is fs/2, 2457.6 MHz."},
+  ]}
+  explain="1100 + 2457.6 = 3557.6 MHz, and 4915.2 − 3557.6 = 1357.6 MHz. In one step: fs/2 − f. That is the tone's mirror image about fs/4, which is exactly where the base overlay of course 101 puts its NCO."
+/>
+
+### How good the calibration has to be
+
+The data sheet gives −84 dBc typical for these images at 3.5 GHz. What timing error is that? An image of relative size $\varepsilon$ needs a timing pattern of amplitude $\varepsilon / (2\pi f)$:
+
+$$
+\frac{10^{-84/20}}{2\pi \times 3.5 \times 10^9} = \frac{6.3 \times 10^{-5}}{2.2 \times 10^{10}} = 2.9 \text{ fs}
+$$
+
+Eight separate converters, kept in step to about three femtoseconds. That is what the background calibration in the RF-ADC does, all day, while you use it. It learns from your signal. PG269 says that it needs one above **−40 dBFS**, and that it should be frozen when the signal goes quiet for more than 100 µs.
+
+The offset calibration has a different weakness. It runs at startup, and a real signal sitting exactly on a multiple of $f_s/8$ looks like an offset to it. PG269 asks for the input to be quiet at those frequencies, below −95 dBFS, while it runs.
+
+<Limits id="f5-gain-time-spur" />
+
+<Limits id="f5-offset-spur" />
+
+## Spurs from the clock
+
+A <Term>PLL</Term> compares its output with its reference once per reference cycle, and a little of that rhythm leaks into the clock. The clock edges sway to and fro at the reference frequency, and every input picks up a pair of lines, one reference frequency above and below it. DS926 gives **−70 dBc** typical for a 1 GHz input. The sway is a time error, so like jitter it grows with the input frequency: at 3.5 GHz, 20 log10(3.5) = 10.9 dB more.
+
+<NumericAnswer
+  id="f5-reference-spur"
+  title="What the PLL adds"
+  prompt="An RF-ADC runs from its tile PLL with a 491.52 MHz reference. The reference spur is −70 dBc for a 1 GHz input. How big is it, in dBc, for a 4 GHz input?"
+  answer={-57.96}
+  tolerance={0.1}
+  unit="dBc"
+  traps={[
+    {value: -63.98, why: "That is 10 log10(4). A phase error is an amplitude, so use 20 log10."},
+    {value: -82.04, why: "Wrong direction: the same time error is a larger part of a cycle at 4 GHz."},
+    {value: -70, why: "The data sheet normalizes the figure to a 1 GHz carrier. Scale it to your input."},
+  ]}
+  explain="−70 + 20 log10(4) = −57.96 dBc, at 4000 ± 491.52 MHz. This is often bigger than every interleaving spur, and the data sheet's SFDR of 80 dB or so was measured with an external clock and does not include it."
+/>
+
+If your design clocks the tiles from their PLLs, as the base overlay does, put these lines on your list. They are the ones people forget.
+
+## Two tones: intermodulation
+
+Two signals at $f_1$ and $f_2$ give a nonlinear part more to work with. The cube of their sum contains lines at $2f_1 - f_2$ and $2f_2 - f_1$, called <Term>IM3</Term>. They are a nuisance because they land right next to the signals, where no filter can reach. For tones at 3490 and 3510 MHz they are at 3470 and 3530 MHz.
+
+IM3 comes from the cube, so it grows 3 dB for each dB on both tones. Compared with the tones, in dBc, it gets 2 dB worse. Extend both lines upward and they meet at a level called the **third-order intercept point**, <Term>IP3</Term>. You never get there, because the part compresses first. But one measurement gives you the point, and the point gives you every other level:
+
+$$
+\text{IIP3} = P + \frac{\Delta}{2} \qquad \Delta = \text{distance from the tones down to IM3, in dB}
+$$
+
+DS926 at 3.5 GHz, two tones at −7 dBFS each: −72 dBc. So IIP3 = −7 + 36 = **+29 dBFS**. At −9 dBFS the formula then predicts −2 × (29 + 9) = −76 dBc, and the data sheet says −76. Now look at the other two rows:
+
+<Plot data={im3Levels} alt="Level of the IM3 product against the level of each tone. The two points at minus 7 and minus 9 dBFS lie on a line with a slope of 3. The points at minus 16 and minus 26 lie far above it, near minus 97 and minus 101 dBFS" caption="Points: DS926 typical, two tones 20 MHz apart at 3.5 GHz. Line: 3 dB per dB through the top two." />
+
+Below about −12 dBFS the product stops following the line. At −26 dBFS the formula promises −136 dBFS and the part gives −101. Small irregularities in the converter take over from the smooth curve, and they do not care about cubes.
+
+<FieldNote>An intercept point is a shorthand for a slope of 3. Check the slope before you use the shorthand: measure at two levels, not one. If the product moves 3 dB for 1 dB, the intercept means something at the levels in between. If it does not, quote the measured product and say at what level.</FieldNote>
+
+<GutCheck
+  id="f5-gut-im3-slope"
+  title="An intercept point from four measurements"
+  ask="Two generators go through a combiner and a step attenuator into an RF-ADC. An engineer steps the attenuator, reads the product at 2f1 − f2 and reports the RF-ADC's IIP3. Would you use it?"
+  call="wrong"
+  callWhy={{believe: "Look down the columns. When the tones drop by 5 dB, what should a third-order product do?", check: "You do not need another measurement. The four rows already contradict each other: each gives a different IIP3."}}
+  reasons={[
+    "The product falls 5 dB for each 5 dB, so it was made before the attenuator: the two generators are mixing in each other's outputs",
+    {text: "−60 dBc is too poor for a Gen 3 RF-ADC", why: "It is poor, which should make you look. But the slope is what proves the converter did not make it."},
+    {text: "The levels are too low to measure IM3", why: "−82 dBFS is easy to see with a long enough FFT. Seeing it is not the problem."},
+  ]}
+  reason={0}
+  tell="One dB per dB is never third order. Something upstream made the product, and the attenuator then turned it down together with the tones. Put an isolator or a fixed pad on each generator, before the combiner, and measure again."
+>
+
+```text
+attenuator   each tone    2f1 - f2    in dBc
+   0 dB       -7 dBFS     -67 dBFS     -60
+   5 dB      -12 dBFS     -72 dBFS     -60
+  10 dB      -17 dBFS     -77 dBFS     -60
+  15 dB      -22 dBFS     -82 dBFS     -60
+reported: IIP3 = -7 + 60/2 = +23 dBFS
+```
+
+</GutCheck>
+
+<Limits id="f5-level-slope" />
+
+## Read the slopes
+
+Now the payoff. In the picture below a tone is stepped from 1180 to 1420 MHz, one spectrum per row. Before you read on, find a line that stands still, one that leans the same way as the tone, one that leans against it, and the two that lean twice and three times as far.
+
+<Plot data={spurMap} alt="A map of spectra while the input tone steps from 1180 to 1420 MHz. The tone is a bright slanted line. Vertical lines stand at 614, 1229, 1843 and 2140 MHz. Other faint lines lean with or against the tone, and two lean two and three times as far" caption="Simulated RF-ADC with exaggerated mismatch and distortion, plus a signal from outside at 2140 MHz." />
+
+The vertical lines at 614.4, 1228.8 and 1843.2 MHz are offset spurs. The one at 2140 is not on the $f_s/8$ grid: it came in from outside. Lines parallel to the tone are interleaving images that kept their direction, and those leaning the other way are images that folded once. The two shallow ones are the harmonics.
+
+Turn that into a method. Change one thing at a time:
+
+| Experiment | Harmonic $n$ | Interleaving image | Offset line | Clock reference spur | From outside |
+| --- | --- | --- | --- | --- | --- |
+| Input up 10 MHz | moves ±10$n$ | moves ±10 | stays | moves ±10 | stays |
+| Input down 5 dB | falls 5$n$ dB | falls 5 dB | stays | falls 5 dB | stays |
+| Input off | gone | gone | stays | gone | stays |
+| New sample rate | folds elsewhere | folds elsewhere | moves **in proportion** to $f_s$ | folds elsewhere | its true frequency stays, so it stays or folds elsewhere |
+
+The last row separates the two kinds that stand still. An offset line at 1228.8 MHz is at a quarter of the sample rate, whatever the sample rate is. A real signal at 1228.8 MHz is at 1228.8 MHz.
+
+## The lab: a spur hunt
+
+`labs/spur-hunt/spur_hunt.py` runs those four experiments on a model RF-ADC that has everything wrong with it at once, and two signals leaking in. Run it without the answers first:
+
+```bash
+cd courses/f5-rf-sampling/labs/spur-hunt
+python3 spur_hunt.py
+```
+
+```text
+1300 MHz tone at -3 dBFS, 4915.2 MSPS. Then: tone 10 MHz higher, tone 5 dB lower, tone off, 4423.68 MSPS.
+     MHz    dBFS   tone +10 MHz   tone -5 dB   tone off   at 4423.68
+    71.2   -81.5        +10 MHz        -5 dB          gone          
+   543.2   -85.4        -10 MHz        -4 dB          gone          
+   614.4   -76.6          stays        +0 dB   still there     553.0
+   685.6   -86.5        +10 MHz        -4 dB          gone          
+  1015.3   -68.9        -30 MHz       -15 dB          gone          
+  1228.8   -84.5          stays        +0 dB   still there    1105.9
+  1300.0    -3.0        +10 MHz        -5 dB          gone          
+  1365.2   -78.1          stays        -0 dB   still there     873.7
+  1772.0   -91.2        -10 MHz     too weak          gone          
+  2140.0   -72.0          stays        -0 dB   still there    2140.0
+  2315.2   -70.0        -20 MHz       -10 dB          gone          
+  2386.4   -81.8        -10 MHz        -5 dB          gone          
+  2457.6   -86.7          stays        -0 dB   still there    2211.8
+```
+
+Name every line on paper before you run it again with `--answers`. Three of them are worth a question each:
+
+<Quiz
+  id="f5-name-the-line"
+  title="Name three lines"
+  questions={[
+    {
+      prompt: "1015.3 MHz: moves −30 MHz when the tone moves +10, and falls 15 dB when the tone falls 5.",
+      choices: [
+        {text: "An interleaving image", why: "Images move by exactly as much as the tone, and fall by as much."},
+        "The third harmonic, folded an odd number of times",
+        {text: "The second harmonic", why: "That would move by 20 MHz and fall by 10 dB."},
+      ],
+      answer: 1,
+      explain: "3 × 1300 = 3900 MHz, in zone 2, folds to 1015.2 MHz. Both signatures say three, and the minus sign says it is in an even zone.",
+    },
+    {
+      prompt: "1365.2 MHz: stays when the tone moves, is there with the tone off, and is at 873.7 MHz with the sample rate at 4423.68 MSPS.",
+      choices: [
+        {text: "An offset spur", why: "An offset spur would move in proportion to fs: 1365.2 × 0.9 = 1228.7 MHz."},
+        "A signal from outside, in the second Nyquist zone",
+        {text: "A signal from outside at 1365.2 MHz", why: "Then it would still be at 1365.2 MHz at the other sample rate."},
+      ],
+      answer: 1,
+      explain: "It moved by 491.5 MHz, exactly as much as fs did. So it sits at fs − f: f = 4915.2 − 1365.2 = 3550 MHz, and 4423.68 − 3550 = 873.7. Two sample rates have measured the true frequency of a signal the ADC cannot show.",
+    },
+    {
+      prompt: "614.4 MHz: stays, still there with the tone off, and at 553.0 MHz at 4423.68 MSPS.",
+      choices: [
+        "An offset spur at fs/8",
+        {text: "A clock leaking in from the board", why: "A reasonable suspect, since many board clocks are fractions of fs. But a board clock would not have changed in proportion when only the converter's rate changed."},
+        {text: "An interleaving image of the tone", why: "An image needs the tone. This line is there without it."},
+      ],
+      answer: 0,
+      explain: "614.4 / 4915.2 = 553.0 / 4423.68 = 1/8. On a real board, be careful: if changing fs also changes the board's clocks, both explanations survive, and you need to look with the front end disconnected.",
+    },
+  ]}
+/>
+
+<Parsons
+  id="f5-hunt-order"
+  prompt="Put the investigation of an unknown line in a sensible order, cheapest and most telling first. Two steps do not belong."
+  lines={[
+    "Move the input by a few MHz and watch which way the line goes, and how far",
+    "Lower the input by 5 dB and read how much the line falls",
+    "Switch the input off and see whether the line is still there",
+    "Change the sample rate and see whether the line keeps its frequency",
+    "Change the generator or its cable, to see whether the line arrived with the signal",
+  ]}
+  distractors={[
+    {text: "Average 1000 spectra until the line disappears", why: "Averaging steadies the noise. A line does not average away."},
+    {text: "Increase the FFT length until the line is below the floor", why: "A longer FFT lowers the floor and makes a line stand out more."},
+  ]}
+  explain="The first three take seconds each and sort most lines by themselves. Changing the sample rate disturbs more, so it comes later. The last step asks whether the converter is involved at all."
+/>
+
+<Ask id="f5-ask-spur" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/spur-hunt`, and you named the thirteen lines before looking.
+- [ ] For a tone you choose, you can list its two harmonics, its interleaving images and its clock reference spurs, and where each lands.
+- [ ] You can say how a line at $f_s/4$ could be an offset spur, a board clock or a real signal, and how to tell.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| A predicted image is not in your capture | It is below the noise floor | Use a longer FFT or more averages. At −84 dBc it needs about 100 dB of range |
+| A harmonic falls by less than it should | It is close to the noise, or two products share the spot | Use a stronger input, and compute what else lands there |
+| Interleaving images grow over minutes on a board | The input is too quiet for the calibration, and it drifts | Keep the signal above −40 dBFS, or freeze the calibration while it is good |
+
+<details>
+<summary>The lab: <code>labs/spur-hunt/spur_hunt.py</code></summary>
+
+<CodeBlock language="python" title="labs/spur-hunt/spur_hunt.py">{hunt}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Harmonic $n$ moves $n$ times as far as the input and grows $n$ dB per dB.
+- Interleaving images sit at $\pm f + k f_s/8$ and follow the tone one for one. Offset lines sit at $k f_s/8$ and never move.
+- A clock from the tile's PLL adds lines at plus and minus the reference frequency, growing with input frequency.
+- IM3 grows 3 dB per dB. A product that grows 1 dB per dB was made somewhere else.
+- To name a line, make it move: frequency, level, off, sample rate.
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269</a>: interleaving factors, the offset, gain and time-skew calibration blocks, and the calibration guidance (−40 dBFS, 100 µs, −95 dBFS at k fs/N). AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc/RF-ADC-Performance-Characteristics">DS926</a>: GTIS, OIS, HD2, HD3 and IM3 for the dual tiles of ZU4xDR, and the PLL reference spurs under clocking characteristics. N. Kurosawa and others, "Explicit analysis of channel mismatch effects in time-interleaved ADC systems", IEEE Trans. Circuits and Systems I, 48(3), 2001. The picture and the lab table are simulated.</>}
+/>

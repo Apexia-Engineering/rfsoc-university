@@ -1,0 +1,295 @@
+---
+title: "Simulation inside Vivado, and when it disagrees with the hardware"
+sidebar_label: "3. Simulation in Vivado"
+sidebar_position: 3
+description: Run one self-checking testbench on the RTL and on the synthesized gates, in free tools and in the Vivado simulator, and find the reasons why the two can give different answers.
+tools: [vivado, ghdl, iverilog, cocotb]
+weight: core
+matters: Simulation catches most bugs for free, and knowing exactly where it can lie to you is what separates "it works in simulation" from a working board.
+engineer_review: pending
+tool_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import grabVhd from '!!raw-loader!./labs/gate-sim/rtl/grab.vhd';
+import grabSv from '!!raw-loader!./labs/gate-sim/rtl/grab.sv';
+import tbSv from '!!raw-loader!./labs/flow/tb/tb_peak_meter.sv';
+import latchPuzzle from './exercises/latch-vs-reg.wave.json';
+
+By the end of this module you can run one testbench on your code and on the gates that synthesis built from it, in free tools and in the Vivado simulator, and explain why the two sometimes disagree. "It works in simulation but not on the board" is the most common sentence in this trade. It has a short list of causes, and you will meet the main ones here in a place where you can see them.
+
+**You need:** modules [1](./01-tool-flow.mdx) and [2](./02-top-level-and-constraints.mdx), and the labs `labs/gate-sim` and `labs/flow`. Writing testbenches is covered in [F1](../f1-verilog/index.md), [F2](../f2-vhdl/13-testbenches.mdx) and [F3](../f3-verification); this module is about running them at the right places in the flow.
+
+## Three simulations
+
+You can simulate a design at three points, and each knows more than the last.
+
+| Kind | What is simulated | What it can find | Cost |
+| --- | --- | --- | --- |
+| Behavioral | Your HDL, as the language defines it | Logic bugs: wrong results, wrong cycle | Cheap. Run it after every edit |
+| Post-synthesis functional | The <Term>netlist</Term>: LUTs, registers, memories, no delays | Code that means one thing to a simulator and another to synthesis | Slower, and needs synthesis first |
+| Post-implementation timing | The netlist with the real delay of every cell and wire | Paths that were never constrained, crossings between clocks | Very slow. Rare |
+
+The middle one is the subject of this module. It answers a question nobody asks until it hurts: *did synthesis understand my code the way the simulator did?*
+
+What about the third? <Term>Static timing analysis</Term>, module 8, checks every path in the design without any test data, so it does the same job better. AMD's guide lists the cases where timing simulation still earns its time: constraints that are missing or wrong, and paths with no clock relation. Know that it exists; do not plan to live there.
+
+To get a feeling for the cost: on our machine, Icarus ran the `peak_meter` testbench on gates with about 19 times more processor time than on the RTL. That is a 54-register design. For a real one, run the gates on a few short, well-chosen tests.
+
+## One testbench, any simulator
+
+A testbench worth keeping decides for itself. It computes the right answer, compares, and ends with a word that a script can search for. This is the heart of the one in `labs/flow/tb`:
+
+```systemverilog
+if (errors == 0 && checked >= WINDOWS) $display("PASS: %0d windows checked", checked);
+else $display("FAIL: %0d errors in %0d windows", errors, checked);
+```
+
+It counts how much it **checked**, and passing requires both no errors and enough checks. Why that second condition matters:
+
+<GutCheck
+  id="f6-gut-zero-errors"
+  title="Zero errors"
+  ask="Another engineer's testbench for the same design ends like this. Is the design verified?"
+  call="check"
+  callWhy={{
+    believe: "Zero errors is what you also get when the test never compared anything. The message does not say how many results were checked.",
+    wrong: "The design may be fine. What is missing is any evidence either way.",
+  }}
+  reasons={[
+    "It does not say how many results were compared, and zero comparisons also gives zero errors",
+    {text: "21 microseconds of simulated time is too short", why: "It is enough for more than 200 windows of this design. Time is not the question; comparisons are."},
+    {text: "Self-checking testbenches are less reliable than looking at waves", why: "It is the other way round. Nobody looks at 200 windows by eye, twice, after every edit."},
+  ]}
+  reason={0}
+  tell="Ask every passing test: how many things did you check? This output is real. We made it by holding valid low for the whole test, so the design did nothing at all, and the test was satisfied. Then break the design on purpose and see whether the test notices."
+>
+
+```text
+simulation finished, 0 errors
+tb_naive.sv:79: $finish called at 21066320 (1ps)
+```
+
+</GutCheck>
+
+Run the good version with free tools, and you get `PASS: 282 windows checked`:
+
+```bash
+cd ~/rfsoc-university/courses/f6-fpga-engineering/labs/flow
+iverilog -g2012 -o /tmp/tb.vvp tb/tb_peak_meter.sv rtl/peak_meter.sv && vvp /tmp/tb.vvp
+```
+
+### The same test in the Vivado simulator
+
+Vivado includes a simulator, called XSim. In the window it is one click. From a script it is three commands, and it helps to see them once, because every commercial simulator works in the same three steps:
+
+```bash
+xvhdl -2008 peak_meter.vhd              # 1. parse (xvlog -sv for SystemVerilog)
+xvlog -sv tb_peak_meter.sv
+xelab -debug typical -s rtl tb_peak_meter   # 2. elaborate into a snapshot called rtl
+xsim rtl -runall                         # 3. run it
+```
+
+1. **Parse** checks each file's grammar on its own. Spelling mistakes stop here.
+2. **Elaborate** connects everything and builds a runnable image, the **snapshot**. Width and port mistakes stop here.
+3. **Run** executes the snapshot until `$finish`.
+
+XSim mixes languages, so a SystemVerilog testbench can drive a VHDL design. With Vivado on your path, `labs/vivado-build` runs all of it:
+
+```bash
+cd ~/rfsoc-university/courses/f6-fpga-engineering/labs/vivado-build
+make sim       # behavioral, with XSim
+make test      # synthesize and implement (module 1)
+make gates     # the same testbench on the synthesized netlist
+```
+
+`make gates` uses one extra command, `write_verilog -mode funcsim`, which writes the netlist as Verilog, and links it against AMD's library of cell models, **UNISIM**. In a Vivado project, `launch_simulation -mode post-synthesis` does the same for you.
+
+## X is information
+
+At the start of a simulation, registers hold `X` in Verilog and `U` in VHDL: unknown. A real register holds a 0 or a 1, and in an AMD FPGA it starts at the value the bitstream gives it, which is 0 unless your code says otherwise. The simulator is stricter than the chip on purpose. It is telling you that *your code* did not say.
+
+<GutCheck
+  id="f6-gut-x-at-start"
+  title="Unknown at the start"
+  ask="You print the outputs of peak_meter once per clock. Something to fix?"
+  call="believe"
+  callWhy={{
+    wrong: "The reset is synchronous, so it needs one clock edge to act. Before the first edge the code really does not say what peak is.",
+    check: "Read the second line: one clock later everything is 0 and stays defined. That is the check, and it passes.",
+  }}
+  reasons={[
+    "Unknown only until the first clock edge with reset high, then defined for good",
+    {text: "X is harmless and can always be ignored", why: "Not always. An X that is still there after reset, or comes back later, is a real bug: a register nobody reset, or a wire nobody drives."},
+    {text: "The testbench forgot to initialize its inputs", why: "Its inputs are all set at time zero. The X is on the design's own registers."},
+  ]}
+  reason={0}
+  tell="X before the first clock edge in reset is normal. X after reset is a bug until proved otherwise. And X that appears in the middle of a run, seconds after everything was fine, usually means two drivers or a read outside a memory."
+>
+
+```text
+  time     rst  peak  peak_valid
+ 0.000 ns   1   xxxx      x
+ 3.256 ns   1   0000      0
+ 6.512 ns   1   0000      0
+ 9.768 ns   1   0000      0
+13.024 ns   1   0000      0
+16.280 ns   0   0000      0
+```
+
+</GutCheck>
+
+## When simulation and hardware disagree
+
+The simulator follows the language standard. Synthesis builds hardware out of a **subset** of the language, and where your code falls outside that subset, it guesses, usually with a warning. So mismatches go in both directions:
+
+| Cause | RTL simulation | Hardware | Who warns you |
+| --- | --- | --- | --- |
+| A signal missing from the sensitivity list | Works, by accident | A latch, or logic that reacts sooner | Synthesis |
+| A memory where you meant logic (a latch) | Often works | Follows its input at the wrong time | Synthesis |
+| `#` delays or `after` in the design | Delays | Ignored: no delay | Lint |
+| An unreset register | X | 0, usually | Nobody |
+| A clock passed through an assignment, in VHDL | One clock too fast | Correct | Nobody |
+| Blocking assignments in clocked blocks, in Verilog | Depends on the order of the blocks | Correct | Lint |
+| A signal from another clock | Always clean | Fails now and then | Timing and CDC reports |
+| A path with no constraint | Always clean | Fails when warm | `check_timing` |
+
+The last two rows deserve respect. **No amount of RTL simulation can find them**, because in RTL simulation every signal arrives instantly. They are why module 9 and module 8 exist.
+
+### Passes as code, fails as gates
+
+Here is a small block. When `strobe` goes high, it should remember `d`, and keep that value until the next strobe:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/gate-sim/rtl/grab.vhd">{grabVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/gate-sim/rtl/grab.sv">{grabSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+A simulator runs this block only when `strobe` **changes**, because that is all the sensitivity list mentions. So when `strobe` rises it copies `d` once, and ignores every later change of `d`. Exactly the specification. The test passes.
+
+Synthesis does not see "when it changes". It sees "while `strobe` is 1, `q` is `d`; otherwise keep `q`". The only cell that does that is a <Term>latch</Term>, and a latch is open for as long as `strobe` is high. Draw the difference:
+
+<WaveDraw puzzle={latchPuzzle} />
+
+### Fails as code, works as gates
+
+The second block should delay `d` by two clocks. In VHDL the code has this shape:
+
+```vhdl
+core_clk <= clk;              -- just another name for the clock, surely?
+
+process (clk)      ... if rising_edge(clk)      then mid <= d;   ...
+process (core_clk) ... if rising_edge(core_clk) then q   <= mid; ...
+```
+
+In hardware, `core_clk` and `clk` are one wire, and the two registers form a proper two-clock delay. In simulation, `q` comes out one clock early.
+
+The reason is the <Term>delta cycle</Term>. A VHDL simulator handles one moment of time in small steps that take no time at all. In each step, processes run and read signals; their assignments take effect together at the start of the next step. Follow one clock edge:
+
+| Step | What changes | What runs |
+| --- | --- | --- |
+| 1 | `clk` rises | The first process reads `d`. The assignment copies `clk` |
+| 2 | `mid` gets the new data **and** `core_clk` rises, together | The second process reads `mid`: already new |
+| 3 | `q` gets this edge's data | One clock too early |
+
+The clock arrived one delta late, so the data won the race. AMD's simulation guide uses the same case as its example of a race. It also tells you how to avoid it: use the same clock signal everywhere. Never assign a clock to another signal in VHDL, not even to rename it. If a clock must pass through the hierarchy, pass it straight down through ports, and never up and back down.
+
+Verilog has its own way to make the same mistake: blocking assignments (`=`) in clocked blocks. Then the result depends on which block the simulator happens to run first. Use `<=` for every register, always.
+
+<Quiz
+  id="f6-mismatch-direction"
+  title="Which one do you believe?"
+  questions={[
+    {
+      prompt: "A test fails on the RTL and passes on the synthesized gates. What should you do?",
+      choices: [
+        {text: "Ship it. The gates are what goes into the chip", why: "This time the gates are right, but your RTL simulation is now useless: every later test runs on a model that is one clock off."},
+        "Fix the code until both pass. A disagreement means that the code does not clearly say what you want",
+        {text: "Change the test to expect what the RTL does", why: "Then the test would fail on the gates, and it would be checking the wrong specification."},
+      ],
+      answer: 1,
+      explain: "Neither side is the referee. The specification is. Code that two correct tools read differently is code to rewrite.",
+    },
+    {
+      prompt: "Your testbench holds reset for 5 clocks of 3.256 ns and then sends data. It passes on the RTL. On Vivado's post-synthesis netlist the first results are missing, then everything is right. Why?",
+      choices: [
+        {text: "Synthesis broke the reset logic", why: "Then the results would stay wrong, or never appear. Here everything is right after a while."},
+        "The gate-level models hold every register in reset for the first 100 ns, and the test starts after 16 ns",
+        {text: "The netlist has real delays, so results come late", why: "A functional netlist has no delays, and no delay could be 80 ns long."},
+      ],
+      answer: 1,
+      explain: "AMD's models imitate the chip's start-up, where a signal called GSR (global set/reset) holds all registers until configuration is done. In simulation it lasts 100 ns. Start your stimulus after that, as our testbench does with its 200 ns wait.",
+    },
+  ]}
+/>
+
+## Lab: fix both
+
+Both blocks are in `labs/gate-sim`, with the same tests for the RTL and for the gates. The netlist comes from Yosys and the cell models are Yosys's own, so you need no license.
+
+```bash
+cd ~/rfsoc-university/courses/f6-fpga-engineering/labs/gate-sim
+make test            # add HDL=sv for SystemVerilog
+```
+
+You start with two failures out of four:
+
+```text
+AssertionError: strobe 0: q is 6, expected 121, the value when strobe rose
+AssertionError: clock 3: q is the input from 1 clock(s) ago, expected 2
+2 failed, 2 passed
+```
+
+The first is `grab` as gates. The second is `delay2` as RTL. Each message says what went wrong in terms of the specification, which is what a good failure message does. Change the two files in `rtl/` until all four pass. Two hints: `grab` needs a clocked register and a way to notice that `strobe` was low a clock ago, and `delay2` needs less code than it has.
+
+<Limits id="f6-sim-latency" />
+
+<FieldNote>Run the gate-level version of your main test once per release, not once per day. It costs machine time and none of yours, and it catches every cause in the table above except the last two.</FieldNote>
+
+<Ask id="f6-ask-sim-vs-hw" />
+
+## Check your work
+
+- [ ] `make test` in `labs/gate-sim` reports `4 passed`, for your language.
+- [ ] You can explain the latch case and the delta-cycle case without looking, in one sentence each.
+- [ ] You can name two kinds of bug that no RTL simulation can ever find.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `q is 6, expected 121` and it changes with `d` | `q` still follows `d` while `strobe` is high | You still have a latch. Everything that stores goes inside the clocked process |
+| `grab` is right as gates and wrong as RTL | `strobe` is sampled on a renamed clock | Use `clk` itself in every process |
+| Vivado: an output is missing in the first 100 ns of a netlist simulation | The start-up reset of the cell models | Begin stimulus after 100 ns, but start the clock before |
+| Vivado: cells are not found when elaborating a netlist | The cell library is not linked | `xelab -L unisims_ver` and compile `glbl.v` with the design, as `make gates` does |
+
+<details>
+<summary>The self-checking testbench: <code>labs/flow/tb/tb_peak_meter.sv</code></summary>
+
+<CodeBlock language="systemverilog" title="labs/flow/tb/tb_peak_meter.sv">{tbSv}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Simulate the RTL after every edit, and the gates before every release, with the same testbench.
+- A passing test must say how much it checked. Zero checks gives zero errors.
+- If RTL and gates disagree, the code is unclear. Fix the code, not the test.
+- In VHDL, never assign a clock to another signal. In Verilog, use `<=` for every register.
+- RTL simulation cannot find unconstrained paths or unsafe clock crossings. Timing and CDC reports do.
+- With Vivado's gate models, wait 100 ns before the first stimulus.
+
+<Sources
+  from={{}}
+  note={<>AMD UG900, <i>Logic Simulation</i> (the simulation points in the flow, xvhdl, xvlog, xelab and xsim, netlists for simulation, global set/reset, delta cycles and race conditions); UG949, <i>UltraFast Design Methodology Guide</i> (clock paths through the hierarchy); UG901, <i>Synthesis</i> (latches, register initial values). Yosys's cell models are in its <code>techlibs/xilinx</code> folder.</>}
+/>

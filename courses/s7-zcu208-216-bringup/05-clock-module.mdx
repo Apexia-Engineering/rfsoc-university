@@ -1,0 +1,334 @@
+---
+title: "Clock module programming and reference options"
+sidebar_label: "5. The clock module"
+sidebar_position: 5
+description: Read a CLK104 clock file and say what it makes, switch the board to an external 10 MHz reference, know what that changes and what it does not, and stop trusting a lock light more than it deserves.
+tools: [pynq]
+weight: useful
+matters: Every sample rate and every frequency you measure is a multiple of one 10 MHz reference, and the software will not tell you which one you are using.
+board_check: pending
+tool_check: pending
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import plan from '!!raw-loader!./labs/clk104-plan/clk104_plan.py';
+import refPhase from './figures/reference-phase.json';
+
+By the end of this module you can read the register file that programs the CLK104 and say what clocks it makes, lock the board to an external 10 MHz reference, and prove that the lock did what you wanted. The surprise in this module is that plugging in a reference cable does nothing by itself, and that no light or status bit will tell you so.
+
+**You need:** Python 3 on your laptop for the lab. For the last part, a board from [module 4](./04-pynq-zcu208.mdx), and a 10 MHz reference output from a generator or a frequency standard. [101 module 5](../c101-first-light/05-clock-tree.mdx) explains the same chips on the RFSoC 4x2, and why a tree of PLLs is built this way.
+
+## What is on the card
+
+The <Term>CLK104</Term> holds three programmable chips and two oscillators.
+
+```mermaid
+flowchart LR
+  J11["INPUT_REF_CLK, SMA J11"] --> S{"CLKin select"}
+  T["10 MHz TCXO"] --> S
+  P["clock recovered by the PL"] --> S
+  S --> L["LMK04828B jitter cleaner, with a 160 MHz VCXO"]
+  L -- "245.76 MHz" --> A["LMX2594 for the ADCs"]
+  L -- "245.76 MHz" --> D["LMX2594 for the DACs"]
+  L -- "through the board connector" --> B["tile references, SYSREF, PL clock"]
+  A --> AS["ADC_RFCLK_A and B"]
+  D --> DS["DAC_RFCLK_A and B"]
+```
+
+- The **LMK04828B** is a <Term>jitter cleaner</Term>. It follows one 10 MHz input slowly, cleans it with a quiet 160 MHz oscillator, and divides the result into all the lower clocks.
+- The two **LMX2594** synthesizers each turn 245.76 MHz into one high frequency, up to 10 GHz on this card.
+- The <Term>TCXO</Term> is the card's own 10 MHz source. It is there so that the board works with no cables.
+
+Four small LEDs report on them:
+
+| LED | Meaning when lit |
+| --- | --- |
+| DS4 | The card has 5 V |
+| DS1 | The LMK04828B is locked |
+| DS2 | The ADC's LMX2594 is locked |
+| DS3 | The DAC's LMX2594 is locked |
+
+After power-on expect only DS4, because nothing has programmed the chips yet. The other three should come on when your software runs, and stay on without a flicker.<FieldNote>AMD's CLK104 guide says in one step that the DAC synthesizer lights DS2. Its own table of parts says DS3 is the DAC's and DS2 is the ADC's. When a guide contradicts itself, trust the table drawn from the schematic over the sentence someone typed.</FieldNote>
+
+### Three ways to clock a tile
+
+| Route | Clock | Cables | Used by |
+| --- | --- | --- | --- |
+| LMK04828B through the board connector | 245.76 MHz reference, and the tile's own PLL does the rest | none | the evaluation tool's default setup |
+| LMX2594 as a better reference | 491.52 MHz, and the tile's PLL does the rest | 4 short SSMP cables | PYNQ's base overlay |
+| LMX2594 as the sample clock itself | for example 4000 MHz, with the tile's PLL bypassed | 4 short SSMP cables | AMD's multi-tile sync example |
+
+Going down the table you gain a cleaner sample clock and you lose freedom, because in the last row every tile runs at exactly the frequency the LMX2594 makes.
+
+## Read a clock file
+
+The frequencies are set by lists of register values, made with TI's TICS Pro program and stored in text files. PYNQ's file for this card is called `LMK04828_245.76.txt`. It is 128 lines of hexadecimal, and the name tells you one of the frequencies. The lab reads the rest:
+
+```bash
+cd courses/s7-zcu208-216-bringup/labs/clk104-plan
+python3 clk104_plan.py
+```
+
+```text
+reference    CLKin1, the on-board 10 MHz TCXO (manual)
+PLL1         80 kHz at the phase detector, locks the 160 MHz VCXO
+PLL2         6.4 MHz at the phase detector, VCO 2457.6 MHz
+   245.760 MHz  LMX2594 ADC (U5) input
+   245.760 MHz  LMX2594 DAC (U7) input
+   245.760 MHz  DAC tile reference, through the board connector
+   122.880 MHz  PL clock
+   245.760 MHz  ADC tile reference, through the board connector
+     7.680 MHz  SYSREF
+     7.680 MHz  OUTPUT_REF, SMA J10
+LMX2594      24.576 MHz at the phase detector, VCO 7864.32 MHz
+   491.520 MHz  RFCLK_A connectors
+       off      RFCLK_B connectors
+plan OK
+```
+
+Walk through the arithmetic once, and the file stops being magic:
+
+- **PLL1** divides the 10 MHz reference by 125 and the 160 MHz oscillator by 2000. Both give 80 kHz, so it can compare them and steer the oscillator.
+- **PLL2** divides 160 MHz by 25 to 6.4 MHz, and multiplies by 384 to run its own oscillator at 2457.6 MHz.
+- **Dividers** of 10, 20 and 320 make 245.76 MHz, 122.88 MHz and the 7.68 MHz <Term>SYSREF</Term>.
+- **The LMX2594** divides 245.76 MHz by 10, multiplies by 320 to 7864.32 MHz, and divides by 16.
+
+Three lines of that printout will save you an afternoon each:
+
+1. **`RFCLK_B connectors off`.** The card has two pairs of outputs for each synthesizer. PYNQ's file switches the B pair off. Plug the clock cables into B and the tiles wait forever in state 6.
+2. **`OUTPUT_REF 7.680 MHz`.** The SMA marked OUTPUT_REF does not give 10 MHz. With this file it gives SYSREF. Do not feed it to an instrument that expects a 10 MHz reference.
+3. **`reference CLKin1 ... (manual)`.** This is the big one, and the rest of the module is about it.
+
+<NumericAnswer
+  id="s7-pll1-divider"
+  title="A different reference"
+  prompt="Your lab distributes 12.8 MHz instead of 10 MHz. PLL1 must still compare at 80 kHz. What must the reference divider be?"
+  answer={160}
+  tolerance={0}
+  traps={[
+    {value: 125, why: "That is the divider for 10 MHz. With 12.8 MHz it would give 102.4 kHz, which does not match the oscillator's 80 kHz, and PLL1 would never lock."},
+    {value: 128, why: "12.8 MHz / 128 is 100 kHz. The other side of the comparison is 160 MHz / 2000 = 80 kHz."},
+  ]}
+  explain="12.8 MHz / 80 kHz = 160. Change that one number and every output keeps its frequency. Leave it and the board may look alive, because the oscillator still runs, but PLL1 cannot lock."
+/>
+
+## Which reference are you using?
+
+The LMK04828B can take its 10 MHz from three inputs. AMD's block diagram wires them like this, and register `0x147` chooses between them:
+
+| Input | Connected to | `0x147` in PYNQ's file format |
+| --- | --- | --- |
+| CLKin0 | **INPUT_REF_CLK**, the SMA J11 | `0x01470A` |
+| CLKin1 | the TCXO on the card | `0x01471A` |
+| CLKin2 | a clock recovered by the PL | `0x01472A` |
+
+PYNQ's file contains `0x01471A`. It selects the TCXO **by hand**, not automatically. If you connect the best frequency standard in the building to J11, this file ignores it.
+
+<GutCheck
+  id="s7-gut-locked-to-what"
+  title="Locked to the house reference"
+  call="wrong"
+  callWhy={{
+    believe: "Lock status 2 says each tile's PLL follows its input. It does not say which oscillator is at the far end of the chain.",
+    check: "You can go further than that. The two error figures are the same before and after, so the log already shows that the reference did not change.",
+  }}
+  reasons={[
+    "The frequency error is the same before and after, so the board is still on its own TCXO",
+    {text: "412 Hz is within the noise of the measurement", why: "Then the two readings would differ. Two equal readings of 412 Hz are a steady offset, not noise."},
+    {text: "The lock status should be 1 for an external reference", why: "1 means unlocked. The tiles read 2 with either reference."},
+  ]}
+  reason={0}
+  tell="If the board and the generator shared a reference, the error would be zero. Not small: zero. Lock tells you a loop is following something. Only a comparison with the thing you wanted tells you what."
+>
+
+A bench log, with a generator that is itself locked to the house reference (an example, not a measurement):
+
+```text
+J11 open                    1000 MHz tone reads 412 Hz low
+10 MHz connected to J11
+base.init_rf_clks()         no error
+PLLLockStatus               2 on all eight tiles; DS1, DS2, DS3 lit
+                            1000 MHz tone reads 412 Hz low
+Conclusion: the board is now locked to the house reference.
+```
+
+</GutCheck>
+
+### Switch it
+
+The lab's `--external` option changes that one field and programs the card. On the board, as root, in the lab's folder:
+
+```bash
+python3 clk104_plan.py --board --external
+```
+
+It prints the plan, so check that the first line now says `CLKin0, INPUT_REF_CLK, SMA J11 (manual)`, and then the state of every tile. To do the same in a notebook of your own:
+
+```python
+import xrfclk.xrfclk as clk
+from pynq.overlays.base import BaseOverlay
+
+base = BaseOverlay('base.bit')
+base.init_rf_clks()                          # also loads the files into memory
+regs = clk._Config['lmk04828'][245.76]
+regs[regs.index(0x01471A)] = 0x01470A        # TCXO to SMA J11
+base.init_rf_clks()                          # program the card again
+```
+
+Names that start with an underscore are private to PYNQ and may change in a later release. The change lasts until the Python process ends or the board restarts. The QICK project switches these boards in the same way, with the same two values.
+
+In the evaluation tool, **Clock Settings** takes register files instead. Choose one that selects CLKin0, and use this lab with `--lmk` to read a text export before you trust its name.
+
+### Give it the right level
+
+There is a 3 dB attenuator between J11 and the chip, and the chip accepts 0.25 to 2.4 V peak to peak.
+
+<NumericAnswer
+  id="s7-ref-max"
+  title="How much is too much?"
+  prompt="The clock chip takes at most 2.4 V peak to peak, in 50 Ω. With the 3 dB attenuator in front of it, what is the largest level you may put on J11, in dBm?"
+  answer={14.58}
+  tolerance={0.1}
+  unit="dBm"
+  traps={[
+    {value: 11.58, why: "That is the limit at the chip. The attenuator lets you have 3 dB more at the SMA."},
+    {value: 20.6, why: "That treats 2.4 V as the peak. Peak to peak is twice the peak, which is 6 dB."},
+    {value: 8.58, why: "The attenuator protects the chip, so add its 3 dB to the limit. Do not take it off."},
+  ]}
+  explain="2.4 V peak to peak is 0.849 V RMS, and 0.849² / 50 = 14.4 mW = +11.6 dBm at the chip, so +14.6 dBm at the SMA. Many lab reference outputs give between 0 and +10 dBm, and those are fine as they are. Look yours up."
+/>
+
+<Limits id="s7-ref-level" />
+
+## What a reference change does
+
+Everything on the board is a multiple of that 10 MHz, so a reference that is off by one part per million moves **every** frequency by one part per million: the sample rates, the mixers, the fabric clock. What you see depends on what you compare with.
+
+**In a loopback you see nothing.** The DAC and the ADC move together, by the same fraction. The tone stays in the same bin at the same level.
+
+**Against the outside world you see an offset.** The card's TCXO is specified to be set within 1 ppm when new, and to stay within 4.6 ppm with everything counted. At 1000 MHz, 1 ppm is 1000 Hz.
+
+<NumericAnswer
+  id="s7-ppm-offset"
+  title="How far off?"
+  prompt="The board's TCXO is 0.6 ppm fast. You receive an accurate 2400 MHz signal. By how many hertz does the board read it low?"
+  answer={1440}
+  tolerance={5}
+  unit="Hz"
+  traps={[
+    {value: 1.44, why: "Megahertz times parts per million is hertz, not kilohertz: 2400 × 0.6 = 1440."},
+    {value: 6, why: "That is the error of the 10 MHz itself. It grows in proportion as the board multiplies it up to 2400 MHz."},
+  ]}
+  explain="2400 MHz × 0.6 ppm = 1440 Hz. The board's ruler is too fine by 0.6 ppm, so it reads everything low by that fraction."
+/>
+
+Now the trap. The smallest bin the base overlay can give you is 75 kHz wide. **A 1 kHz error is invisible in the spectrum.** The peak sits in the same bin with either reference, and many people look at that, see no change, and conclude that the switch failed, or that it worked. The spectrum cannot tell you either.
+
+Phase can. Take one capture of the generator's tone, multiply it by what the tone should be, and plot the phase that remains. If the two references agree, it is flat. If they do not, it slopes:
+
+<Plot data={refPhase} alt="Phase against time over a 13 microsecond capture: flat for a correct reference, falling by 2.4 degrees for 0.5 ppm and by 4.7 degrees for 1 ppm" caption="Simulated: a 1000 MHz tone from a generator, captured with three board references. In all three the spectrum's peak is in the same bin, 999.975 MHz." />
+
+```bash
+python3 clk104_plan.py --ppm 1 --rf 1000
+```
+
+```text
+1 ppm at 1000 MHz is 1000 Hz: 0.013 of a 32768-sample bin, and 4.8 degrees of phase across the capture
+```
+
+<FieldNote>A spectrum analyzer on a DAC output does this check with no code. Lock the analyzer to the same 10 MHz, zoom in to a 1 kHz span, and the tone should sit exactly in the center and stay there. Warm the TCXO with a fingertip: if the tone moves, you are still on the TCXO.</FieldNote>
+
+<Limits id="s7-ref-error" />
+
+<GutCheck
+  id="s7-gut-loopback-same"
+  title="Nothing happened"
+  call="believe"
+  callWhy={{
+    check: "This measurement cannot show a reference change, so checking it again will not help. Use a source that is not the board itself.",
+    wrong: "A loopback should not change. The DAC and the ADC take the same step, so the difference between them stays at zero.",
+  }}
+  reasons={[
+    "In a loopback the DAC and the ADC share the reference, so they move together and the capture is the same",
+    {text: "The reference only affects the PL clock", why: "It affects every clock on the board, the converters' sample clocks included."},
+    {text: "The new reference must be exactly as accurate as the TCXO", why: "It could be a thousand times better and a loopback would still not show it."},
+  ]}
+  reason={0}
+  tell="You cannot measure a ruler with itself. This result is exactly right, and it proves nothing about which reference is in use."
+>
+
+The same loopback before and after switching the reference (an example):
+
+```text
+TCXO           peak 1000.2 MHz  -10.9 dBFS
+SMA J11        peak 1000.2 MHz  -10.9 dBFS
+```
+
+</GutCheck>
+
+## Lock lights, and how far to trust them
+
+You now have three kinds of lock report: the card's LEDs, each tile's `PLLLockStatus`, and each tile's state. Each answers a narrower question than it seems to.
+
+- **DS1** should cover both of the LMK04828B's loops, because PYNQ's file sets the chip's lock pin to mean both. Pull the 10 MHz cable out of J11 in external mode and DS1 should go dark. The file also allows <Term>holdover</Term>, so the clocks keep running on the card's own oscillator and drift slowly.
+- **The tiles' PLLs will not notice.** Their input is still there and still close to the right frequency, so they stay locked. A design that checks only the tiles sees nothing wrong.
+- **`PLLLockStatus` reads 2, locked, for a tile whose PLL is not in use.** AMD's driver returns "locked" without looking when a tile runs from an external sample clock. In that setup a tile with no clock at all reads 2. Read the tile's **state** instead: 15 means it has a clock and has started.
+
+<Quiz
+  id="s7-lock-meaning"
+  title="What does lock prove?"
+  questions={[
+    {
+      prompt: "Your design runs the tiles from a 4000 MHz sample clock with their PLLs bypassed. `PLLLockStatus` is 2 on every tile and every capture is zeros. What do you read next?",
+      choices: [
+        "Each tile's state, because the lock status means nothing when the PLL is bypassed",
+        {text: "Nothing: lock is good, so the fault is in the data path", why: "The driver reports 2 for a bypassed PLL without looking. The tile may have no clock at all."},
+        {text: "The DAC gain", why: "Zero gain gives you noise at the ADC, not zeros."},
+      ],
+      answer: 0,
+      explain: "`base.radio.rfdc.IPStatus` gives the state of every tile. A state of 6 here would mean the 4000 MHz clock is not arriving.",
+    },
+  ]}
+/>
+
+When you reprogram the clocks on a running design, the tiles lose their clock for a moment. They shut down and start again by themselves when it returns. Two things do not repair themselves: any alignment between tiles, and any phase you had measured. Program the clocks first, and only then calibrate or align.
+
+<Ask id="s7-ask-lock" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/clk104-plan`, and you can explain every line the lab prints.
+- [ ] You can say which reference your board is using, and how you know.
+- [ ] You have seen that a loopback does not change when the reference does.
+- [ ] With an external reference, a tone from a generator on the same reference has no phase slope.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| DS2 and DS3 dark, DS1 lit | The LMX2594s were not programmed | Run `base.init_rf_clks()` and look for an error |
+| DS1 dark in external mode, lit with the TCXO | No 10 MHz at J11, a wrong frequency, or too little level | Measure the reference at the end of the cable, not at the source |
+| `RuntimeError: Frequency 500.0 MHz is not valid.` | There is no file for that frequency and that chip | Use one that is installed, or add a file named like the others |
+| `ValueError: 83738 is not in list` in the notebook code | The file was already switched, or this release's file is different | Restart the kernel, and print the value of register `0x147` |
+| The generator's tone still has a slope in external mode | The generator is on its own reference | Lock the generator to the same 10 MHz as the board |
+
+## What to remember
+
+- PYNQ's clock file selects the on-board TCXO by hand. A cable on J11 does nothing until you change register `0x147`.
+- Use the RFCLK_A connectors, and do not expect 10 MHz from OUTPUT_REF.
+- A reference change moves every frequency by the same fraction. A loopback cannot show it.
+- Lock means "following something". To learn what, compare with the thing you meant.
+- For a tile with its PLL bypassed, ignore the lock status and read the state.
+
+<details>
+<summary>The lab: <code>labs/clk104-plan/clk104_plan.py</code></summary>
+
+<CodeBlock language="python" title="labs/clk104-plan/clk104_plan.py">{plan}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>AMD, <a href="https://docs.amd.com/r/en-US/ug1437-clk104">UG1437 v1.1</a> (CLK104 block diagram, connectors, LEDs, input attenuator). TI, <a href="https://www.ti.com/lit/ds/symlink/lmk04828.pdf">LMK04828 data sheet</a> and <a href="https://www.ti.com/lit/ds/symlink/lmx2594.pdf">LMX2594 data sheet</a> (register fields, input levels, VCO ranges, holdover). The clock files and the <code>xrfclk</code> driver in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> and <a href="https://github.com/Xilinx/PYNQ">PYNQ</a>. Connor-Winfield DOT050F data sheet (TCXO tolerances). <a href="https://docs.qick.dev">QICK</a> (its external clock option for the ZCU208 and ZCU216 uses the same register values, and its documentation gives 0 to 10 dBm as a safe range). AMD's RF-DC driver in <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a>, <code>XRFdc_GetPLLLockStatus</code>. AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269</a> (what a tile does when its clock is lost). The clock page in AMD's <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/569017820">ZCU208 quick start</a>, whose frequencies match this file's.</>}
+/>

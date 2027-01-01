@@ -1,0 +1,318 @@
+---
+title: "Clock jitter and phase noise"
+sidebar_label: "4. Clock jitter"
+sidebar_position: 4
+description: Derive the SNR limit that clock jitter sets, pull the jitter out of a data sheet and out of a frequency sweep, and integrate a phase noise curve into femtoseconds with Python.
+weight: core
+matters: In RF sampling the clock is part of the signal chain. When a receiver is noisier at high frequency, this is almost always why, and you can prove it in two measurements.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/jitter/work/jitter.py';
+import snrAndJitter from './figures/snr-and-jitter.json';
+import nsdFit from './figures/nsd-fit.json';
+import phaseNoise from './figures/phase-noise.json';
+
+By the end of this module you can say how many dB a given clock costs at a given input frequency, recognize jitter noise by its two signatures, work out the jitter of an RF-ADC from a table of noise densities, and turn a phase noise curve from a clock chip's data sheet into femtoseconds.
+
+**You need:** [module 3](./03-converter-specs.mdx), Python 3 with NumPy, and the lab in `labs/jitter`. No board.
+
+## A timing error is a voltage error
+
+An ADC takes each sample at the moment its clock tells it to. If that moment is late by a little, the input has moved on, and the sample is wrong by the input's slope times the delay. For a sine $A \sin(2\pi f t)$ the slope is $2\pi f A \cos(2\pi f t)$. Let the delays be random with an rms value of $t_j$, the <Term>jitter</Term>. The error power is then the mean square slope times $t_j^2$:
+
+$$
+\text{noise} = \frac{(2\pi f A)^2}{2} t_j^2 \qquad \text{signal} = \frac{A^2}{2}
+\qquad\Rightarrow\qquad
+\text{SNR}_j = -20 \log_{10} (2 \pi f \, t_j)
+$$
+
+Look at what is in that formula and what is not. The input frequency $f$ is there. The amplitude cancelled. The sample rate is not there, and neither is the number of bits. Jitter is a limit that no converter can buy its way out of.
+
+Put numbers on it. A femtosecond, fs, is $10^{-15}$ s: light crosses 0.3 µm in that time. With 100 fs of rms jitter:
+
+- at 100 MHz: 84.0 dB, which nobody would notice;
+- at 1 GHz: 64.0 dB;
+- at 3.5 GHz: 53.2 dB, worse than the converter's own noise.
+
+(The course also writes `fs` for the sample rate. Units tell them apart: 100 fs is a time, 4915.2 MSPS is a rate.)
+
+<NumericAnswer
+  id="f5-jitter-snr"
+  title="What a clock costs"
+  prompt="A receiver digitizes a 5 GHz input with 80 fs of total rms jitter. What is the best SNR it can have, in dB?"
+  answer={52.0}
+  tolerance={0.1}
+  unit="dB"
+  traps={[
+    {value: 26.0, why: "That is 10 log10. Jitter gives a voltage error, and the ratio of voltages uses 20 log10."},
+    {value: 68.0, why: "That leaves out the 2π. Phase is in radians, and a full cycle is 2π of them."},
+    {value: 49.0, why: "The factor of two in the sine's mean square is in both the signal and the noise, so it cancels."},
+  ]}
+  explain="2π × 5×10⁹ × 80×10⁻¹⁵ = 2.513×10⁻³, and −20 log10 of that is 52.0 dB. That is before the converter adds any noise of its own."
+/>
+
+The converter's own noise adds to this as a power. At low frequency the converter's noise wins and the SNR is flat. At high frequency the clock wins and the SNR falls by 6 dB for each doubling. In between, both count:
+
+<Plot data={snrAndJitter} alt="SNR against input frequency from 100 MHz to 10 GHz for 25, 50, 100 and 200 fs of jitter. All start at 60 dB and bend down, the noisier clocks earlier, toward a straight line that falls 20 dB per decade" caption="Computed from the formula on this page, with a converter that idles at −154 dBFS/Hz." />
+
+<JitterExplorer />
+
+## Two signatures
+
+You rarely measure jitter with a stopwatch. You recognize it, by two things that no other common noise does.
+
+**It grows with input frequency.** 6 dB for each doubling when jitter is in charge. Converter noise does not care about the input frequency at all.
+
+**It grows with the signal.** The amplitude cancelled in the SNR, which means the noise itself is proportional to the signal. Turn the input down by 10 dB and the jitter noise goes down by 10 dB with it. Turn the input off and it is gone.
+
+<Limits id="f5-snr-per-octave" />
+
+<GutCheck
+  id="f5-gut-snr-rises"
+  title="SNR that gets better with frequency"
+  ask="An engineer sweeps a generator, fixed at +3.4 dBm, across an RF-ADC running at 4915.2 MSPS and reports that the converter is happiest at high frequency. Do you accept the data as a measurement of the converter?"
+  call="wrong"
+  callWhy={{believe: "Put it against the formula: what does jitter do as the frequency goes up?", check: "Checking is right in spirit, but this trend cannot come from a converter and its clock. Something in the setup makes the low end worse."}}
+  reasons={[
+    "SNR can stay flat or fall with frequency, never rise. Something is spoiling the low end: the level, +3.4 dBm into a converter that is full at +1 dBm",
+    {text: "The values are too low for a 14-bit converter", why: "The low ones are, but that alone does not say what is wrong. The direction of the trend does."},
+    {text: "5.9 GHz is beyond the converter's bandwidth", why: "The RF-ADC's full-power bandwidth is 6 GHz. And lost bandwidth is the accident that saved the last point."},
+  ]}
+  reason={0}
+  tell="The tone clips. The input network loses almost 3 dB by 5.9 GHz, so only there does a +3.4 dBm signal fit. Nobody looked at the level in dBFS. First check on any SNR sweep: the tone's own level, in the same table, in every row."
+>
+
+```text
+  500 MHz    SNR 35.8 dB
+ 1000 MHz    SNR 36.3 dB
+ 2000 MHz    SNR 37.9 dB
+ 3500 MHz    SNR 37.7 dB
+ 4700 MHz    SNR 40.9 dB
+ 5900 MHz    SNR 52.8 dB
+```
+
+</GutCheck>
+
+<GutCheck
+  id="f5-gut-floor-follows"
+  title="A noise floor that follows the tone"
+  ask="Two rows from a data sheet: the same RF-ADC, 3.5 GHz, external clock. Turning the tone down lowers the noise. Do you believe it?"
+  call="believe"
+  callWhy={{wrong: "Think about which noise depends on the signal. What happens to a timing error when the slope gets smaller?", check: "There is a second row pair that would convince you: the idle floor is −154 dBFS/Hz. Where does −153 sit between that and −151?"}}
+  reasons={[
+    "Part of the noise is jitter, which is proportional to the tone. With 9 dB less tone almost only the converter's own −154 is left",
+    {text: "The converter switches to a quieter range", why: "There is no such range. The attenuator was at 0 dB in both rows."},
+    {text: "Measurement error, 2 dB is nothing", why: "2 dB is 37% of the noise power, and data sheets average for long enough to see it."},
+  ]}
+  reason={0}
+  tell="A floor that moves with the signal is the signature of the clock. This is also the ten-second test on the bench: drop the input by 10 dB and watch the floor. If it stays, stop blaming the clock."
+>
+
+```text
+3.5 GHz CW at  -1 dBFS     NSD -151 dBFS/Hz
+3.5 GHz CW at -10 dBFS     NSD -153 dBFS/Hz
+```
+
+</GutCheck>
+
+## How much jitter does an RFSoC have?
+
+DS926 does not say, in femtoseconds. But its noise table does, if you ask the right way. Take 3.5 GHz with a clean external clock:
+
+1. Noise with the tone: −151 dBFS/Hz. Idle noise: −154. Subtract **as powers**: $10^{-15.1} - 10^{-15.4} = 3.96 \times 10^{-16}$, which is −154.0 dBFS/Hz. So at 3.5 GHz the clock and the converter make equal shares of the noise.
+2. Over 2.5 GHz that is $-154.0 + 94.0 = -60.0$ dBFS. The tone is at −1 dBFS, so the SNR from jitter alone is 59.0 dB.
+3. Turn the formula round: $t_j = 10^{-59.0/20} / (2\pi \times 3.5 \times 10^9) =$ **51 fs**.
+
+Do that for every row and you get 51 to 61 fs with the external clock. With the sample clock made by the tile's own <Term>PLL</Term> it is 73 to 94 fs. One pair of numbers describes each column of the table quite well:
+
+<Plot data={nsdFit} alt="Noise density against input frequency: data sheet points for an external clock and the internal PLL, with a curve for 55 fs and one for 78 fs running through them" caption="Points: DS926 typical values. Curves: computed from −154 dBFS/Hz of converter noise plus jitter." />
+
+<NumericAnswer
+  id="f5-jitter-from-nsd"
+  title="Pull the jitter out"
+  prompt="At 4.9 GHz on the internal PLL the data sheet gives −147 dBFS/Hz for a tone at −1 dBFS, 5.0 GSPS. The idle noise is −154 dBFS/Hz. What total rms jitter is that, in fs?"
+  answer={72.8}
+  tolerance={1.5}
+  unit="fs"
+  traps={[
+    {value: 81.4, why: "That blames all the noise on the clock. Subtract the converter's own −154 first, as a power."},
+    {value: 64.9, why: "The tone is at −1 dBFS, so the SNR from jitter is 1 dB lower than the noise level alone says."},
+    {value: 102.9, why: "Check the bandwidth: 2.5 GHz, half the sample rate."},
+  ]}
+  hint="First 10^(−14.7) − 10^(−15.4). Then the noise over 2.5 GHz, the SNR, and the formula turned round."
+  explain="The difference is 1.60×10⁻¹⁵, or −147.97 dBFS/Hz. Over 2.5 GHz that is −53.99 dBFS, 52.99 dB below the tone. 10^(−52.99/20) / (2π × 4.9×10⁹) = 72.8 fs."
+/>
+
+<Limits id="f5-clock-jitter" />
+
+The external-clock figure includes everything that is not the PLL: the RF-ADC's own sampling circuit and the test clock. Independent jitters add as squares, so the PLL's own share at 3.5 GHz is about $\sqrt{74.8^2 - 50.8^2} = 55$ fs.
+
+## Phase noise: the same thing, by frequency
+
+Clock chips are not sold by the femtosecond. Their data sheets show <Term>phase noise</Term>: how much noise power sits in one hertz, at a given distance from the carrier, compared with the carrier. The symbol is $\mathcal{L}(f)$ and the unit is <Term>dBc/Hz</Term>. It describes the same wobble as jitter does, sorted by how fast it wobbles.
+
+To get back to one number, add it all up:
+
+$$
+\phi_\text{rms} = \sqrt{2 \int_{f_1}^{f_2} \mathcal{L}(f) \, df}
+\qquad
+t_j = \frac{\phi_\text{rms}}{2 \pi f_c}
+$$
+
+The 2 is there because $\mathcal{L}$ counts one side of the carrier and the noise is on both. The second formula turns an angle into a time: one turn, $2\pi$, lasts one period of the carrier $f_c$.
+
+DS926 gives four points for the RF-ADC's PLL, scaled to a 1 GHz carrier: −127.0 dBc/Hz at 100 kHz, −130.7 at 1 MHz, −136.0 at 2.5 MHz and −148.1 at 10 MHz. On a log-log plot the points join with straight lines, and a straight line there is a power law, $\mathcal{L}(f) = a (f/f_1)^s$, which has an exact integral. The lab does this, piece by piece:
+
+```text
+RF-ADC PLL phase noise, DS926 typical, normalized to a 1 GHz carrier
+     100 to   1000 kHz    26.1 mdeg    72.4 fs
+    1000 to   2500 kHz    21.0 mdeg    58.4 fs
+    2500 to  10000 kHz    17.5 mdeg    48.7 fs
+   total, 100 kHz to 10 MHz    37.8 mdeg   105.0 fs
+```
+
+The pieces add as squares: $\sqrt{72.4^2 + 58.4^2 + 48.7^2} = 105$. This table is more useful than the total. It says which part of the curve to improve.
+
+### The same jitter at another frequency
+
+Why "scaled to 1 GHz"? Because one clock has one jitter but many phase noise curves. Divide or multiply the clock, or look at the signal it samples, and the same picoseconds become a different angle. The curve moves by $20 \log_{10}$ of the frequency ratio:
+
+<Plot data={phaseNoise} alt="Phase noise of the RF-ADC PLL at 1 GHz, falling from minus 127 at 100 kHz to minus 148 dBc per hertz at 10 MHz, and the same curve 13.8 dB higher for a 4.9152 GHz carrier" caption="Points from DS926. The dashed curve is computed: same jitter, 4.9152 times the frequency, 13.8 dB more." />
+
+<NumericAnswer
+  id="f5-phase-noise-scaling"
+  title="Phase noise on your signal"
+  prompt="The clock's phase noise is −130.7 dBc/Hz at 1 MHz offset, scaled to a 1 GHz carrier. What phase noise does it put on a 3.5 GHz input when it samples it, at the same offset, in dBc/Hz?"
+  answer={-119.8}
+  tolerance={0.2}
+  unit="dBc/Hz"
+  traps={[
+    {value: -125.3, why: "That is 10 log10(3.5). Phase is an amplitude-like quantity, so it scales with 20 log10."},
+    {value: -141.6, why: "Wrong direction. The same time error is a bigger angle on a faster signal."},
+    {value: -116.9, why: "That scales to the 4.9152 GHz sample clock. What counts is the frequency of the input being sampled."},
+  ]}
+  explain="20 log10(3.5) = 10.9 dB, so −130.7 + 10.9 = −119.8 dBc/Hz. The sample rate does not appear: only time and the input's frequency do."
+/>
+
+### Two honest numbers that disagree
+
+The phase noise table says 105 fs. The noise table said the PLL adds about 55 fs. Both are AMD's typical values. Which one is wrong?
+
+Neither. They were taken under different conditions. The phase noise is for a 245.76 MHz reference and the noise table for a 500 MHz one, and a faster reference means a smaller multiplication, which usually means less noise inside the PLL's bandwidth. The offsets differ too. Phase noise close to the carrier forms a skirt around the tone, and a measurement of noise density leaves out the tone and the bins around it. Leave out everything below 1 MHz and the table gives 76 fs. Leave out everything below 2.5 MHz and it gives 49 fs. AMD does not say how many bins it skipped, so this is a likely reason and not a proven one.
+
+Take two lessons from it. A jitter figure without its integration limits is as incomplete as an SNR without a bandwidth. And before you call two measurements inconsistent, compare their conditions.<FieldNote>Clock chip data sheets usually quote jitter from 12 kHz to 20 MHz, because that is a telecom habit. An ADC does not know about that habit. Its noise floor collects clock noise far beyond 20 MHz, and wideband noise from a clock buffer folds into the band many times over. Ask for the floor of the clock, not only its jitter in the fashionable band.</FieldNote>
+
+## Skirt or floor?
+
+Where phase noise shows up depends on how far it is from the carrier:
+
+- **Close in**, up to a few MHz, it is a **skirt** around every signal. It spoils the constellation of a narrow modulated signal and hides a weak neighbour.
+- **Far out**, it is a **floor** over the whole Nyquist zone. That is the noise this module's formula describes.
+
+The skirt matters most when a strong signal stands next to a weak one. The strong one picks up the clock's noise and lays it over the weak one. This is <Term>reciprocal mixing</Term>.
+
+<NumericAnswer
+  id="f5-reciprocal-mixing"
+  title="A strong neighbour"
+  prompt="A strong signal at 3.5 GHz reaches the RF-ADC at −10 dBFS. The clock is the PLL above, −148.1 dBc/Hz at 10 MHz offset when scaled to 1 GHz. How much noise does it put into a 1 MHz channel that is 10 MHz away, in dBFS?"
+  answer={-87.2}
+  tolerance={0.3}
+  unit="dBFS"
+  traps={[
+    {value: -98.1, why: "The phase noise was not scaled to 3.5 GHz. Add 20 log10(3.5) = 10.9 dB."},
+    {value: -77.2, why: "The strong signal is at −10 dBFS, and the noise is relative to it."},
+    {value: -147.2, why: "That is the noise in one hertz. The channel is 1 MHz wide: add 60 dB."},
+  ]}
+  explain="−148.1 + 10.9 = −137.2 dBc/Hz. With the signal at −10 dBFS that is −147.2 dBFS/Hz, and over 1 MHz −87.2 dBFS. The converter's own noise in that channel is −154 + 60 = −94 dBFS, so the neighbour's skirt raises the noise by almost 8 dB."
+/>
+
+## The lab: integrate, then catch a clock in the act
+
+`labs/jitter/work/jitter.py` leaves five functions to you: the area under one segment of a mask, the phase, the jitter, the SNR it allows, and how SNRs combine.
+
+```bash
+cd courses/f5-rf-sampling/labs/jitter
+make test
+python3 work/jitter.py
+python3 work/jitter.py --sweep
+```
+
+The sweep measures a model RF-ADC at six input frequencies, as you would on a bench, and then finds the jitter you were not told about. The idea is worth knowing. Noise over signal is $n_0 + (2\pi f t_j)^2$. Plot it against $f^2$ and it is a **straight line**: the slope is the jitter and the intercept is the converter's own noise.
+
+```text
+  500.0 MHz   SNR  59.0 dB
+ 1000.0 MHz   SNR  58.6 dB
+ 2000.0 MHz   SNR  57.7 dB
+ 3500.0 MHz   SNR  55.7 dB
+ 4700.0 MHz   SNR  54.1 dB
+ 5900.0 MHz   SNR  52.7 dB
+fit: 55 fs of jitter, and 59.1 dB of SNR with no jitter at all
+```
+
+The model was built with 55 fs and −154 dBFS/Hz. Both came back from six SNR readings. You can do the same with a real RF-ADC, one good generator and a set of band-pass filters.
+
+<Quiz
+  id="f5-whose-jitter"
+  title="Whose jitter is it?"
+  questions={[
+    {
+      prompt: "Your fit gives 210 fs on a board where you expected about 80. What do you do first?",
+      choices: [
+        {text: "Redesign the clock tree", why: "Not before you know that the clock is to blame. The fit sees the jitter of everything between the two oscillators."},
+        "Repeat with a different, cleaner generator. The fit cannot tell the generator's phase noise from the sample clock's",
+        {text: "Raise the sample rate", why: "The sample rate is not in the jitter formula. It would spread the same noise over more band, at best."},
+      ],
+      answer: 1,
+      explain: "Only the difference in timing between the signal and the clock matters. A poor generator looks exactly like a poor clock. If the number changes with the generator, it was the generator.",
+    },
+    {
+      prompt: "The signal generator and the board's clock are locked to the same 10 MHz reference. Does that remove the jitter?",
+      choices: [
+        {text: "Yes, they now move together", why: "They follow the reference together only for slow wander, inside the bandwidth of their PLLs. Faster noise is made by each one's own oscillator."},
+        "No. It removes slow drift between them, and noise far from the carrier stays",
+      ],
+      answer: 1,
+      explain: "Locking keeps the tone on one FFT bin, which makes measuring easier. The floor comes from fast noise, and each box makes its own.",
+    },
+  ]}
+/>
+
+<Ask id="f5-ask-jitter" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/jitter`, and the sweep returns about 55 fs.
+- [ ] You can do 100 fs at 1 GHz = 64 dB from memory, and scale it: 6 dB per doubling of either.
+- [ ] You can say why lowering the tone is the quickest test for jitter.
+- [ ] Given a phase noise table, you can say which decade to improve first.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `test_slope_of_minus_one_uses_the_logarithm` fails with a division by zero | The general formula divides by s + 1 | Treat a slope of exactly −10 dB per decade separately: the integral is a logarithm |
+| Jitter comes out √2 too small | One sideband only | $\mathcal{L}(f)$ is one side of the carrier. Multiply the area by 2 |
+| The fit gives a jitter of 0 | The SNR hardly changes over the sweep | Use higher input frequencies. Below 1 GHz jitter does not show |
+| SNR falls faster than 6 dB per doubling | The tone is losing level on the way in | Hold the level in dBFS, not at the generator |
+
+<details>
+<summary>The starter: <code>labs/jitter/work/jitter.py</code></summary>
+
+<CodeBlock language="python" title="labs/jitter/work/jitter.py">{starter}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- SNR from jitter is −20 log10(2π f t). 100 fs at 1 GHz is 64 dB, and every doubling of frequency costs 6 dB.
+- Two signatures: the noise rises with input frequency, and it rises and falls with the signal.
+- SNR never improves because the frequency went up. If it does, look at the level.
+- A Gen 3 RF-ADC behaves like 50 to 60 fs with a clean external clock and 73 to 94 fs on its own PLL.
+- Phase noise is jitter sorted by frequency. Integrate it, multiply by two for both sides, and always quote the limits.
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc/RF-Converters-Clocking-Characteristics">DS926, RF converters clocking characteristics</a> (RF-ADC PLL phase noise for ZU4xDR, 245.76 MHz reference) and RF-ADC performance characteristics (NSD with external clock and with the internal PLL, 500 MHz reference). W. Kester, <a href="https://www.analog.com/media/en/training-seminars/tutorials/MT-008.pdf">MT-008, Converting Oscillator Phase Noise to Time Jitter</a>, Analog Devices (the integration method). The jitter figures for the RF-ADC are worked out on this page from DS926's typical noise densities. AMD does not publish them.</>}
+/>
