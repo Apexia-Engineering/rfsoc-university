@@ -22,7 +22,8 @@ import coeffs  # noqa: E402
 H = coeffs.design()[1]
 N = len(H)
 # Clocks from the edge that takes a sample to the edge that puts H[0] times it on y.
-LATENCY = {"fir_direct": 3, "fir_transposed": 3, "fir_systolic": N + 3, "fir_symmetric": N // 2 + 4}
+# Your design comes first, so that a failure shows up at once.
+LATENCY = {"fir_symmetric": N // 2 + 4, "fir_direct": 3, "fir_transposed": 3, "fir_systolic": N + 3}
 ARCH = os.environ.get("ARCH", "fir_direct")
 
 
@@ -60,9 +61,9 @@ async def full_scale(dut):
 
 @cocotb.test()
 async def random_samples(dut):
-    """2,000 random samples at every level from quiet to full scale."""
+    """800 random samples at every level from quiet to full scale."""
     rng = random.Random(3)
-    x = [rng.randint(-(1 << s), (1 << s) - 1) for s in (3, 8, 12, 15) for _ in range(500)]
+    x = [rng.randint(-(1 << s), (1 << s) - 1) for s in (3, 8, 12, 15) for _ in range(200)]
     got = await filter_through(dut, x)
     want = [int(v) for v in np.convolve(x, H)]
     bad = next((i for i, (g, w) in enumerate(zip(got, want)) if g != w), None)

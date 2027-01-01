@@ -1,0 +1,353 @@
+---
+title: "Fractional delay and gain equalization"
+sidebar_label: "4. Fractional delay"
+sidebar_position: 4
+description: Delay a channel by a fraction of a sample with a short FIR filter, flatten its gain with the same taps, choose between a reloadable filter and a Farrow structure, and check the HDL bit for bit.
+tools: [python, ghdl, iverilog, cocotb]
+weight: useful
+matters: Wideband receivers cannot be aligned with a phase setting alone. The filter in this module is the standard answer, and it is a favourite interview topic because it joins sampling theory to DSP slices.
+engineer_review: pending
+rfsoc_book:
+  chapters: [4]
+  note: DSP fundamentals, including FIR filters.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import equalized from './figures/equalized.json';
+import fdError from './figures/fd-error.json';
+import cfirVhd from '!!raw-loader!./labs/frac-delay/rtl/cfir.vhd';
+import cfirSv from '!!raw-loader!./labs/frac-delay/rtl/cfir.sv';
+import hornerVhd from '!!raw-loader!./labs/frac-delay/rtl/farrow_horner.vhd';
+import hornerSv from '!!raw-loader!./labs/frac-delay/rtl/farrow_horner.sv';
+
+By the end of this module you can delay a channel by any fraction of a sample in the fabric, undo its gain tilt with the same filter, say how many taps and DSP slices that takes for your bandwidth, and prove that the hardware does what the Python model says, to the last bit.
+
+**You need:** Python 3 and the simulators from [S1](../s1-free-sim-tools). FIR filters and fixed point are taught in [course F4](../f4-dsp-for-fpgas). The lab is in `labs/frac-delay`.
+
+## What the NCO leaves behind
+
+Here are six channels against channel 0, after an NCO has set their phase to zero at 2000 MHz. Their delays differ from channel 0 by less than 100 ps, which is 6% of a sample after decimation:
+
+<Plot data={equalized} alt="Phase of six channels against channel 0 from 1800 to 2200 MHz. All lines cross zero at 2000 MHz and fan out to plus or minus 7 degrees at the band edges." caption="Phase left after a correction at the centre only (simulated). Every line is a delay." />
+
+To remove a slope you need a delay. How long is a sample? In this course's receiver the ADC runs at 4915.2 MSPS and decimates by 8, so the fabric sees complex samples at 614.4 MSPS, one every 1627.6 ps. Split every delay into two parts:
+
+- **Whole samples.** Cheap. A short shift register, or the converter's coarse delay.
+- **The rest**, between −0.5 and +0.5 samples. That needs arithmetic.
+
+<NumericAnswer
+  id="c210-split-delay"
+  title="Whole and rest"
+  prompt="A channel has a cable that is 1.2 m longer than the others, at 4.3 ns per metre. At 614.4 MSPS, what is the rest after you take out the nearest whole number of samples, in samples?"
+  answer={0.17}
+  tolerance={0.005}
+  unit="samples"
+  traps={[
+    {value: 3.17, why: "That is the whole delay. Take out 3 whole samples."},
+    {value: 276.7, why: "That is the rest in picoseconds. Divide by the 1627.6 ps of a sample."},
+    {value: 25.36, why: "That is the delay in samples of the ADC, at 4915.2 MSPS. The fabric works on the decimated samples."},
+  ]}
+  explain="1.2 m × 4.3 ns/m = 5160 ps, and 5160 × 614.4×10⁻⁶ = 3.170 samples. Three whole ones, and 0.170 for the filter."
+/>
+
+**What a delay in the fabric does to the phase.** The samples you work on have been moved down by 2000 MHz. A late channel shows two effects there: the baseband signal is late by $\tau$, *and* it is turned by the carrier's phase, $-360 \times 2000\ \text{MHz} \times \tau$. A delay in the fabric repairs the first and leaves the second. So you always need both: a delay for the slope and a complex number for the constant. The filter below can do both at once.
+
+## The ideal filter, and why you cannot have it
+
+Sampling theory says that a band-limited signal is a sum of sinc pulses, one for each sample. To find its value between the samples, add up the pulses at that point. The output delayed by $d$ samples is then
+
+$$
+y[n] = \sum_k x[k]\,\operatorname{sinc}(n - d - k)
+\qquad\Rightarrow\qquad
+h[m] = \operatorname{sinc}(m - d)
+$$
+
+So the ideal fractional delay is an FIR filter whose taps are samples of a shifted sinc. For $d = 0$ all taps but one are zero, and for $d = 0.5$ they die away very slowly and never end. You have to cut them off, and the cut costs accuracy. There are three common ways to make do with $n$ taps:
+
+1. **Lagrange interpolation.** Put a polynomial through $n$ neighbouring samples. Perfect at 0 Hz and worse and worse towards the band edge.
+2. **A windowed sinc.** Cut the sinc to $n$ taps and fade the ends with a window. Good everywhere up to some frequency that the window decides.
+3. **A least squares fit.** Say which band you need and compute the $n$ taps with the smallest error there. Best for its length, and hardly more work.
+
+<Plot data={fdError} alt="Error against frequency for three 16-tap half-sample delay filters. Lagrange is excellent below 0.15 of the sample rate and poor above 0.25. The windowed sinc stays near minus 62 dB up to 0.33. The least squares filter stays below minus 78 dB up to 0.33. All three climb to 0 dB at 0.5." caption="A delay of half a sample with 16 taps, three ways (computed). Beyond the band you asked for, all of them fail." />
+
+Why do all three curves end at 0 dB? At exactly half the sample rate the task is impossible. The response of any FIR filter at $+f_s/2$ and at $-f_s/2$ is the same number, because the response repeats every $f_s$. But a delay of half a sample wants $-j$ at one of them and $+j$ at the other. Whatever number the filter gives, the error is at least as large as the signal. So **keep your signal away from the band edge, and say how far away it is.** That one decision sets the length of the filter:
+
+```bash
+cd courses/c210-coherence/labs/frac-delay
+python3 fd.py
+```
+
+```text
+worst error for a delay of half a sample, dB below the signal
+  taps            band to 0.33 fs                   band to 0.40 fs        
+         Lagrange      sinc     fitted      Lagrange      sinc     fitted   
+     4       -6.5     -11.4      -14.5          -1.6      -7.3       -7.3   
+     8      -15.6     -29.8      -35.7          -6.5     -19.4      -19.2   
+    12      -22.7     -46.1      -56.6          -9.8     -31.8      -31.1   
+    16      -29.2     -62.7      -77.7         -12.5     -42.1      -43.1   
+    24      -41.4     -98.4     -120.5         -17.5     -62.9      -68.2   
+    32      -53.0    -131.9     -158.8         -22.0     -84.2      -92.1   
+16 fitted taps to 0.33 fs in 18 bits: -78.1 dB
+Farrow, 12 taps, 5 branches, to 0.33 fs, any delay: -55.2 dB
+```
+
+The band of this course, 1800 to 2200 MHz, is ±200 MHz of 614.4, or 0.326. Sixteen taps give −78 dB. Use the full passband of the RF-ADC's decimation filter, 0.4, and the same sixteen taps give only −43 dB.
+
+What does an error of −43 dB mean in degrees? An error arrow of length 0.007 next to a signal of length 1 turns it by at most 0.007 radians, or 0.4 degrees. So: $-35$ dB is 1 degree, $-55$ dB is 0.1 degrees, and $-78$ dB is 0.007.
+
+<GutCheck
+  id="c210-gut-edge"
+  title="Is this filter broken?"
+  call="believe"
+  callWhy={{
+    check: "You could compare it with the design, and it would agree. The taps were fitted for frequencies up to 0.33, and the table shows exactly that.",
+    wrong: "Nothing is wrong inside the band it was made for. Outside, no promise was made.",
+  }}
+  reasons={[
+    "The filter was fitted up to 0.33 of the sample rate, and outside its band it is allowed to be bad",
+    {text: "18-bit taps are too coarse for high frequencies", why: "Rounding costs the same everywhere, near −95 dB. It cannot explain −8 dB."},
+    {text: "The delay is too large", why: "Half a sample is the hardest case, and the error inside the band is still −78 dB."},
+  ]}
+  reason={0}
+  tell="A cliff right behind the band edge is what a good least squares design looks like: it spends all its accuracy where you asked for it. I would worry about the opposite, a filter that is equally mediocre everywhere. The question to ask is not about the filter, it is whether anything in my signal lives above 0.33."
+>
+
+A 16-tap half-sample delay, error measured at seven frequencies (computed from the 18-bit taps in the lab):
+
+```text
+frequency / fs    0.10    0.20    0.30    0.33    0.36    0.40    0.45
+error            -88 dB  -89 dB  -88 dB  -78 dB  -43 dB  -22 dB   -8 dB
+```
+
+</GutCheck>
+
+<Limits id="c210-fd-error" />
+
+## Fit the taps yourself
+
+The fit takes five lines of NumPy. The filter has sixteen taps, so we let it add a fixed 8 samples to every delay, which puts the sinc in the middle. All channels get the same 8, so they cancel.
+
+<Parsons
+  id="c210-fit-order"
+  title="A least squares design"
+  prompt="Order the lines so that h holds the 16 taps whose response is nearest to want(f) for |f| up to band. Two lines do not belong."
+  lines={[
+    "f = np.linspace(-band, band, 201)",
+    "k = np.arange(16)",
+    "a = np.exp(-2j * np.pi * np.outer(f, k))",
+    "b = want(f) * np.exp(-2j * np.pi * f * 8)",
+    "h = np.linalg.lstsq(a, b, rcond=None)[0]",
+  ]}
+  distractors={[
+    {text: "b = want(f) * np.exp(+2j * np.pi * f * 8)", why: "A plus sign asks for an output 8 samples before the input. No causal filter can do that, and the fit returns rubbish."},
+    {text: "f = np.linspace(0, band, 201)", why: "The samples are complex, so the lower half of the band holds other signals. You have to ask for both halves."},
+  ]}
+  swappable={[[0, 1], [2, 3]]}
+/>
+
+Each row of `a` is the response of the sixteen taps at one frequency, and `b` is what you would like to see there. `lstsq` finds the taps with the smallest total error.
+
+Nothing in those lines says that `want` has to be a delay. It can be **any** response. So measure your channel, $H_i(f)$, and ask for its inverse. One set of taps then repairs the delay, the constant phase, the gain and a gain tilt across the band, all at once. That makes the filter an <Term>equalizer</Term>.
+
+There is one condition: the taps have to be **complex**. Real taps always treat $+f$ and $-f$ alike, apart from the sign of the phase. In baseband, 1800 MHz is at −200 MHz and 2200 MHz at +200 MHz. A channel that has 1 dB more gain at the top than at the bottom is not symmetric around the centre, so real taps cannot repair it.
+
+```bash
+python3 equalize.py
+```
+
+```text
+channel: 300 ps = 0.184 samples, 1 dB tilt, -0.6 dB, 41 deg; 1800 to 2200 MHz (simulated)
+                                   worst phase   worst gain  total error
+nothing                              62.60 deg     1.100 dB      -0.2 dB
+one complex multiplier               21.60 deg     0.500 dB      -8.2 dB
+fractional delay and multiplier       0.00 deg     0.500 dB     -24.5 dB
+16 complex taps, fitted               0.00 deg     0.000 dB     -87.1 dB
+the same taps in 18 bits              0.00 deg     0.000 dB     -84.9 dB
+bit-true, nine tones:  worst phase 0.001 deg, worst gain 0.000 dB
+```
+
+Read the last column from top to bottom. Each row removes what the previous one could not see: first the constant, then the slope, then the tilt.
+
+<Quiz
+  id="c210-complex-taps"
+  title="Real or complex"
+  questions={[
+    {
+      prompt: "You only have real taps, working on I and Q separately. Which of these can they still repair?",
+      choices: [
+        "A delay of 0.3 samples, and a gain that falls equally towards both band edges",
+        {text: "A gain that rises from the lower to the upper band edge", why: "In baseband that is a different gain at −200 and +200 MHz. Real taps have the same gain at both."},
+        {text: "A constant phase of 41 degrees", why: "Turning I/Q samples mixes I with Q. Real taps never mix them."},
+      ],
+      answer: 0,
+      explain: "A delay is exactly the case in which the response at −f is the conjugate of the one at +f, so real taps are enough, at half the multipliers. Use them together with the NCO for the constant phase if your channels have no tilt.",
+    },
+  ]}
+/>
+
+## In hardware
+
+`labs/frac-delay/rtl/cfir` is that filter: 16 complex taps, one complex sample per clock.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/frac-delay/rtl/cfir.vhd">{cfirVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="verilog" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/frac-delay/rtl/cfir.sv">{cfirSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Three decisions in it are worth copying.
+
+**Formats.** Samples are 16 bits (Q1.15) and taps 18 bits (Q2.16), which is what a DSP slice takes on its narrow input. Q2.16 reaches from −2 to just under 2, so the filter can also raise a weak channel by up to 6 dB. The sum is kept at full width, rounded once at the end, and clamped.
+
+**Two banks of taps.** New taps are loaded into a <Term>standby bank</Term> while the filter runs. One `commit` pulse swaps all of them on one sample. Give every channel the same pulse, and a recalibration in the middle of a recording leaves no gap.
+
+**Cost.** A complex multiplication is four real ones, so 16 taps take 64 DSP slices for one sample per clock. (A well-known rearrangement needs three, at the price of extra adders.) At 614.4 MSPS and a fabric clock of 307.2 MHz, two samples arrive per clock, so the filter has to be built twice as wide. [F4](../f4-dsp-for-fpgas) shows how.
+
+<NumericAnswer
+  id="c210-dsp-count"
+  title="Sixteen channels"
+  prompt="A ZCU216 receives 16 channels at 614.4 MSPS each, with a fabric clock of 307.2 MHz. How many DSP slices do 16 complex taps per channel take, with four multipliers per complex multiplication?"
+  answer={2048}
+  tolerance={0.5}
+  unit="DSP slices"
+  traps={[
+    {value: 1024, why: "That is one sample per clock. At 614.4 MSPS and 307.2 MHz two samples arrive on every clock."},
+    {value: 512, why: "That counts one multiplier per tap. A complex tap on a complex sample takes four."},
+    {value: 4096, why: "Check the channel count: 16 channels × 2 samples per clock × 16 taps × 4."},
+  ]}
+  explain="16 × 2 × 16 × 4 = 2048, which is 48% of the 4272 DSP slices in the chip. This is why you decimate first and filter afterwards: before the decimation by 4, the same filter would need four times as many, more than the chip has."
+/>
+
+### To the last bit
+
+The Python function `cfir` in `fd.py` does the same integer arithmetic as the hardware. The cocotb test sends full-scale noise through both and compares every output sample. Not "close enough": equal. If one bit differs, either the model or the hardware has a mistake, and both are easy to find while the test is fresh.
+
+```bash
+make solution HDL=vhdl       # the whole lab with the reference answer
+```
+
+<GutCheck
+  id="c210-gut-too-good-fir"
+  title="A very accurate filter"
+  call="wrong"
+  callWhy={{
+    believe: "The design may be that good. A test that runs through 16-bit samples can never show it.",
+    check: "The sum is quick: 16 bits are about 98 dB. An error 60 dB below that cannot have been measured through this hardware.",
+  }}
+  reasons={[
+    "16-bit output samples have a rounding error near −98 dB, so a total error of −159 dB cannot come from them",
+    {text: "No filter is better than −100 dB", why: "With enough taps and bits, filters can be much better. Here the samples are the limit, not the taps."},
+    {text: "Half a sample is too hard for 32 taps", why: "fd.py prints −158.8 dB for exactly this design. That is where the number came from."},
+  ]}
+  reason={0}
+  tell="I know what the word length allows before I look at the result: 6 dB per bit, so 16 bits stop near −98 dB. Anything better was computed in floating point. Somebody has compared the model with itself, which happens easily when both come out of the same script."
+>
+
+From a test report (an example):
+
+```text
+DUT: cfir, NT = 32, 16-bit samples in and out
+delay 0.5 samples, band 0.33 fs
+largest error of the RTL output against the ideal delay:  -158.8 dB
+PASS
+```
+
+</GutCheck>
+
+## A delay that never stands still
+
+With `cfir`, a new delay means sixteen new taps. That is fine for cables and temperature, which change over minutes. It is not fine if the delay changes from sample to sample: when you follow a moving source, or convert between two sample rates.
+
+C. W. Farrow's idea, from 1988, is to make the delay an *input*. As you change the delay $\mu$, each tap moves along a smooth curve. Describe that curve by a polynomial:
+
+$$
+h_k(\mu) \approx \sum_{p=0}^{P} c_{p,k}\,\mu^p
+\qquad\Rightarrow\qquad
+y[n] = \sum_{p=0}^{P} \mu^p \underbrace{\sum_k c_{p,k}\, x[n-k]}_{b_p[n]}
+$$
+
+The inner sums are $P+1$ ordinary filters with **fixed** taps. The outer sum is a polynomial in $\mu$, which takes $P$ multiplications if you nest it (Horner's rule): $y = (((b_4\mu + b_3)\mu + b_2)\mu + b_1)\mu + b_0$. This is the <Term>Farrow structure</Term>. Change $\mu$ on any sample and the delay follows at once.
+
+It has a price. The one in the lab, 12 taps and 5 branches, needs 60 fixed multipliers and 4 more for the polynomial, for one **real** stream. That makes 128 for I and Q, twice as many as `cfir`, and its error is −55 dB instead of −78. And it does delay only: no phase, no gain.
+
+<Quiz
+  id="c210-farrow-or-not"
+  title="Which filter?"
+  questions={[
+    {
+      prompt: "Sixteen fixed antennas on a roof. Cables warm up in the sun, and the delays move by some picoseconds per hour. Which filter do you build?",
+      choices: [
+        "Reloadable complex taps, with new ones computed in software every few minutes",
+        {text: "A Farrow filter in each channel, because the delay changes", why: "It changes by a thousandth of a sample per hour. Loading new taps twice a day would be enough, and a Farrow filter costs twice the DSP slices and cannot repair gain."},
+        {text: "No filter, only the NCO phase", why: "That depends on the bandwidth, and the question does not say that it is narrow. The NCO never removes a slope."},
+      ],
+      answer: 0,
+      explain: "Ask how fast the delay changes compared with a sample. Hours: reload taps. Every sample: Farrow. Between the two, two banks of taps and a commit pulse go a long way.",
+    },
+  ]}
+/>
+
+### Your turn: Horner's rule in a pipeline
+
+The branch filters are given. You write the polynomial. The arithmetic is easy; the timing is the lesson. Each step is registered, so while sample $n$ is in step 3, later samples with other values of $\mu$ already stand at the input. Every step needs the $\mu$ and the $b_p$ that belong to **its** sample, so you have to send them down delay lines next to the sum.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/frac-delay/rtl/farrow_horner.vhd (starter)">{hornerVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="verilog" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/frac-delay/rtl/farrow_horner.sv (starter)">{hornerSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+make test HDL=vhdl           # or HDL=verilog
+```
+
+The test named `fixed_mu` keeps $\mu$ still, so it passes even if $\mu$ reaches the steps at the wrong time. `mu_changes_every_sample` does not.<FieldNote>That pair of tests is a pattern worth keeping. A test with constant inputs cannot see a pipeline that is out of step. Whenever a block has two inputs that must stay together, change both on every sample, at random.</FieldNote>
+
+<Ask id="c210-ask-fractional-delay" />
+
+## Check your work
+
+- [ ] You ran `fd.py` and can say how many taps your own band needs for 0.1 degrees.
+- [ ] `make test` passes in `labs/frac-delay` in at least one language.
+- [ ] You can explain why no filter can delay a signal at half the sample rate by half a sample.
+- [ ] You can count the DSP slices for your number of channels.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `fixed_mu` passes for 0 and fails for 21845 | Only branch 0 reaches the output, a rounding step is missing, or a branch meets the wrong sample | Round after every multiplication: add 32768, then shift by 16. Delay each $b_p$ until its step |
+| `fixed_mu` passes and `mu_changes_every_sample` fails | $\mu$ meets the wrong sample | Count the registers between the input and each step, and delay $\mu$ by the same number |
+| The HDL is off by one in about half of the samples | Truncated instead of rounded, or rounded at another place than the model | Do exactly what `fd.farrow` does, in the same order |
+| An equalized channel is twice as wrong as before | The taps were fitted to $H$ and not to $1/H$ | `want` is the correction, not the channel |
+| The channels match in the middle of the band and not at the edges | The fit covers a smaller band than the signal | Give `fit_taps` the band you really use |
+
+## What to remember
+
+- Split a delay into whole samples and a rest. Shift registers do the first, filters the second.
+- The taps of a fractional delay are samples of a shifted sinc. Fit them to the band you need instead of cutting them.
+- Nothing works at half the sample rate. Keep the signal below 0.4 of it, and better below 0.33.
+- Complex taps repair delay, phase, gain and tilt at once. −35 dB of error is 1 degree.
+- Load new taps in the background and switch every channel on one sample.
+- Use a Farrow filter when the delay changes from sample to sample, and not otherwise.
+
+<Sources
+  from={{}}
+  note={<>T. I. Laakso, V. Välimäki, M. Karjalainen and U. K. Laine, <i>Splitting the unit delay: tools for fractional delay filter design</i>, IEEE Signal Processing Magazine, January 1996. V. Välimäki and T. I. Laakso, <i>Principles of fractional delay filters</i>, IEEE ICASSP 2000 (the comparison of design methods). C. W. Farrow, <i>A continuously variable digital delay element</i>, IEEE ISCAS 1988. AMD PG269 (decimation passband) and DS889 (DSP slices). Error figures are computed by <code>fd.py</code>.</>}
+/>

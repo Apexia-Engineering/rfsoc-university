@@ -88,20 +88,29 @@ export default function LimitsPage(): React.ReactElement {
   }, []);
 
   const filtered = Boolean(f.q || f.course || f.kind);
-  const sheetName = [f.course && `${codeOf(f.course)} ${courseById(f.course)?.title}`, KINDS.find(([k]) => k === f.kind)?.[1], f.q && `"${f.q}"`].filter(Boolean).join(', ');
+  const sheetName = [f.course && `${codeOf(f.course)} ${courseById(f.course)?.title}`, KINDS.find(([k]) => k === f.kind)?.[1], f.q && `"${f.q}"`]
+    .filter(Boolean)
+    .join(', ');
   return (
-    <Layout title="Left and right limits" description="What a normal, a suspicious and an impossible result look like, for every number in the course. Type yours and see where it lands.">
+    <Layout
+      title="Left and right limits"
+      description="What a normal, a suspicious and an impossible result look like, for every number in the course. Type yours and see where it lands.">
       <main className="container margin-vert--lg">
         <div className={styles.screen}>
           <PageHead title="Left and right limits">
             <p>
-              Every result has a left limit and a right limit. Between them is normal. Outside them the result is wrong, however good it looks. Find the
-              quantity you measured, type your number, and see where it lands.
+              Every result has a left limit and a right limit. Find what you measured, type your number, and see whether it is normal, suspicious or
+              impossible.
             </p>
           </PageHead>
           <FilterBar label="Find a limit">
             <SearchBox label="What did you measure?" placeholder="noise floor, WNS, throughput" value={f.q} onChange={(q2) => setF({q: q2})} />
-            <Select label="Kind of number" value={f.kind} onChange={(kind) => setF({kind})} options={[['', 'Any unit'], ...KINDS.filter(([k]) => ALL.some((x) => x.kind === k))]} />
+            <Select
+              label="Kind of number"
+              value={f.kind}
+              onChange={(kind) => setF({kind})}
+              options={[['', 'Any unit'], ...KINDS.filter(([k]) => ALL.some((x) => x.kind === k))]}
+            />
             <CourseSelect ids={COURSES} value={f.course} onChange={(course) => setF({course})} />
           </FilterBar>
           <div className={styles.tools}>
@@ -121,7 +130,7 @@ export default function LimitsPage(): React.ReactElement {
                     <span className={styles.code}>{head.code}</span> {head.title}
                   </h2>
                 )}
-                <LimitRow entry={x.entry} startOpen={x.entry.id === target} />
+                <LimitRow entry={x.entry} showCourse={Boolean(q)} startOpen={x.entry.id === target} />
               </React.Fragment>
             );
           })}
@@ -137,7 +146,8 @@ export default function LimitsPage(): React.ReactElement {
         {printing && (
           <div>
             <p className={styles.printTitle}>
-              <strong>RFSoC University: left and right limits.</strong> {sheetName || 'The whole course'}. {found.length} cards. university.apexia-us.com/limits
+              <strong>RFSoC University: left and right limits.</strong> {sheetName || 'The whole course'}. {found.length} cards.
+              university.apexia-us.com/limits
             </p>
             <div className={styles.sheet}>
               {found.map((x) => (

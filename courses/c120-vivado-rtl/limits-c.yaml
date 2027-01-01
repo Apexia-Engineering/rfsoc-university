@@ -1,0 +1,75 @@
+# Left and right limits for 120 modules 11 to 16. Each can be worked out from its lesson.
+- id: c120-fifo-high-water
+  quantity: Fullest the capture FIFO has ever been
+  context: One ADC, I/Q, decimate by 16, 16-byte beats, FIFO of 4096, memory side at 300 MHz
+  unit: beats
+  zones:
+    - {upto: 0.5, verdict: wrong, says: "Nothing was ever in it. The counter is not connected, or you read it on the wrong clock."}
+    - {upto: 1024, verdict: normal, says: "The longest stall so far was 13 µs or less. There is room for four times as much."}
+    - {upto: 4095, verdict: check, says: "It has held, so far. The longest stall was 13 to 53 µs: find out who holds the port, or go deeper."}
+    - {verdict: wrong, says: "It has been full, so assume that samples were lost. Read the overflow flag, and do not trust that capture."}
+  basis: arithmetic
+  why: At 1228.8 MB/s a beat of 16 bytes arrives every 13 ns, so the fill is also a clock. 1024 beats are 13.3 µs of a reader that was away, and 4096 are 53.3 µs.
+  lesson: c120-vivado-rtl/adc-to-ddr
+- id: c120-port-load
+  quantity: Rate of the samples, as a share of the memory port's peak
+  context: AXI DMA writing to PS DDR, continuous, nothing else on that port
+  unit: "%"
+  zones:
+    - {upto: 65, verdict: normal, says: "It keeps up, and the FIFO empties quickly after a stall."}
+    - {upto: 89, verdict: check, says: "It may work, with long bursts and nobody else on the port. Measure the FIFO's high-water mark under full load before you promise it."}
+    - {upto: 100, verdict: wrong, says: "Only on paper. Use a second port, decimate more, or go to PL DDR."}
+    - {verdict: wrong, says: "More than the wires can carry. Short captures will look perfect, because a FIFO hides it until it is full."}
+  basis: datasheet
+  source: AMD PG021 (74.64 % of the theory measured for S2MM), PG150 (89 % for sequential DDR4 writes)
+  why: AMD measured about 75 % of the theory for the DMA's write side as it comes, and the memory itself gives about 89 % to long runs of writes. 65 % leaves the first one some margin.
+  lesson: c120-vivado-rtl/adc-to-ddr
+- id: c120-loop-comb
+  quantity: Strongest line at the loop rate, relative to the tone
+  context: Waveform loop of 1,024 to 16,384 samples, one tone, filter narrow enough to separate the lines
+  unit: dBc
+  zones:
+    - {upto: -85, verdict: normal, says: "The loop closes. What you see is the converters and the floor of your measurement."}
+    - {upto: -55, verdict: check, says: "The size of one bad word in a loop: 84 dB down for 16,384 samples, 60 dB for 1,024. If the lines are all equally high, look for that word."}
+    - {upto: 0, verdict: wrong, says: "The phase jumps at the loop start. The tone does not fit the length, or a word is dropped or played twice."}
+    - {verdict: wrong, says: "The strongest line is not the tone. You may have the jump of half a turn, which splits it into two equal lines."}
+  basis: arithmetic
+  why: "One wrong sample out of N is 1/N of the amplitude, so it stands 20 log10(N) below the tone. A phase jump of d turns leaves lines of size sinc(d + m), which are only a few dB down next to the tone."
+  lesson: c120-vivado-rtl/dac-playback
+- id: c120-dac-peak
+  quantity: Highest peak of I or Q in the waveform table
+  context: 16-bit table for a 14-bit RF-DAC with interpolation and mixer in use
+  unit: dBFS
+  zones:
+    - {upto: -40, verdict: check, says: "You use less than 8 of the 14 bits. The signal is closer to the DAC's noise and spurs than it has to be. Turn the level up here, and down with an attenuator."}
+    - {upto: -1, verdict: normal, says: "There is room for the overshoot of the interpolation filters. For many tones, aim for the upper end."}
+    - {upto: 0, verdict: check, says: "The table is legal, but the curve between two samples can be higher than both. Read the datapath overflow flags of the DAC tile."}
+    - {verdict: wrong, says: "Not possible in 16 bits. The values have wrapped round or were clipped, and the spectrum will show it."}
+  basis: arithmetic
+  why: Each bit is 6 dB, so 40 dB down leaves 14 minus 6.6 bits. Above, two's complement ends at 32,767, and 0 dBFS is exactly there.
+  lesson: c120-vivado-rtl/dac-playback
+- id: c120-levels-491
+  quantity: Levels of logic between two registers
+  context: 491.52 MHz, UltraScale+, ordinary LUT and carry logic
+  unit: levels
+  zones:
+    - {upto: 3, verdict: normal, says: "Fits even if every level costs 0.5 ns with its wire."}
+    - {upto: 7, verdict: check, says: "Fits only if the placer keeps the cells close together. In a full chip it will often fail by a little."}
+    - {verdict: wrong, says: "Does not fit in 2.035 ns even at 0.25 ns a level. Change the RTL. No strategy will help."}
+  basis: rule-of-thumb
+  why: AMD's methodology guide calls 500 ps the budget of one or two levels, so a level costs 0.25 to 0.5 ns with its wire. Take 0.15 ns off the period for the registers and the clock, and divide.
+  lesson: c120-vivado-rtl/timing-and-cdc
+- id: c120-wns-3072
+  quantity: Worst setup slack after routing
+  context: 307.2 MHz clock, period 3.255 ns, all clocks constrained
+  unit: ns
+  zones:
+    - {upto: -1, verdict: wrong, says: "A third of the period is missing. Count the levels, and check that both ends of the path are on the clock you think."}
+    - {upto: -0.2, verdict: wrong, says: "Too much for the tools to repair. Look at ten failing paths and find what they have in common."}
+    - {upto: -0.0005, verdict: check, says: "Close. Physical optimization after routing often finds this much. Do not use the bitstream before it has."}
+    - {upto: 2, verdict: normal, says: "Met. A full design usually ends just above zero, because the tool stops when a path is good enough."}
+    - {verdict: check, says: "Hardly any logic is left in the worst path. Has the block been optimized away, or is this the report of another clock?"}
+  basis: datasheet
+  source: AMD UG1292 (physical optimization for misses smaller than 0.2 ns), UG906 (TIMING-16, more than 1 ns)
+  why: The boundaries at 0.2 and 1 ns are AMD's. At the top, a path with one LUT and two short wires already needs about a nanosecond, so a worst slack above 2 ns means that there is almost nothing there.
+  lesson: c120-vivado-rtl/timing-and-cdc

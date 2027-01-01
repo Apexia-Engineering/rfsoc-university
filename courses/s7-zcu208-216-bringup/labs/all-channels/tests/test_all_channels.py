@@ -68,6 +68,13 @@ def test_each_size_of_drop_has_its_own_name(d, word):
     assert word in rows[3][2], rows[3]
 
 
+def test_a_neighbours_leak_is_not_a_signal():
+    # DS926 puts crosstalk near -75 dBc. That is a clean line in the spectrum, and still not your cable.
+    leak = ac.simulate("healthy", n_ch=1, level_db=-10.5 - 75)[0]
+    assert leak.snr_db > 8 and not leak.heard
+    assert not ac.Channel("weak", -45.0, 13.0).heard and ac.Channel("weak", -45.0, 40.0).heard
+
+
 def test_stuck_data():
     c = ac.look("x", np.full(64, 0.25 + 0.1j))
     assert c.state == "stuck" and not c.heard

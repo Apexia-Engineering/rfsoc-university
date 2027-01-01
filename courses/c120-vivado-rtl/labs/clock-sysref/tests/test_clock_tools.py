@@ -63,7 +63,7 @@ def test_sysref_rules():
     assert sr.problems(F("7.68"), fs, pl) == []
     assert F("7.68") in sr.legal(fs, pl) and max(sr.legal(fs, pl)) < 10
     assert all(sr.problems(f, fs, pl) == [] for f in sr.legal(fs, pl))
-    assert len(sr.problems(F(10), [F("4915.2")], pl)) == 2
-    assert "above 10" in sr.problems(F("12.288"), [F("4915.2")], pl)[0]
+    assert len(sr.problems(F(10), [F("4915.2")], pl)) == 3
+    assert "not below 10" in sr.problems(F("12.288"), [F("4915.2")], pl)[0]
     assert "below 0.4" in sr.problems(F("0.3"), [F("4915.2")], pl)[0]
     assert sr.problems(F(5), [F(4000)], [F(500)]) == []

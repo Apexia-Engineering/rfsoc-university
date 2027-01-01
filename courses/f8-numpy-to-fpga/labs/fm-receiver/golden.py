@@ -4,7 +4,7 @@
 
     python3 golden.py            run 40 ms, measure the audio, compare with floating point
     python3 golden.py --tables   write the ROM contents in tables/
-    python3 golden.py --listen   write listen.wav, three seconds of a short tune
+    python3 golden.py --listen   write build/listen.wav, three seconds of a short tune
 
 Chain: 1.92 MSPS I/Q -> mix the station to 0 Hz -> low-pass, keep 1 in 8 (240 kSPS)
 -> phase of each sample -> phase difference = frequency -> low-pass, keep 1 in 5
@@ -159,12 +159,13 @@ def listen(path: Path) -> None:
         i, q = scene.make(0.19, seed=k, left=[(hz, 0.5)], right=[(hz * 1.5, 0.2)])
         audio.append(receive(i, q)["audio"])
     data = np.concatenate(audio).astype("<i2")
+    path.parent.mkdir(exist_ok=True)
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(FS_AUDIO)
         w.writeframes(data.tobytes())
-    print(f"wrote {path.name}: {len(data) / FS_AUDIO:.1f} s")
+    print(f"wrote build/{path.name}: {len(data) / FS_AUDIO:.1f} s")
 
 
 def main() -> None:
@@ -176,7 +177,7 @@ def main() -> None:
         write_tables()
         return
     if args.listen:
-        listen(HERE / "listen.wav")
+        listen(HERE / "build" / "listen.wav")
         return
     i, q = scene.make(0.04)
     out = receive(i, q)

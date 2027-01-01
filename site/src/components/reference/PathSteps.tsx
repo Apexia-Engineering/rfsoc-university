@@ -50,7 +50,9 @@ export default function PathSteps({steps}: {steps: Step[]}): React.ReactElement 
   );
 }
 
-const weighed = lessons.filter((l) => l.weight).sort((a, b) => orderOf(a.course) - orderOf(b.course) || (moduleNumber(a) ?? 0) - (moduleNumber(b) ?? 0));
+const weighed = lessons
+  .filter((l) => l.weight)
+  .sort((a, b) => orderOf(a.course) - orderOf(b.course) || (moduleNumber(a) ?? 0) - (moduleNumber(b) ?? 0));
 const IDS = weighed.map((l) => l.course);
 const SHORT = 12;
 

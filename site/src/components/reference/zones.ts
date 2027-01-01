@@ -49,4 +49,5 @@ export function kindOf(unit?: string): string {
 /** True when typing this limit's number on a phone may need a minus sign. */
 export const hasNegatives = (e: LimitEntry): boolean => e.zones.some((z) => z.upto !== undefined && z.upto < 0);
 /** True when a plain decimal keypad is enough. */
-export const isPlain = (e: LimitEntry): boolean => e.zones.every((z) => z.upto === undefined || z.upto === 0 || (Math.abs(z.upto) < 1e6 && Math.abs(z.upto) >= 1e-3));
+export const isPlain = (e: LimitEntry): boolean =>
+  e.zones.every((z) => z.upto === undefined || z.upto === 0 || (Math.abs(z.upto) < 1e6 && Math.abs(z.upto) >= 1e-3));

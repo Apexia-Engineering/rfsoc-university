@@ -1,0 +1,279 @@
+---
+title: "Build BOOT.BIN and an SD card image"
+sidebar_label: "5. BOOT.BIN and SD card"
+sidebar_position: 5
+description: Follow the boot chain from power-on to Linux, package BOOT.BIN and a card with PetaLinux or EDF, and judge the files by their size before you walk to the board.
+tools: [petalinux]
+weight: core
+matters: Everyone asks about the boot chain in interviews, and the size of two files will save you more trips to the lab than any other check on this page.
+engineer_review: pending
+tool_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import inspect from '!!raw-loader!./labs/boot-image/inspect_image.py';
+
+By the end of this module you have an SD card that an RFSoC can boot from, and you can look at the files on it and say whether they are complete, without a board.
+
+**You need:** a built project from [module 3](./03-project-from-xsa.mdx) or [module 4](./04-yocto-and-edf.mdx) for the real thing. The lab needs only Python.
+
+## From power-on to Linux
+
+An RFSoC starts in a fixed order. Each program does just enough to load the next, larger one:
+
+| Order | Program | Where it runs | What it does | Where it comes from |
+| --- | --- | --- | --- | --- |
+| 1 | Boot ROM | Inside the chip | Reads the boot mode pins, finds **<Term>BOOT.BIN</Term>** on the card, loads the FSBL | Fixed in silicon |
+| 2 | **<Term>FSBL</Term>** | 256 KB of on-chip memory | Starts the clocks and the DDR, then loads everything below | BOOT.BIN |
+| 3 | **<Term>PMU firmware</Term>** | A small processor of its own | Controls clocks, resets and power, from now until power-off | BOOT.BIN |
+| 4 | Bitstream | The programmable logic | Your design. The **DONE** LED lights | BOOT.BIN, or later from Linux |
+| 5 | **<Term>TF-A</Term>** | On-chip memory, or DDR in some builds | Stays resident, and passes Linux's requests to the PMU firmware | BOOT.BIN |
+| 6 | **<Term>U-Boot</Term>** | DDR | Finds the kernel, loads it and starts it | BOOT.BIN |
+| 7 | Linux kernel | DDR | Starts the drivers, mounts the <Term>root file system</Term>, runs <Term>init</Term> | The card's first partition |
+| 8 | init and your programs | DDR | The login prompt | The card's second partition |
+
+Two things in that table explain most boot failures. The DDR works only after step 2, so anything before it must fit on the chip. And the PMU firmware is not a start-up step that ends. Linux calls it every time it wants a clock, so a board without it gets part of the way and stops. You will see such a log in [module 7](./07-smoke-test.mdx).
+
+<Parsons
+  id="s3-boot-order"
+  title="The boot chain"
+  prompt="Put the programs in the order they start. One line does not belong."
+  lines={["Boot ROM", "FSBL", "TF-A", "U-Boot", "Linux kernel", "init"]}
+  distractors={[{text: "Vivado", why: "Vivado made the bitstream. It plays no part once the board boots from a card."}]}
+/>
+
+## Package it
+
+<Tabs groupId="flow">
+<TabItem value="petalinux" label="PetaLinux" default>
+
+`petalinux-build` leaves the parts in `images/linux/`. Then pack BOOT.BIN and name your bitstream:
+
+```bash
+cd <your project>
+petalinux-build
+petalinux-package boot --u-boot --fpga images/linux/system.bit --force
+```
+
+`--u-boot` brings in everything needed to reach U-Boot: FSBL, PMU firmware, TF-A and the device tree. The command prints one `File in BOOT BIN:` line for each part. **Read them.** If you expected a bitstream and there is no line for a `.bit`, there is none in the file.
+
+If your project has the **FPGA manager** option on, `--fpga` is not allowed. Linux loads the bitstream later in that case, and BOOT.BIN is meant to have none.
+
+The last command builds a whole-disk <Term>WIC image</Term>, with both partitions in it:
+
+```bash
+petalinux-package wic                       # images/linux/petalinux-sdimage.wic
+```
+
+</TabItem>
+<TabItem value="edf" label="EDF">
+
+Module 4 made two things: `boot.bin` for your board, and a disk image for every A53 board. The disk image has no `boot.bin` in it. Copy yours into its first partition:
+
+```bash
+cd ~/yocto/edf/build
+IMG=tmp/deploy/images/amd-cortexa53-common/edf-linux-disk-image-amd-cortexa53-common.rootfs.wic
+wic cp tmp/deploy/images/<your machine>/boot.bin $IMG:1
+wic ls $IMG:1
+```
+
+If only `$IMG.xz` exists, unpack it first with `xz -dk`. From the `v26.11` release on, `wic` is not on your path: run `bitbake wic-native -c addto_recipe_sysroot` once, and put `oe-run-native wic-native` in front of each `wic`.
+
+AMD's own ready images for a named board already contain `boot.bin`. The images named only `amd-cortexa53-common` do not, and a card made from one of those alone shows nothing at all.
+
+</TabItem>
+</Tabs>
+
+## Judge it by its size
+
+BOOT.BIN is a sum of parts, so its size tells you what is inside. We built the same file three times with AMD's open source `bootgen`, from AMD's published ZCU208 firmware and Real Digital's 4x2 bitstream:
+
+| What we put in | Size |
+| --- | --- |
+| FSBL, PMU firmware, TF-A, device tree, U-Boot | 2.1 MB |
+| The same, and a compressed bitstream | 11.3 MB |
+| The same, and an uncompressed bitstream | 36.5 MB |
+
+U-Boot is 1.7 MB of it, and everything else except the bitstream is 0.4 MB. An uncompressed bitstream for this chip is always 34.4 MB, whether your design is one LED or a full radio, because it holds a setting for every switch in the fabric. Only compression makes it depend on the design.
+
+<Limits id="s3-boot-bin-size" />
+
+<GutCheck
+  id="s3-gut-two-megabytes"
+  title="Two megabytes"
+  call="check"
+  callWhy={{
+    believe: "For some builds this is right. For this person it is not: they expect DONE to light at power-on.",
+    wrong: "The file may be exactly what the project asked for. An FPGA manager build has no bitstream in BOOT.BIN on purpose.",
+  }}
+  reasons={[
+    "2.1 MB is everything except a bitstream, so who loads the logic is the open question",
+    {text: "The file is far too small to boot", why: "It has FSBL, firmware and U-Boot. It will reach U-Boot, and Linux if the card has a kernel."},
+    {text: "The bitstream compressed very well", why: "Even a nearly empty design for this chip stays in the megabytes. And the inspector lists the parts: none is for the PL."},
+  ]}
+  reason={0}
+  tell="Before anyone flashes a card, look at the size. Two megabytes means no logic. That is a choice in some projects and a forgotten option in the rest, and ten seconds with the inspector tells you which parts are there."
+>
+
+A colleague's board boots Linux, and DONE never lights. You look inside their BOOT.BIN:
+
+```text
+$ python3 inspect_image.py BOOT.BIN
+BOOT.BIN: 2,105,868 bytes (2.1 MB)
+  fsbl.elf                     a53-0     0.139 MB at 0x0002800
+  pmufw.elf                    pmu       0.096 MB at 0x00248c0
+  pmufw.elf                    pmu       0.002 MB at 0x003bfc0
+  pmufw.elf                    pmu       0.001 MB at 0x003c900
+  bl31.elf                     a53-0     0.041 MB at 0x003cd00
+  bl31.elf                     a53-0     0.014 MB at 0x0046d00
+  cortexa53-linux.dtb          a53-0     0.100 MB at 0x004a200
+  u-boot.elf                   a53-0     1.703 MB at 0x0062780
+  CHECK  no bitstream. DONE stays off until Linux or U-Boot loads one. Right for an FPGA manager build, wrong if your design should be there at power-on.
+```
+
+</GutCheck>
+
+<NumericAnswer
+  id="s3-bootbin-sum"
+  title="Predict the size"
+  prompt="Your project puts a 9.2 MB compressed bitstream into BOOT.BIN, with the usual 0.4 MB of firmware and device tree and a 1.7 MB U-Boot. How large should the file be, in MB?"
+  answer={11.3}
+  tolerance={0.2}
+  unit="MB"
+  traps={[
+    {value: 36.5, why: "That is with a full, uncompressed bitstream of 34.4 MB."},
+    {value: 2.1, why: "That leaves the bitstream out."},
+  ]}
+  explain="9.2 + 0.4 + 1.7 = 11.3 MB, which is what we measured. Predict first, then look. A surprise of a few megabytes means a part is missing or doubled."
+/>
+
+**`image.ub`** is PetaLinux's <Term>FIT image</Term>: the kernel, the device tree and a small <Term>initramfs</Term> in one file. Nearly all of it is the kernel. AMD's kernel is about 32 MB unpacked, and we measured a 37.7 MB one that gzips to 13.7 MB.
+
+<Limits id="s3-image-ub-size" />
+
+## Look inside
+
+`labs/boot-image` has an inspector in plain Python. `make demo` builds example files with the real structure and sizes and made-up contents, so you can try it now:
+
+```bash
+cd courses/s3-petalinux-yocto/labs/boot-image
+make demo
+make inspect F=/path/to/your/BOOT.BIN
+```
+
+It reads BOOT.BIN, `image.ub`, `.bit` and `.xsa` files. We checked it against `bootgen -arch zynqmp -read` on all three files in the table above. Use it for the fault that wastes the most time, a copy that was cut short:
+
+```text
+  cortexa53-linux.dtb          a53-0     0.100 MB at 0x2121b00
+  u-boot.elf                   a53-0     1.703 MB at 0x213a080
+  WRONG  the file ends before its last partition does: a cut-short copy.
+```
+
+That happens when the card is pulled out before the computer has finished writing. `sync` and a proper eject prevent it. Compare checksums on the computer and on the card when a board behaves strangely.
+
+## Put it on a card
+
+**With a disk image**, write it to the whole card with `dd` or an imaging tool, as in [S4 module 2](../s4-pynq-bringup/02-flash-the-image.mdx). Check the device name twice.
+
+**By hand**, PetaLinux needs two partitions: a FAT32 one of at least 500 MB, set active, with 4 MB free in front of it, and an ext4 one in the rest. With the card at `/dev/sdX` and both partitions mounted:
+
+```bash
+cp images/linux/BOOT.BIN images/linux/boot.scr images/linux/image.ub /media/$USER/BOOT/
+sudo tar xpf images/linux/rootfs.tar.gz -C /media/$USER/RootFS
+sync
+```
+
+`sudo` and the `p` matter on the second line: they keep the owners and permissions. A root file system whose files all belong to you boots badly or not at all. And unpack it *into* the partition. Copying the `.tar.gz` file onto it is a common slip, and gives you the message below.
+
+<Quiz
+  id="s3-no-init"
+  title="A card with the wrong thing on it"
+  questions={[
+    {
+      prompt: "The kernel boots and mounts `mmcblk0p2`, then stops with `Kernel panic - not syncing: No working init found.` Which mistake fits?",
+      choices: [
+        {text: "BOOT.BIN has no bitstream", why: "The kernel does not need your logic to mount a card."},
+        {text: "The card has no second partition", why: "Then the mount would fail first, with 'Unable to mount root fs'. Here it mounted."},
+        "The root file system was never unpacked onto the partition",
+        {text: "The serial speed is wrong", why: "You could not have read the message."},
+      ],
+      answer: 2,
+      explain: "The partition is there and can be mounted, and it holds no program to start. AMD's guide gives the same cause for this message: extract the root file system into it.",
+    },
+  ]}
+/>
+
+<GutCheck
+  id="s3-gut-bmap"
+  title="Nine gigabytes in five minutes"
+  call="believe"
+  callWhy={{
+    check: "The check is one division, and the numbers for it are in the output.",
+    wrong: "At 3.0 MiB/s, nine gibibytes would take 51 minutes. But that is not how much was written.",
+  }}
+  reasons={[
+    {text: "SD cards are fast enough for 9 GiB in five minutes", why: "That would be 32 MiB/s, and the tool itself says 3.0."},
+    "Only the 888.8 MiB in use were written, and 888.8 MiB in 292 seconds is 3.0 MiB/s",
+    {text: "The tool printed no error", why: "True, and it is not proof. The numbers agreeing with each other is."},
+  ]}
+  reason={1}
+  tell="When a result looks too good, find the number that it was really computed from. An image is mostly empty space, and bmaptool has a list of the blocks that matter and skips the rest. dd would write all nine gibibytes."
+>
+
+AMD's documentation shows this output from writing an EDF image to a card with `bmaptool`:
+
+```text
+bmaptool: info: 2359297 blocks of size 4096 (9.0 GiB), mapped 227540 blocks (888.8 MiB or 9.6%)
+bmaptool: info: 100% copied
+bmaptool: info: synchronizing '/dev/sdk'
+bmaptool: info: copying time: 4m 51.7s, copying speed 3.0 MiB/sec
+```
+
+</GutCheck>
+
+On the board, U-Boot reports how fast it reads the kernel. AMD's ZCU102 log has `32780800 bytes read in 2126 ms (14.7 MiB/s)`. The card slot of the RFSoC 4x2 stays at 3.3 V, and that sets a ceiling:
+
+<Limits id="s3-sd-read-speed" />
+
+<FieldNote>Put a small text file on the boot partition of every card you make: the date, the project, the Git commit and the tool version. In a month you will own six identical cards, and one of them will be the one that works.</FieldNote>
+
+<Ask id="s3-ask-boot-chain" />
+
+## Check your work
+
+- [ ] `make test` and `make demo` run in `labs/boot-image`.
+- [ ] You predicted the size of your own BOOT.BIN before you looked.
+- [ ] The inspector lists FSBL, `bl31`, U-Boot and, if you want one, a bitstream.
+- [ ] The card has a FAT32 partition with BOOT.BIN and the kernel, and an ext4 one with folders such as `bin`, `etc` and `sbin` at its top.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| BOOT.BIN did not change after you repackaged | The file existed, and the tool does not overwrite it | Add `--force` |
+| The size is right, and the board is silent | The first partition is exFAT, or ext4 | Format it as FAT32. The chip cannot read exFAT |
+| `Wrong Image Format for bootm command`, `ERROR: can't get kernel image!` | U-Boot looked for the kernel in the wrong place, or the file is cut short | `ls mmc 0:1` at the U-Boot prompt, then compare the size with your build |
+| `Kernel panic … No working init found` | An empty ext4 partition | Unpack `rootfs.tar.gz` into it |
+| After a kernel change, the board hangs while starting the kernel | PetaLinux uses fixed load addresses. A larger kernel now runs into the initramfs | Raise the initramfs address in `petalinux-config`, under the U-Boot script settings |
+
+<details>
+<summary>The lab: <code>labs/boot-image/inspect_image.py</code></summary>
+
+<CodeBlock language="python" title="labs/boot-image/inspect_image.py">{inspect}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Boot ROM, FSBL, PMU firmware, bitstream, TF-A, U-Boot, kernel, init. Learn it in order.
+- BOOT.BIN is a sum: 2 MB without a bitstream, 36 MB with a full one. Predict, then look.
+- `image.ub` is mostly kernel. Under 5 MB, there is no kernel in it.
+- The chip reads FAT16 and FAT32 only, and the root file system must be unpacked, not copied.
+- A cut-short copy looks like a software bug. Compare sizes and checksums first.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1144: Generate Boot Image for Zynq UltraScale+ MPSoC, petalinux-package options, Preparing the SD Card, Copying Image Files, Managing Image Size, Boot Failure After Kernel or RootFS Changes, and the troubleshooting tables (source of the quoted messages). AMD UG1137, <a href="https://docs.amd.com/r/en-US/ug1137-zynq-ultrascale-mpsoc-swdev/Boot-Flow">Boot Flow</a> and SD Boot Mode. AMD UG1283, Bootgen User Guide. <a href="https://edf.docs.amd.com/en/latest/">AMD EDF documentation</a>: adding boot.bin to a disk image, writing the image (the bmaptool output), and the ZCU102 log in the migration guide. Files measured here: <a href="https://github.com/Xilinx/soc-prebuilt-firmware">soc-prebuilt-firmware</a> and <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a>, packed with <a href="https://github.com/Xilinx/bootgen">bootgen</a>.</>}
+/>

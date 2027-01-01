@@ -36,9 +36,10 @@ puts $out "constraints_met $met"
 puts $out "wns [worst setup]"
 puts $out "whs [worst hold]"
 foreach c {no_clock unconstrained_internal_endpoints no_input_delay no_output_delay} {
-    # Every offending object is on its own line in the verbose report.
-    set text [check_timing -verbose -override_defaults $c -return_string -no_header]
-    puts $out "$c [regexp -all {\n\S+\n} $text]"
+    # UG949 shows the report's form: "There are 15633 register/latch pins with no clock ...".
+    set total 0
+    foreach {all n} [regexp -all -inline {There (?:are|is) (\d+)} [check_timing -override_defaults $c -return_string]] { incr total $n }
+    puts $out "$c $total"
 }
 puts $out "cdc_critical [llength [get_cdc_violations -quiet -filter {SEVERITY == Critical}]]"
 puts $out "methodology_critical [llength [get_methodology_violations -quiet -filter {SEVERITY == "Critical Warning"}]]"

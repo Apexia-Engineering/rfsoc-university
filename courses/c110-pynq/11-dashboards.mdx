@@ -1,0 +1,351 @@
+---
+title: "Dashboards and throughput"
+sidebar_label: "11. Dashboards"
+sidebar_position: 11
+description: Build a live spectrum in a notebook, know which step limits its speed, thin the data without losing a line, and prove that what you see is new.
+tools: [pynq, python, pytest]
+weight: useful
+matters: A live plot is the first thing you show other people, and it can be fast, beautiful and minutes old.
+board_check: pending
+engineer_review: pending
+rfsoc_book:
+  notebooks: [A2, C1, C2]
+  note: The notebooks plot signals and spectra in JupyterLab and show a complete spectrum analyzer on the board. This page is about the limits of such displays and how to check them.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import dashboardPy from '!!raw-loader!./labs/dashboard/dashboard.py';
+import thinFig from './figures/thinning.json';
+import sameFig from './figures/same-or-not.json';
+
+By the end of this module you can build a live spectrum display in a notebook that stays responsive, work out how much of the signal it really sees, fit thousands of bins on a screen without losing a tone, and tell a live display from one that draws the same frame again and again.
+
+**You need:** modules [4](./04-buffers-and-dma.mdx) and [6](./06-drivers.mdx). The lab's dashboard runs on any computer with a simulated signal. On the board it shows the base overlay, and in [module 12](./12-capstone.mdx) your own instrument.
+
+## The data must shrink on the way
+
+Start with how fast the data move at each point, from `labs/dashboard/budget.py`:
+
+```bash
+cd courses/c110-pynq/labs/dashboard
+make budget
+```
+
+```text
+     9830.40 MB/s   RF-ADC, real, 4915.2 MSPS
+     1228.80 MB/s   after decimation by 16
+     4960.00 MB/s   128-bit HP port at 310 MHz, at most
+      125.00 MB/s   gigabit Ethernet, at most
+        0.98 MB/s   30 spectra a second, 4096 bins as 64-bit numbers
+        0.25 MB/s   30 plots a second, 1024 points, x and y as 32-bit numbers
+```
+
+Between the converter and your screen the data shrink by a factor of about 40,000. That is not a weakness of the setup. It is what an instrument is for. The design question is **where** each factor is taken, because every step that throws data away also decides what you can no longer see:
+
+1. **The tile** decimates. You lose the signals outside the band.
+2. **The fabric or NumPy** turns samples into averaged spectra. You lose the timing inside a frame.
+3. **The thinning** before the plot picks what each column of pixels shows. You can lose whole lines here, if you do it badly.
+4. **The browser** draws what it gets, when it can. You can lose frames here and never know.
+
+<GutCheck
+  id="c110-gut-streaming-claim"
+  title="Every sample, live, in your browser"
+  call="wrong"
+  callWhy={{
+    believe: "Multiply it out. 307.2 million samples a second at 4 bytes each are 1229 MB/s, and the cable carries 125.",
+    check: "No measurement is needed. The claim is ten times above what the link can carry.",
+  }}
+  reasons={[
+    "The data rate is ten times what gigabit Ethernet can carry",
+    {text: "30 frames a second is too fast for a browser", why: "It is an ordinary rate for one trace of a thousand points."},
+    {text: "The board's processor is too slow for a 4096-point FFT at 30 frames a second", why: "That is a small job: one such FFT takes about a millisecond even on the busy machine that timed it for this page."},
+    {text: "The span cannot be as wide as the sample rate", why: "For complex samples it can. The outer 20 % is not clean, but it is there."},
+  ]}
+  reason={0}
+  tell="Bytes per second first, always. Samples a second × bytes a sample, next to the slowest link in the path. Here 1229 against 125. What the page really does is send finished spectra, which need about 1 MB/s, and there is nothing wrong with that. The claim is wrong, not the instrument."
+>
+
+A made-up example of a claim you will meet on project pages:
+
+| | |
+| --- | --- |
+| Span | 307.2 MHz, complex samples, 16-bit I and Q |
+| Link | gigabit Ethernet to JupyterLab |
+| Update rate | 30 frames a second |
+| Description | "Streams every I/Q sample to the browser, where the FFT runs live" |
+
+</GutCheck>
+
+## How much of the time are you looking?
+
+One frame of 4096 samples at 307.2 MSPS lasts 13.33 µs. Draw one such frame 30 times a second, and you have listened for 0.4 ms of each second: **0.04 %**. For a broadcast carrier that is plenty. For a short burst it is nearly blind.
+
+Say a burst of 1 ms comes once a second, at a random moment. A frame catches some of it if it starts during the burst or up to 13 µs before. So each frame has a chance of (1 ms + 0.013 ms) / 1 s, and 30 frames have
+
+$$30 \times 1.0133\ \text{ms} / 1\ \text{s} = 3.0\ \%$$
+
+per second. You would wait about half a minute to see it once, for one thirtieth of a second.
+
+Averaging in software makes it no better, because Python is busy between frames. Averaging in the **fabric** does: the core of module 12 adds up 1024 frames without losing a sample while Python draws the last result.
+
+| Averages a frame, in the fabric | Signal used | Share of the time at 30 a second |
+| --- | --- | --- |
+| 1 | 13.3 µs | 0.04 % |
+| 64 | 0.85 ms | 2.6 % |
+| 1024 | 13.65 ms | 41 % |
+| 2048 | 27.3 ms | 82 % |
+
+There is a price. A 1 ms burst inside a 27.3 ms average counts for 1 part in 27, so it appears 14 dB lower than it was. To catch short signals, keep the **highest** value in each bin beside the average. Spectrum analyzers call that <Term>peak hold</Term>.
+
+<NumericAnswer
+  id="c110-burst-chance"
+  title="Will you see it?"
+  prompt="A transmitter sends a 5 ms burst once a second. Your display draws 10 spectra a second, each from a single 4096-sample frame at 307.2 MSPS. What is the chance, in percent, that a given second's burst touches at least one frame? Treat the frames as spread at random."
+  answer={5.01}
+  tolerance={0.15}
+  unit="%"
+  traps={[
+    {value: 0.0133, why: "That is the share of the time your frames cover. The burst is much longer than a frame, so it is easier to hit than that."},
+    {value: 50, why: "10 × 5 ms is 50 ms, and 50 ms of a second is 5 %, not 50."},
+    {value: 0.5, why: "That is the chance for one frame. There are ten of them each second."},
+  ]}
+  explain="Each frame catches the burst if it starts within 5 ms + 0.0133 ms, out of 1000 ms: 0.501 %. Ten frames a second give 5.01 %. The length of the burst decides the chance, and the length of the frame hardly matters."
+/>
+
+<Limits id="c110-time-covered" />
+
+## Thin it without losing a line
+
+A plot 1000 pixels wide cannot show 4096 bins. Something has to choose, and the tempting choice is one line of NumPy: `y[::4]`, every fourth bin. Look at what it does to a clean tone:
+
+<Plot data={thinFig} alt="Close-up of a tone at 1300.05 MHz. All bins show it at minus 12 dBFS. Every fourth bin shows only noise at minus 103. The strongest of each four shows the tone at its level." caption="Simulated, 64 averages. The tone fills three bins, and here every fourth bin misses all of them." />
+
+This tone sits on a bin, and with a Hann window it fills three: its own, and one on each side 6 dB lower. Take one bin in four, and out of four such tones one is drawn right, two are drawn 6 dB low, and one disappears. The plot then shows an empty band, with a noise floor that looks perfect.
+
+Keep the **strongest** of each group instead, at its own frequency. That is what a spectrum analyzer's peak <Term id="detector-sa">detector</Term> does. It has one side effect you should know: the strongest of four noise bins is higher than their mean, so the floor in the plot rises.
+
+| Averages | How much the plotted floor rises, strongest of 4 |
+| --- | --- |
+| 1 | 3.2 dB in mean power |
+| 64 | 0.5 dB |
+| 256 | 0.3 dB |
+
+So thin for the eye only. Measure on all the bins. In the lab, the peak shown in the status line comes from the full spectrum, never from the plot.
+
+**Exercise.** Write `thin_peak` in `starter/thin.py`. The tests put a one-bin line at seven places and ask for its level and frequency back:
+
+```bash
+make test         # your version
+make solution     # the same tests on the reference
+```
+
+<GutCheck
+  id="c110-gut-two-frames"
+  title="Is it frozen?"
+  call="believe"
+  callWhy={{
+    check: "You can check it, and the two frames give the answer: every bin differs, by about as much as 1024 averages should.",
+    wrong: "A stuck display would show two identical traces. These differ in every bin.",
+  }}
+  reasons={[
+    "The bins differ by about 0.2 dB from frame to frame, which is what 1024 averages of noise should do",
+    {text: "The floor is flat, so the display works", why: "A frozen frame is flat too. Flatness says nothing about whether the data are new."},
+    {text: "The frame counter went from 500 to 501", why: "The counter shows that the loop ran. It does not show that the data changed."},
+  ]}
+  reason={0}
+  tell="Know how much it should move. One bin averaged M times scatters by 4.34 / √M dB, and the difference of two frames by √2 times that. For 1024 averages that is 0.19 dB. On a 30 dB scale it is invisible. Compare the raw words, not the picture: noise never repeats."
+>
+
+"My display stopped. I watched it for a minute and the noise floor did not move at all." These are two frames, one after the other, at 1024 averages a frame:
+
+<Plot data={sameFig} alt="Two traces of a flat noise floor at minus 104 dBFS on a 30 dB scale. They nearly coincide." caption="Simulated: 400 bins of the noise floor in two consecutive frames." />
+
+</GutCheck>
+
+## A loop that lets the sliders work
+
+The obvious loop is a `while True` in a cell. It draws, and every slider is dead. The reason is in how a notebook works. A <Term>widget</Term> has two halves, one in the browser and one in Python. Moving a slider sends a message, and the <Term id="jupyter-kernel">kernel</Term> handles messages between cells. A cell that never ends leaves no between.
+
+Run the loop as a <Term>coroutine</Term> instead, on the event loop that the kernel already has. Each `await` hands control back, and waiting messages get their turn:
+
+```python
+async def run(self):
+    self.running = True
+    try:
+        while self.running:
+            begin = self._clock()
+            self.step()                       # one frame: get, check, thin, draw
+            await asyncio.sleep(max(0.005, 1 / self.max_fps - (self._clock() - begin)))
+    finally:
+        self.running = False
+```
+
+Four rules keep it fast and honest:
+
+- **Make the figure once, then change its data.** A new figure for each frame sends the axes, the layout and the styles again every time.
+- **One message per frame.** `with figure.batch_update():` collects the changes to x and y.
+- **Hand over NumPy arrays, not lists.** Plotly sends arrays as raw numbers. A list becomes text. On the machine that built this page, writing 4096 points as text took about 26 ms, and 148 kB. The FFT itself took 0.9 ms. Thinned to 1024 points as raw numbers, it is 8 kB and too quick to time.
+- **Set a limit on the frame rate.** Python can send frames faster than a browser draws them. They queue, and the display falls behind. It still moves, smoothly, and shows you the past.
+
+The last one has a simple test. Switch off the signal and count until the plot changes. If that takes longer than a frame or two, lower the rate.
+
+<Parsons
+  id="c110-frame-step"
+  title="One frame of an honest dashboard"
+  prompt="Put the work of one frame in order. Two lines do not belong."
+  lines={[
+    "start a new run in the fabric and wait until it is done",
+    "read the raw words",
+    "compare them with the words of the last frame",
+    "convert to dBFS and find the peak on all the bins",
+    "thin to the width of the plot, keeping the strongest of each group",
+    "update the trace in one batch",
+    "await until the next frame is due",
+  ]}
+  distractors={[
+    {text: "make a new figure and display it", why: "Do this once, before the loop. Making one each time sends the whole layout again and resets the user's zoom."},
+    {text: "find the peak in the thinned data", why: "Measure on all the bins. The thinned trace is for the eye, and its floor is biased."},
+  ]}
+/>
+
+<Limits id="c110-dash-rate" />
+
+## Is it live?
+
+The most embarrassing fault of a live display is that it isn't. The same frame can come back for four different reasons:
+
+| Cause | What happened | How it looks |
+| --- | --- | --- |
+| The start was ignored | The core was still busy, and the code read the old result | The same words, now and then or always |
+| The cache was not invalidated | The DMA wrote new samples, the processor still has the old ones | Partly or completely old |
+| Two names for one buffer | `last = buf` copies nothing, so the comparison is always "equal" | It looks stuck when it is not |
+| The browser is behind | Frames wait in a queue | New frames, shown late |
+
+The remedy costs almost nothing. Look at the **raw words** of each frame, before any scaling, and compare them with the last one. Noise does not repeat, so two live frames never match.<FieldNote>Put a counter into the data path itself: a frame number that the fabric writes beside the spectrum. Then one look tells you whether frames are repeated, skipped or late. It costs one register.</FieldNote> `frames.py` does it and also judges how much the bins moved:
+
+```bash
+make frames
+```
+
+```text
+the next 1024 averages              live: bins move 0.194 dB rms, and 1024 averages of noise should move 0.192 dB
+the same buffer again               STUCK: every word is the same
+half the buffer is old              PARTLY OLD: 50 % of the words did not change
+99 % of the average is old frames   SUSPECT: bins move 0.002 dB rms, 1024 averages of noise should move 0.192 dB
+```
+
+The dashboard in the lab carries this check in its status line. If a frame repeats, it says `REPEATED FRAME: what you see is old`.
+
+<NumericAnswer
+  id="c110-frame-change"
+  title="How much should it move?"
+  prompt="Each frame averages 256 spectra of noise. By how many dB rms should one bin differ between two frames that follow each other?"
+  answer={0.384}
+  tolerance={0.01}
+  unit="dB"
+  traps={[
+    {value: 0.271, why: "That is the scatter of one frame about the true level. Both frames scatter, so their difference is √2 times larger."},
+    {value: 0.024, why: "You divided by 256. Averaging reduces the scatter by the square root of the number of averages."},
+    {value: 7.88, why: "That is a single spectrum's 5.57 dB times √2. The averaging is missing."},
+  ]}
+  explain="4.34 / √256 = 0.271 dB for one frame, times √2 = 0.384 dB for the difference. The 4.34 is 10 / ln 10: it turns a small relative change in power into dB."
+/>
+
+<Limits id="c110-same-words" />
+
+## Share it with Voila
+
+Voila serves a notebook as a web page: the code is hidden, the widgets work. It comes with the PYNQ image. The lab's notebook runs under it unchanged:
+
+```bash
+cd courses/c110-pynq/labs/dashboard/notebooks
+voila dashboard.ipynb --no-browser --port 8866
+```
+
+Know one thing before you send the address around. **Voila starts a new kernel for every visitor**, and every kernel runs the notebook from the top. On a web server that is a feature. On your board there is one fabric. The second visitor's kernel loads the overlay again, in the middle of the first visitor's measurement, and then both write to the same registers.
+
+Two ways out:
+
+- Agree that one person uses it at a time. For a bench that is often enough.
+- Let one program own the hardware and publish finished spectra, and let the pages read only those. Then the number of visitors does not matter.
+
+And keep it on the bench network. On the board the notebook runs as root, so a page that runs it is a door with a lot of power behind it.
+
+<Quiz
+  id="c110-dashboard-quiz"
+  title="What went wrong?"
+  questions={[
+    {
+      prompt: "A cell runs `while True: d.step(); time.sleep(0.1)`. The plot moves, and the averages slider does nothing. Why?",
+      choices: [
+        {text: "0.1 s is too long, so the slider's message times out", why: "The message does not time out. It waits in a queue that nobody reads."},
+        "The cell never ends and never awaits, so the kernel never gets to handle the slider's message",
+        {text: "`d.step()` overwrites the slider's value", why: "It only reads the value, and the value never changed on the Python side."},
+      ],
+      answer: 1,
+      explain: "`time.sleep` blocks the kernel, `await asyncio.sleep` lets it work. Interrupt the cell and all your slider moves arrive at once.",
+    },
+    {
+      prompt: "You open the Voila page from your desk, and a colleague opens it from the lab. Your plot freezes, then shows nonsense. What is the likely cause?",
+      choices: [
+        {text: "The board's processor is too slow for two displays", why: "Two slow displays would both be slow. Here yours broke when the other one started."},
+        {text: "The browser cached an old page", why: "A cached page would not have been moving before."},
+        "The second visitor got a kernel of their own, which loaded the overlay again under yours",
+      ],
+      answer: 2,
+      explain: "One fabric, two kernels, each convinced that it is alone. Module 13 has this under stale overlays.",
+    },
+    {
+      prompt: "Your plot shows a flat floor and no tone, but the status line reports a peak at 1300.05 MHz and −12 dBFS. Where do you look first?",
+      choices: [
+        "At the thinning: the peak was found on all the bins, and the plot shows only some of them",
+        {text: "At the transmitter", why: "The data hold the tone. The status line found it."},
+        {text: "At the FFT", why: "The FFT found the peak, at the right place and level. What follows it is the plot."},
+      ],
+      answer: 0,
+      explain: "Two views of one data set that disagree are a gift. Everything up to the point where they separate is fine.",
+    },
+  ]}
+/>
+
+<Ask id="c110-ask-live-display" />
+
+## Check your work
+
+- [ ] `make test` passes with your own `thin_peak`.
+- [ ] `notebooks/dashboard.ipynb` runs on your computer: the plot moves, and the sliders work while it does. It needs `pip install plotly ipywidgets anywidget jupyterlab`.
+- [ ] You ran `make budget` on your computer and on the board, and you can name the slowest step on each.
+- [ ] On the board, with `BOARD = True`: you switch the loopback tone off, and the plot follows at once.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The plot moves, the sliders do not | A blocking loop | `await asyncio.sleep`, as in `run` |
+| An empty output where the figure should be | The widget packages in the browser and in Python do not match | Restart JupyterLab after installing them |
+| A tone you know is there is missing | Every nth bin | `thin_peak` |
+| The display lags seconds behind | More frames than the browser can draw | Lower `max_fps`, send fewer points |
+| `REPEATED FRAME` in the status line | No new capture ran | Check that start was accepted, then `invalidate` |
+| The zoom jumps back on every frame | A new figure or a new layout each time | One figure, and `uirevision` in its layout |
+| The notebook says `Overlay not currently loaded` | Another kernel loaded an overlay | One owner for the hardware |
+
+<details>
+<summary>The dashboard: <code>labs/dashboard/dashboard.py</code></summary>
+
+<CodeBlock language="python" title="labs/dashboard/dashboard.py">{dashboardPy}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Work out bytes per second at every step, and put them beside the slowest link.
+- A live display usually sees far less than 1 % of the time. Average or hold peaks in the fabric when that matters.
+- Keep the strongest bin of each group. Measure on all of them.
+- `await` in the loop, or the sliders are dead. Limit the frame rate, or you watch the past.
+- Compare raw words from frame to frame. Noise never repeats.
+- One fabric has one owner. Every Voila visitor brings a new kernel.
+
+<Sources
+  from={{}}
+  note={<>Jupyter documentation: <a href="https://ipywidgets.readthedocs.io/en/stable/examples/Widget%20Asynchronous.html">asynchronous widgets</a>. Plotly documentation: FigureWidget and <code>batch_update</code>. <a href="https://voila.readthedocs.io/">Voila documentation</a>, and a run of the lab's notebook under Voila for this page, on a Linux machine with the simulated source. PYNQ source: the package list of the image (ipywidgets, Plotly, Voila), <code>overlay.py</code>. Data rates are arithmetic. The scatter of averaged noise follows from the exponential distribution of power in one FFT bin.</>}
+/>

@@ -130,14 +130,14 @@ line = [j for j in range(1, len(peak) - 1) if peak[j] > -60 and peak[j] >= peak[
 print("comb: spacing", teeth[0], "MHz; lines found", len(line), "first gaps", [round((line[j + 1] - line[j]) * FS / n, 1) for j in range(4)], "level", round(float(np.median(peak[line])), 1), "dBFS")
 
 # ---------------------------------------------------------------- 4. clipping makes odd harmonics
-k0 = 205
+k0 = 128  # 1/32 of the sample rate, so folded harmonics land on odd multiples too
 s = np.cos(2 * pi * k0 * i / n)
 c = np.clip(1.26 * s, -1, 1) + rng.normal(0, 10 ** (-75 / 20) / sqrt(2), n)
 p = spectrum(c, n)[1:]
 pc = db(p)
 fund = k0 * FS / n
 marks = []
-for h in (3, 5, 7, 9):
+for h in (3, 5, 7, 9, 11):
     q = h * k0 % n
     q = min(q, n - q)
     marks.append({"x": q * FS / n, "y": float(pc[q - 1]), "label": str(h)})

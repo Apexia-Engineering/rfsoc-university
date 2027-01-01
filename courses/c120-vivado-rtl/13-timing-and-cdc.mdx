@@ -1,0 +1,378 @@
+---
+title: "Timing closure and CDC at RFDC rates"
+sidebar_label: "13. Timing and CDC"
+sidebar_position: 13
+description: Turn a clock rate into a budget of logic levels, cut a path that is seven times too long and measure the result, read setup and hold slack like an engineer, and find the path that only passes because somebody declared it false.
+tools: [ghdl, iverilog, cocotb, vivado]
+weight: core
+matters: "\"It works in simulation and not on the board\" is a timing or clock crossing bug until proven otherwise. Closing timing is a large part of an FPGA engineer's week, and a favourite subject in interviews."
+engineer_review: pending
+tool_check: pending
+rfsoc_book:
+  chapters: [13]
+  note: Chapter 13 walks through the design tools this page drives.
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import beforeV from '!!raw-loader!./labs/timing/rtl/level_trigger.v';
+import afterV from '!!raw-loader!./labs/timing/solution/level_trigger.v';
+import beforeVhd from '!!raw-loader!./labs/timing/rtl/level_trigger.vhd';
+import afterVhd from '!!raw-loader!./labs/timing/solution/level_trigger.vhd';
+import xdc from '!!raw-loader!./labs/rf-build/constraints/rf.xdc';
+
+By the end of this module you can say how much logic fits between two registers at 307.2 and at 491.52 MHz, cut a path that is far too long without changing what the block does, and judge a Vivado timing report: what a worst slack of −0.05 ns asks of you, what −2 ns does, and when a positive number is worth nothing.
+
+**You need:** [module 12](./12-dac-playback.mdx). [F6](../f6-fpga-engineering) explains static timing analysis and synchronizers from the ground up. This module applies them to converter clocks. The measurements in the lab use open tools; the last step needs Vivado.
+
+## What a clock rate leaves you
+
+The fabric clock of an RFSoC design is not a free choice. It is the sample rate, divided by the decimation, divided by the samples in a word. On the RFSoC 4x2 that usually gives one of two numbers:
+
+| Clock | Period | Where it comes from, for example |
+| --- | --- | --- |
+| 307.2 MHz | 3.255 ns | 4915.2 MSPS, decimate by 2, 8 samples per clock; or by 16, 1 sample per clock |
+| 491.52 MHz | 2.035 ns | 4915.2 MSPS, decimate by 2, 5 samples per clock |
+
+In that time a signal has to leave a register, pass through the logic and the wires, and arrive at the next register a little before the edge. Clock-to-output, set-up time and clock uncertainty take about 0.15 ns together. The rest is for LUTs, and for the wires between them, which usually cost more than the LUTs do.
+
+How much is one level of logic? AMD's methodology guide puts the budget of **one or two levels at 500 ps**. That gives a range instead of a number, and a range is honest:
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/timing
+python3 levels.py --budget
+```
+
+```text
+ 307.20 MHz: 3.255 ns, room for 6 levels of logic if each costs 0.5 ns, 12 if it costs 0.25 ns
+ 491.52 MHz: 2.035 ns, room for 3 levels of logic if each costs 0.5 ns, 7 if it costs 0.25 ns
+```
+
+At 491.52 MHz you write one small step per clock: one sum **or** one comparison **or** one wide multiplexer. At 307.2 MHz you can often afford two.
+
+<Limits id="c120-levels-491" />
+
+The hard blocks have a budget of their own. A block RAM without its output register needs 1.02 ns to show its data, in the −2 speed grade. With the register it needs 0.29 ns. At 491.52 MHz that one register is a third of the clock period.
+
+<NumericAnswer
+  id="c120-levels-budget"
+  title="What is left after the RAM?"
+  prompt="A block RAM without its output register takes 1.02 ns to show its data. Set-up and clock uncertainty take 0.07 ns, and you count 0.5 ns per level of logic with its wire. How many whole levels fit behind the RAM at 307.2 MHz?"
+  answer={4}
+  tolerance={0.1}
+  unit="levels"
+  traps={[
+    {value: 6, why: "That is the budget behind a flip-flop. The RAM takes a full nanosecond first."},
+    {value: 1, why: "That is the answer at 491.52 MHz: (2.035 − 1.09) / 0.5 = 1.9."},
+  ]}
+  explain="3.255 − 1.02 − 0.07 = 2.165 ns, and 2.165 / 0.5 = 4.3, so 4 levels. With the output register on, (3.255 − 0.29 − 0.07) / 0.5 = 5.8."
+/>
+
+## Cut a path, and measure it
+
+The lab is a level trigger: eight complex samples arrive in every clock, and the output goes high if any of them is stronger than a level. As a size it takes |I| + |Q|, which needs no multiplier. The version in `rtl/` is correct. Its tests pass. Everything happens between two registers:
+
+```verilog
+for (n = 0; n < LANES; n = n + 1) begin
+  size = size16(I of sample n) + size16(Q of sample n);
+  if (size > largest) largest = size;
+end
+out_trig <= valid & (largest > level);
+```
+
+A loop in HDL is not a program that runs eight times. It is eight copies of the hardware, and because each pass uses the result of the one before, the copies stand one behind the other. One signal has to get through all of them in one clock.
+
+<details>
+<summary>Both versions of <code>level_trigger</code></summary>
+
+<Tabs groupId="hdl">
+<TabItem value="verilog" label="Verilog">
+
+<CodeBlock language="verilog" title="rtl/level_trigger.v, the slow one">{beforeV}</CodeBlock>
+
+<CodeBlock language="verilog" title="solution/level_trigger.v">{afterV}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="rtl/level_trigger.vhd, the slow one">{beforeVhd}</CodeBlock>
+
+<CodeBlock language="vhdl" title="solution/level_trigger.vhd">{afterVhd}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+</details>
+
+`make levels` synthesizes both with Yosys, an open tool, and follows the longest path through the cells:
+
+```text
+            LUTs in the path  CARRY8   LUTs  registers
+rtl                       21       9    503        259
+solution                   2       2    450        675
+```
+
+Twenty-one LUTs and nine carry blocks in a row cannot work at either clock: at the optimistic 0.25 ns each, the LUTs alone need 5.3 ns. Two LUTs and two carry blocks work at both.
+
+Look at where the gain came from. Registers were only half of it. The other half was a thought: **the largest of eight sizes is above the level exactly when any one of them is.** So each lane compares for itself, all at once, and the eight answers go into one OR. The chain is gone, and the design got smaller in LUTs as well. Before you pipeline something, ask whether it has to be that long.
+
+Your turn: write your own version in `rtl/`. The behaviour test does not mind how much latency you add, as long as `out_valid` is delayed by the same amount as `out_trig`. The second test fails above four LUTs in a row.
+
+```bash
+make test HDL=v        # or HDL=vhdl
+```
+
+<NumericAnswer
+  id="c120-trigger-latency"
+  title="The price of the registers"
+  prompt="The solution's trigger comes 3 clocks later than the slow version's would. The capture block has to start with the sample that fired the trigger. By how many clocks do you delay the data on its way to the capture block, compared with the slow version?"
+  answer={3}
+  tolerance={0.1}
+  unit="clocks"
+  traps={[
+    {value: 0, why: "Then the capture starts 3 clocks after the event, and with 8 samples in a clock you have lost the first 24."},
+    {value: 24, why: "That is the number of samples in 3 clocks. The delay line works in clocks."},
+  ]}
+  explain="Everything that belongs together is delayed together. Three clocks of delay for 256 bits cost no more than 256 LUTs as shift registers. Forgetting it is the most common bug that pipelining brings with it."
+/>
+
+<Quiz
+  id="c120-pipeline-feedback"
+  title="Where a register does not help"
+  questions={[
+    {
+      prompt: "An accumulator adds a new sample to a 64-bit sum on every clock, and the path from the sum back to itself is too slow. What happens if you put one more register into that loop?",
+      choices: [
+        {text: "It gets faster and gives the same result one clock later", why: "That is true for a path that runs forward. Here the next addition needs the result of this one."},
+        "It gets faster and gives a wrong result: two interleaved sums",
+        {text: "Nothing: synthesis removes it", why: "It is a real register with a real effect. Synthesis keeps it."},
+      ],
+      answer: 1,
+      explain: "With two registers in the loop, every sample meets the sum from two clocks ago, so the even and the odd samples are added up separately. Pipelining works for paths that run forward. A loop needs a different idea: split the carry, keep two sums and add them at the end, or use the DSP slice's own accumulator.",
+    },
+  ]}
+/>
+
+## Read the slack
+
+Vivado reports the **worst negative slack**, <Term>WNS</Term>, for setup and <Term>WHS</Term> for hold. Both must be zero or more. The total, TNS, says how many paths are in trouble together. The size tells you what kind of work is ahead:
+
+| WNS after routing | What it means | What to do |
+| --- | --- | --- |
+| 0 or more | Met, at the worst voltage, temperature and silicon | Go on. Do not polish |
+| −0.05 ns | A wire took a detour. The design is right, the placement was unlucky | Run <Term>physical optimization</Term> after routing, or another strategy. AMD's quick reference suggests it for misses smaller than 0.2 ns |
+| −0.5 ns | One or two levels too many, or a block placed far from its partner | Look at ten paths. They usually have one cause |
+| −2 ns | The architecture is wrong, or the constraint is | No setting will find 2 ns in a period of 3.3. Count the levels, then look at the two clocks of the path |
+| −2 ns on one single path | Almost always a crossing between two clocks that nobody meant to time | Do not optimize it. Find out why it is there |
+
+AMD's methodology check TIMING-16 draws its own line at 1 ns: larger than that, and you should question the constraints and the design before you run the router again.
+
+<Limits id="c120-wns-3072" />
+
+<GutCheck
+  id="c120-gut-eleven-picoseconds"
+  title="Eleven picoseconds"
+  ask="The full design, routed, at 307.2 MHz. A colleague finds 11 ps of slack far too little and wants to spend a week to get it to half a nanosecond. Would you load this bitstream?"
+  call="believe"
+  callWhy={{
+    wrong: "Which corner does the tool use for that number? If you know that, you know how much margin is already in it.",
+    check: "The report shows both setup and hold met, no failing endpoints, and no unconstrained clocks. That was the check.",
+  }}
+  reasons={[
+    "Slack is what is left after the slowest silicon, the lowest voltage, the worst temperature and the clock uncertainty have been taken off",
+    {text: "11 ps is more than the jitter of the clock", why: "The jitter is already part of the uncertainty in the sum. Counting it again is not needed."},
+    {text: "Simulation passed", why: "Simulation of the RTL knows nothing about delays. It would pass at −2 ns too."},
+  ]}
+  reason={0}
+  tell="Positive is positive. Vivado stops working on a path once it meets its goal, so a busy design normally ends up just above zero, and that is a sign of a tool that did its job. What I do look at before I believe it is the line below: are all clocks constrained, and how many exceptions are there? A week for half a nanosecond buys nothing that anyone can measure."
+>
+
+```text
+setup   worst slack  0.011 ns    total negative  0.000 ns    failing endpoints  0
+hold    worst slack  0.010 ns    total negative  0.000 ns    failing endpoints  0
+check_timing: 0 registers without a clock, 0 unconstrained endpoints
+```
+
+An example in the shape of a timing summary, not the output of a run.
+
+</GutCheck>
+
+### Hold is another animal
+
+Setup asks whether the data arrives in time for the **next** edge. Hold asks whether it stays long enough after **this** one. The clock period does not appear in the second question. That has a hard consequence: a design that fails setup works at a slower clock. **A design that fails hold does not work at any clock.**
+
+The router repairs hold by making wires longer, and it nearly always succeeds. If violations are left after routing, it usually means large clock skew, and large skew usually means a path between two clocks that should have been a proper crossing.
+
+<GutCheck
+  id="c120-gut-hold"
+  title="Just slow it down"
+  ask="A build fails hold by 62 ps on four paths. The demo is tomorrow. Somebody suggests dividing the clock to 153.6 MHz for the demo. Good idea?"
+  call="wrong"
+  callWhy={{
+    believe: "Write down the hold equation and look for the clock period in it.",
+    check: "You could build it and look, but the result is certain. Nothing in the sum depends on the clock rate.",
+  }}
+  reasons={[
+    "Hold compares two delays after the same clock edge, so a slower clock leaves the violation exactly where it is",
+    {text: "62 ps is inside the margin of the tool", why: "The tool has already used the worst case. A negative number means that some chips, some days, will fail."},
+    {text: "The setup slack is positive, so the paths are fast enough", why: "They are too fast. That is the problem."},
+  ]}
+  reason={0}
+  tell="Hold does not care how long the period is. I ask two questions: are both ends of the path on the same clock, and how large is the skew? Four paths and a skew near a nanosecond say that two clocks meet here. Then I fix the crossing, and the violation goes away with it."
+>
+
+```text
+setup   worst slack  0.304 ns    failing endpoints  0
+hold    worst slack -0.062 ns    failing endpoints  4
+
+worst hold path   clk_pl_0 to RFADC2_CLK    clock skew 0.913 ns    data path 0.871 ns
+```
+
+An example in the shape of a timing summary, not the output of a run.
+
+</GutCheck>
+
+<NumericAnswer
+  id="c120-hold-sum"
+  title="A hold sum"
+  prompt="Data leaves a register and arrives at the next one 0.140 ns later. That register's clock edge comes 0.120 ns later than the first one's, and it needs the old data for 0.050 ns after its edge. What is the hold slack, in ns?"
+  answer={-0.03}
+  tolerance={0.001}
+  unit="ns"
+  traps={[
+    {value: 0.21, why: "You took the skew with the wrong sign. A later edge at the receiver gives the new data more time to do harm."},
+    {value: 0.09, why: "That leaves out the skew."},
+  ]}
+  explain="0.140 − 0.120 − 0.050 = −0.030 ns. The new data arrives before the receiver has safely taken the old. Notice that no clock period was needed."
+/>
+
+## A path that passes because it was told to
+
+An exception such as `set_false_path` does not make a path fast. It takes the path out of the report. Most of the time that is right, and now and then it hides the bug you are looking for.
+
+<GutCheck
+  id="c120-gut-false-path"
+  title="Everything is green"
+  ask="Timing is met with 0.4 ns to spare. Yet about one capture in six has an absurd length. The software writes the length to a register on the 100 MHz clock, and the capture block reads it on the 307.2 MHz clock. Somebody says that timing is met, so it must be the software. Is it?"
+  call="wrong"
+  callWhy={{
+    believe: "Timing is met for the paths that were checked. Which paths were not?",
+    check: "You have everything you need on the screen. Read the constraint, and then think about what 24 bits do when they cross.",
+  }}
+  reasons={[
+    "The false path removed this crossing from the report, and a 24-bit word is being read while its bits are still arriving",
+    {text: "0.4 ns of slack is not enough at 307.2 MHz", why: "Any positive slack is enough, for the paths that are timed. This one is not."},
+    {text: "The register should have a synchronizer, two flip-flops on each bit", why: "That cures metastability. It does not keep 24 bits together: each bit can still settle one clock before or after the others."},
+  ]}
+  reason={0}
+  tell="Green means that nothing on the list failed. My first question is what was taken off the list. A false path between two clocks, and a bus that crosses them: the tool was told not to look. 0x00144A was never written by anyone. It has bits of 0xFFF and of 0x1000 in it, and no software does that."
+>
+
+```text
+set_false_path -from [get_clocks clk_pl_0] -to [get_clocks RFADC2_CLK]
+
+setup   worst slack  0.412 ns    failing endpoints  0
+
+python3 torn_bus.py
+0x000FFF becomes 0x001000: 17.0 % of reads are neither
+  0x00144A   3.78 %
+  0x000DFB   3.10 %
+  0x00100A   2.20 %
+  0x000DFF   2.13 %
+```
+
+The constraint and the summary are an example. The last part is a simulation with bits that arrive within 0.6 ns of each other, from `labs/timing/torn_bus.py`.
+
+</GutCheck>
+
+There is a second trap in that one line. When several exceptions meet on a path, Vivado has an order: **clock groups win over false paths, false paths over maximum delays, and maximum delays over multicycle paths.** Good CDC blocks come with a `set_max_delay -datapath_only` that keeps their wires short. A false path between the same two clocks silently switches it off, for every such block in the design. The <Term>methodology report</Term> calls that TIMING-24. It is one of the best reasons to read it.
+
+## The crossings in this design
+
+The best crossing is the one that is not there. Two decisions in `labs/rf-build` removed most of them:
+
+- **One clock for samples in and out.** The receiver, the analyzer, the player and the DAC's stream all run on the clock of ADC tile 226.
+- **The registers live where they are used.** `rf_ctrl` runs on the converter's clock. The bus crosses, inside AMD's SmartConnect, once and properly. The 24-bit length never does.
+
+Four crossings are left:
+
+| Crossing | From, to | What makes it safe | Who constrains it |
+| --- | --- | --- | --- |
+| AXI4-Lite bus | 100 MHz to 307.2 MHz, and back | Handshake and FIFOs in SmartConnect | AMD's IP |
+| Captured beats | 307.2 MHz to 300 MHz | The stream FIFO, with Gray-coded pointers | AMD's IP |
+| Clock meters (module 14) | 307.2 MHz to 100 MHz | A Gray-coded counter | Us |
+| Resets | PS to each clock | `proc_sys_reset`, one for each clock | AMD's IP |
+
+Ours is the third, so it needs a line in our constraints file:
+
+<CodeBlock language="tcl" title="labs/rf-build/constraints/rf.xdc">{xdc}</CodeBlock>
+
+Why a maximum delay and not a false path? In Gray code only one bit changes at a time. But if one wire were a whole clock period longer than another, two changes could overtake each other, and the code would lose its one good property. The limit of 3 ns keeps every wire under the 3.255 ns between two steps.
+
+<Quiz
+  id="c120-cdc-report"
+  title="Reading report_cdc"
+  questions={[
+    {
+      prompt: "`report_cdc` lists a CDC-3 (info), a CDC-6 (warning) on a Gray-coded pointer, and a CDC-4 (critical) on a 16-bit register. Which one do you look at first?",
+      choices: [
+        {text: "CDC-3: a single bit through a synchronizer with ASYNC_REG", why: "That is the picture of a healthy crossing. The report lists it so that you know it was found."},
+        {text: "CDC-6: a bus through synchronizers", why: "It deserves one look, because the tool cannot know that the bus is Gray-coded. If it is, this is how it should be."},
+        "CDC-4: a bus with no synchronizer that the tool recognizes",
+      ],
+      answer: 2,
+      explain: "CDC-4 is a multi-bit crossing with nothing in between that the tool knows. Either it is a bug like the one above, or a safe structure of your own. Find out which, and write a waiver with the reason if it is safe. Waiving CDC-6 without checking for Gray code is the mistake on the other side.",
+    },
+  ]}
+/>
+
+## An order that works
+
+Vivado will happily place and route a design that never had a chance. The order of the checks matters more than the strategy:
+
+1. **After synthesis,** read the methodology report and `report_clock_interaction`. Missing clocks and wild exceptions make every later number meaningless.
+2. **Before placement,** WNS assumes the best wires there can be. If it is negative here, no placement will save it. Change the RTL.
+3. **After placement,** compare. If WNS got much worse, the blocks are far apart or the region is too full.
+4. **After routing,** read setup, hold and `report_cdc`. For a small miss, run physical optimization. For a large one, go back to step 2.
+5. **Change one thing at a time,** and write down WNS, TNS and WHS for each build.
+
+```bash
+make vivado            # labs/timing: both versions of level_trigger at both clocks
+cd ../rf-build && make test       # the whole design, with all the reports
+```
+
+The first command prints four lines with the slack and the number of levels for each build. We have not run it, because we have no Vivado where these pages are written. Do it, and compare the levels with the Yosys table above. They will differ by a little, and the conclusion should not.<FieldNote>A block that is placed and routed alone has the chip to itself, so its slack is the best case. In the full design, expect it to lose some tenths of a nanosecond. That is why people aim for a margin in the block and for zero in the whole.</FieldNote>
+
+<Ask id="c120-ask-timing" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/timing` with your own version, for your language.
+- [ ] `make levels` shows four LUTs or fewer in your path, and you can say what each register stage does.
+- [ ] You can list the clock crossings of the design and say what makes each one safe.
+- [ ] In Vivado: the design meets setup and hold, `methodology.txt` has no critical warning that you cannot explain, and `cdc.txt` has no CDC-1 or CDC-4 left open.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| WNS between 0 and −0.2 ns after routing | Placement luck | Physical optimization after routing; a different strategy |
+| WNS worse than −1 ns, many endpoints | Too many levels | Count them, cut the path, look for a loop in the RTL that became a chain |
+| WNS worse than −1 ns, a few endpoints, two different clocks | A crossing that is being timed | Use a proper crossing, and constrain that, not the whole pair of clocks |
+| Slack of almost a full period | The logic is gone, or the clock is not the one you think | Is the block still in the netlist? Read the clock's period in the report |
+| Behaviour changes from build to build, timing is met | An unconstrained or falsely excluded path | List every exception. Ask each one for its reason |
+| One more pipeline stage broke the function | Something that belongs to the data was not delayed with it | Delay valid, last, and the trigger by the same number of clocks |
+
+## What to remember
+
+- 307.2 MHz gives you about 6 to 12 levels of logic, 491.52 MHz about 3 to 7. Plan with the lower number.
+- First ask whether the path must be that long. Then add registers, and delay everything that belongs together.
+- −0.05 ns is luck, and the tools can repair it. −2 ns is a design decision, and only you can.
+- Hold has no clock period in it. Slowing down does not help.
+- A false path removes the check, not the problem. Keep a reason for every exception you write.
+
+<Sources
+  from={{}}
+  note={<>AMD UG949, <i>UltraFast Design Methodology Guide</i> (500 ps as one or two logic levels, clock skew). AMD UG906, <i>Design Analysis and Closure Techniques</i> (slack, hold, CDC rules and severities, methodology checks TIMING-16 and TIMING-24). AMD UG903, <i>Using Constraints</i> (priority of exceptions, maximum delay on the data path only). AMD UG1292, <i>Timing Closure Quick Reference Guide</i> (order of checks, physical optimization after routing). AMD DS926 (block RAM clock to output). AMD PG269 v2.6 (stream clock requirements).</>}
+/>

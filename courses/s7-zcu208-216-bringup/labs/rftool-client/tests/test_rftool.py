@@ -71,6 +71,10 @@ def test_wrong_board_id_is_an_error(board):
         rc.report(t, "zcu208")
 
 
+def test_board_ids_are_the_ones_in_ug1433():
+    assert rc.BOARD_ID == {"zcu216": 3, "zcu208": 4}
+
+
 def test_error_lines_raise(board):
     with connect(board()) as t:
         with pytest.raises(rc.RftoolError, match="Invalid Command"):

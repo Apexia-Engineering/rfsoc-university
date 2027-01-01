@@ -143,8 +143,21 @@ function shuffle<T>(a: T[]): T[] {
 }
 
 /** One question at a time, in random order, the ones you could not answer before the ones you could. */
-function Drill({pool, stateOf, mark, onClose}: {pool: Item[]; stateOf: (id: string) => State; mark: (id: string, s: State) => void; onClose: () => void}): React.ReactElement {
-  const deal = useCallback(() => [...shuffle(pool.filter((x) => stateOf(x.q.id) !== 'yes')), ...shuffle(pool.filter((x) => stateOf(x.q.id) === 'yes'))], [pool, stateOf]);
+function Drill({
+  pool,
+  stateOf,
+  mark,
+  onClose,
+}: {
+  pool: Item[];
+  stateOf: (id: string) => State;
+  mark: (id: string, s: State) => void;
+  onClose: () => void;
+}): React.ReactElement {
+  const deal = useCallback(
+    () => [...shuffle(pool.filter((x) => stateOf(x.q.id) !== 'yes')), ...shuffle(pool.filter((x) => stateOf(x.q.id) === 'yes'))],
+    [pool, stateOf],
+  );
   const dealRef = useRef(deal);
   dealRef.current = deal;
   const [deck, setDeck] = useState<Item[]>([]);
@@ -152,13 +165,15 @@ function Drill({pool, stateOf, mark, onClose}: {pool: Item[]; stateOf: (id: stri
   const [open, setOpen] = useState(false);
   const [tally, setTally] = useState({yes: 0, no: 0});
   const main = useRef<HTMLButtonElement>(null);
+  const top = useRef<HTMLElement>(null);
+  useEffect(() => top.current?.scrollIntoView({block: 'start'}), []);
   const restart = useCallback(() => {
     setDeck(dealRef.current());
     setAt(0);
     setOpen(false);
     setTally({yes: 0, no: 0});
   }, []);
-  // A new deal when the filters change, not when an answer changes what is known.
+  // A new deal for a new set of questions, not when an answer changes what is known.
   const key = pool.map((x) => x.q.id).join();
   useEffect(restart, [key, restart]);
   // Keep the keyboard on the button that comes next, so Enter alone drives the drill.
@@ -172,7 +187,7 @@ function Drill({pool, stateOf, mark, onClose}: {pool: Item[]; stateOf: (id: stri
     setAt((i) => i + 1);
   };
   return (
-    <section className={styles.drill} aria-label="Drill">
+    <section ref={top} className={styles.drill} aria-label="Drill">
       <p className={styles.drillTop}>
         <span>{x ? `Question ${at + 1} of ${deck.length}` : 'Done'}</span>
         <Button variant="ghost" onClick={onClose}>
@@ -216,7 +231,7 @@ function Drill({pool, stateOf, mark, onClose}: {pool: Item[]; stateOf: (id: stri
         <>
           <p className={styles.hint}>
             {deck.length === 0
-              ? 'No question matches the filters above.'
+              ? 'No question matches the filters.'
               : `You went through ${deck.length}. You could answer ${tally.yes}, and ${tally.no} are worth another look. Questions marked "not yet" come first next time.`}
           </p>
           {deck.length > 0 && (
@@ -272,42 +287,63 @@ export default function Interview(): React.ReactElement {
   const weights = (Object.keys(WEIGHT) as (keyof typeof WEIGHT)[]).filter((w) => ALL.some((x) => x.weight === w));
 
   return (
-    <Layout title="Interview questions" description="FPGA, RTL, verification, DSP, RF and embedded interview questions from the course, with what a strong answer says and what a weak one leaves out.">
+    <Layout
+      title="Interview questions"
+      description="FPGA, RTL, verification, DSP, RF and embedded interview questions from the course, with what a strong answer says and what a weak one leaves out.">
       <main className="container margin-vert--lg">
         <PageHead title="Interview questions">
           <p>
-            The questions a good interviewer asks to find out whether you understand the work. Say your answer out loud before you open the notes: reading
-            a good answer feels like knowing it, and is not.
+            The questions a good interviewer asks to find out whether you understand the work. Say your answer out loud before you open the notes:
+            reading a good answer feels like knowing it, and is not.
           </p>
         </PageHead>
-        <FilterBar label="Choose questions">
-          <SearchBox label="Search" placeholder="metastability, rounding, jitter" value={f.q} onChange={(q2) => setF({q: q2})} />
-          <Select label="Role" value={f.role} onChange={(role) => setF({role})} options={[['', 'Any role'], ...ROLES.filter(([r]) => ALL.some((x) => x.roles.includes(r)))]} />
-          <Select label="Level" value={f.level} onChange={(level) => setF({level})} options={[['', 'Any level'], ...(Object.entries(LEVEL) as [string, string][])]} />
-          <CourseSelect ids={COURSES} value={f.course} onChange={(course) => setF({course})} />
-          <Select label="How much it matters" value={f.weight} onChange={(weight) => setF({weight})} options={[['', 'All'], ...weights.map((w): [string, string] => [w, WEIGHT[w]])]} />
-        </FilterBar>
-        <div className={styles.tools}>
-          <div role="group" aria-label="Your progress" className={styles.states}>
-            {(
-              [
-                ['', `All ${ALL.length}`],
-                ['new', `Not tried ${ALL.length - yes - no}`],
-                ['no', `Not yet ${no}`],
-                ['yes', `Could answer ${yes}`],
-              ] as const
-            ).map(([v, t]) => (
-              <Toggle key={v} on={f.state === v} onClick={() => setF({state: v})}>
-                {t}
-              </Toggle>
-            ))}
+        {!drill && (
+          <FilterBar label="Choose questions">
+            <SearchBox label="Search" placeholder="metastability, rounding, jitter" value={f.q} onChange={(q2) => setF({q: q2})} />
+            <Select
+              label="Role"
+              value={f.role}
+              onChange={(role) => setF({role})}
+              options={[['', 'Any role'], ...ROLES.filter(([r]) => ALL.some((x) => x.roles.includes(r)))]}
+            />
+            <Select
+              label="Level"
+              value={f.level}
+              onChange={(level) => setF({level})}
+              options={[['', 'Any level'], ...(Object.entries(LEVEL) as [string, string][])]}
+            />
+            <CourseSelect ids={COURSES} value={f.course} onChange={(course) => setF({course})} />
+            <Select
+              label="How much it matters"
+              value={f.weight}
+              onChange={(weight) => setF({weight})}
+              options={[['', 'All'], ...weights.map((w): [string, string] => [w, WEIGHT[w]])]}
+            />
+          </FilterBar>
+        )}
+        {!drill && (
+          <div className={styles.tools}>
+            <div role="group" aria-label="Your progress" className={styles.states}>
+              {(
+                [
+                  ['', `All ${ALL.length}`],
+                  ['new', `Not tried ${ALL.length - yes - no}`],
+                  ['no', `Not yet ${no}`],
+                  ['yes', `Could answer ${yes}`],
+                ] as const
+              ).map(([v, t]) => (
+                <Toggle key={v} on={f.state === v} onClick={() => setF({state: v})}>
+                  {t}
+                </Toggle>
+              ))}
+            </div>
+            {found.length > 0 && (
+              <button type="button" className={`${styles.big} ${styles.primary}`} onClick={startDrill}>
+                Drill me on {found.length === ALL.length ? 'all of them' : found.length === 1 ? 'this one' : `these ${found.length}`}
+              </button>
+            )}
           </div>
-          {!drill && found.length > 0 && (
-            <button type="button" className={`${styles.big} ${styles.primary}`} onClick={startDrill}>
-              Drill me on {found.length === ALL.length ? 'all of them' : found.length === 1 ? 'this one' : `these ${found.length}`}
-            </button>
-          )}
-        </div>
+        )}
         {drill ? (
           <Drill pool={pool} stateOf={stateOf} mark={mark} onClose={() => setDrill(false)} />
         ) : (

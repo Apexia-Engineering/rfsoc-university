@@ -54,7 +54,10 @@ for (const l of [...lessons].sort((a, b) => orderOf(a.course) - orderOf(b.course
 const byId = new Map(raw.map((t) => [t.id, t]));
 export const TERMS: Entry[] = raw
   .map((t): Entry => {
-    const first = t.term.replace(/^[^A-Za-z0-9]+/, '').charAt(0).toUpperCase();
+    const first = t.term
+      .replace(/^[^A-Za-z0-9]+/, '')
+      .charAt(0)
+      .toUpperCase();
     const key = plain(norm(t.term));
     return {
       ...t,

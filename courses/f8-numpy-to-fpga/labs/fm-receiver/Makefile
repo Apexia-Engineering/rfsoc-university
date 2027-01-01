@@ -6,12 +6,11 @@
 #   make test BLOCK=fir     one block at a time: mixer, fir, disc, deemph, then chain
 #   make test               every block, then the chain
 #   make full               40 ms of radio through your RTL, and the audio measured
-#   make listen             listen.wav: a short tune through the golden receiver
+#   make listen             build/listen.wav: a short tune through the golden receiver
 #   make tables             rewrite the ROM contents in tables/
 BLOCK ?=
 export BLOCK
 STARTER_HDL := sv
-CLEAN_EXTRA := listen.wav
 include ../lab.mk
 
 .PHONY: golden full listen tables

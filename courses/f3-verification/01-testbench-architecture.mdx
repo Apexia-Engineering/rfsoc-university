@@ -1,0 +1,351 @@
+---
+title: "Testbench architecture: driver, monitor, model, scoreboard"
+sidebar_label: "1. Testbench architecture"
+sidebar_position: 1
+description: Split a testbench into parts that each do one job, give it an independent idea of the right answer, and measure how good it is by planting bugs in the design.
+tools: [cocotb, iverilog, ghdl]
+weight: core
+matters: Every verification job, in any language, uses these four parts. Knowing what each one may not do is what separates a test that finds bugs from a test that only runs.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import dutSv from '!!raw-loader!./labs/architecture/rtl/packet_sum.sv';
+import dutVhd from '!!raw-loader!./labs/architecture/rtl/packet_sum.vhd';
+import reach from './figures/total-reach.json';
+
+By the end of this module you can split a testbench into a driver, a monitor, a model and a scoreboard, say what each part is allowed to know, and put a number on how good your test is. The number comes from breaking the design on purpose and counting how often the test notices.
+
+**You need:** [S1](../s1-free-sim-tools) finished and the virtual environment active. You should be able to read a clocked process in [Verilog](../f1-verilog) or in [VHDL](../f2-vhdl). You need basic Python: functions, lists and classes.
+
+## Would your test notice?
+
+A test that passes tells you one of two things. Either the design is right, or the test would have passed anyway. From the word PASS alone you cannot tell which.
+
+There is an honest way to find out. Take the finished design, break one thing in it, and run the test again. Then break another thing. A good test fails every time. This is called <Term>mutation testing</Term>, and it grades the test, not the design. In this course every lab works that way: the design is given and correct, you write the test, and a list of planted bugs marks your work.
+
+Here is the first lab, before you have touched it. Its test passes on the good design. Then seven bugs are planted, one at a time:
+
+```bash
+cd ~/rfsoc-university/courses/f3-verification/labs/architecture
+make grade
+```
+
+```text
+packet_sum: SystemVerilog on Icarus, test from tests/
+  good design        passes  1 tests, 600 ns simulated, 3.2 s
+  drops_last         caught  simple: packet 0: total 3, expected 6 (difference -3)
+  keeps_old_sum      MISSED
+  unsigned_samples   MISSED
+  overwrites_total   MISSED
+  clears_on_gap      MISSED
+  narrow_sum         MISSED
+  loses_total        MISSED
+  grade: FAIL, 1 of 7 planted bugs caught
+```
+
+One of seven. Each of the other six is a mistake that people really make, and each would have gone to the board with a green tick next to it. The rest of this page is about why, and by the end of the lab your number is seven.
+
+## The design
+
+`packet_sum` adds up the samples of a packet and sends out one total. Radio engineers call it *integrate and dump*. Read the comment at the top as what it is: the specification.
+
+<Tabs groupId="hdl">
+<TabItem value="verilog" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/architecture/rtl/packet_sum.sv">{dutSv}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/architecture/rtl/packet_sum.vhd">{dutVhd}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Both files behave the same, and one Python test covers both. Samples and totals move by a <Term>valid/ready handshake</Term>: an item crosses on a clock edge where valid and ready are both 1, and at no other time.
+
+## Four parts, four jobs
+
+You could write this test as one long function: set the pins, wait, look at the output, compare, set the pins again. For a small block that even works. It stops working when the input has gaps, the output stalls, and the answer to packet 12 appears while you are sending packet 14. So people split the work:
+
+```mermaid
+flowchart LR
+  P["packets<br/>(lists of numbers)"] --> D[Driver]
+  D -->|pins| DUT["design under test"]
+  DUT -->|pins| S[Sink]
+  DUT -.->|watches the input pins| MI[Input monitor]
+  DUT -.->|watches the output pins| MO[Output monitor]
+  MI -->|samples that went in| M[Model]
+  M -->|expected totals| SB[Scoreboard]
+  MO -->|totals that came out| SB
+  SB --> V["pass or fail,<br/>and how many checks"]
+```
+
+| Part | Its job | What it must not do |
+| --- | --- | --- |
+| **<Term>Driver</Term>** | Turns a <Term>transaction</Term>, such as a packet, into signal changes, and obeys the protocol | Decide whether anything is right |
+| **<Term>Monitor</Term>** | Watches pins and reports every transaction that really crossed | Drive a pin, or assume what was meant to happen |
+| **Model** | Works out the right answer from the inputs | Look at anything inside the design |
+| **<Term>Scoreboard</Term>** | Compares, in order, and counts the comparisons | Work out the answer itself |
+
+The sink at the output is a driver too. It drives only one pin, `m_ready`, but that pin is where most handshake bugs are found.
+
+The split pays off in three ways. You can change the traffic without touching the checks. The same monitors and scoreboard work in every test, from three packets to three million. And when the block becomes part of a larger design, its driver goes away but its monitors stay, and go on checking.
+
+<Quiz
+  id="f3-who-does-what"
+  title="Whose job is it?"
+  questions={[
+    {
+      prompt: "The input stalls for three clocks in the middle of a packet, so a sample stays on the pins for four clocks. Which part has to know that only one sample moved?",
+      choices: [
+        "The monitor: it records a sample only on an edge where valid and ready are both 1",
+        {text: "The scoreboard: it can drop the repeated values", why: "The scoreboard sees a list of samples. If the list has repeats, it cannot know which are real: a packet may well contain the same number twice."},
+        {text: "The model: it should ignore equal neighbours", why: "Two equal samples in a row are legal data. Only the pins say how many moved."},
+      ],
+      answer: 0,
+      explain: "Knowledge of the protocol belongs in the driver and the monitor, and nowhere else. Everything behind them sees a clean list of transactions.",
+    },
+    {
+      prompt: "Why does the model take its inputs from the input monitor and not straight from the list that was given to the driver?",
+      choices: [
+        {text: "Because the driver may change the values", why: "It must not, and the lab checks that it did not. The reason is about what the design really received."},
+        "Because the design can only be judged on what really crossed its pins",
+        {text: "Because monitors are faster", why: "Speed has nothing to do with it."},
+      ],
+      answer: 1,
+      explain: "If a driver bug sends a sample twice, the design is right to add it twice. A model fed from the list would blame the design. A model fed from the monitor is right, and a separate check between the list and the monitor blames the driver. In a larger system there may be no list at all, because the input comes from another block.",
+    },
+  ]}
+/>
+
+## The model must be a second opinion
+
+Look at how the lab's first test works out the expected total. At the last sample of a packet, it reads the design's own accumulator, and adds the last sample:
+
+```python
+def predict(samples):
+    """The model: one total per packet, from what the input monitor saw."""
+    return [acc + sample for sample, last, acc in samples if last]
+```
+
+where `acc` was filled in by the monitor from `dut.acc.value`. It looks reasonable. It saves a loop. And it passes.
+
+<GutCheck
+  id="f3-gut-own-answer"
+  title="Three totals, three matches"
+  ask="This comes from a copy of the design that never clears its accumulator between packets. The test uses the model above. Would you trust the pass?"
+  call="wrong"
+  callWhy={{
+    believe: "Ask where each of the two numbers in a comparison comes from. Is there any way for them to disagree?",
+    check: "You can already decide. Follow the expected value back to where it was made.",
+  }}
+  reasons={[
+    "Both sides of every comparison come from the same accumulator, so a wrong accumulator is wrong on both sides",
+    {text: "Three packets are too few", why: "Three million would pass as well. More traffic cannot help a comparison that is true by construction."},
+    {text: "600 ns is too short a simulation", why: "It is short because the packets are short. Every sample was sent and every total was compared."},
+  ]}
+  reason={0}
+  tell="Before asking whether two numbers match, ask who made each of them. If the expected value was read from inside the design, or worked out by a copy of the design's own code, the test compares a thing with itself. The ten-second check is to search the model for the name of the design, here dut. It should not appear. The surest check is the one in this lab: break the design and see whether the test notices."
+>
+
+```text
+simple passed: 3 totals checked
+
+  keeps_old_sum      MISSED
+```
+
+</GutCheck>
+
+The second total in that run was wrong by the whole of the first packet. The test read the wrong total from the accumulator, called it the expected value, and was satisfied.
+
+A model is worth something only as far as it is **independent**. In practice:
+
+- Write it from the specification, not from the RTL. If you wrote both, write the model first.
+- Write it the slow, obvious way. A sum in a loop is a good model, because there is nothing in it to get wrong.
+- Never read a signal inside the design. Outputs and inputs only. <FieldNote>Looking inside is fine in one place: a separate assertion that says something about the internals, such as "this counter never passes 16". It adds a check. It must never feed the expected value. Module 6 does this properly.</FieldNote>
+
+Independence has a limit. If you misread the specification, you will misread it twice, and the design and the model will agree on the wrong thing. That is why larger teams have one person write the design and another write the model.
+
+## What does the scoreboard compare?
+
+The comparison looks trivial, and there are two ways to get it wrong. Both are in the lab's first test:
+
+```python
+for i, (got, want) in enumerate(zip(came_out, expected)):
+    assert got == want, ...
+```
+
+`zip` stops at the shorter list. If the design loses the last total, or loses all of them, the loop ends early and nothing complains. So compare the **lengths** too, and refuse to pass when there was **nothing to compare**.
+
+There is a timing trap next to it. If you stop the simulation as soon as the last packet has gone in, the last totals are still inside the design. Wait until the design has had time to empty, and then count. Too short a wait looks like a lost total. Too long a wait costs a microsecond of simulated time. Be generous.
+
+<Parsons
+  id="f3-scoreboard-order"
+  prompt="Put the scoreboard in order. Two lines do not belong."
+  lines={[
+    "def score(went_in, came_out):",
+    "    expected = predict(went_in)",
+    "    for got, want in zip(came_out, expected):",
+    "        assert got == want",
+    "    assert len(came_out) == len(expected)",
+    "    assert len(expected) > 0",
+  ]}
+  distractors={[
+    {text: "    expected = predict(came_out)", why: "That builds the expected values from the outputs: the test would compare the design with itself."},
+    {text: "    if len(came_out) == 0: return", why: "A run with no outputs would end here, quietly, as a pass. It is the worst failure of all."},
+  ]}
+  swappable={[[4, 5]]}
+/>
+
+## Read the difference before you open a waveform
+
+A failing test should say more than "mismatch". The scoreboard in the lab prints the difference between the two totals, because the *size* of an error often names its cause. These are real messages from the lab's planted bugs:
+
+| Message | What the difference says |
+| --- | --- |
+| `packet 0: total 3, expected 6 (difference -3)` | It equals the last sample, 3. The last sample was left out |
+| `packet 1: total 33, expected 30 (difference 3)` | Packet 0 was `[1, 2, 3]`, and 1 + 2 = 3 was in the accumulator when its last sample came. It was never cleared |
+| `packet 2: total 262118, expected -26 (difference 262144)` | 262144 is exactly 4 × 65536. Something is wrong by 2 to the power 16, four times |
+| `packet 0: total 0, expected -8388608 (difference 8388608)` | 2 to the power 23. A bit above the top of a register is missing |
+
+A difference that is an exact power of two, or a small multiple of one, is never an accident of the data. It means a bit: a lost sign, a lost carry, a word that is too narrow.
+
+<NumericAnswer
+  id="f3-sign-count"
+  title="How many were negative?"
+  prompt="A copy of the design extends its 16-bit samples with zeros instead of the sign bit. A packet of 9 samples gives a total that is 327,680 too high. How many of its samples were negative?"
+  answer={5}
+  tolerance={0.1}
+  unit="samples"
+  traps={[
+    {value: 9, why: "Only the negative ones are wrong. A positive sample has a 0 in its top bit, so zeros are the right extension for it."},
+    {value: 10, why: "That divides by 32768. A negative 16-bit number read as unsigned is too high by 2 to the power 16, which is 65536."},
+  ]}
+  explain="Reading a negative 16-bit number as unsigned adds 2^16 = 65,536 to it. 327,680 / 65,536 = 5."
+/>
+
+<GutCheck
+  id="f3-gut-difference"
+  title="A wild number"
+  ask="Your new test prints this for a packet of four samples. Would you believe the message, and take it to the designer?"
+  call="believe"
+  callWhy={{
+    check: "The number looks wild, but work out what it is made of. Divide the difference by 65536.",
+    wrong: "A broken test gives differences with no pattern, or fails on the first packet. Is there a pattern here?",
+  }}
+  reasons={[
+    "The difference is exactly 4 × 65536, and all four samples in the packet are negative: every sign bit was lost",
+    {text: "The expected value is small, so it is probably right", why: "A small number can be wrong too. What convinces is that the size of the error has a cause."},
+    {text: "Packets 0 and 1 passed", why: "That helps a little: the test can count. But it does not explain this number."},
+  ]}
+  reason={0}
+  tell="An experienced engineer does the subtraction first and looks for a power of two. 262144 is 2^18, and with four samples in the packet that is one 2^16 each. Now the message names its own cause, and the next line to read in the design is the one that widens the sample. If the difference had been a number like 1,847, suspect the order of things instead: a lost, repeated or swapped sample."
+>
+
+```text
+packet 2: total 262118, expected -26 (difference 262144)
+        sent: -5, -6, -7, -8
+```
+
+</GutCheck>
+
+## Every bug needs its own stimulus
+
+A check can only fail if the traffic reaches the fault. The lab's first test sends three short packets of small positive numbers, with no gaps and no stalls. Most of the seven bugs are invisible to it even with a perfect model:
+
+| What is wrong | What it takes to see it |
+| --- | --- |
+| Samples lose their sign | A negative sample |
+| A clock without a sample clears the sum | A gap inside a packet |
+| The input stays ready while a total waits | An output that stalls for longer than a packet |
+| A total is lost when the old one leaves on the same clock | One-sample packets with no gaps, and a count at the end |
+| The adder is two bits too narrow | A long packet of large samples with the same sign |
+
+Notice how ordinary the needs are. Gaps, stalls, back-to-back traffic, the shortest item, the longest item, the largest value. That list fits nearly every block you will ever test, and it is worth writing on the wall. This is why the driver has a `gap` knob and the sink has a `stall` knob: turning them costs one argument.
+
+### Random is not the same as worst
+
+The last row deserves numbers, because it fools people. The total needs 24 bits: 256 samples of −32768 add up to −8,388,608, which is exactly −2²³. Suppose the designer used 22 bits. Would random packets find out?
+
+A uniform random 16-bit sample has a standard deviation of 65536 / √12 = 18,919. Independent samples add in power, not in size, so the total of 256 of them has a standard deviation of √256 = 16 times that, or about 302,700. A 22-bit register overflows at 2,097,152. That is 6.9 standard deviations away.
+
+<Plot data={reach} alt="Histogram of the size of the total of 20,000 random packets. Nearly all lie below one million. None reaches two million, where a 22-bit accumulator overflows, and the full range goes to eight million." caption="Simulated: the totals of 20,000 random packets, the longest the specification allows. The largest is 1.07 × 2²⁰. Nothing ever touches the top two bits of the sum." />
+
+You would need several hundred billion random packets to have a fair chance of seeing that bug once. One directed packet of 256 equal samples shows it at once. Random traffic explores. It does not go to the edges by itself, and module 4 is about making it go there.
+
+<NumericAnswer
+  id="f3-random-walk"
+  title="How far does a random sum get?"
+  prompt="A block adds up 1,024 independent random samples, uniform over 16 bits (standard deviation 18,919). What is the standard deviation of the total, as a percentage of the largest total the block must be able to hold, 1,024 × 32,768?"
+  answer={1.804}
+  tolerance={0.02}
+  unit="%"
+  traps={[
+    {value: 57.7, why: "That lets the samples add in step: 1,024 times one sample's standard deviation. Independent samples partly cancel, so it is √1024 = 32 times."},
+    {value: 3.608, why: "That is the answer for 256 samples. Four times the samples makes the sum twice as large but the limit four times as large."},
+  ]}
+  explain="√1024 = 32, and 32 × 18,919 = 605,408. The limit is 1,024 × 32,768 = 33,554,432. The ratio is 1.80 %. The longer the sum, the less of its range random data uses: the fraction falls as 1/√N."
+/>
+
+<Limits id="f3-reach" />
+
+<FieldNote>The same arithmetic is why a real receiver can run for weeks with an accumulator that is too short. Noise never fills it. Then somebody connects a strong carrier, every sample has the same sign for a while, and the output jumps to the other end of its range.</FieldNote>
+
+## Lab: from one to seven
+
+Everything is in `tests/test_packet_sum.py`. The driver, the sink and the monitor are finished and right.
+
+1. Run `make test`. It passes. Run `make grade`. One of seven.
+2. **Step 1, the model.** Rewrite `predict`. It gets the `(sample, last)` pairs that went in, and returns the totals. Take `acc` out of it and out of the input monitor. Grade again and see which bugs this alone catches.
+3. **Step 2, the scoreboard.** Compare the lengths. Refuse to pass when nothing was checked.
+4. **Step 3, the stimulus.** Add tests. `run(dut, packets, gap=0.3, stall=0.6)` is already there for you. Go through the specification line by line, and ask of each: which of my tests would fail if this were not true?
+5. When a bug stays MISSED, look at it with `make bug NAME=narrow_sum`. It shows what was changed. Work out the stimulus yourself before you read `needs` in `bugs.yaml`.
+
+```bash
+cd ~/rfsoc-university/courses/f3-verification/labs/architecture
+make test                     # your test on the good design
+make grade                    # and on all seven broken ones
+make grade HDL=vhdl           # the same test on the VHDL version
+make bug NAME=clears_on_gap   # one bug, with what was changed
+```
+
+`make solution` grades the reference test. It has four tests, simulates 38,850 ns, and catches seven of seven in both languages.
+
+Try not to fit your test to the list. The list is a sample of what can go wrong, and the next design brings bugs that are not on it. A test written from the specification catches bugs nobody thought of planting.
+
+<Ask id="f3-ask-scoreboard" />
+
+## Check your work
+
+- [ ] `make grade` and `make grade HDL=vhdl` both end with `7 of 7 planted bugs caught`.
+- [ ] The word `dut` does not appear in your `predict`.
+- [ ] Your test prints how many totals it checked, and fails if that is 0.
+- [ ] For each of your tests, you can say which line of the specification it is there for.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `good design  FAILS` | The test is checking the wrong thing, or stops too early | Fix this first. Print `went_in` and `came_out` for the first packet and add it up by hand |
+| `40 packets went in, 39 totals came out` on the good design | You counted while the last total was still inside | Wait longer after the last packet: `await ClockCycles(dut.clk, 50)` |
+| `narrow_sum` stays MISSED although you send 256-sample packets | The samples are random, so they cancel | Send 256 times −32768 |
+| `loses_total` stays MISSED | The lengths are not compared, or there are no one-sample packets back to back | Do both |
+| `does not compile` after you edited `rtl/` | The planted bugs are found by their exact text | Put the design back: `git checkout rtl` |
+| `ModuleNotFoundError: No module named 'cocotb_tools'` | The virtual environment is not active | `source .venv/bin/activate` in the course folder |
+
+## What to remember
+
+- PASS has two meanings. Plant a bug to find out which one you have.
+- Driver, monitor, model, scoreboard. Each does one job, and the model never looks inside the design.
+- Compare the values, compare the count, and fail when nothing was compared.
+- Gaps, stalls, back to back, shortest, longest, largest: every block needs all six.
+- A difference that is a power of two is a bit problem. Random data does not reach the edges of a sum.
+
+<Sources
+  from={{}}
+  note={<>The <a href="https://docs.cocotb.org/en/stable/">cocotb documentation</a>, for the testbench examples and the meaning of a value read after a clock edge. J. Bergeron, <i>Writing Testbenches: Functional Verification of HDL Models</i>, Springer, for the layered testbench. R. A. DeMillo, R. J. Lipton and F. G. Sayward, "Hints on test data selection: help for the practicing programmer", <i>Computer</i> 11(4), 1978, for mutation testing. Every result on this page came from running the lab on Icarus Verilog and GHDL.</>}
+/>

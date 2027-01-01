@@ -30,7 +30,10 @@ const TAUGHT: Record<string, Taught[]> = {
   VHDL: [{c: 'f2-vhdl'}],
   'Simulation or verification': [{c: 'f3-verification'}],
   UVM: ['Not taught. ', {c: 'f3-verification', n: 1}],
-  'Timing closure or timing analysis': [{c: 'f6-fpga-engineering', n: 8}, {c: 'f6-fpga-engineering', n: 11}],
+  'Timing closure or timing analysis': [
+    {c: 'f6-fpga-engineering', n: 8},
+    {c: 'f6-fpga-engineering', n: 11},
+  ],
   'Clock domain crossing': [{c: 'f6-fpga-engineering', n: 9}],
   'AMD (Xilinx) parts or tools': [{c: 's2-vivado-vitis'}, {c: 'c120-vivado-rtl'}],
   'Intel (Altera), Microchip or Lattice': ['Not taught. The HDL, the timing and the testing carry over.'],
@@ -48,11 +51,17 @@ const TAUGHT: Record<string, Taught[]> = {
   'Git or version control': [{c: 's1-free-sim-tools', n: 7}],
   'Automated builds or tests': [{c: 'f3-verification', n: 7}],
   Linux: [{c: 's3-petalinux-yocto'}, {c: 'c130-vitis-linux'}],
-  'Lab instruments': [{c: 'f5-rf-sampling', n: 9}, {c: 'c120-vivado-rtl', n: 4}],
+  'Lab instruments': [
+    {c: 'f5-rf-sampling', n: 9},
+    {c: 'c120-vivado-rtl', n: 4},
+  ],
   'Board bring-up': [{c: 's4-pynq-bringup'}, {c: 's7-zcu208-216-bringup'}],
   'Reading schematics': [{c: 'c250-rf-hardware', n: 4}],
   'Signal processing': [{c: 'f4-dsp-for-fpgas'}],
-  'Filters, FFTs or spectral analysis': [{c: 'f4-dsp-for-fpgas', n: 3}, {c: 'f4-dsp-for-fpgas', n: 6}],
+  'Filters, FFTs or spectral analysis': [
+    {c: 'f4-dsp-for-fpgas', n: 3},
+    {c: 'f4-dsp-for-fpgas', n: 6},
+  ],
   'Fixed point': [{c: 'f4-dsp-for-fpgas', n: 1}],
   'Modulation, modems or the physical layer': [{c: 'c240-applications', n: 6}],
   'Data converters': [{c: 'f5-rf-sampling', n: 3}],
@@ -63,7 +72,7 @@ const TAUGHT: Record<string, Taught[]> = {
   'Drivers or the kernel': [{c: 'c130-vitis-linux', n: 9}],
   'Yocto, Buildroot or PetaLinux': [{c: 's3-petalinux-yocto'}],
   'Arm processors': [{c: 'c130-vitis-linux', n: 4}],
-  'Writing or speaking clearly': ['Practise it with every lab you write up.'],
+  'Writing or speaking clearly': ['Practice it with every lab you write up.'],
 };
 
 export function PostingFacts(): React.ReactElement {
@@ -71,7 +80,8 @@ export function PostingFacts(): React.ReactElement {
   const sum = (k: 'postings' | 'junior') => all.reduce((a, r) => a + r[k], 0);
   return (
     <p>
-      We read {sum('postings')} job postings that were open on {new Date(`${counts.date}T12:00:00Z`).toLocaleDateString('en-GB', {day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC'})}:{' '}
+      We read {sum('postings')} job postings that were open on{' '}
+      {new Date(`${counts.date}T12:00:00Z`).toLocaleDateString('en-GB', {day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC'})}:{' '}
       {ROLES.map(([r, t], i) => (
         <React.Fragment key={r}>
           {i > 0 && (i === ROLES.length - 1 ? ' and ' : ', ')}

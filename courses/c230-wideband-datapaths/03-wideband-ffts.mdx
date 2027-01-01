@@ -1,0 +1,313 @@
+---
+title: "Wideband FFTs and real-time decimation"
+sidebar_label: "3. Wideband FFTs"
+sidebar_position: 3
+description: Build an FFT that takes many samples per clock from small ones, put its bins back in order with a corner turn, average its output without overflowing, and work out how much sensitivity you lose by not watching all the time.
+tools: [iverilog, cocotb, python]
+weight: useful
+matters: A spectrometer that keeps up with the converter is the most asked-for RFSoC design there is, and its order of bins and its averages are where it goes wrong.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import order from './figures/m03-order.json';
+import duty from './figures/m03-duty.json';
+import corner from '!!raw-loader!./labs/wideband-fft/rtl/corner_turn.sv';
+
+By the end of this lesson you can explain how an FFT takes 8 or 16 samples per clock, write the memory that puts its bins back in order, size the accumulators behind it, and say what a spectrometer that looks only 5 % of the time costs in sensitivity.
+
+**You need:** [lesson 1](./01-ssr-at-gsps.mdx), [lesson 2](./02-polyphase-channelizers.mdx), and the FFT module of [F4](../f4-dsp-for-fpgas).
+
+## Real time means keeping up
+
+An $N$-point FFT of samples at $f_s$ covers $N / f_s$ seconds. **Real time** means that a new transform is ready to start every $N/f_s$ seconds, so that no sample goes unused. Nothing else is meant by it: a real-time FFT may have a latency of a hundred microseconds.
+
+A <Term>pipelined</Term> FFT core takes one sample per clock. At 2457.6 MSPS and 307.2 MHz, 8 samples arrive in every clock. Eight separate cores that take turns would work, with a large buffer in front. There is a better way, and it is the same trick as in lesson 1: split the index.
+
+## Eight small FFTs and one tiny one
+
+Let $L$ be the samples per clock and $M = N/L$. Lane $l$ carries samples $x[nL + l]$ for $n = 0 \dots M-1$. Write the DFT with $W_N = e^{-j2\pi/N}$ and split both indices, the input as $nL + l$ and the output bin as $k + qM$:
+
+$$
+X[k + qM] = \sum_{l=0}^{L-1} \sum_{n=0}^{M-1} x[nL + l]\; W_N^{(nL + l)(k + qM)}
+$$
+
+Multiply out the exponent. The term $nLqM = nqN$ is a whole number of turns and vanishes. What remains is
+
+$$
+X[k + qM] = \sum_{l=0}^{L-1} W_L^{lq} \left( W_N^{lk} \underbrace{\sum_{n=0}^{M-1} x[nL + l]\, W_M^{nk}}_{\text{an } M\text{-point FFT of lane } l} \right)
+$$
+
+Three steps, all of which run at the clock rate:
+
+1. Each lane has its own $M$-point streaming FFT, one sample per clock. It never sees another lane.
+2. At clock $k$, lane $l$'s value is turned by $W_N^{lk}$. Lane 0 needs no rotation, so that is $L - 1$ complex multipliers.
+3. An $L$-point parallel FFT combines the lanes, like the one in the channelizer.
+
+CASPER's wideband FFT blocks have this structure, and it is the idea behind the SSR mode of AMD's FFT core, which takes up to 64 samples per clock.
+
+Counted in rotators, a 4096-point FFT at 8 samples per clock has eight 512-point FFTs with about 4 complex multipliers each, 7 twiddle multipliers, and an 8-point FFT with almost none: roughly 40 complex multipliers, or 120 to 160 DSP slices. The filter in front of it, with 4 taps per branch on complex data, adds $2 \times 4 \times 8 = 64$. A full-band spectrometer for one ADC is a small part of an RFSoC. Memory is what fills up: every lane needs delay lines for its FFT, and then there is the next section.
+
+Two limits of the AMD core in SSR mode matter here. Its scaling is fixed to the safe choice, a division by 2 at every stage. Nothing can overflow, but weak noise can sink below the last bit. And it cannot change its length while it runs. It does deliver bins in natural order, so with that core the corner turn below is already inside. In CASPER, or with your own FFT, it is yours to build.
+
+## The bins come out scrambled
+
+At clock $k$, lane $q$ holds bin $k + qM$. The lab prints it for a small case:
+
+```text
+N = 32, 4 lanes: 4 FFTs of 8 points, then one of 4 across
+clock   lane 0  lane 1  lane 2  lane 3
+    0   bin  0  bin  8  bin 16  bin 24
+    1   bin  1  bin  9  bin 17  bin 25
+    2   bin  2  bin 10  bin 18  bin 26
+    3   bin  3  bin 11  bin 19  bin 27
+    4   bin  4  bin 12  bin 20  bin 28
+    5   bin  5  bin 13  bin 21  bin 29
+    6   bin  6  bin 14  bin 22  bin 30
+    7   bin  7  bin 15  bin 23  bin 31
+largest difference from np.fft.fft: 2.2e-15
+```
+
+Each lane holds its own quarter of the band, in order. Often that is good enough: accumulate each lane separately and sort in software. But it can surprise you.
+
+<GutCheck
+  id="c230-gut-order"
+  title="A comb where a hump should be"
+  call="wrong"
+  callWhy={{
+    believe: "The antenna sees one broad band and one narrow one. Nothing in the input looks like a comb of 128 teeth.",
+    check: "Look at the period first. Eight points, in a design with 8 lanes, is enough to call it.",
+  }}
+  reasons={[
+    {text: "Interference between two antennas makes fringes", why: "Fringes are smooth and their spacing depends on a cable length. Here the pattern has a period of exactly 8 points."},
+    "The values are in the order the lanes deliver them, and somebody plotted them as if they were sorted",
+    {text: "The accumulator overflowed in some bins", why: "An overflow hits the strongest bins. Here the same pattern runs through weak and strong bins alike."},
+    {text: "The FFT scaling is different on each lane", why: "Then each lane would be off by a constant number of dB. Here the differences between lanes change along the plot."},
+  ]}
+  reason={1}
+  tell="Take every eighth point and plot those. If each of the eight curves is smooth, nothing is wrong with the data, only with its order. Reshape to (M, L), transpose, flatten, and the two humps are back."
+>
+
+<Plot data={order} alt="A spectrum that jumps up and down at every point, with a repeating pattern of eight points" caption="1024 averaged power values in the order they came out of an 8-lane FFT. The input is a wide hump and a narrow one. Simulated." />
+
+</GutCheck>
+
+<NumericAnswer
+  id="c230-bin-place"
+  title="Find the bin"
+  prompt="A 4096-point FFT takes 8 samples per clock and is built as above. In which clock of the frame does bin 1700 come out?"
+  answer={164}
+  tolerance={0.1}
+  unit="clock"
+  traps={[
+    {value: 212, why: "That is 1700 / 8: the clock it would have in natural order, after the corner turn."},
+    {value: 3, why: "That is the lane, 1700 // 512. The clock is the remainder."},
+    {value: 1700, why: "A frame lasts only 4096 / 8 = 512 clocks."},
+  ]}
+  explain="M = 512, and 1700 = 164 + 3 × 512. Bin 1700 is on lane 3 at clock 164."
+/>
+
+## The corner turn
+
+To send a spectrum to a detector or into a packet, you want bins 0 to 7 in the first word, 8 to 15 in the next. The data must be written one way and read the other. That memory is called a **<Term>corner turn</Term>**.
+
+The difficulty is the ports. In every clock, $L$ values arrive and $L$ leave. A block RAM has one write port and one read port, so you need $L$ banks. And the $L$ values that arrive together must go to $L$ different banks, and so must the $L$ that leave together. Put lane $q$ in bank $q$ and the writes are fine, but bins 0 to 7 all came from lane 0, so the reads all want the same bank.
+
+Rotate the lanes a little more at every clock:
+
+$$
+\text{bank}(b) = \left(b + \left\lfloor \tfrac{b}{M} \right\rfloor\right) \bmod L, \qquad \text{address}(b) = \left\lfloor \tfrac{b}{L} \right\rfloor
+$$
+
+Check both sides. Bins $k + qM$ arrive together. With $L$ dividing $M$ they go to banks $k + q$, all different. Bins $tL + q$ leave together. Their $\lfloor b/M \rfloor$ is the same, so they come from banks $q$ plus a constant: different again. Every bank does one write and one read per clock, and the whole thing costs two rotators made of multiplexers.
+
+The memory has to exist twice. While one copy fills, the other is read, and they change places with each frame. That is a **<Term>ping-pong buffer</Term>**, and you will meet it again in the next lesson.
+
+<CodeBlock language="systemverilog" title="labs/wideband-fft/rtl/corner_turn.sv (starter)">{corner}</CodeBlock>
+
+```bash
+cd courses/c230-wideband-datapaths/labs/wideband-fft
+python3 ssr_fft.py
+make test
+```
+
+The test sends frames whose values are their own bin numbers. That is the best test pattern for any block that moves data about: when it fails, the numbers tell you where each value came from.
+
+<NumericAnswer
+  id="c230-corner-memory"
+  title="What the corner turn stores"
+  prompt="A corner turn for 8192 bins of 2 × 18 bits, with two copies. How many 36 Kb block RAMs is that, if each holds exactly 36,864 bits and nothing is wasted?"
+  answer={16}
+  tolerance={0.1}
+  unit="BRAM36"
+  traps={[
+    {value: 8, why: "That is one copy. While one is read, the next frame needs somewhere to go."},
+    {value: 14.2, why: "Check the arithmetic: 8192 × 36 × 2 = 589,824 bits, and a BRAM36 with its parity bits holds 36,864."},
+  ]}
+  explain="8192 × 36 bits × 2 copies = 589,824 bits = 16 × 36,864. In practice the count is set by the ports too: 8 lanes need at least 8 banks, and each bank is 2048 deep, which fits."
+/>
+
+## Average, or drown
+
+One lane of spectra at 2457.6 MSPS is still 2457.6 million values per second. Nobody wants them all. A spectrometer squares each bin and adds up $K$ spectra, which divides the data rate by $K$ and makes weak signals visible.
+
+How visible? The power in a noise bin is not steady. It scatters by as much as its own average. Averaging $K$ independent values shrinks the scatter to
+
+$$
+\frac{\sigma}{\text{mean}} = \frac{1}{\sqrt{K}}, \qquad K = \frac{f_s}{N}\,\tau
+$$
+
+where $\tau$ is the time you watch. Since $f_s/N$ is the width of a bin, $K$ is bandwidth times time. Astronomers call this the **<Term>radiometer equation</Term>**. The floor does not go down. It gets smoother, and a tone that is weaker than the noise in its own bin starts to stand out.
+
+<Limits id="c230-scatter" />
+
+Accumulators need room. A 16-bit I and Q give $I^2 + Q^2$ of up to $2^{31}$, which needs 32 bits unsigned, and adding $K$ of them needs $\lceil \log_2 K \rceil$ more.
+
+<NumericAnswer
+  id="c230-acc-width"
+  title="How wide must the accumulator be?"
+  prompt="Each bin gives a 32-bit unsigned power. You add 12,000 spectra. How many bits must the accumulator have, so that it can never overflow?"
+  answer={46}
+  tolerance={0.1}
+  unit="bits"
+  traps={[
+    {value: 45, why: "2^13 is 8192, less than 12,000. Round the logarithm up: 14 more bits."},
+    {value: 32, why: "That holds one spectrum. A full-scale tone overflows at the second."},
+    {value: 64, why: "It works, and it may even be convenient for software. But the question is what you need: a DSP48E2 accumulates 48 bits."},
+  ]}
+  explain="log2(12,000) = 13.55, so 14 extra bits: 32 + 14 = 46. It fits the 48-bit accumulator of a DSP48E2, with a factor of 4 to spare."
+/>
+
+An accumulator that is too narrow does not fail everywhere. Here are five bins of a spectrometer with 32-bit accumulators that wrap. The bin with the strongest signal reads lower than its neighbours.
+
+```text
+bin      true sum (K = 12000)     32-bit accumulator
+ 998            36,214,000                 36,214,000
+ 999         9,870,400,000              1,280,465,408
+1000     6,361,334,664,000                488,098,624
+1001         9,911,300,000              1,321,365,408
+1002            35,870,000                 35,870,000
+```
+
+(Computed: each sum modulo $2^{32}$.)
+
+<Quiz
+  id="c230-wrap-quiz"
+  title="Reading a wrapped accumulator"
+  questions={[
+    {
+      prompt: "You suspect an accumulator wraps. What is the quickest test that settles it?",
+      choices: [
+        {text: "Use a longer FFT", why: "That changes the power in each bin and the length of the sum together, so you learn nothing about either."},
+        "Halve K. Every correct sum halves too",
+        {text: "Add a window", why: "A window changes the shape of the tone, not the width of the accumulator."},
+        {text: "Look at the quiet bins for errors", why: "Quiet bins are the last to overflow. Look at the loudest ones."},
+      ],
+      answer: 1,
+      explain: "The sum must be proportional to K. Bins where it is not have wrapped. It is the same idea as raising the input by 1 dB: change one thing by a known amount and see whether the answer follows.",
+    },
+  ]}
+/>
+
+## Watching all the time, or only now and then
+
+A simpler design stores a burst of samples in memory, lets the processor read it, and computes the FFT in software. The burst might be 32,768 samples, or 13 µs at 2457.6 MSPS, and the next one comes a few milliseconds later. The **<Term>duty cycle</Term>** is the share of the time you really watched.
+
+Sensitivity depends on $K$, so a duty cycle $d$ costs a factor of $\sqrt{d}$. Watching for the same 20 ms:
+
+```bash
+python3 ssr_fft.py --watch 20
+python3 ssr_fft.py --watch 20 --duty 0.05
+```
+
+```text
+12000 spectra of 4096 points averaged; the noise scatters by 0.913% (0.039 dB)
+the tone at bin 1000 stands 6.4 standard deviations above the floor (5.5 expected)
+600 spectra of 4096 points averaged; the noise scatters by 4.082% (0.174 dB)
+the tone at bin 1000 stands 2.2 standard deviations above the floor (1.2 expected)
+```
+
+<Plot data={duty} alt="Two averaged spectra around bin 1000. The real-time one is smooth with a clear peak; the burst one is rough and hides it" caption="The same 20 ms, averaged from every sample and from 5 % of them. The tone is 13 dB weaker than the noise in its bin. Simulated." />
+
+For a steady signal you can buy the sensitivity back by waiting 20 times as long. For a signal that comes and goes you cannot. A burst of 1 ms that arrives while you are not looking is not weak, it is absent. That is the real argument for real time.
+
+<NumericAnswer
+  id="c230-duty"
+  title="The cost of a duty cycle"
+  prompt="A burst design captures 13.3 µs every 5 ms. Compared with a real-time design that runs for the same time, by what factor is its noise scatter larger?"
+  answer={19.4}
+  tolerance={0.3}
+  unit="times"
+  traps={[
+    {value: 376, why: "That is the ratio of the times, 5 ms / 13.3 µs. The scatter goes with the square root of the number of averages."},
+    {value: 0.0516, why: "That is the square root of the duty cycle. The burst design is the noisier one, so turn it over."},
+  ]}
+  explain="The duty cycle is 13.3 µs / 5 ms = 0.266 %. The scatter grows by 1/√0.00266 = 19.4. To be as sensitive, it would have to run 376 times as long."
+/>
+
+Now judge a spectrometer that does run in real time.
+
+<GutCheck
+  id="c230-gut-wander"
+  title="The reading will not settle"
+  call="believe"
+  callWhy={{
+    wrong: "Work out what it should do: with K = 12,000 each reading scatters by 0.91 %. Look at the size of the changes again.",
+    check: "A good instinct, and it takes one line. 1/√12000 = 0.91 %, and these eight readings scatter by about that.",
+  }}
+  reasons={[
+    {text: "The receiver's gain is drifting", why: "A drift goes one way for many readings, and takes every bin with it. These go up and down at random."},
+    {text: "A weak signal comes and goes", why: "Eight values within 1 % of each other is all the evidence there is. Look at the neighbouring bins: they do the same, each in its own way."},
+    "It is the scatter that 12,000 averages leave behind",
+    {text: "The accumulator drops spectra", why: "Lost spectra would lower the sum, in all bins together."},
+  ]}
+  reason={2}
+  tell="Every average has a scatter you can predict, and a measurement is suspicious when it disagrees in either direction. Here 0.9 % is expected and 1.0 % is seen. If eight readings in a row had agreed to 0.1 %, I would have asked whether the spectrometer was sending the same one again and again."
+>
+
+```text
+one quiet bin, eight integrations of 20 ms each, 4096 points at 2457.6 MSPS
+
+integration     1       2       3       4       5       6       7       8
+power       1.0011  1.0058  0.9951  1.0119  0.9936  0.9943  0.9789  0.9886
+```
+
+(Simulated, seeded noise. The true value is 1.)
+
+</GutCheck>
+
+## Where the filter goes
+
+Put the polyphase filter of lesson 2 in front of this FFT and you have a channelizer with thousands of channels. Nothing in the derivation changes. Each lane now serves many branches in turn, so its delay line for one tap is $M$ samples long instead of one, and lives in block RAM or <Term>UltraRAM</Term>. The number of multipliers stays at $2TL$ for complex data.
+
+There is one more kind of decimation in the title. If you only need a part of the band, filter and decimate **before** the FFT: the converter's own decimators first, then a channelizer. The same bin width then takes a shorter FFT. A 600 kHz bin over 2457.6 MHz takes 4096 points at 8 samples per clock. Over 307.2 MHz it takes 512 points at one.
+
+## Check your work
+
+- [ ] `make test` passes, with frames back to back and with gaps.
+- [ ] You can say which lane and which clock hold any bin, before and after the corner turn.
+- [ ] You can work out the scatter for a given bin width and time, and would notice a spectrum that is too smooth.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The output is X in simulation, or old data on a board | The write rotation is missing, so neighbouring bins of a lane overwrite each other and other addresses stay empty | The lane for bank $s$ at clock $k$ is $s - k$ |
+| Words are right in the first $M/L$ clocks only | The read rotation is missing | It changes when $\lfloor tL/M \rfloor$ does |
+| A tone's image sits at $N/2$ or $N/4$ away | A twiddle between the lanes is wrong, or two lanes are swapped | Compare `wideband_fft` with the hardware after each of its three steps |
+| Weak signals vanish, strong ones are fine | The FFT divides by 2 at every stage and the noise is below one count | Give the FFT more bits than the ADC has |
+
+<Ask id="c230-ask-realtime" />
+
+## What to remember
+
+- An FFT at $L$ samples per clock is $L$ small streaming FFTs, $L-1$ rotators and one tiny parallel FFT.
+- Its bins leave as $k + qM$. A corner turn sorts them, with $L$ banks and a rotation.
+- A comb with a period of $L$ points is an order problem, not a signal problem.
+- The scatter of an average is $1/\sqrt{K}$. Smoother than that is as suspicious as rougher.
+- A duty cycle costs its square root in sensitivity, and everything for signals you were not there to see.
+
+<Sources
+  from={{}}
+  note={<>AMD PG109, <i>Fast Fourier Transform</i> (SSR mode, data order, fixed scaling schedule). J. W. Cooley and J. W. Tukey, "An algorithm for the machine calculation of complex Fourier series", Math. Comp. 19, 1965. R. H. Dicke, "The measurement of thermal radiation at microwave frequencies", Rev. Sci. Instrum. 17, 1946 (the radiometer equation). The FFT library of the <a href="https://github.com/casper-astro/mlib_devel">CASPER toolflow</a>.</>}
+/>

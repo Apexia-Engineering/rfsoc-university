@@ -79,6 +79,11 @@ def test_tiles_name_the_bad_one():
     assert "DAC tile 231 is running but its PLL is not locked" in bad[2]
 
 
+def test_waiting_for_the_stream_reset_is_not_running():
+    bad = health.judge_tiles({"ADCTileStatus": [tile(14)], "DACTileStatus": [tile()]})
+    assert bad == ["ADC tile 224 stopped at state 14 of 15"]
+
+
 def test_exit_code_follows_the_temperature(tmp_path):
     assert health.main([], root=sysfs(tmp_path, {"Temp_PL": 50})) == 0
 

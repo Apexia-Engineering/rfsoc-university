@@ -27,6 +27,7 @@ class Bus:
         self.starts = self.stops = 0
         self.periods: list[int] = []
         self.now = self.last_rise = 0
+        self.stuck_sda = False                                # a short, or a pull-up that is not fitted
         self.reset_device()
         cocotb.start_soon(self.run())
 
@@ -47,7 +48,7 @@ class Bus:
                 stretch_left -= 1
                 self.dev_scl_low = stretch_left > 0
             scl = self.wire("scl", bool(int(d.scl_low.value)) or self.dev_scl_low)
-            sda = self.wire("sda", bool(int(d.sda_low.value)) or self.dev_sda_low)
+            sda = self.wire("sda", bool(int(d.sda_low.value)) or self.dev_sda_low or self.stuck_sda)
             if self.scl and scl and sda != self.sda:          # SDA moves while SCL is high: START or STOP
                 if sda == 0:
                     self.starts += 1
@@ -170,3 +171,26 @@ async def nobody_home(dut):
     for _ in range(20):
         await FallingEdge(dut.clk)
     assert (bus.scl, bus.sda) == (1, 1)
+
+
+async def scan(dut) -> list[int]:
+    """Ask every ordinary address whether anyone is there, as i2cdetect does."""
+    found = []
+    for address in range(0x08, 0x78):
+        await do(dut, START)
+        if not (await do(dut, WRITE, address << 1))[1]:
+            found.append(address)
+        await do(dut, STOP)
+    return found
+
+
+@cocotb.test()
+async def scan_finds_one_device(dut):
+    """A healthy bus answers at 0x50. With SDA held low, everybody seems to answer."""
+    bus = await setup(dut)
+    healthy = await scan(dut)
+    bus.stuck_sda = True
+    broken = await scan(dut)
+    print(f"scan, healthy bus: {len(healthy)} answered: {' '.join(f'{a:#04x}' for a in healthy)}", flush=True)
+    print(f"scan, SDA held low: {len(broken)} answered: {' '.join(f'{a:#04x}' for a in broken[:4])} ... {broken[-1]:#04x}", flush=True)
+    assert healthy == [0x50] and len(broken) == 112

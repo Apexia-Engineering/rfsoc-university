@@ -1,0 +1,80 @@
+# Limits for course 230. STYLE.md, "Judging results", says how to write them.
+- id: c230-fabric-clock
+  quantity: Clock of a full-rate datapath behind an RF-ADC
+  context: Gen 3 RF-ADC stream clock, which is also the clock of the DSP logic behind it
+  unit: MHz
+  zones:
+    - {upto: 150, verdict: check, says: "Slow for a full-rate design. Even 12 words a clock carry only 1800 MSPS here. Either the data was decimated first, or the word count is wrong."}
+    - {upto: 420, verdict: normal, says: "Where working designs live. Timing takes ordinary care: registered block RAM outputs and full DSP pipelines."}
+    - {upto: 614, verdict: check, says: "The converter allows it. Every block behind it must meet it too, on your speed grade, and that will decide your schedule. Ask whether more lanes would be cheaper."}
+    - {verdict: wrong, says: "Above the highest clock AMD gives for a Gen 3 RF-ADC interface. Use more words per clock."}
+  basis: datasheet
+  why: DS926 gives 614 MHz as the highest RF-ADC interface clock for these parts, and 645 MHz (-1) or 775 MHz (-2) for a DSP48E2 with every register used. The 420 MHz line is a rule of thumb for designs that close timing without heroics.
+  source: AMD DS926, RF converter clock table and DSP48 slice switching characteristics.
+  lesson: c230-wideband-datapaths/ssr-at-gsps
+- id: c230-ssr-dsp
+  quantity: DSP slices for a 64-tap symmetric filter at 12 lanes
+  context: Real data in and out, 16-bit samples and coefficients, no decimation, from a utilization report
+  unit: DSP48E2
+  zones:
+    - {upto: 191, verdict: wrong, says: "Too few for 768 products a clock. Part of the filter was removed: look for lanes whose output nobody reads, or a coefficient file that did not load and left zeros."}
+    - {upto: 383, verdict: check, says: "Fewer than 12 × 32. Fine if many coefficients are zero, as in a half-band filter, or if small ones were built from LUTs. Find out which."}
+    - {upto: 400, verdict: normal, says: "384 is 12 lanes × 32 shared coefficients. The pre-adders are in use."}
+    - {upto: 800, verdict: check, says: "Near 768, one slice per tap per lane: the tools did not see the symmetry. Look at how the pre-add is written, and at the widths."}
+    - {verdict: wrong, says: "More than one slice per product. The operands are wider than the 27 × 18 multiplier, or the filter was built twice."}
+  basis: arithmetic
+  why: Each output needs 64 products, symmetry halves them, and there are 12 outputs in every clock. Anything far from 384 has a reason, and you should know it.
+  lesson: c230-wideband-datapaths/ssr-at-gsps
+- id: c230-edge-level
+  quantity: Level of a tone exactly between two channels
+  context: Relative to the same tone in the middle of a channel, read in either neighbour
+  unit: dB
+  zones:
+    - {upto: -7, verdict: check, says: "The channels do not meet: the filter cuts off inside the channel, and signals at the edges are lost in a gap."}
+    - {upto: -5.5, verdict: normal, says: "−6.0 dB: a sinc prototype that cuts off at the channel's edge. The two amplitudes add up to the tone."}
+    - {upto: -4.5, verdict: check, says: "Between the usual designs. Look up which prototype was meant, and whether its coefficients were quantized to very few bits."}
+    - {upto: -3.5, verdict: wrong, says: "−3.9 dB is what a plain FFT gives. The polyphase filter is doing nothing: one tap per branch, or coefficients that never loaded."}
+    - {upto: -2.5, verdict: normal, says: "−3.0 dB: a prototype whose two powers add up to one, used when the channels will be put back together."}
+    - {verdict: check, says: "The channel is wider than its spacing. Right for an oversampled bank with a flat top, wrong for a critically sampled one, where the overlap folds back in."}
+  basis: arithmetic
+  why: With two channels sharing the tone equally, equal amplitudes that add to one give 1/2, or −6.0 dB. Equal powers that add to one give −3.0 dB. A 16-point FFT with no filter gives −3.9 dB.
+  lesson: c230-wideband-datapaths/polyphase-channelizers
+- id: c230-isolation
+  quantity: Worst level in a distant channel
+  context: 16 channels, 8 taps a branch, 16-bit samples and coefficients, a strong tone moved over the whole band, channels at least 1.5 away
+  unit: dB below the tone
+  zones:
+    - {upto: -98, verdict: check, says: "Below the rounding noise of 16 bits. This happens when the tone sits exactly in the middle of a channel, so every output repeats. Move it off centre and measure again."}
+    - {upto: -75, verdict: normal, says: "What this filter and 16-bit arithmetic can give. The lab measures −84 dB."}
+    - {upto: -50, verdict: check, says: "Some of the filter is lost: fewer taps than you think, coefficients in too few bits, or an input that is close to clipping."}
+    - {upto: -20, verdict: wrong, says: "The prototype is not doing its job. Suspect the order of the taps, or clipping: see whether the channels hit are multiples of the tone."}
+    - {verdict: wrong, says: "−13 dB is a plain FFT. The filter is missing."}
+  basis: simulated
+  why: The prototype itself is 88.6 dB down. Rounding I and Q to 16 bits adds noise near −98 dB, and rounding the coefficients lifts the stop band by a few dB.
+  lesson: c230-wideband-datapaths/polyphase-channelizers
+- id: c230-scatter
+  quantity: Scatter of the noise floor in an averaged spectrum
+  context: 4096-point FFT at 2457.6 MSPS, every sample used, averaged for 20 ms, bins without signals
+  unit: "% of the mean"
+  zones:
+    - {upto: 0.8, verdict: wrong, says: "Smoother than 12,000 independent spectra can be. The average is longer than you think, neighbouring bins were smoothed, or the same spectrum is being sent again."}
+    - {upto: 1.05, verdict: normal, says: "1/√12000 = 0.91 %. The spectrometer uses every sample."}
+    - {upto: 1.5, verdict: check, says: "Some spectra are missing: 1.3 % means only half of them count. Look for dropped frames, or for an FFT that skips every second one."}
+    - {verdict: wrong, says: "Far too rough for 20 ms. Either most of the data is not used, or the floor is not flat: take the scatter over bins that share the same true level."}
+  basis: arithmetic
+  why: The average of K independent noise powers scatters by 1/√K, and K is the bin width times the time, 600 kHz × 20 ms = 12,000. A window changes this hardly at all as long as frames do not overlap.
+  lesson: c230-wideband-datapaths/wideband-ffts
+- id: c230-ddr-write
+  quantity: DDR4 efficiency for one long sequential write
+  context: AMD's DDR4 controller with automatic refresh, 8 Gb parts, averaged over 100 ms or more, nothing else using the memory
+  unit: "% of raw"
+  zones:
+    - {upto: 50, verdict: wrong, says: "Not a sequential stream as the memory sees it. Look for short bursts, a narrow AXI port in between, or reads mixed in."}
+    - {upto: 80, verdict: check, says: "The memory is waiting for you. One burst outstanding at a time is the usual reason, then a master clock that is too slow."}
+    - {upto: 93, verdict: normal, says: "AMD measures 89 % for this pattern with x8 parts."}
+    - {upto: 95.5, verdict: check, says: "Better than AMD's own figure for writes. Possible for reads. Make sure the count is of beats the memory accepted."}
+    - {verdict: wrong, says: "Refresh alone takes 4.5 %. The clock count is short, or it runs on another clock than you think."}
+  basis: datasheet
+  why: Refresh costs tRFC / tREFI, 350 ns in every 7.8 µs, or 4.5 %, and no pattern avoids it for long. The periodic read that the controller injects each microsecond takes a few percent more from a pure write stream.
+  source: AMD PG150, efficiency tables. JEDEC JESD79-4 for tRFC and tREFI.
+  lesson: c230-wideband-datapaths/capture-to-ddr

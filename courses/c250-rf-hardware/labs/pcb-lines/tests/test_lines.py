@@ -61,6 +61,8 @@ def test_near_end_crosstalk_peaks_and_vanishes():
     quarter = lines.C0 / 2e9 / 4
     assert lines.near_end_db(-38, quarter, 2e9, 1.0) == pytest.approx(-38, abs=0.01)
     assert lines.near_end_db(-38, 2 * quarter, 2e9, 1.0) < -120
+    # a strong coupler at an eighth of a wavelength: power k^2 / (2 - k^2)
+    assert lines.near_end_db(-3, quarter / 2, 2e9, 1.0) == pytest.approx(-4.76, abs=0.01)
 
 
 def test_width_solver():

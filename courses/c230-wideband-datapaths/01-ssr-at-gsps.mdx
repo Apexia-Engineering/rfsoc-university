@@ -1,0 +1,362 @@
+---
+title: "SSR processing at multi-GSPS"
+sidebar_label: "1. SSR at multi-GSPS"
+sidebar_position: 1
+description: Turn a filter, an NCO and a mixer that take one sample per clock into ones that take 4, 8 or 12, keep every lane aligned, prove the result bit for bit, and say what it costs in DSP slices before you build it.
+tools: [iverilog, cocotb, python]
+weight: core
+matters: Every full-rate design on an RFSoC is built this way, and a lane that is one clock late is the bug you will hunt most often.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import staleLane from './figures/m01-stale-lane.json';
+import laneSwap from './figures/m01-lane-swap.json';
+import nco from '!!raw-loader!./labs/ssr-frontend/rtl/ssr_nco.sv';
+import fir from '!!raw-loader!./labs/ssr-frontend/rtl/ssr_fir.sv';
+import front from '!!raw-loader!./labs/ssr-frontend/rtl/ssr_frontend.sv';
+
+By the end of this lesson you can take an NCO, a mixer and a filter designed for one sample per clock, make them process 4, 8 or 12 samples per clock, prove that not one bit changed, and say how many DSP slices the result needs before you write a line of it.
+
+**You need:** [F4](../f4-dsp-for-fpgas) up to its module on super sample rate processing, which introduces lanes and builds a first parallel filter, and the free tools from [S1](../s1-free-sim-tools/02-install-simulators.mdx). No board and no Vivado: everything here runs in simulation.
+
+## How many samples arrive in one clock
+
+An RF-ADC on a ZCU208 or an RFSoC 4x2 makes up to 5000 million samples per second. Fabric logic runs at a few hundred megahertz. The converter's output therefore carries several samples in every clock, side by side. That arrangement is called <Term>SSR</Term>, and each position in the word is a **lane**.
+
+The RF Data Converter IP lets you choose the number of 16-bit words on each output stream, up to 12 on a Gen 3 part. The words and the clock must multiply to the data rate:
+
+$$
+f_\text{stream} = \frac{f_s \times (2 \text{ if I and Q share one stream})}{\text{decimation} \times \text{words}}
+$$
+
+| Converter setting | Data | Words per stream | Stream clock |
+| --- | --- | --- | --- |
+| ZCU208 or 4x2, 4915.2 MSPS, no decimation | real | 12 | 409.6 MHz |
+| The same | real | 8 | 614.4 MHz |
+| ZCU208 or 4x2, 4915.2 MSPS, decimate by 2 | I and Q on separate streams | 8 | 307.2 MHz |
+| ZCU216, 2457.6 MSPS, no decimation | real | 8 | 307.2 MHz |
+| ZCU216, 2457.6 MSPS, decimate by 2 | I and Q interleaved on one stream | 8 (4 pairs) | 307.2 MHz |
+
+The ZCU208 and the 4x2 have dual converter tiles, which put I and Q on two separate streams. The ZCU216 has quad tiles, which interleave them on one. Code that assumes the wrong one still compiles.
+
+The second row looks attractive, because 8 is a power of two. AMD's data sheet lists 614 MHz as the highest clock for that interface, and 614.4 is already on top of it. Every block behind it would have to close timing at the same speed. The first row is the sane choice, and 12 lanes is why parallel code should never assume that the lane count is a power of two.<FieldNote>Nobody forces your whole design to keep the converter's word. A gearbox can turn 12 samples at 409.6 MHz into 16 at 307.2 MHz, and after that everything is a power of two. It costs registers and one clock crossing, and it usually pays for itself at the FFT.</FieldNote>
+
+<NumericAnswer
+  id="c230-stream-clock"
+  title="Find the stream clock"
+  prompt="An RF-ADC on a ZCU208 runs at 4000 MSPS, real, without decimation, and you choose 10 words per stream. What is the stream clock, in MHz?"
+  answer={400}
+  tolerance={0.5}
+  unit="MHz"
+  traps={[
+    {value: 800, why: "That doubles the rate for I and Q. The data is real, so each sample is one word."},
+    {value: 200, why: "That halves the rate. Without decimation every one of the 4000 million samples per second comes out."},
+    {value: 4000, why: "That is one sample per clock. Ten of them arrive together."},
+  ]}
+  explain="4000 / 10 = 400 MHz. Work this out first in any design: if words times clock does not equal the data rate, samples are being lost or invented, and the converter's FIFO flags an overflow."
+/>
+
+<Limits id="c230-fabric-clock" />
+
+## The one convention
+
+Sample $x[nL + k]$ is on lane $k$ of word $n$. Lane 0 is the oldest sample and sits in the lowest bits. The RF-ADC delivers data this way, AMD's FFT core expects it, and every file in this course keeps it.
+
+A block falls into one of two kinds. A mixer multiplies each sample by its own number, so its lanes never look at each other: copy the one-lane version $L$ times and it is finished. A filter, or anything else with memory, needs older samples, and those are on **other lanes**. That is where the care goes.
+
+## An NCO that makes L samples per clock
+
+An NCO adds a step $\Delta$ to its phase for every sample. With $L$ samples per clock, lane $k$ of word $n$ needs
+
+$$
+\varphi[nL + k] = (nL + k)\,\Delta = n\,(L\Delta) + k\,\Delta
+$$
+
+So one accumulator advances by $L\Delta$ per clock, and each lane adds its own fixed offset $k\Delta$. Everything wraps at $2^{32}$, which is one full turn, so the overflow you would normally fear is exactly what you want.
+
+Here is the lab's starter. One line is wrong on purpose: every lane has offset 0, so all the lanes make the same sample.
+
+<CodeBlock language="systemverilog" title="labs/ssr-frontend/rtl/ssr_nco.sv (starter)">{nco}</CodeBlock>
+
+Each lane carries its own copy of the sine table, because a block RAM has two ports and one lane uses both, for the cosine and the sine. A 1024-point table of 16-bit values fits one 18 Kb block RAM, so 8 lanes cost 8 of them.
+
+<NumericAnswer
+  id="c230-nco-word-step"
+  title="How far does the accumulator move?"
+  prompt="The NCO runs at 1480 MHz on samples at 4915.2 MSPS, 12 samples per clock. By what fraction of a turn does the accumulator advance each clock, after wrapping? Three decimals."
+  answer={0.6133}
+  tolerance={0.001}
+  unit="turns"
+  traps={[
+    {value: 0.3011, why: "That is the step for one sample. A word is 12 samples."},
+    {value: 3.6133, why: "Right so far. Now wrap it: three whole turns leave the phase where it was."},
+    {value: 0.4089, why: "That is 8 samples per word. Here there are 12."},
+  ]}
+  explain="12 × 1480 / 4915.2 = 3.6133 turns, and the 3 whole turns vanish when the accumulator wraps, which leaves 0.6133."
+/>
+
+Now judge a result. Someone sets the same NCO to 614.4 MHz and looks at its cosine output with an ILA.
+
+<GutCheck
+  id="c230-gut-nco-constant"
+  title="A cosine that stands still"
+  call="believe"
+  callWhy={{
+    wrong: "Work out the accumulator's step first: 8 × 614.4 / 2457.6 = 2 whole turns, which wraps to zero.",
+    check: "Checking is never silly, but one line of arithmetic settles it: 8 samples at 614.4 MHz out of 2457.6 is exactly 2 turns.",
+  }}
+  reasons={[
+    "One clock is a whole number of NCO turns, so every lane sees the same phase in every clock",
+    {text: "The NCO has not been given its frequency yet", why: "With a step of zero every lane would read 32767, the cosine of zero. Here the lanes differ."},
+    {text: "The ILA's trigger is stuck on one sample", why: "Then a tone at any other frequency would look frozen too. Change the frequency by 1 MHz and the values move."},
+    {text: "The sine table did not load", why: "An empty table gives zeros or X on every lane, not a clean cosine across the word."},
+  ]}
+  reason={0}
+  tell="Read across the lanes, not down the clocks. Across the word it is a perfect fs/4 cosine: 1, 0, −1, 0. Down the clocks it stands still because 614.4 MHz is a multiple of the 307.2 MHz fabric clock. At such frequencies the mixer needs no multipliers at all. Move the NCO by 1 MHz and every lane starts to walk."
+>
+
+```text
+NCO at 614.4 MHz, samples at 2457.6 MSPS, 8 per clock at 307.2 MHz
+
+clock   lane 0  lane 1  lane 2  lane 3  lane 4  lane 5  lane 6  lane 7
+  100    32767       0  -32767       0   32767       0  -32767       0
+  101    32767       0  -32767       0   32767       0  -32767       0
+  102    32767       0  -32767       0   32767       0  -32767       0
+  103    32767       0  -32767       0   32767       0  -32767       0
+```
+
+(Values from the lab's model.)
+
+</GutCheck>
+
+## A filter that makes L samples per clock
+
+Start from the plain filter, $y[m] = \sum_i h[i]\,x[m-i]$ with $N$ taps, and ask for the output on lane $k$ of word $n$:
+
+$$
+y[nL + k] = \sum_{i=0}^{N-1} h[i]\; x[nL + k - i]
+$$
+
+Split the tap index the same way as the sample index, $i = jL + m$, with $m$ from 0 to $L-1$:
+
+$$
+y[nL + k] = \sum_{m=0}^{L-1} \;\sum_{j} h[jL + m]\; x[(n-j)L + (k - m)]
+$$
+
+The inner sum is an ordinary filter that runs once per clock. Its taps are every $L$-th coefficient, $h[m], h[L+m], h[2L+m]$ and so on, and its input is one lane: lane $k-m$, or, when $k - m$ is negative, lane $k - m + L$ of the word before. This is the <Term>polyphase</Term> decomposition. There are $L$ outputs, each needs $L$ of these short filters, and each short filter has $N/L$ taps, so the total is
+
+$$
+L \times L \times \frac{N}{L} = N L \text{ multipliers.}
+$$
+
+Nothing was saved and nothing was lost: $L$ times the rate costs $L$ times the multipliers. The step to an older word when $k - m < 0$ is the part people get wrong.
+
+There is a simpler way to draw the same hardware. Keep the last $N + L - 1$ samples in one long **window**. The newest sample of lane $k$ sits at position $N - 1 + k$, and lane $k$'s filter reads $N$ entries back from there. The window does the bookkeeping of lanes and words for you, which is why the lab writes it that way.
+
+<Parsons
+  id="c230-ssr-fir-order"
+  prompt="Order the logic of one lane, k, of a 16-tap parallel filter with the window, in SystemVerilog. Two lines do not belong."
+  lines={[
+    "for (genvar k = 0; k < L; k++) begin : g_lane",
+    "  always_ff @(posedge clk) begin",
+    "    for (int i = 0; i < TAPS; i++)",
+    "      prod[i] <= coef[i] * window[TAPS-1+k-i];",
+    "    sum <= tree_of(prod);",
+    "    y[k*16 +: 16] <= round_and_saturate(sum);",
+    "  end",
+    "end",
+  ]}
+  distractors={[
+    {text: "      prod[i] <= coef[i] * window[TAPS-1-i];", why: "Without k, every lane computes the output of lane 0. The result looks like a signal held for L samples."},
+    {text: "    y[k] <= round_and_saturate(sum);", why: "That writes one bit. Lane k is the 16 bits that start at k × 16."},
+  ]}
+/>
+
+<CodeBlock language="systemverilog" title="labs/ssr-frontend/rtl/ssr_fir.sv (starter)">{fir}</CodeBlock>
+
+The taps of a linear-phase filter are symmetric, $h[i] = h[N-1-i]$. The DSP48E2 has an adder in front of its multiplier, so each slice can add the two samples that share a coefficient and multiply once. That halves the count to $NL/2$.
+
+## Three rules that keep the lanes aligned
+
+1. **One lane order everywhere.** Convert once, at the edge of your design, if a block you did not write uses another.
+2. **Paths that meet must agree in clocks and in samples.** If the NCO takes 3 clocks, the samples must wait 3 clocks before they meet it. A delay of $d$ samples that is not a multiple of $L$ is $\lfloor d/L \rfloor$ words **and** a shift of $d \bmod L$ lanes.
+3. **History moves only when a word is valid.** A delay line that shifts on every clock works until the first gap in `valid`, then mixes old words into new ones.
+
+Breaking rule 2 is easy to miss, because most results survive it. If the NCO and the samples are one clock apart, a tone still comes out clean at the right frequency. Only its phase is wrong, and you notice weeks later, when two channels refuse to add up.
+
+<Quiz
+  id="c230-align"
+  title="Delay by 20 samples"
+  questions={[
+    {
+      prompt: "A design has 8 samples per clock. You need to delay a stream by exactly 20 samples. What do you build?",
+      choices: [
+        "Delay by 2 words, then take 4 lanes from that word and 4 from the one before it",
+        {text: "20 registers in a row on each lane", why: "Each register delays a lane by a whole word. Twenty of them delay by 160 samples."},
+        {text: "Delay by 2.5 words, so 2 registers on even lanes and 3 on odd lanes", why: "Even and odd lanes would then be 8 samples apart, and neighbouring samples would no longer be neighbours."},
+        {text: "It cannot be done: delays must be multiples of 8", why: "Only the register part must be. The remainder is a rewiring of the lanes, which costs one more word of history."},
+      ],
+      answer: 0,
+      explain: "20 = 2 × 8 + 4. Two whole words, plus a shift by 4 lanes, so lanes 0 to 3 of the output come from lanes 4 to 7 of an older word.",
+    },
+    {
+      prompt: "In the front end, the samples reach the mixer 2 clocks after the word enters, but the NCO needs 3. The input is a single tone. What do you see?",
+      choices: [
+        {text: "Images at multiples of fs/8", why: "Images come from a fault that repeats with the lane number. Here every lane is wrong by the same amount."},
+        {text: "Noise", why: "Each sample is still multiplied by a clean complex number, only one from the word before."},
+        "The same clean tone, with a constant phase error",
+        {text: "The tone at the wrong frequency", why: "The NCO still advances at the right speed. A fixed delay changes where it starts, not how fast it turns."},
+      ],
+      answer: 2,
+      explain: "A tone mixed with an NCO that is one word early is off by a constant phase, 8 steps of the NCO. A spectrum cannot show it. A bit-for-bit comparison with the model shows it on the first sample.",
+    },
+  ]}
+/>
+
+## The bug you will meet
+
+Lane $k$'s filter reads history that is one word too old. Perhaps one register was added on that lane to help timing, and not on the others. Seven lanes of eight are perfect.
+
+<GutCheck
+  id="c230-gut-stale-lane"
+  title="Seven extra tones"
+  call="wrong"
+  callWhy={{
+    believe: "One tone went in, and eight lines came out at the same spacing. Real signals do not arrange themselves like that.",
+    check: "You can already say more than that: equal lines at a fixed spacing of fs/8, in a design with 8 lanes.",
+  }}
+  reasons={[
+    {text: "Harmonics from the analog front end", why: "Harmonics sit at multiples of the tone's frequency and get weaker in an irregular way. These are all at one level and evenly spaced from the tone."},
+    "The spacing is fs/8 and the design has 8 lanes: one lane is treated differently from the rest",
+    {text: "Interleaving spurs of the RF-ADC", why: "A good thought: 8 sub-ADCs also put lines at multiples of fs/8 away from the tone. But those are far weaker after calibration, and they are there in the raw capture too. Look before the filter."},
+    {text: "The NCO's table is too short", why: "A short table gives lines whose place depends on the NCO frequency, and it would show without the filter as well."},
+  ]}
+  reason={1}
+  tell="Measure the spacing before you think about anything else. 614.4 MHz is 4915.2 / 8, so something happens once every 8 samples. That is one lane. Then compare the output with the model: the first wrong samples all have the same number modulo 8, and that number is the lane."
+>
+
+<Plot data={staleLane} alt="Spectrum with a tone near plus 20 MHz at −12 dBFS and seven more lines at −44 dBFS, spaced 614.4 MHz apart" caption="A 1500 MHz tone mixed to 20 MHz and filtered at 8 samples per clock. Simulated with the lab's model." />
+
+</GutCheck>
+
+The rule behind this is general. Any fault that repeats every $L$ samples multiplies your signal by a pattern of period $L$, and such a pattern can only move energy by multiples of $f_s/L$. **The spacing tells you how long the pattern is.**
+
+<Plot data={laneSwap} alt="Spectrum from 0 to 2457.6 MHz with a strong tone at 700 MHz and ten weaker lines" caption="A real 700 MHz tone from an ADC stream in which two lanes are exchanged. Simulated." />
+
+<NumericAnswer
+  id="c230-count-lanes"
+  title="How many lanes?"
+  prompt="In this capture of a real 700 MHz tone at 4915.2 MSPS, the extra lines at 1109.6, 1519.2, 1928.8 and 2338.4 MHz are evenly spaced from the tone. How many samples per clock does the design have?"
+  answer={12}
+  tolerance={0.1}
+  unit="lanes"
+  traps={[
+    {value: 8, why: "Eight lanes would put lines 614.4 MHz apart. Measure the spacing: 1109.6 − 700."},
+    {value: 6, why: "Use the full sample rate, 4915.2, not half of it. The pattern repeats in samples, not in the real band you can see."},
+  ]}
+  explain="1109.6 − 700 = 409.6 MHz, and 4915.2 / 409.6 = 12. The other lines, at 528.8, 938.4 and so on, are the same set counted from −700 MHz, because a real tone has a negative twin."
+/>
+
+## What it costs
+
+Count outputs, not inputs. A filter needs $N$ products for each output it makes, so with $P$ outputs per clock:
+
+$$
+\text{multipliers} = N P \quad (\text{half that with symmetric taps}), \qquad P = \frac{f_\text{out}}{f_\text{clk}}
+$$
+
+Two things follow. A filter that **decimates by $L$** makes one output per clock, and costs $N$ multipliers, whatever the input rate. And the price of a gigasample per second is fixed by the clock: at 307.2 MHz, one real output at 1 GSPS costs $N / 0.3072 = 3.26N$ multiplications per clock, or $1.63N$ slices with symmetry.
+
+| 64-tap symmetric filter | Lanes × clock | Outputs per clock | DSP48E2 |
+| --- | --- | --- | --- |
+| Real, 4915.2 MSPS in and out | 12 × 409.6 MHz | 12 | 384 |
+| I and Q, 2457.6 MSPS in and out | 8 × 307.2 MHz | 16 | 512 |
+| I and Q, 2457.6 MSPS in, decimate by 8 | 8 × 307.2 MHz | 2 | 64 |
+
+The XCZU48DR and XCZU49DR have 4272 slices. One full-rate 64-tap filter on each of the ZCU208's eight ADCs, real, would take $8 \times 384 = 3072$ of them: 72 %, before you have done anything useful. That is why full-rate filters are kept short, and why the next module exists.
+
+Yosys maps the lab's 32-tap filter to 64 slices at 4 samples per clock and 128 at 8, which is $32 L / 2$. Run `make dsp` to see it. That is an open-source mapping count, not a Vivado utilization report.
+
+<NumericAnswer
+  id="c230-dsp-count"
+  title="Price a filter"
+  prompt="You want a 48-tap symmetric low pass on I and Q at 2457.6 MSPS, 8 samples per clock, with no decimation. How many DSP48E2 slices, if each does one pre-add and one multiplication?"
+  answer={384}
+  tolerance={0.5}
+  unit="slices"
+  traps={[
+    {value: 768, why: "That multiplies every tap. Symmetric taps share a coefficient, so the pre-adder halves the count."},
+    {value: 192, why: "That is I alone. Real coefficients on complex data mean two separate filters."},
+    {value: 48, why: "That is one real output per clock without symmetry. There are 16 outputs here: 8 for I and 8 for Q."},
+  ]}
+  explain="24 products × 8 lanes × 2 (I and Q) = 384. About 9 % of the chip for one filter on one channel."
+/>
+
+<Limits id="c230-ssr-dsp" />
+
+There are ways to do a little better. The best known trades multipliers for adders. With two lanes, even samples $X_0$, odd samples $X_1$ and the taps split the same way into $H_0$ and $H_1$, the outputs are $H_0X_0 + z^{-1}H_1X_1$ and $H_0X_1 + H_1X_0$. The second one equals $(H_0 + H_1)(X_0 + X_1) - H_0X_0 - H_1X_1$, so three half-length filters do the work of four: $1.5N$ instead of $2N$. Apply it again for 4 lanes and you get $2.25N$ instead of $4N$. The price is wider words, more adders and the loss of some symmetry. Look it up as "fast FIR algorithm" when you are out of slices, and not before.
+
+Before any of this, ask whether the converter's own <Term>decimation</Term> filters can do the job. They are hard blocks, they run at the full rate, and they cost you nothing.
+
+## Run it
+
+The lab builds the whole front end: a real stream from one RF-ADC, mixed down by an NCO and filtered, at 4 or 8 samples per clock.
+
+<CodeBlock language="systemverilog" title="labs/ssr-frontend/rtl/ssr_frontend.sv">{front}</CodeBlock>
+
+The golden model in `ssr_model.py` works one sample at a time, in integers, and has no lanes in it at all. That is deliberate. If the model knew about lanes, it could share a mistake with the hardware.
+
+```bash
+cd courses/c230-wideband-datapaths/labs/ssr-frontend
+python3 ssr_model.py
+python3 ssr_model.py --stale-lane 3
+make test
+```
+
+```text
+1500.0 MHz real tone at -6 dBFS, NCO 1480 MHz, 32-tap low pass
+      +20.1 MHz    -12.4 dBFS
+     +296.7 MHz    -71.5 dBFS
+  nothing else above -85 dBFS
+```
+
+Two numbers there are worth a second look. The tone reads about 6 dB lower than it went in, because mixing a real cosine with a complex NCO keeps one of its two halves. And the line at +296.7 MHz is 59 dB under the tone: that is what a 1024-point sine table gives without dither (F4 covers why).
+
+`make test` fails until you fix the two lines marked `YOUR TURN`, one in the NCO and one in the filter. A failing test tells you which lanes are wrong:
+
+```text
+AssertionError: y: 412 of 480 samples differ, in lanes [1, 2, 3, 4, 5, 6, 7]; the first is sample 1 (word 0, lane 1): got -1, expected 3
+```
+
+Lane 0 is right and every other lane is wrong. Before you open the code, say what that means.
+
+## Check your work
+
+- [ ] `make test` passes at 4 and at 8 samples per clock.
+- [ ] You can say, without running anything, which lanes differ if you put `k-1` in place of `k` in the filter.
+- [ ] You can price a filter in DSP slices from its taps, its output rate and the clock.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Only lane 0 is right | The other lanes repeat lane 0's work | Use `k` in the phase offset and in the window index |
+| Lanes are right, but the first words are wrong | The window was not cleared by reset | The model starts from zeros; the hardware must too |
+| The NCO and the filter pass alone, the front end fails from the first sample | The samples and the NCO meet on different clocks | Count the registers on both paths |
+| The test reports a latency different from the one expected | You added or removed a register | If you meant to, change the delay on every path that meets this one |
+
+<Ask id="c230-ask-ssr" />
+
+## What to remember
+
+- Sample $nL + k$ is on lane $k$ of word $n$. Lane 0 is the oldest.
+- A parallel NCO is one accumulator that steps by $L\Delta$ plus one fixed offset per lane.
+- A parallel filter costs $N$ products for each output, halved by symmetry. Decimation makes outputs cheaper, not inputs.
+- Lines spaced by $f_s/L$ mean one of $L$ lanes is different. Measure the spacing first.
+- A clean tone proves almost nothing about alignment. A bit-for-bit comparison does.
+
+<Sources
+  from={{}}
+  note={<>AMD PG269, <i>Zynq UltraScale+ RFSoC RF Data Converter</i> (interface widths, clock rates, dual and quad tile formats). AMD DS926, <i>Zynq UltraScale+ RFSoC Data Sheet: DC and AC Switching Characteristics</i> (614 MHz RF-ADC interface clock, DSP48E2 maximum frequency). K. K. Parhi, <i>VLSI Digital Signal Processing Systems</i>, Wiley, 1999 (parallel and fast FIR filters).</>}
+/>

@@ -60,7 +60,7 @@ def grade(lab: Path, spec: dict, hdl: str, args) -> bool:
         start = time.monotonic()
         r = f3lab.build_and_run(lab, spec, hdl, args.tests, seed=args.seed)
         good_ok = r.passed
-        detail = f"{r.tests} tests, {r.sim_ns:,.0f} ns simulated, {time.monotonic() - start:.1f} s" if r.passed else r.message
+        detail = f"{r.tests} test{'s' if r.tests != 1 else ''}, {r.sim_ns:,.0f} ns simulated, {time.monotonic() - start:.1f} s" if r.passed else r.message
         print(f"  {'good design':<{wide}} {'passes' if r.passed else 'FAILS '}  {short(detail)}", flush=True)
         if r.passed and r.sim_ns == 0:
             print("  warning: no time passed in the simulation, so nothing can have been checked")

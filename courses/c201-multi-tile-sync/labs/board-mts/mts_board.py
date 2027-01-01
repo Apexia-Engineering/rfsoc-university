@@ -62,7 +62,7 @@ def waveform(freqs, fs: float, n: int, peak: int = 2**14 - 1, seed: int = 3) -> 
 class SimBoard:
     """AMD's driver source on simulated registers, and captures with the skew its result leaves."""
 
-    def __init__(self, name: str, seed: int = 1, arrival_ps: float | None = None, cable_ps=None):
+    def __init__(self, name: str, seed: int = 1, arrival_ps: float | None = None, cable_ps=None, slipped: str | None = None):
         import mts_driver as md
         self.md, self.b = md, BOARDS[name]
         self.plan = md.mm.PLANS["zcu216" if name == "ZCU216" else "open"]
@@ -71,6 +71,7 @@ class SimBoard:
         self.tile = {"a": 2, "b": 2, "c": 0, "d": 0}
         rng = np.random.default_rng(99)
         self.cable = rng.uniform(-15, 15, len(self.b["channels"])) if cable_ps is None else np.asarray(cable_ps, float)
+        self.slipped = slipped  # a channel whose capture logic leaves reset one stream clock after the others
         self.restart("power")
 
     def restart(self, how: str) -> None:
@@ -94,7 +95,7 @@ class SimBoard:
         out = []
         for name, mm in zip(self.b["channels"], self.cable):
             tile = self.tile.get(name, int(name[0]) if name[0].isdigit() else 0)
-            tau = self.now.skew[0, tile] / fs + mm * 1e-6
+            tau = (self.now.skew[0, tile] - self.b["words"] * (name == self.slipped)) / fs + mm * 1e-6
             x = np.cos(2 * np.pi * f[:, None] * (np.arange(self.n) / fs - tau) + np.arange(f.size)[:, None] ** 2).sum(axis=0)
             x = x / f.size * 0.4 * (-1 if name in ("c", "d") else 1)
             out.append(np.round((x + rng.normal(0, 3e-4, self.n)) * 2**15))
@@ -226,6 +227,7 @@ def main(argv=None) -> int:
     ap.add_argument("--board", choices=BOARDS, default=os.environ.get("BOARD") if os.environ.get("BOARD") in BOARDS else "ZCU208")
     ap.add_argument("--simulate", action="store_true")
     ap.add_argument("--arrival", type=float, help="simulated PL SYSREF arrival, ps (1660 is marginal)")
+    ap.add_argument("--slip", metavar="CHANNEL", help="simulated fault: this channel's capture logic starts one clock late")
     ap.add_argument("--target", type=int, default=-1, help="ADC target latency, T1")
     ap.add_argument("--runs", type=int, default=0, help="repeat: restart, sync, measure")
     ap.add_argument("--restart", choices=["mts", "reload", "power"], help="what to restart between runs (power: you do it by hand)")
@@ -239,7 +241,7 @@ def main(argv=None) -> int:
         spec = BOARDS[rows[0]["board"]]
         report(rows, spec["fs"], spec["words"])
         return 0
-    board = SimBoard(a.board, arrival_ps=a.arrival) if a.simulate else PynqBoard(a.board)
+    board = SimBoard(a.board, arrival_ps=a.arrival, slipped=a.slip) if a.simulate else PynqBoard(a.board)
     n = board.n if a.simulate else board.ol.signal_player.length
     freqs = on_grid(TONES[spec["fs"]], spec["fs"], n)
     if a.simulate:

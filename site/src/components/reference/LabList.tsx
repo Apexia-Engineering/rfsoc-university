@@ -46,7 +46,8 @@ export default function LabList(): React.ReactElement {
             {free.length + other.length > 0 ? (
               <details>
                 <summary>
-                  {free.length} {free.length === 1 ? 'lab runs' : 'labs run'} on a laptop{other.length > 0 && `, ${other.length} ${other.length === 1 ? 'needs' : 'need'} Vivado or a board`}
+                  {free.length} {free.length === 1 ? 'lab runs' : 'labs run'} on a laptop
+                  {other.length > 0 && `, ${other.length} ${other.length === 1 ? 'needs' : 'need'} Vivado or a board`}
                 </summary>
                 <ul>
                   {free.map((l) => (

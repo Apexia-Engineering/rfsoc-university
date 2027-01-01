@@ -7,6 +7,7 @@ when the question is which kind of memory a tool picked.
 
     cells(files, top, {"DEPTH": 512})  ->  Counter({'RAMB18E2': 1, 'FDRE': 16, ...}), or None without Yosys
     memory_luts(cells)                 ->  LUTs used as distributed RAM
+    gates(file, top, "build/gates.v")  ->  the same module as simple gates, to simulate beside the code
 """
 from __future__ import annotations
 
@@ -69,3 +70,13 @@ def flops(c: Counter) -> int:
 def block_rams(c: Counter) -> float:
     """In RAMB36 units, the way Vivado counts block RAM tiles: a RAMB18 is half of one."""
     return c["RAMB36E2"] + c["RAMB18E2"] / 2
+
+
+def gates(file: Path, top: str, out: Path) -> None:
+    """Write `top` as a netlist of simple gates, in a module called <top>_gates."""
+    tool = find_yosys()
+    if tool is None:
+        sys.exit("Yosys is not installed. In the course's virtual environment: pip install yowasp-yosys")
+    out.parent.mkdir(exist_ok=True)
+    script = f"read_verilog -sv {os.path.relpath(file)}; synth -top {top}; rename {top} {top}_gates; write_verilog -noattr {os.path.relpath(out)}"
+    subprocess.run([tool, "-q", "-p", script], check=True)

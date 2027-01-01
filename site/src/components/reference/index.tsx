@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Building blocks for the reference pages: the page head with links to its neighbours, the filter
 // bar, and links that name a module.
-import React, {useId} from 'react';
+import React, {useEffect, useId, useRef} from 'react';
 import Link from '@docusaurus/Link';
 import {useLocation} from '@docusaurus/router';
 import useBaseUrl from '@docusaurus/useBaseUrl';
@@ -12,12 +12,12 @@ import {codeOf, courseCounts, lessonById, lessonOfModule, useLessonPath} from '.
 import styles from './styles.module.css';
 
 export const PAGES: {to: string; label: string}[] = [
-  {to: '/limits', label: 'Left and right limits'},
-  {to: '/judging-results', label: 'How to judge a result'},
+  {to: '/limits', label: 'Limits'},
+  {to: '/judging-results', label: 'Judging a result'},
   {to: '/glossary', label: 'Glossary'},
   {to: '/interview', label: 'Interview questions'},
-  {to: '/rfsoc-book', label: 'The RFSoC Book'},
-  {to: '/what-matters', label: 'What matters for a job'},
+  {to: '/rfsoc-book', label: 'RFSoC Book'},
+  {to: '/what-matters', label: 'What matters'},
   {to: '/without-a-board', label: 'Without a board'},
 ];
 
@@ -26,9 +26,16 @@ export function RefNav(): React.ReactElement {
   const {pathname} = useLocation();
   const base = useBaseUrl('/');
   const here = `/${pathname.slice(base.length)}`.replace(/\/$/, '');
+  const list = useRef<HTMLUListElement>(null);
+  // On a phone the strip is wider than the screen: start with this page's link in view.
+  useEffect(() => {
+    const ul = list.current;
+    const a = ul?.querySelector<HTMLElement>('[aria-current]');
+    if (ul && a) ul.scrollLeft = a.offsetLeft - ul.offsetLeft - 24;
+  }, [here]);
   return (
     <nav className={styles.nav} aria-label="Reference pages">
-      <ul>
+      <ul ref={list}>
         {PAGES.map((p) => (
           <li key={p.to}>
             <Link to={p.to} aria-current={here === p.to ? 'page' : undefined}>

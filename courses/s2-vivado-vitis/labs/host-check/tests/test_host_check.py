@@ -64,3 +64,11 @@ def test_exit_code_follows_the_worst_line(capsys):
     assert hc.report([("a", hc.OK, ""), ("b", hc.CHECK, "")]) == 0
     assert hc.report([("a", hc.OK, ""), ("b", hc.FAIL, "")]) == 1
     assert "1 to fix, 0 to think about" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("gb", "verdict"), [(16.6, hc.CHECK), (17.5, hc.CHECK), (33.0, hc.OK)])
+def test_memory_advice_follows_amds_numbers(gb, verdict):
+    """Under the 17 GB peak it must say that a full design swaps. From there to 32 GB only Vitis is short."""
+    _, got, text = hc.check_ram(gb)
+    assert got == verdict
+    assert ("swap" in text) == (gb < 17), text

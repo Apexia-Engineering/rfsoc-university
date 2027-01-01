@@ -123,6 +123,8 @@ The LMK04828B can take its 10 MHz from three inputs. AMD's block diagram wires t
 | CLKin1 | the TCXO on the card | `0x01471A` |
 | CLKin2 | a clock recovered by the PL | `0x01472A` |
 
+(UG1437's connector table puts the recovered clock on CLKin0. Its block diagram says CLKin2, its clock files are named for 10 MHz on CLKin0 and 156.25 MHz on CLKin2, and the QICK project locks these boards to J11 through CLKin0. Three against one.)
+
 PYNQ's file contains `0x01471A`. It selects the TCXO **by hand**, not automatically. If you connect the best frequency standard in the building to J11, this file ignores it.
 
 <GutCheck
@@ -176,7 +178,7 @@ regs[regs.index(0x01471A)] = 0x01470A        # TCXO to SMA J11
 base.init_rf_clks()                          # program the card again
 ```
 
-Names that start with an underscore are private to PYNQ and may change in a later release. The change lasts until the Python process ends or the board restarts. The QICK project switches these boards in the same way, with the same two values.
+Names that start with an underscore are private to PYNQ and may change in a later release. The change lasts until the Python process ends or the board restarts. The QICK project switches these boards in the same way, with the same two values. It then loads its bitstream again, so that every tile starts from a clock that is already steady. If a capture looks wrong after a switch, do the same: start a fresh kernel and make the switch before you set up anything else.
 
 In the evaluation tool, **Clock Settings** takes register files instead. Choose one that selects CLKin0, and use this lab with `--lmk` to read a text export before you trust its name.
 
@@ -198,6 +200,8 @@ There is a 3 dB attenuator between J11 and the chip, and the chip accepts 0.25 t
   ]}
   explain="2.4 V peak to peak is 0.849 V RMS, and 0.849² / 50 = 14.4 mW = +11.6 dBm at the chip, so +14.6 dBm at the SMA. Many lab reference outputs give between 0 and +10 dBm, and those are fine as they are. Look yours up."
 />
+
+More is better than less inside that range, for a reason that the level alone does not show. TI's data sheet also wants the input to cross its threshold fast, at 0.15 V/ns or more. A 10 MHz sine of 2.4 V peak to peak crosses zero at $\pi f V_{pp}$ = 0.075 V/ns, half of that, and at 0 dBm on J11 it is about 0.014. So **no 10 MHz sine meets that line of the data sheet**. People do lock these boards to one: QICK's documentation gives 0 to +10 dBm as its range. Prefer the upper half of it, or a square wave of the same size if your reference offers one.
 
 <Limits id="s7-ref-level" />
 
@@ -237,7 +241,7 @@ python3 clk104_plan.py --ppm 1 --rf 1000
 1 ppm at 1000 MHz is 1000 Hz: 0.013 of a 32768-sample bin, and 4.8 degrees of phase across the capture
 ```
 
-<FieldNote>A spectrum analyzer on a DAC output does this check with no code. Lock the analyzer to the same 10 MHz, zoom in to a 1 kHz span, and the tone should sit exactly in the center and stay there. Warm the TCXO with a fingertip: if the tone moves, you are still on the TCXO.</FieldNote>
+<FieldNote>A spectrum analyzer on a DAC output does this check with no code. Lock the analyzer to the same 10 MHz, zoom in to a 5 kHz span, and the tone should sit exactly in the center and stay there. Better still, move the reference on purpose: set a generator to 10.000010 MHz, which is 1 ppm high, and feed only the board from it. A 1000 MHz tone must move up by 1 kHz. If it does not move, the board is not listening to J11.</FieldNote>
 
 <Limits id="s7-ref-error" />
 
@@ -271,8 +275,8 @@ SMA J11        peak 1000.2 MHz  -10.9 dBFS
 
 You now have three kinds of lock report: the card's LEDs, each tile's `PLLLockStatus`, and each tile's state. Each answers a narrower question than it seems to.
 
-- **DS1** should cover both of the LMK04828B's loops, because PYNQ's file sets the chip's lock pin to mean both. Pull the 10 MHz cable out of J11 in external mode and DS1 should go dark. The file also allows <Term>holdover</Term>, so the clocks keep running on the card's own oscillator and drift slowly.
-- **The tiles' PLLs will not notice.** Their input is still there and still close to the right frequency, so they stay locked. A design that checks only the tiles sees nothing wrong.
+- **DS1** should cover both of the LMK04828B's loops, because PYNQ's file sets the chip's lock pin to mean both. Pull the 10 MHz cable out of J11 in external mode and DS1 should go dark. The file also allows <Term>holdover</Term>, so the clocks keep running, but not where you left them: this file holds the 160 MHz oscillator at a fixed middle setting, not at the last good one. UG1437 gives that oscillator 8 kHz per volt, which is 50 ppm per volt, so a step of several ppm is easily possible. Every frequency on the board steps with it.
+- **The tiles' PLLs will not notice.** Their input is still there, and a step of a few ppm is nothing to them, so they stay locked. A design that checks only the tiles sees nothing wrong.
 - **`PLLLockStatus` reads 2, locked, for a tile whose PLL is not in use.** AMD's driver returns "locked" without looking when a tile runs from an external sample clock. In that setup a tile with no clock at all reads 2. Read the tile's **state** instead: 15 means it has a clock and has started.
 
 <Quiz
@@ -308,6 +312,7 @@ When you reprogram the clocks on a running design, the tiles lose their clock fo
 | What you see | Likely cause | What to do |
 | --- | --- | --- |
 | DS2 and DS3 dark, DS1 lit | The LMX2594s were not programmed | Run `base.init_rf_clks()` and look for an error |
+| The tone jumped by kilohertz, and the tiles still say locked | The 10 MHz was lost and the clock chip went into holdover | Look at DS1, then at the reference cable |
 | DS1 dark in external mode, lit with the TCXO | No 10 MHz at J11, a wrong frequency, or too little level | Measure the reference at the end of the cable, not at the source |
 | `RuntimeError: Frequency 500.0 MHz is not valid.` | There is no file for that frequency and that chip | Use one that is installed, or add a file named like the others |
 | `ValueError: 83738 is not in list` in the notebook code | The file was already switched, or this release's file is different | Restart the kernel, and print the value of register `0x147` |
@@ -330,5 +335,5 @@ When you reprogram the clocks on a running design, the tiles lose their clock fo
 
 <Sources
   from={{}}
-  note={<>AMD, <a href="https://docs.amd.com/r/en-US/ug1437-clk104">UG1437 v1.1</a> (CLK104 block diagram, connectors, LEDs, input attenuator). TI, <a href="https://www.ti.com/lit/ds/symlink/lmk04828.pdf">LMK04828 data sheet</a> and <a href="https://www.ti.com/lit/ds/symlink/lmx2594.pdf">LMX2594 data sheet</a> (register fields, input levels, VCO ranges, holdover). The clock files and the <code>xrfclk</code> driver in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> and <a href="https://github.com/Xilinx/PYNQ">PYNQ</a>. Connor-Winfield DOT050F data sheet (TCXO tolerances). <a href="https://docs.qick.dev">QICK</a> (its external clock option for the ZCU208 and ZCU216 uses the same register values, and its documentation gives 0 to 10 dBm as a safe range). AMD's RF-DC driver in <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a>, <code>XRFdc_GetPLLLockStatus</code>. AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269</a> (what a tile does when its clock is lost). The clock page in AMD's <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/569017820">ZCU208 quick start</a>, whose frequencies match this file's.</>}
+  note={<>AMD, <a href="https://docs.amd.com/r/en-US/ug1437-clk104">UG1437 v1.1</a> (CLK104 block diagram, connectors, LEDs, input attenuator). TI, <a href="https://www.ti.com/lit/ds/symlink/lmk04828.pdf">LMK04828 data sheet</a> and <a href="https://www.ti.com/lit/ds/symlink/lmx2594.pdf">LMX2594 data sheet</a> (register fields, input levels and slew rate, VCO ranges, holdover). The clock files and the <code>xrfclk</code> driver in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> and <a href="https://github.com/Xilinx/PYNQ">PYNQ</a>. Connor-Winfield, <a href="http://www.conwin.com/datasheets/tx/tx395.pdf">DOT050F data sheet TX395</a> (TCXO tolerances). <a href="https://docs.qick.dev">QICK</a> (its external clock option for the ZCU208 and ZCU216 uses the same register values, and its documentation gives 0 to 10 dBm as a safe range). AMD's RF-DC driver in <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a>, <code>XRFdc_GetPLLLockStatus</code>. AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269</a> (what a tile does when its clock is lost). The clock page in AMD's <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/569017820">ZCU208 quick start</a>, whose frequencies match this file's.</>}
 />

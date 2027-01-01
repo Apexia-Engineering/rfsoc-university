@@ -48,6 +48,7 @@ const BY_CODE: Record<string, Role[]> = {
 export function rolesOf(q: QuestionEntry): Role[] {
   const roles = [...(BY_CODE[(q.course ?? q.id).split('-')[0]] ?? [])];
   const title = lessonById(q.lesson)?.title ?? '';
-  if (!roles.includes('verification') && /test ?bench|verif|simulat|cocotb|self-checking|assertion|coverage|regression|golden model/i.test(title)) roles.push('verification');
+  if (!roles.includes('verification') && /test ?bench|verif|simulat|cocotb|self-checking|assertion|coverage|regression|golden model/i.test(title))
+    roles.push('verification');
   return roles;
 }

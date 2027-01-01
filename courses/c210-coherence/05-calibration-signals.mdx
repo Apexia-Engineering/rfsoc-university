@@ -1,0 +1,330 @@
+---
+title: "Calibration signals"
+sidebar_label: "5. Calibration signals"
+sidebar_position: 5
+description: Choose between a tone, a comb, noise and a pilot, place the calibration plane, and use one extra measurement to separate the errors of the splitter from those of the channels.
+tools: [python, pytest]
+weight: core
+matters: The correction is never better than the signal it was measured with. Most alignment errors in real receivers come from the splitter and its cables, and the software never notices.
+engineer_review: pending
+rfsoc_book:
+  chapters: [18]
+  note: MIMO and beamforming. The book does not cover calibration hardware.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import noisePhase from './figures/noise-phase.json';
+import calsig from '!!raw-loader!./labs/cal-signals/work/calsig.py';
+
+By the end of this module you can choose a calibration signal for a receiver and say what each choice cannot see. You can place its tones, tell how much delay they can measure without doubt, and find the error of your own splitter with one extra measurement and no extra instrument.
+
+**You need:** Python 3 with NumPy, and the fit from [module 1](./01-mismatch-sources.mdx). The lab is in `labs/cal-signals`.
+
+## The idea in one picture
+
+To compare channels, give all of them the same signal and look at what comes out.
+
+```mermaid
+flowchart LR
+  S["Calibration source"] --> T["Splitter tree and its cables"]
+  T --> P0["Switch or coupler"] --> C0["Channel 0: amplifier, filter, ADC"]
+  T --> P1["Switch or coupler"] --> C1["Channel 1"]
+  T --> P7["Switch or coupler"] --> C7["Channel 7"]
+  A0["Antenna or input 0"] --> P0
+  A1["Antenna or input 1"] --> P1
+  A7["Antenna or input 7"] --> P7
+  C0 --> D["Compare"]
+  C1 --> D
+  C7 --> D
+```
+
+Two things in this picture decide how good the result can be, and neither of them is the algorithm.
+
+**The point where the signal enters** is the <Term>calibration plane</Term>. Everything behind it, seen from the source, is measured and will be corrected. Everything in front of it is not. If you inject at the switch, the antenna cables stay uncorrected. Ask of every calibrated receiver: calibrated *up to where*?
+
+**The splitter tree** comes before that plane, and its branches are not equal. The method cannot tell a branch that is 3 degrees late from a channel that is 3 degrees late. We return to this below, because it is the largest error in most systems.
+
+## Four signals
+
+### One tone
+
+The simplest. Each channel gives one complex number, and the ratio to channel 0 is the correction at that frequency. It says nothing about any other frequency: a delay and a phase look the same. Use it for narrow signals, and for a quick check.
+
+### A comb of tones
+
+Several tones at once make a <Term>tone comb</Term>. Each gives the phase at its frequency, and a line through them gives the delay. How far apart may the tones be? You can only unwrap the phase if it moves less than half a turn from one tone to the next. For a spacing $\Delta f$ that means
+
+$$
+|\tau| < \frac{1}{2\,\Delta f}
+$$
+
+<NumericAnswer
+  id="c210-comb-range"
+  title="How much cable?"
+  prompt="Your comb has a tone every 50 MHz. A channel has a cable that is longer than the others. Up to what extra length can you measure it without doubt, at 4.3 ns per metre, in metres?"
+  answer={2.33}
+  tolerance={0.02}
+  unit="m"
+  traps={[
+    {value: 4.65, why: "That is a full turn between two tones. Beyond half a turn you cannot tell a delay of +11 ns from one of −9 ns."},
+    {value: 3, why: "That is 10 ns at the speed of light. In the cable the signal is slower."},
+    {value: 1.16, why: "That is a quarter of a turn. Half a turn is allowed."},
+  ]}
+  explain="1 / (2 × 50 MHz) = 10 ns, and 10 ns / 4.3 ns per metre = 2.33 m. Past that the fit does not fail, which is the dangerous part. It returns a clean line with the wrong delay, off by 20 ns."
+/>
+
+Close tones give a large range and a poor delay, because the delay comes from the slope, and a slope needs a long base. So make the whole span wide and the steps small enough. The comb in the labs has nine tones from 1805 to 2195 MHz with steps of 30, 60 and 90 MHz. Plain unwrapping goes from tone to tone, so the **widest** step sets its limit: 90 MHz, which is ±5.6 ns or 1.3 m of cable. A cleverer fit would take a rough delay from the 30 MHz pairs first, good to ±16.7 ns, and use it to unwrap the rest.
+
+Three more rules for placing them:
+
+- Keep away from multiples of $f_s/16$, here 1843.2 and 2150.4 MHz, where the ADC's own calibration is blind ([module 2](./02-background-calibration.mdx)).
+- Put every tone exactly on an FFT bin of your capture. Then the tones do not leak into each other and you need no window.
+- Give the tones random start phases. Nine tones that start together make one huge peak, and the level of each has to drop by 19 dB to keep that peak below full scale.
+
+### Noise
+
+Send wideband noise through the splitter. Each channel then records the same noise. Multiply one channel's spectrum with the conjugate of another's and average over many pieces of the record. This is the <Term>cross spectrum</Term>. The common noise adds up, each channel's own noise averages out, and the angle at each frequency is the phase between the two channels:
+
+<Plot data={noisePhase} alt="Phase of the cross spectrum between channels 4 and 0 from 1700 to 2300 MHz. Between 1800 and 2200 MHz, where the noise source works, the points form a thin sloping line near minus 30 degrees. Outside, they scatter." caption="Phase from noise (simulated). Inside the band of the source you can read phase and delay off the picture. Outside there is nothing in common, and the phase means nothing." />
+
+Noise measures every frequency at once, it has no blind spots, and its delay range is as long as the piece of record you transform. It is also easy to make: a noise diode, or the amplifier chain of an idle transmitter. The price is its peaks. Noise needs about 12 dB of room below full scale, so its average level is lower than that of a tone.
+
+### A pilot under live traffic
+
+What if you may never stop receiving? Then add a <Term>pilot</Term>: a known signal, far weaker than the traffic. You find it by correlating with your own copy. The traffic does not match the copy, so its contribution grows only as the square root of the number of samples, while the pilot's grows in proportion.
+
+The phase of the pilot then scatters by $1/\sqrt{2\,\text{SNR}\,N}$ radians, where SNR is the pilot's power over everything else. [Module 6](./06-measuring-coherence.mdx) derives this. Turn it around to get the number of samples:
+
+$$
+N = \frac{1}{2\,\text{SNR}\,\sigma^2}
+$$
+
+<NumericAnswer
+  id="c210-pilot-length"
+  title="Patience"
+  prompt="A pilot is 30 dB weaker than the traffic. How long do you have to correlate, in milliseconds, to read its phase in one channel to 1 degree rms? The samples come at 614.4 MSPS."
+  answer={2.67}
+  tolerance={0.03}
+  unit="ms"
+  traps={[
+    {value: 0.000814, why: "Put σ into the formula in radians: 1 degree is 0.01745."},
+    {value: 5.34, why: "That leaves out the factor 2. Only the half of the noise that stands across the pilot's arrow turns it."},
+    {value: 0.084, why: "That uses a factor of 31.6, which is 30 dB as an amplitude ratio. Powers count here, and 30 dB is a factor of 1000 in power."},
+  ]}
+  explain="SNR = 0.001 and σ = 0.01745 rad, so N = 1 / (2 × 0.001 × 0.0003046) = 1.64 million samples. At 614.4 MSPS that is 2.67 ms. Nothing for a temperature drift that takes minutes."
+/>
+
+### Side by side
+
+`compare.py` measures the same simulated eight-channel receiver with each signal and scores the result against the truth:
+
+```bash
+cd courses/c210-coherence/labs/cal-signals
+make solution
+C210_SRC=solution python3 compare.py
+```
+
+```text
+4096 samples, total level -12 dBFS, 8 channels, 20 captures (simulated)
+                           delay error   phase error at 2000 MHz
+one tone                   cannot tell                 0.012 deg
+comb of 9                     0.038 ps                 0.012 deg
+noise                         0.184 ps                 0.011 deg
+pilot at -30 dB            cannot tell                49.288 deg
+pilot, 32 times longer     cannot tell                 5.990 deg
+```
+
+The first three agree to a hundredth of a degree, and that is not their noise. It is the 10 fs of scatter that the model gives each converter from capture to capture, a value taken from a published measurement on a ZCU208. With a strong signal you reach that floor in 7 microseconds of data. **The choice between tone, comb and noise is not about accuracy. It is about what you can see.**
+
+<Quiz
+  id="c210-choose-signal"
+  title="Choose a signal"
+  questions={[
+    {
+      prompt: "A spectrum monitor watches 1800 to 2200 MHz on eight channels. It may pause for a millisecond every minute. Its channels differ in gain across the band. Which signal?",
+      choices: [
+        {text: "One strong tone at 2000 MHz", why: "It gives the correction at 2000 MHz and says nothing about the slope or the tilt across the 400 MHz."},
+        "Noise or a comb over the whole band",
+        {text: "A pilot 30 dB below the traffic", why: "A pilot is for receivers that cannot pause. This one can, so there is no reason to work 30 dB down and under traffic."},
+      ],
+      answer: 1,
+      explain: "A wide band with delay and tilt needs many frequencies. One millisecond is 614400 samples, far more than you need. Between comb and noise, take what your hardware can make: the comb needs a spare DAC, and the noise a diode and an amplifier.",
+    },
+  ]}
+/>
+
+## The tree lies to you
+
+Now the part that matters most. Here is what a good 8-way splitter for 1.8 to 6.4 GHz promises about its eight outputs (Mini-Circuits ZN8PD-642W-S+):
+
+| | 1.8 to 3.2 GHz | 3.2 to 6.4 GHz |
+| --- | --- | --- |
+| Phase unbalance, typical | 2 degrees | 5 degrees |
+| Phase unbalance, maximum | 8 degrees | 12 degrees |
+| Amplitude unbalance, typical | 0.15 dB | 0.3 dB |
+| Amplitude unbalance, maximum | 0.5 dB | 0.7 dB |
+
+Then there are eight cables from the splitter to the channels, and each millimetre of difference adds 3.1 degrees at 2 GHz. All of that goes one to one into your "correction". Channel 1 is not late, its branch is. You correct it anyway, and now it *is* wrong.
+
+What makes this error so stubborn is that it repeats perfectly. Calibrate a hundred times and you get the same answer a hundred times.
+
+<GutCheck
+  id="c210-gut-repeatable"
+  title="Calibrated to 0.01 degrees"
+  call="wrong"
+  callWhy={{
+    believe: "The repeatability is believable. The word 'accuracy' is not: the second table shows that the answer changes by 3.6 degrees when two cables change places.",
+    check: "The check has been done already, and it is the second table. What is left is to draw the conclusion.",
+  }}
+  reasons={[
+    "Ten runs through the same splitter repeat its error ten times. Swapping the cables shows an error hundreds of times larger than the spread",
+    {text: "0.01 degrees is below the noise limit", why: "With a strong comb, about 0.01 degrees is what you should get. The repeatability is real."},
+    {text: "Channel 1 is unstable", why: "It gave the same value ten times. What changed is the cable in front of it."},
+  ]}
+  reason={0}
+  tell="Repeatable is not accurate. I ask one question about every calibration report: what did you change between the two measurements? If the answer is 'nothing', the report proves that the receiver can repeat itself, and no more. Moving two cables takes a minute and is worth more than a thousand averages."
+>
+
+From a calibration report (simulated). Conclusion on page 1: *channels aligned with an accuracy of 0.01 degrees.*
+
+```text
+ten calibrations in a row, channel 1 against channel 0 at 2000 MHz
+  mean  5.55 deg     standard deviation  0.01 deg
+
+same, after the cables of channels 0 and 1 changed places at the receiver
+  mean -1.71 deg     standard deviation  0.01 deg
+```
+
+</GutCheck>
+
+The two means, 5.55 and −1.71, contain everything you need. Call the channel's own phase $c$ and the difference between the two branches $t$. The first measurement is $c + t$ and the second $c - t$. Half the sum is the channel, **1.92 degrees**, and half the difference is the tree, **3.63 degrees**.
+
+### Swap them all at once
+
+With eight channels you do not need 28 swaps. Move **every** cable one channel along, and the last one to channel 0. Two measurements are enough for everything:
+
+- first: $m_i = k_1\, c_i\, t_i$
+- second: $m'_i = k_2\, c_i\, t_{i+1}$
+
+Here $c_i$ is channel $i$, $t_i$ is branch $i$, and $k_1$ and $k_2$ are the unknown phase and level of the source at each capture. Divide the second by the first and the channel drops out:
+
+$$
+\frac{m'_i}{m_i} = \frac{k_2}{k_1}\cdot\frac{t_{i+1}}{t_i}
+$$
+
+Multiply these ratios all the way round the ring. Every $t$ appears once on top and once below, so they cancel, and what is left is $(k_2/k_1)^8$. That gives you the source term, and then you can walk from branch to branch and get them all.
+
+<details>
+<summary>A trap in the eighth root</summary>
+
+A complex number has eight eighth roots, 45 degrees apart. Which one is right? The differences between neighbouring branches are only a few degrees, so all eight ratios point in nearly the same direction, and that direction is $k_2/k_1$. Turn all ratios by their common direction first, then average the small angles that remain. If you average the raw angles instead and some of them are at +179 and others at −179 degrees, you land on a wrong root, and the tree comes out as a spiral of 45 degrees per branch.
+
+</details>
+
+```bash
+C210_SRC=solution python3 compare.py --swap
+```
+
+```text
+phase at 2000 MHz in degrees, relative to channel 0 (simulated)
+ channel      true  one capture   error  after swap   error    tree  true tree
+       0      0.00        -0.00    0.00       -0.00    0.00    0.00       0.00
+       1      1.92         5.55    3.63        1.93    0.01    3.62       3.63
+       2     69.21        70.69    1.48       69.22    0.01    1.47       1.47
+       3   -163.03      -163.37   -0.34     -163.03    0.00   -0.34      -0.34
+       4    -30.44       -33.04   -2.60      -30.44   -0.01   -2.59      -2.59
+       5    -96.42       -94.66    1.75      -96.43   -0.01    1.76       1.76
+       6     34.92        36.71    1.79       34.91   -0.02    1.81       1.79
+       7    123.78       124.76    0.98      123.77   -0.01    0.99       0.98
+```
+
+Measure the tree once, store it, and subtract it from every later calibration.
+
+**How to move the cables.** Leave them connected at the splitter and move them at the receiver end, so that a branch is the splitter's output *and* its cable, always together. Move them gently and keep their shape, because bending a cable changes its phase. Tighten with a torque wrench. Then put everything back, measure a third time, and compare with the first. The difference is your **connection repeatability**, and your calibration cannot be better than that.<FieldNote>Do that third measurement before you trust the first two. If the same cable on the same connector comes back 2 degrees off, there is no point in solving for a tree of 3 degrees. Find the loose centre pin first.</FieldNote>
+
+What does the swap **not** find? Anything that all channels share, which does not matter. And anything on the other side of the calibration plane, which does.
+
+<Limits id="c210-splitter-phase" />
+
+<GutCheck
+  id="c210-gut-one-tone"
+  title="Five degrees at the edge"
+  call="believe"
+  callWhy={{
+    check: "The slope is easy to check in your head: 5.4 degrees in 200 MHz is 75 ps, about 17 mm of cable. Nothing odd about that.",
+    wrong: "The calibration did what it was asked. It was asked at 2000 MHz only.",
+  }}
+  reasons={[
+    "One tone can only repair one frequency. A delay of 75 ps leaves 5.4 degrees at 200 MHz from it",
+    {text: "The ADC is less accurate at the band edges", why: "The errors are symmetric and exactly proportional to the distance from 2000 MHz. That is a delay."},
+    {text: "The tone was too weak", why: "A weak tone gives a noisy correction, which would be wrong by the same amount at all frequencies."},
+  ]}
+  reason={0}
+  tell="Zero in the middle, equal and opposite at the edges: I have seen the shape before I read the numbers. It is a delay that was calibrated at one frequency. Either the signal is narrow and nobody minds, or the next calibration uses a comb."
+>
+
+Residual phase of channel 5 after a calibration with one strong tone at 2000 MHz (computed for a delay of 75 ps):
+
+```text
+   1800      1900      2000      2100      2200   MHz
+   +5.4      +2.7       0.0      -2.7      -5.4   degrees
+```
+
+</GutCheck>
+
+## Check that it worked
+
+After you load the corrections, take a new capture of the calibration signal and look at the channels again. They should now agree:
+
+<Limits id="c210-align-residual" />
+
+This check is useful and it is limited. It catches a wrong sign, a missing commit and a mixed-up channel order. It cannot find an error of the tree, because the tree is still there. For that you need a signal that does not come through the tree: a transmitter in a known direction, or the swap.
+
+<Ask id="c210-ask-splitter" />
+
+## The lab
+
+Complete `labs/cal-signals/work/calsig.py`: the range of a comb, the fit, the phase from noise, the pilot, and the solution of the tree. The tests use a receiver whose true errors are known.
+
+```bash
+make test
+python3 compare.py
+python3 compare.py --swap
+```
+
+<details>
+<summary><code>labs/cal-signals/work/calsig.py</code> (starter)</summary>
+
+<CodeBlock language="python" title="labs/cal-signals/work/calsig.py">{calsig}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes in `labs/cal-signals`, and `compare.py` prints errors like those on this page.
+- [ ] You have written down where the calibration plane of your own receiver is.
+- [ ] You can explain to a colleague why ten equal results prove nothing about the splitter.
+- [ ] You know the delay range of your comb in metres of cable.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `test_tone_spacing_limits_the_delay` finds 10100 and not −9900 | You unwrap with knowledge that the measurement does not have | Use plain `np.unwrap`. The wrong answer is the right one here |
+| The delay from noise has the wrong sign | The conjugate is on the wrong channel | `fft(y) * conj(fft(y_ref))` |
+| The delay from noise is random | The fit uses frequencies where the source has no power | Keep only `abs(f) <= band` |
+| The tree comes out as 0, 45, 90, 135 degrees | The wrong eighth root | Remove the common direction before you average the angles |
+| On the bench, moving the cables back does not give the first result again | Connectors or bent cables | Clean, tighten, fix the cables in place, and repeat |
+
+## What to remember
+
+- Calibration corrects what lies behind the point where the signal enters, and nothing before it.
+- One tone sees a phase. A comb or noise sees delay and tilt as well. A pilot works without a pause and takes longer.
+- Tones $\Delta f$ apart measure delays up to $1/(2\Delta f)$. Beyond that they lie without a warning.
+- The splitter's errors look exactly like channel errors. 2 to 5 degrees are normal.
+- Repeatable is not accurate. Move the cables one channel along, measure again, and you know both the tree and the channels.
+
+<Sources
+  from={{}}
+  note={<>Mini-Circuits ZN8PD-642W-S+ data sheet (phase and amplitude unbalance). HUBER+SUHNER SUCOFLEX 104 data sheet. A. R. Thompson, J. M. Moran and G. W. Swenson, <a href="https://link.springer.com/book/10.1007/978-3-319-44431-4"><i>Interferometry and Synthesis in Radio Astronomy</i></a>, third edition, Springer 2017, free to read (calibration of arrays of receivers with common signals). J. S. Bendat and A. G. Piersol, <i>Random Data</i> (cross spectra). V. Moore and others, <a href="https://arxiv.org/abs/2611.10476">arXiv:2611.10476</a>, 2026 (10 fs of uncorrelated noise between two ADCs of a ZCU208 at 3 GHz). The tree, the channels and all results are simulated by <code>compare.py</code>.</>}
+/>

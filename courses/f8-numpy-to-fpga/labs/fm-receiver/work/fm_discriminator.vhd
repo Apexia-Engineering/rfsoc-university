@@ -103,7 +103,8 @@ begin
       elsif busy = '1' then
         -- Rotate towards y = 0 and add up the angle turned.
         if y(XW - 1) = '0' then
-          a <= a + ATAN(i); -- TODO 1: x and y have to turn as well
+          -- TODO 1: x and y have to turn as well
+          a <= a + ATAN(i);
         else
           a <= a - ATAN(i);
         end if;
@@ -130,7 +131,8 @@ begin
         done    <= at_end;
         m_valid <= done;
         if done = '1' then
-          m_data     <= signed(phase); -- TODO 2: the phase, not how far it moved
+          -- TODO 2: this is the phase, not how far it moved
+          m_data     <= signed(phase);
           last_phase <= phase;
         end if;
       end if;

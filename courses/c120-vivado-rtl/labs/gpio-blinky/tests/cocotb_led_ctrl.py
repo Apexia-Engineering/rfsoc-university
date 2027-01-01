@@ -60,9 +60,12 @@ async def the_heartbeat(dut):
 
 @cocotb.test()
 async def reset_is_active_low(dut):
+    """Held in reset, the LEDs are off and time stands still, but the switches still read: their
+    synchronizer has no reset. That pattern is how you recognize a reset that is never released."""
     await start(dut, ctrl=255 << 8 | 0xF)
+    dut.sw.value = 0b0101
     await ClockCycles(dut.clk, 3 * MS)
     dut.resetn.value = 0
-    await ClockCycles(dut.clk, 3)
+    await ClockCycles(dut.clk, 5 * MS)
     await FallingEdge(dut.clk)
-    assert int(dut.led.value) == 0 and int(dut.status.value) == 0
+    assert int(dut.led.value) == 0 and int(dut.status.value) == 0x00000005

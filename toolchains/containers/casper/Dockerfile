@@ -20,9 +20,11 @@ ARG DEBIAN_FRONTEND=noninteractive
 ARG MLIB_BRANCH=m2022a
 ARG MATLAB_ROOT=/opt/MATLAB/R2022a
 ARG XILINX_ROOT=/tools/Xilinx/Vivado/2023.1
-# Model Composer's install path differs between releases: check the CASPER
-# install guide for your branch and override with --build-arg if needed.
-ARG COMPOSER_ROOT=/tools/Xilinx/Vitis/2023.1
+# Model Composer's install path differs between releases and install choices:
+# look for the folder on your machine and override with --build-arg if needed.
+ARG COMPOSER_ROOT=/tools/Xilinx/Model_Composer/2023.1
+# The device tree sources must match the Vivado release.
+ARG DT_BRANCH=xlnx_rel_v2023.1
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -39,19 +41,21 @@ ENV PATH=/opt/casper-venv/bin:$PATH
 
 # Toolflow and board library, on the branch the RFSoC 4x2 was tested with.
 RUN git clone --depth 1 -b ${MLIB_BRANCH} https://github.com/casper-astro/mlib_devel.git /opt/casper/mlib_devel \
- && git clone --depth 1 https://github.com/Xilinx/device-tree-xlnx.git /opt/casper/device-tree-xlnx \
+ && git clone --depth 1 -b ${DT_BRANCH} https://github.com/Xilinx/device-tree-xlnx.git /opt/casper/device-tree-xlnx \
  && python3.8 -m venv /opt/casper-venv \
  && pip install --no-cache-dir --upgrade pip \
  && pip install --no-cache-dir -r /opt/casper/mlib_devel/requirements.txt
 
-# startsg.local points the toolflow at the mounted MATLAB and Vivado.
+# startsg.local points the toolflow at the mounted MATLAB and Vivado. The backend is
+# vitis, not vivado: a design with data converters also needs the device tree overlay
+# (.dtbo) that only the vitis step writes.
 RUN cd /opt/casper/mlib_devel \
  && printf '%s\n' \
       "export MATLAB_PATH=${MATLAB_ROOT}" \
       "export XILINX_PATH=${XILINX_ROOT}" \
       "export COMPOSER_PATH=${COMPOSER_ROOT}" \
       "export PLATFORM=lin64" \
-      "export JASPER_BACKEND=vivado" \
+      "export JASPER_BACKEND=vitis" \
       "export XLNX_DT_REPO_PATH=/opt/casper/device-tree-xlnx" \
       > startsg.local
 

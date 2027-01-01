@@ -14,7 +14,8 @@ import styles from '@site/src/components/reference/glossary.module.css';
 
 const LETTERS = [...new Set(TERMS.map((t) => t.letter))];
 const COURSES = TERMS.map((t) => t.course);
-const SHARED: [string, string][] = COURSES.some((c) => !c) && COURSES.some(Boolean) ? [['shared', `Shared by every course (${COURSES.filter((c) => !c).length})`]] : [];
+const SHARED: [string, string][] =
+  COURSES.some((c) => !c) && COURSES.some(Boolean) ? [['shared', `Shared by every course (${COURSES.filter((c) => !c).length})`]] : [];
 const DEFAULTS = {q: '', course: ''};
 
 const Item = React.memo(function Item({t}: {t: Entry}): React.ReactElement {
@@ -103,7 +104,15 @@ export default function Glossary(): React.ReactElement {
         </FilterBar>
         {!searching && (
           <nav className={styles.letters} aria-label="Jump to a letter">
-            {LETTERS.map((l) => (live.has(l) ? <a key={l} href={`#letter-${l === '#' ? 'other' : l.toLowerCase()}`}>{l}</a> : <span key={l}>{l}</span>))}
+            {LETTERS.map((l) =>
+              live.has(l) ? (
+                <a key={l} href={`#letter-${l === '#' ? 'other' : l.toLowerCase()}`}>
+                  {l}
+                </a>
+              ) : (
+                <span key={l}>{l}</span>
+              ),
+            )}
           </nav>
         )}
         <Found shown={found.length} total={TERMS.length} what="terms" onClear={() => setF(DEFAULTS)} />

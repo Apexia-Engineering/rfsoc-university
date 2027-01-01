@@ -1,0 +1,398 @@
+---
+title: "The ADC to DDR data path"
+sidebar_label: "11. ADC to DDR"
+sidebar_position: 11
+description: Build a capture path that records a known number of samples from an RF-ADC, size its FIFO from numbers you can defend, and make the hardware tell you when a sample was lost.
+tools: [ghdl, iverilog, cocotb, vivado]
+weight: core
+matters: Almost every RFSoC job starts with getting samples into memory. Engineers who can prove that none are missing are trusted with the rest.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+rfsoc_book:
+  chapters: [9, 10]
+  note: Chapter 9 covers what is inside the converter tile before the samples reach your logic, and chapter 10 shows complete receivers.
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import starterV from '!!raw-loader!./labs/capture/rtl/axis_capture.v';
+import starterVhd from '!!raw-loader!./labs/capture/rtl/axis_capture.vhd';
+import gapcheck from '!!raw-loader!./labs/capture/gapcheck.py';
+import capturePuzzle from './exercises/capture-overflow.wave.json';
+import gapTime from './figures/m11-gap-time.json';
+import gapPhase from './figures/m11-gap-phase.json';
+import slowReader from './figures/m11-slow-reader.json';
+import fifoFill from './figures/m11-fifo-fill.json';
+
+By the end of this module you can build a path that records exactly the number of samples you asked for, starting at a trigger, and that raises a flag if even one of them is lost. You can also say how deep its FIFO has to be, and show the sum.
+
+**You need:** modules 7 to 10 of this course, a working simulation toolchain from [S1](../s1-free-sim-tools), and the virtual environment active. The lab runs without Vivado and without a board. The last section builds the path for the RFSoC 4x2.
+
+## The one part that cannot wait
+
+An AXI stream has a polite way to slow a sender down: the receiver lowers TREADY. An RF-ADC takes no notice. The converter turns out a sample on every tick of its clock, and AMD's product guide says of the TREADY input on its streams that the IP core does not use it. So if the far side is busy for one clock, one <Term>beat</Term> is gone.
+
+Everything in this module follows from that:
+
+```mermaid
+flowchart LR
+  ADC["RF-ADC tile<br/>I and Q, 307.2 MHz"] --> C["axis_capture<br/>trigger, count,<br/>TLAST, overflow"]
+  C --> W["width converter<br/>32 to 128 bits"]
+  W --> F["stream FIFO<br/>two clocks"]
+  F --> D["AXI DMA<br/>300 MHz"]
+  D --> M["DDR"]
+```
+
+To the left of `axis_capture` nothing can wait. To the right of it everything can. A full FIFO lowers its TREADY, the width converter passes that back, and `axis_capture` is where "not ready" meets "cannot stop". **So that is the one place that can know a sample was lost, and it has to say so.** Put the check anywhere else and there is a stretch of the path that loses samples in silence.
+
+## What the block has to do
+
+| Job | Why |
+| --- | --- |
+| Wait for an arm, then for a trigger | Software is slow. The hardware has to pick the first sample |
+| Count | You asked for 16,384 samples, and you want 16,384 |
+| Raise <Term>TLAST</Term> on the last beat | The DMA ends its transfer there (module 7) |
+| Hold its output while TREADY is low | That is the AXI rule |
+| Set `overflow` when a beat has nowhere to go | The reason this block exists |
+| Set `gap` when the input skips a clock | Then the samples are not evenly spaced, although none was lost |
+
+The rule for an output register has come up before: it may take something new when it is empty, or when it is being emptied in this very clock.
+
+```verilog
+wire can_load = ~m_axis_tvalid | m_axis_tready;
+```
+
+With that wire, the overflow test is one line. A beat is wanted, and the register cannot take it:
+
+```verilog
+if (wanted & ~can_load) overflow <= 1'b1;
+```
+
+One design choice is open: what should happen after a loss? This block carries on until it has sent the number of beats you asked for. The packet then has the right length, TLAST arrives, the DMA finishes, and software finds the flag. A block that stops instead leaves the DMA waiting for ever, and you spend the evening on the wrong problem.
+
+<WaveDraw puzzle={capturePuzzle} />
+
+## Lab: finish the capture block
+
+`labs/capture/rtl/axis_capture` has the state machine and four gaps marked `TODO`. The test bench plays an RF-ADC that sends a counter and never looks at TREADY, and a DMA that stalls.
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/capture
+make test HDL=v        # or HDL=vhdl, or leave it out for both
+```
+
+Six tests have to pass. The two that matter most are a stall that the FIFO covers, where nothing may be missing, and a stall three times as long as the FIFO, where beats must be missing **and** the flag must be set.
+
+<details>
+<summary>The starter: <code>labs/capture/rtl/axis_capture</code></summary>
+
+<Tabs groupId="hdl">
+<TabItem value="verilog" label="Verilog">
+
+<CodeBlock language="verilog" title="rtl/axis_capture.v">{starterV}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="rtl/axis_capture.vhd">{starterVhd}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+</details>
+
+<Parsons
+  id="c120-capture-order"
+  title="A capture, in the right order"
+  prompt="Put the software's steps in order. One line does not belong."
+  lines={[
+    "ctrl.write(CAP_BEATS, n)",
+    "dma.transfer(buffer)",
+    "ctrl.write(CAP_ARM, 1)",
+    "while not ctrl.read(CAP_STATUS) & DONE: pass",
+    "dma.wait()",
+    "if ctrl.read(CAP_STATUS) & (OVERFLOW | GAP): raise RuntimeError",
+  ]}
+  distractors={[{text: "dma.register_map.S2MM_LENGTH = n", why: "transfer() already wrote the length, and in bytes. n counts samples of 4 bytes, so this would ask for a quarter of the data."}]}
+  swappable={[[0, 1], [4, 5]]}
+  explain="The DMA must be waiting before the first beat comes, so arm comes after transfer(). And a capture is not finished when the data is there. It is finished when the flags have been read."
+/>
+
+## How deep does the FIFO have to be?
+
+Two different things fill a FIFO. Only one of them can be cured with depth.
+
+### The reader goes away for a while
+
+The memory port is shared, and DDR has to refresh itself. So now and then the DMA stops. While it is away, beats pile up:
+
+$$
+\text{beats} = \frac{\text{rate in} \times \text{time away}}{\text{bytes in a beat}}
+$$
+
+This course's capture brings in one complex sample of 4 bytes at 307.2 MSPS, 1228.8 MB/s. Say the port is away for 5 µs:
+
+```bash
+python3 fifo_size.py stall --mbps 1228.8 --stall-us 5
+```
+
+```text
+384 beats of 16 bytes arrive in 5 us. Depth 1024 leaves a factor of two or more.
+reading at 3583 MB/s, the FIFO is empty again 2.61 us later
+```
+
+The 3583 MB/s is not the port's peak. AMD's guide for the AXI DMA lists a measured 74.64% of the theory for the write side in its default configuration, and 74.64% of 4800 MB/s is 3583. Longer bursts do better. Plan with the lower number.
+
+But where do the 5 µs come from? Nobody can give you that number for your system, because it depends on what else uses the memory. You have to measure it. The FIFO from AMD can show its fill level (`axis_wr_data_count`). Keep the largest value in a register, a <Term>high-water mark</Term>, let the system run with everything switched on, and read it.
+
+<Limits id="c120-fifo-high-water" />
+
+<NumericAnswer
+  id="c120-fifo-depth"
+  title="A longer stall"
+  prompt="The same path, 1228.8 MB/s in beats of 16 bytes. You measure stalls of up to 20 µs. How many beats pile up?"
+  answer={1536}
+  tolerance={1}
+  unit="beats"
+  traps={[
+    {value: 6144, why: "That counts samples of 4 bytes. Four of them travel in one beat."},
+    {value: 24576, why: "That is the number of bytes. Divide by the 16 bytes of a beat."},
+  ]}
+  explain="1228.8 bytes per µs x 20 µs = 24,576 bytes, and 24,576 / 16 = 1536 beats. The next power of two with a factor of two in hand is 4096."
+/>
+
+### The reader is too slow, always
+
+Now the average is the problem. A receiver that decimates by 2 makes 9830.4 MB/s, and one memory port of 128 bits at 300 MHz takes 4800 MB/s at the very best.
+
+<Plot data={fifoFill} alt="Fill of a FIFO over 13.3 microseconds for three memory sides. With one port of 4800 megabytes a second the fill rises in a straight line to 67 kilobytes and crosses a line at 65.5 kilobytes just before the end. With two ports it creeps up to 3 kilobytes. With PL DDR4 it stays at zero." caption="Computed from the rates. With one port the FIFO fills in a straight line. A FIFO of 4096 beats is full after 13.03 µs, so a capture of 32,768 samples, 13.33 µs long, loses a few hundred of them near its end." />
+
+A FIFO in front of a slow reader only sets **how long it takes until samples are lost**. That makes the most treacherous kind of bug: short captures are perfect, long ones are not, and the tests were all short.
+
+<Quiz
+  id="c120-deeper-fifo"
+  title="Twice the depth"
+  questions={[
+    {
+      prompt: "A design loses samples in every capture longer than 20 µs. You double the FIFO. What do you expect?",
+      choices: [
+        {text: "No more losses", why: "Only if stalls were the cause. Losses that always begin at the same length point at the average rate."},
+        "Losses begin at about 40 µs",
+        {text: "Losses begin at 20 µs, as before", why: "The FIFO now takes twice as long to fill, so they start later."},
+      ],
+      answer: 1,
+      explain: "The fill rises in a straight line, so double the depth is double the time. This is also a good experiment: if the onset moves with the depth, the reader is too slow on average. If the losses become rare but stay random, it was stalls.",
+    },
+  ]}
+/>
+
+### When writer and reader have the same width
+
+There is a third case, and it looks harmless. The stream is 32 bits wide on both sides of the FIFO, 307.2 MHz in and 300 MHz out. That is only 2.3% too slow.
+
+```bash
+python3 fifo_size.py clocks --in 307.2 --out 300 --depth 1024
+```
+
+```text
+43691 beats go through, then one in every 42.67 is lost: 7.2 million a second
+```
+
+<GutCheck
+  id="c120-gut-slow-reader"
+  title="A tone with company"
+  ask="DAC_A sends one tone at 1300 MHz. This is the end of a long capture. Somebody says the DAC has an image problem. What do you say?"
+  call="wrong"
+  callWhy={{
+    believe: "Look at where the strongest line is. The DAC's frequency is right to parts per million, and this line is 1.7 MHz off.",
+    check: "You can already do better. The lines stand at equal distances, and the tone is not where you put it. What makes both at once?",
+  }}
+  reasons={[
+    "The tone reads 1301.7 MHz and not 1300: samples are missing, regularly, so the record runs faster than the signal did",
+    {text: "The lines are harmonics of the tone", why: "Harmonics of 1300 MHz fold to places far apart. These lines are 7.37 MHz from each other."},
+    {text: "The noise floor is too high", why: "Between the lines it is where it should be. The lines are the problem."},
+  ]}
+  reason={0}
+  tell="When a tone is at the wrong frequency and the frequency plan is right, I ask whether the samples are really one sample period apart. Here one in 42.67 is gone, so the tone seems to turn 2.4% faster: 71.2 MHz from the centre becomes 72.9. The lines are 7.2 MHz apart, times the same 2.4%. And 7.2 MHz is the difference between the two clocks, 307.2 and 300. A spacing that equals the difference of two clocks in the design is as good as a signature."
+>
+
+<Plot data={slowReader} alt="Spectrum from 1076 to 1382 MHz with one strong line at 1301.7 MHz at minus 12.8 dBFS and lines on both sides every 7.37 MHz, the nearest at minus 24 and minus 28 dBFS, falling away with distance." caption="Simulated: one 1300 MHz tone through a FIFO that is written at 307.2 MHz and read at 300 MHz, 32,768 samples taken after the FIFO had filled." />
+
+</GutCheck>
+
+The cure costs nothing: make the memory side wider, as the width converter in our path does. Four samples in a beat need only 76.8 MHz on the other side, and there are 300.
+
+## PS DDR or PL DDR?
+
+The RFSoC 4x2 has two DDR4 memories. One belongs to the processor and one hangs on the programmable logic. Both are 64 bits wide at 2400 MT/s, 19,200 MB/s in theory.
+
+```bash
+python3 fifo_size.py rates
+```
+
+```text
+setting                              MB/s  of one port  of DDR4 peak
+one ADC, I/Q, decimate by 16       1228.8          26%            6%
+one ADC, I/Q, decimate by 8        2457.6          51%           13%
+one ADC, I/Q, decimate by 4        4915.2         102%           26%
+one ADC, I/Q, decimate by 2        9830.4         205%           51%
+one ADC, real, no decimation       9830.4         205%           51%
+four ADCs, I/Q, decimate by 2     39321.6         819%          205%
+one port: 128 bits at 300 MHz = 4800 MB/s. DDR4: 64 bits at 2400 MT/s = 19200 MB/s
+```
+
+| | PS DDR through an HP port | PL DDR through its own controller |
+| --- | --- | --- |
+| Most you can hope for | 4800 MB/s per port at 300 MHz; the ports stop at 333 MHz | About 17,000 MB/s: AMD's guide gives 89% for long runs of writes |
+| Who else uses it | Linux, the processor, the display, every other port | Nobody, unless you let them |
+| Getting at the data | It is already in the processor's memory | Read it back through the PL, later and more slowly |
+| What it costs | One port | A memory controller, its pins, its clock, and a harder timing problem |
+
+Take PS DDR for anything that fits one port with room to spare. Take PL DDR when the sum says so, not before. And look at the last row of the output again: **all four ADCs at decimate by 2 do not fit into any DDR on this board.** Four times 9.8 GB/s is 39.3 GB/s. Both memories together, at a peak that nothing ever reaches, make 38.4. Such a system records into UltraRAM for some microseconds, decimates more, or sends the data away over the 100G port.
+
+<Limits id="c120-port-load" />
+
+<NumericAnswer
+  id="c120-longest-capture"
+  title="The longest single transfer"
+  prompt="The AXI DMA's length register can be at most 26 bits wide, and it counts bytes. How long is the longest capture of 4-byte samples at 307.2 MSPS in one simple transfer, in milliseconds?"
+  answer={54.6}
+  tolerance={0.1}
+  unit="ms"
+  traps={[
+    {value: 218.5, why: "That takes the length as a number of samples. The register counts bytes, and a sample has 4."},
+    {value: 27.3, why: "26 bits reach 2^26 − 1, about 67.1 million bytes. This answer uses 2^25."},
+  ]}
+  explain="2^26 − 1 bytes hold 16,777,215 whole samples, and 16,777,215 / 307.2 million a second = 54.6 ms. Longer records need a list of transfers, which is what scatter-gather is for (F7)."
+/>
+
+## What a gap looks like
+
+Module 7 showed a lost beat in the spectrum: wide skirts under the tone. Look at the same kind of loss in time:
+
+<Plot data={gapTime} alt="Forty samples of the real part of a tone, with no visible break at sample 2000 where twenty samples are missing" caption="Simulated: 20 samples are missing at the marked place. Cover the label and try to find it." />
+
+You cannot see it, and that is the point. A tone at 71.2 MHz has only 4.3 samples in a cycle, so two neighbours always look like noise next to each other. In the **phase** it cannot hide. Take out the turning that the tone does anyway, and what is left is flat until the gap:
+
+<Plot data={gapPhase} alt="Phase against sample number. It is flat at zero degrees from sample 0 to 2000, drops by 131 degrees within one sample, and stays flat at minus 131 degrees to the end." caption="Simulated, the same capture. The step is at sample 2000, and its height says how much is missing." />
+
+The step is $f \times n$ turns for $n$ lost samples and $f$ cycles per sample. `gapcheck.py` measures both and lists the gaps that fit:
+
+```bash
+python3 gapcheck.py --demo
+```
+
+```text
+clean:
+4096 samples, tone at +71.200 MHz from the centre, 57 dB above the noise
+no phase jumps: nothing is missing, or only whole turns are
+
+20 samples lost at 2000:
+4096 samples, tone at +71.200 MHz from the centre, 57 dB above the noise
+1 phase jump:
+  sample 2000: -131 degrees
+  gaps that fit, in beats of 4: [20]
+
+the same loss, with the tone at fs / 4:
+4096 samples, tone at +76.800 MHz from the centre, 57 dB above the noise
+no phase jumps: nothing is missing, or only whole turns are
+```
+
+<GutCheck
+  id="c120-gut-blind-tone"
+  title="Two witnesses"
+  ask="A capture path reports overflow. A colleague runs the gap finder on the same capture, with a tone at 1305.6 MHz and the NCO at 1228.8 MHz, and it finds nothing. He concludes that the overflow flag has a bug. Do you agree?"
+  call="wrong"
+  callWhy={{
+    believe: "Work out how far the tone turns in one beat of four samples before you acquit the FIFO.",
+    check: "Worth checking, but the numbers on the screen already decide it. How far is the tone from the centre, as a share of 307.2 MHz?",
+  }}
+  reasons={[
+    "The tone is fs/4 from the centre, so it makes exactly one turn in a beat of 4 samples, and whole lost beats leave no phase jump",
+    {text: "The gap finder needs more samples", why: "It found a gap of 20 in 4096 samples a moment ago. Only the tone is different."},
+    {text: "The tone is too weak to judge by", why: "It stands 57 dB above the noise. That is plenty."},
+  ]}
+  reason={0}
+  tell="1305.6 minus 1228.8 is 76.8, and 76.8 times 4 is 307.2. I do that sum before I choose a test tone. Losses come in whole beats, so a tone that turns a whole number of times in a beat is blind to them. Keep away from multiples of fs/4 here, and of fs/8 in a path with 8 samples in a beat. Then believe the flag: it sits where the loss happens."
+>
+
+```text
+CAP_STATUS 0110     done, overflow, no gap in the input
+
+4096 samples, tone at +76.800 MHz from the centre, 57 dB above the noise
+no phase jumps: nothing is missing, or only whole turns are
+```
+
+The second part is what `gapcheck.py --demo` prints for its last case. The first line decodes a status word of this lab's design.
+
+</GutCheck>
+
+<details>
+<summary>The gap finder: <code>labs/capture/gapcheck.py</code></summary>
+
+<CodeBlock language="python" title="labs/capture/gapcheck.py">{gapcheck}</CodeBlock>
+
+</details>
+
+<FieldNote>Put a switch in front of the capture block that replaces the samples with a counter. A tone tells you that something is missing. A counter tells you what, in every case, with no arithmetic and no blind spot. Our test bench does nothing else.</FieldNote>
+
+## Build it for the board
+
+`labs/rf-build` holds the Vivado design for this module and the next four. It is one Tcl script, and these are its lines for the capture path:
+
+```tcl
+bus axis_capture/m_axis widen/S_AXIS
+bus widen/M_AXIS        cap_fifo/S_AXIS
+bus cap_fifo/M_AXIS     axi_dma/S_AXIS_S2MM
+bus axi_dma/M_AXI_S2MM  mem_bus/S00_AXI
+bus mem_bus/M00_AXI     ps/S_AXI_HP0_FPD
+```
+
+Our own `axis_fifo` from the lab stays in the simulator. In Vivado the script uses AMD's AXI4-Stream Data FIFO with independent clocks, because that block brings the timing constraints for its clock crossing with it, and ours has none. Its depth is 4096 beats. That is 65,536 bytes, or 53 µs of signal at this rate. It costs 17 block RAMs: 128 bits of data, 16 of TKEEP and one of TLAST, and a block RAM that is 4096 deep is 9 bits wide.
+
+```bash
+cd ../rf-build
+make test SRC=rtl      # Vivado: your axis_capture, not the reference
+```
+
+ADC_A is the upper converter of tile 226. A dual tile sends I and Q on two streams, so its samples come on `m22_axis` (I) and `m23_axis` (Q), and a small block, `iq_select`, joins them in the very first clock. On the board, [module 15](./15-capstone-spectrum-analyzer.mdx) has a Python driver for the whole design. A capture is one call:
+
+```python
+board.play([(1300.0, 0.25)])      # DAC_A, looped to ADC_A
+x = board.capture(16384)          # raises an exception if a sample is missing
+```
+
+<Ask id="c120-ask-capture-path" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/capture` for your language.
+- [ ] You can say, for your design, the rate in, the rate out at 75% of the port's peak, and how long the FIFO lasts.
+- [ ] `python3 gapcheck.py --demo` prints the three cases above, and you can explain the third.
+- [ ] On the board: a capture of 16,384 samples of the 1300 MHz loopback tone shows no phase jump, and `CAP_STATUS` reads 0x2: done, and no other bit.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The DMA never finishes | No TLAST, or no trigger | Read `CAP_STATUS`. Busy and not done means it still waits: is a waveform playing that can trigger it? |
+| `overflow` is set in every capture, whatever its length | The memory side is not running, or its reset never ends | ILA on the FIFO's output: is TREADY ever high? |
+| `overflow` only in long captures | The reader is slower than the writer on average | Do the sum. Widen the memory side or decimate more |
+| `overflow` now and then | Stalls | Read the high-water mark, then add depth |
+| `gap` is set | The input skipped a clock | In this design it cannot, unless the ADC tile restarted during the capture |
+| The flags are clean and the spectrum has skirts | Something loses samples in front of `axis_capture`, or the generator is bad | Send the counter. If the counter is clean, look at the signal |
+
+## What to remember
+
+- An RF-ADC ignores TREADY. The first block after it must take every beat, or say that it did not.
+- Depth cures stalls. It never cures a reader that is slower on average: it only moves the loss to longer captures.
+- Do the sum in bytes per second before you draw the block design. One PS port carries one ADC at decimate by 8 with ease, and not at decimate by 4.
+- A missing sample is invisible in time, looks like a bad clock in a spectrum, and is a clean step in phase.
+- A capture is finished when its flags have been read.
+
+<Sources
+  from={{}}
+  note={<>AMD PG269 v2.6, <i>Zynq UltraScale+ RFSoC RF Data Converter</i> (stream ports of the RF-ADC, TREADY not used, interface data rates). AMD PG021, <i>AXI DMA</i> (length register, measured throughput). AMD PG085, <i>AXI4-Stream Infrastructure IP Suite</i> (data FIFO, data counts). AMD DS926 (PS-PL interface frequency limit). AMD PG150, <i>UltraScale Architecture-Based FPGAs Memory IP</i> (bus efficiency). AMD's RFSoC 4x2 base design in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (DDR4 and port settings). Real Digital, <i>RFSoC 4x2 Reference Manual</i>, Rev A6 (ADC pin table).</>}
+/>

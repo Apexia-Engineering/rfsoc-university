@@ -64,7 +64,16 @@ export function ZoneList({entry, at}: {entry: LimitEntry; at?: number}): React.R
   );
 }
 
-export const LimitRow = React.memo(function LimitRow({entry, startOpen = false}: {entry: LimitEntry; startOpen?: boolean}): React.ReactElement {
+export const LimitRow = React.memo(function LimitRow({
+  entry,
+  showCourse,
+  startOpen = false,
+}: {
+  entry: LimitEntry;
+  /** Name the course on the row: for lists that are not grouped by course. */
+  showCourse: boolean;
+  startOpen?: boolean;
+}): React.ReactElement {
   const [open, setOpen] = useState(startOpen);
   const [raw, setRaw] = useState('');
   const inputId = useId();
@@ -84,7 +93,8 @@ export const LimitRow = React.memo(function LimitRow({entry, startOpen = false}:
         </button>
       </h3>
       <p className={styles.context}>
-        <span className={styles.code}>{codeOf(entry.course)}</span> {entry.context && <Rich>{entry.context}</Rich>}
+        {showCourse && <span className={styles.code}>{codeOf(entry.course)} </span>}
+        {entry.context && <Rich>{entry.context}</Rich>}
       </p>
       <ZoneBar entry={entry} value={mine} />
       <div className={styles.mine}>
@@ -120,7 +130,9 @@ export const LimitRow = React.memo(function LimitRow({entry, startOpen = false}:
             </span>
           </p>
         )}
-        {raw.trim() && mine === null && !/^[-−+.]?$/.test(raw.trim()) && <p className={styles.says}>That is not a number yet. Digits, a point and a minus sign are enough; 1e-9 works too.</p>}
+        {raw.trim() && mine === null && !/^[-−+.]?$/.test(raw.trim()) && (
+          <p className={styles.says}>That is not a number yet. Digits, a point and a minus sign are enough; 1e-9 works too.</p>
+        )}
       </div>
       <div id={bodyId} className={styles.more} hidden={!open}>
         {open && (

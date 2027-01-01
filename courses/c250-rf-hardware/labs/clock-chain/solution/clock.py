@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Phase noise through a clock chain. Needs NumPy.
 
-    python3 solution/clock.py                   the RFSoC 4x2's tile reference, piece by piece
+    python3 solution/clock.py                   the 491.52 MHz tile reference, piece by piece
     python3 solution/clock.py --pfd 245.76      the same with a faster phase detector
     python3 solution/clock.py --loops            the same with other loop bandwidths
     python3 solution/clock.py --limits          one clock, four honest jitter numbers

@@ -12,7 +12,7 @@
 
 Rules (AMD PG269, DS926): a whole number of SYSREF periods must fit the slowest common pattern of
 all those clocks, so SYSREF divides the greatest common divisor of fs/16 and of each PL clock. It
-lies between 0.4 and 10 MHz, and a pulse is at least 50 ns wide.
+is at least 0.4 MHz and below 10 MHz, and a pulse is at least 50 ns wide.
 """
 from __future__ import annotations
 
@@ -38,8 +38,8 @@ def limit(fs: list[F], pl: list[F]) -> F:
 
 def problems(sysref: F, fs: list[F], pl: list[F]) -> list[str]:
     out = []
-    if sysref > HIGH:
-        out.append(f"{float(sysref):g} MHz is above 10 MHz")
+    if sysref >= HIGH:
+        out.append(f"{float(sysref):g} MHz is not below 10 MHz")
     if sysref < LOW:
         out.append(f"{float(sysref):g} MHz is below 0.4 MHz")
     for name, f in [(f"fs/16 of {float(f):g} MSPS", f / 16) for f in fs] + [(f"the PL clock {float(p):g} MHz", p) for p in pl]:
@@ -52,7 +52,7 @@ def problems(sysref: F, fs: list[F], pl: list[F]) -> list[str]:
 def legal(fs: list[F], pl: list[F]) -> list[F]:
     """Every legal SYSREF, fastest first."""
     top = limit(fs, pl)
-    first, last = -(-top // HIGH), top // LOW
+    first, last = top // HIGH + 1, top // LOW
     return [top / n for n in range(int(first), int(last) + 1)]
 
 
@@ -72,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if bad else 0
     top, ok = limit(args.fs, args.pl), legal(args.fs, args.pl)
     print(f"SYSREF must divide {float(top):g} MHz")
-    print(f"{len(ok)} choices from 0.4 to 10 MHz, the fastest: " + ", ".join(f"{float(f):g}" for f in ok[:6]) + " MHz")
+    print(f"{len(ok)} choices from 0.4 MHz to just below 10 MHz, the fastest: " + ", ".join(f"{float(f):g}" for f in ok[:6]) + " MHz")
     return 0
 
 

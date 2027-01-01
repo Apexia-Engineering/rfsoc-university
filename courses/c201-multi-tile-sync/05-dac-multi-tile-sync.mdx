@@ -1,0 +1,261 @@
+---
+title: DAC multi-tile sync
+sidebar_label: "5. DAC multi-tile sync"
+sidebar_position: 5
+description: Align DAC tiles and their digital mixers, separate DAC skew from ADC skew when you only have loopback cables, and know which faults a loopback can never show.
+tools: [python, pynq]
+weight: useful
+matters: Transmit alignment is harder to see than receive alignment, and the usual way to check it can report zero while both halves are wrong.
+board_check: pending
+engineer_review: pending
+---
+
+By the end of this module you can run <Term>MTS</Term> on DAC tiles, line up their <Term>NCO</Term>s so that the phase between outputs is the same after every restart, and pull DAC skew and ADC skew apart from a handful of loopback measurements. You will also know two faults that a loopback hides completely.
+
+**You need:** Python 3 with NumPy. [Module 3](./03-mts-ip-and-driver.mdx) explains the driver and [module 4](./04-measuring-alignment.mdx) the measurements. The Python for the board needs PYNQ 4.1.0 or newer.
+
+## The same problem, run backwards
+
+A DAC tile has the ADC tile's parts in reverse: your logic writes words into a FIFO, and the tile's own clock reads them and plays them out. The same dividers and pointers start at random, so the same cure applies. The measurement runs the other way round:
+
+| | ADC group | DAC group |
+| --- | --- | --- |
+| Tagged by | the analog SYSREF, on a sample | the PL SYSREF, on a word of your data |
+| Counted in | the logic, from PL SYSREF | the tile, from the analog SYSREF |
+| A late PL SYSREF makes the latency | read shorter | read longer |
+| Margin for a target latency (PG269) | whole words: samples per clock × decimation | 16 sample clocks |
+
+The call is the same with `xrfdc.DAC_TILE`, and so is the log, with `DAC` in front. Run the DAC group first and then the ADC group. They are two separate calls with two separate configurations, and neither knows about the other.
+
+One condition is yours alone. MTS makes the tiles' *delays* equal. It does not make you feed them equal data. All DAC streams must carry the same sample on the same clock edge, which means one source that is started once and fans out. Two waveform players released by two separate writes from software are two clocks or two thousand apart, and no driver call will fix it.
+
+<Quiz
+  id="c201-dac-own-logic"
+  title="Your half of the job"
+  questions={[
+    {
+      prompt: "After DAC sync, two outputs differ by 3 fabric clocks, the same after every restart. The driver returns 0 and both latencies match. Where do you look?",
+      choices: [
+        {text: "At the DAC FIFOs: sync failed", why: "A FIFO error would change from start to start, and the matching latencies say that the FIFOs are equal."},
+        "At the logic in front of the DACs: one path has 3 more pipeline registers than the other",
+        {text: "At the output cables", why: "3 clocks of 2 ns are about 1.3 m of cable. You would have noticed."},
+      ],
+      answer: 1,
+      explain: "Whole clocks that never change are a pipeline difference. They come from the source code, and they are as repeatable as the source code.",
+    },
+  ]}
+/>
+
+## You need a receiver, and it has skew too
+
+To see a DAC you need something to catch its output. On one board that is an ADC, and now the reading holds two skews: the DAC pair's and the ADC pair's.
+
+<GutCheck
+  id="c201-gut-paired-loopback"
+  title="Four straight cables"
+  call="check"
+  callWhy={{
+    believe: "The sum is zero. The claim is about the two parts, and a sum does not tell you its parts.",
+    wrong: "The boards may well be aligned. Zero is what you would see then, too.",
+  }}
+  reasons={[
+    "Each reading is DAC skew plus ADC skew, so a DAC tile 8 samples late and an ADC tile 8 samples early give exactly this",
+    {text: "0.2 ps is below the noise limit", why: "With thousands of samples and a strong tone it is not. Work it out with module 4's formula."},
+    {text: "The cables should add several picoseconds", why: "They do: the other rows show a few. This is the one that happens to be small."},
+  ]}
+  reason={0}
+  tell="I count unknowns. Four cables give three differences, and there are three DAC skews and three ADC skews in them. Move one cable: connect DAC tile 1 to ADC tile 0 and look again. If zero stays zero, both are right. If 8 samples appear, two faults were hiding each other."
+>
+
+DAC tile $n$ is cabled to ADC tile $n$, for all four tiles. Skew against the first pair, simulated:
+
+| Path | Skew |
+| --- | --- |
+| DAC 1 to ADC 1 | +0.2 ps |
+| DAC 2 to ADC 2 | +3.3 ps |
+| DAC 3 to ADC 3 | −6.6 ps |
+
+"All DAC tiles and all ADC tiles are aligned."
+
+</GutCheck>
+
+There are three ways out. Pick the cheapest one that your cables allow.
+
+1. **Use one ADC tile as the receiver.** Converters in one tile are aligned by construction. Connect DAC tile A to converter 0 and DAC tile B to converter 2 of the same ADC tile, and the ADC side drops out.
+2. **Use one DAC output and a splitter.** Feed two ADC tiles from one output, and the DAC side drops out. Now you are measuring ADC tiles.
+3. **Patch every DAC to every ADC** with the same cable, one at a time, and do the sums.
+
+For the third, call the skews $d_i$ and $a_j$. Every reading is $m_{ij} = d_i + a_j + c$, where $c$ is the cable and everything else that is common. The average along row $i$ is $d_i$ plus a constant, and the average down column $j$ is $a_j$ plus a constant. `separate()` in the lab does it:
+
+```python
+import numpy as np
+import skew                                     # labs/skew/skew.py
+
+m = np.array([[2300.0, 2305.0],                 # rows: DAC tiles 0 and 1
+              [2503.5, 2508.5]])                # columns: ADC tiles 0 and 1, readings in ps
+dac, adc = skew.separate(m)
+print(dac, adc)
+```
+
+```text
+[  0.  203.5] [0. 5.]
+```
+
+DAC tile 1 is 203.5 ps late, and ADC tile 1 is 5 ps late.
+
+<NumericAnswer
+  id="c201-separate"
+  title="Two DACs, two ADCs"
+  prompt="Delays in ps: DAC 0 to ADC 0 reads 4100, DAC 0 to ADC 1 reads 3850, DAC 1 to ADC 0 reads 4350, DAC 1 to ADC 1 reads 4100. How late is DAC 1 against DAC 0, in ps?"
+  answer={250}
+  tolerance={0.5}
+  unit="ps"
+  traps={[
+    {value: 0, why: "That compares the two straight paths, DAC 0 to ADC 0 and DAC 1 to ADC 1. Their skews cancel. Compare the DACs at the same ADC."},
+    {value: -250, why: "That is ADC 1 against ADC 0. Read down a column, not along a row."},
+    {value: 500, why: "That is the sum of both columns' differences. Average them."},
+  ]}
+  explain="At ADC 0: 4350 − 4100 = 250. At ADC 1: 4100 − 3850 = 250. DAC 1 is one sample late at 4000 MSPS, and ADC 1 is one sample early. The straight paths both read 4100 and looked perfect."
+/>
+
+## Mixers start at random too
+
+So far everything was delay. If your channels use the tiles' digital mixers, there is a second problem, and MTS does not touch it. Each mixer has an <Term>NCO</Term>, a digital oscillator that starts turning when it is switched on. Two NCOs at the same frequency that start at different moments keep a fixed angle between them for ever, and it is a new angle after every restart.
+
+In the phase-against-frequency plot of module 4 this is the flat line: the slope says 0 ps and the value at 0 Hz says 65 degrees, or 140, or anything else.
+
+The cure uses SYSREF once more. A mixer setting can be told to wait for an <Term>update event</Term>, and the event can be SYSREF. Write the same frequency and a phase reset into every mixer, then let one SYSREF edge apply them all at once.
+
+There is one catch, and it is the reason for the odd-looking sequence below. SYSREF never stops ticking, and your program needs milliseconds to write sixteen mixers. An edge that arrives halfway through would update the first eight now and the rest one SYSREF period later. So close the gate first, write, then open it:
+
+<Parsons
+  id="c201-nco-sync-order"
+  prompt="Put the NCO sync in order. `dac_cfg` and `adc_cfg` are the results of the two tile syncs, and `blocks` holds every DAC converter with a mixer. One line does not belong."
+  lines={[
+    "rf.MTS_Sysref_Config(dac_cfg, adc_cfg, xrfdc.MTS_SYSREF_DISABLE)   # close the gate",
+    "for block in blocks:",
+    "    block.MixerSettings['EventSource'] = xrfdc.EVNT_SRC_SYSREF",
+    "    block.MixerSettings['Freq'] = 1228.8",
+    "    block.ResetNCOPhase()",
+    "rf.MTS_Sysref_Config(dac_cfg, adc_cfg, xrfdc.MTS_SYSREF_ENABLE)    # the next edge applies it all",
+    "sleep(0.1)",
+    "rf.MTS_Sysref_Config(dac_cfg, adc_cfg, xrfdc.MTS_SYSREF_DISABLE)   # and close it again",
+  ]}
+  distractors={[{text: "    block.UpdateEvent(xrfdc.EVENT_MIXER)", why: "That asks for the update now, one converter at a time. With SYSREF as the source, the driver refuses: 'Invalid Event Source, this should be issued external to the driver'."}]}
+/>
+
+Set the event source before the frequency. If the source is still the old one when you write the frequency, the change may take effect at once, in that one mixer.
+
+Do the same for the ADC mixers, where the frequency carries a minus sign for down-conversion. Gen 3 parts also have input pins, `dac0_sysref_gate` and its siblings, that open and close the gate from your logic, for designs that must hop in microseconds.
+
+### Choose a frequency that forgives
+
+How wrong is a mixer that catches the next edge instead? In one SYSREF period it turns $f_\text{NCO}/f_\text{SYSREF}$ times. Whole turns do not matter. Only the fraction does:
+
+| NCO | SYSREF | Turns per SYSREF period | Error if one edge late |
+| --- | --- | --- | --- |
+| 1000 MHz | 7.68 MHz | 130.208 | 75° |
+| 1228.8 MHz | 7.68 MHz | 160 | 0° |
+| 1000 MHz | 5 MHz | 200 | 0° |
+
+An NCO frequency that is a whole multiple of SYSREF meets every SYSREF edge at the same angle. It does not matter which edge resets it, today or after the next power cycle, so the phase against anything else locked to SYSREF comes back the same.<FieldNote>If the radio does not care about 228.8 MHz, pick the multiple. Two boards, or the same board on two days, then agree without a phase calibration. If it does care, put the coarse step in the NCO and the remainder in your logic, where you control the phase.</FieldNote>
+
+<NumericAnswer
+  id="c201-nco-late-edge"
+  title="One edge late"
+  prompt="SYSREF is 7.68 MHz and the NCOs run at 900 MHz. One tile applied its phase reset one SYSREF period after the others. How many degrees apart are they?"
+  answer={67.5}
+  tolerance={0.2}
+  unit="degrees"
+  traps={[
+    {value: 117.19, why: "900 / 7.68 = 117.19 is the number of turns. Drop the whole turns and convert the rest, 0.1875, to degrees."},
+    {value: 42187.5, why: "That is the full angle. Take off the 117 whole turns."},
+    {value: 0, why: "Only if 900 MHz were a whole multiple of 7.68 MHz. 900 / 7.68 is 117.1875."},
+  ]}
+  explain="900 / 7.68 = 117.1875 turns. 0.1875 x 360 = 67.5 degrees. At 898.56 MHz, which is 117 x 7.68, the same mistake would be invisible."
+/>
+
+<GutCheck
+  id="c201-gut-slope-left"
+  title="Still a few degrees"
+  call="believe"
+  callWhy={{
+    check: "A swap of two cables would confirm it, and you should do that once. But the numbers already have the shape of a cable.",
+    wrong: "An NCO error would be the same at all three frequencies. This one grows in step with frequency.",
+  }}
+  reasons={[
+    "The phase is proportional to frequency and passes through zero, so the NCOs are aligned and about 2 mm of cable is left",
+    {text: "3 degrees is within the noise", why: "The three readings fit a line to a tenth of a degree, so the noise is far smaller than that."},
+    {text: "The NCOs are 3 degrees apart", why: "Then it would be 3 degrees at 1800 and 2700 MHz too."},
+  ]}
+  reason={0}
+  tell="I divide each phase by its frequency. 3.1 / 900, 6.3 / 1800 and 9.3 / 2700 are all 0.0034 to 0.0035 degrees per MHz. A constant ratio is a delay: 9.6 ps. An NCO would give a constant phase. Ten seconds with a pencil, and nobody rewrites the NCO code."
+>
+
+Two DAC tiles after MTS and NCO sync, into one ADC tile:
+
+| RF frequency | 900 MHz | 1800 MHz | 2700 MHz |
+| --- | --- | --- | --- |
+| Phase between the outputs | −3.1° | −6.3° | −9.3° |
+
+"The NCO reset is off by three degrees. I will look at the event code."
+
+</GutCheck>
+
+<Limits id="c201-dac-phase-after-sync" />
+
+## What a loopback cannot see
+
+Here is the quiet one. Pin both latencies with targets, and let PL SYSREF arrive where its flip-flop cannot decide, as in module 2. On some starts it is caught one clock late:
+
+```bash
+cd courses/c201-multi-tile-sync/labs/mts-model
+python3 mts_model.py --loopback --arrival 1660 --boots 6
+```
+
+```text
+SIMULATED open MTS design, ZCU208 and RFSoC 4x2: targets pinned, PL SYSREF arrives at 1660 ps
+boot   DAC, T1   ADC, T1   DAC + ADC, T1
+   1       112       112         224
+   2       112       112         224
+   3       112       112         224
+   4       120       104         224
+   5       112       112         224
+   6       112       112         224
+```
+
+The DAC group and the ADC group both time themselves from the same PL SYSREF, in opposite directions. When it is caught late, data leaves the DACs 8 samples earlier and arrives from the ADCs 8 samples later, measured against the antenna side. In the sum, the two errors cancel exactly.
+
+So a loopback that reads the same on 500 starts proves that DAC plus ADC is constant. It does not prove that either of them is. The moment something outside joins in, such as a second board, a time stamp or an external trigger, the 2 ns reappear. To see them on one board, compare with something that does not pass through both converters: trigger an external signal from a logic pin that is timed from PL SYSREF and capture it with the ADC, or watch the DAC with an oscilloscope triggered by the analog SYSREF.
+
+<Ask id="c201-ask-loopback-proof" />
+
+## Check your work
+
+- [ ] You can explain why straight loopback cables cannot prove that DACs and ADCs are both aligned.
+- [ ] From four loopback delays you can find the DAC skew and the ADC skew.
+- [ ] You can put an NCO sync in order and say why the gate closes first.
+- [ ] You can say whether an NCO frequency is forgiving for a given SYSREF.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Outputs differ by a phase that is the same at every frequency | NCOs not reset together | Run the sequence above for all DAC mixers in one pass |
+| The phase is right for half of the tiles | An edge arrived while you were writing | Close the gate with `MTS_SYSREF_DISABLE` first |
+| `Invalid Event Source ... should be issued external to the driver` | `UpdateEvent` was called with SYSREF as the source | Remove it. Opening the gate is the event |
+| No change at all after the sequence | The gate never opened, or SYSREF has been stopped at the clock chip | Enable the receiver after writing, and keep SYSREF running until then |
+| A DAC skew of whole clocks that never changes | Different pipeline lengths in your logic | Make one source fan out with equal registers |
+
+## What to remember
+
+- DAC sync is ADC sync backwards: PL SYSREF tags, the analog SYSREF counts.
+- A loopback reads DAC skew plus ADC skew. Use one tile on one side, or patch crosswise.
+- MTS aligns time. NCO phase is separate: close the gate, write all mixers, open the gate.
+- NCO frequencies that are multiples of SYSREF come back with the same phase every time.
+- A loopback cannot see a late PL SYSREF. Only something outside the loop can.
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter/Digital-Feature-Synchronization">PG269</a> v2.6: Digital Feature Synchronization, Dynamic Update Events, MTS Sequencing (use case 1), Gating Analog SYSREF with Real-Time Signals, and the margins for a target latency. AMD's RF-DC driver source, <code>xrfdc_mts.c</code> and <code>xrfdc_dp.c</code>, in <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a>. The order of the NCO steps follows PG269 and the fine mixer notebook of <a href="https://github.com/strath-sdr/rfsoc_mts">strath-sdr/rfsoc_mts</a>. The argument about loopbacks follows from AMD <a href="https://docs.amd.com/r/en-US/xapp1349-rfdc-subsystems">XAPP1349</a>'s description of the counters, and is checked in our model, not on a board.</>}
+/>

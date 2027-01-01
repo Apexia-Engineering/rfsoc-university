@@ -1,0 +1,332 @@
+---
+title: "EMI, shielding and test fixtures"
+sidebar_label: "6. EMI and fixtures"
+sidebar_position: 6
+description: Size seams, vents and cable entries so that a box really shields, understand why a closed box can amplify, and take connectors, traces and your own hands out of an RF measurement.
+weight: useful
+matters: A spur that comes and goes when someone moves a cable can cost a week. The two skills on this page, keeping fields where they belong and knowing where your measurement ends, are what shortens it.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/fixture/work/deembed.py';
+import shieldingSrc from '!!raw-loader!./labs/shielding/shielding.py';
+import box from './figures/box.json';
+import deembedded from './figures/deembedded.json';
+
+By the end of this module you can find the opening that ruins a shielded box, choose vents and cable entries that do not, judge a cable by touching it, and remove a test fixture from a measurement without removing too much. An RF-ADC makes all of this matter more than it used to. It sees everything from a few megahertz to 6 GHz at once, so whatever leaks in lands somewhere in your capture.
+
+**You need:** S-parameters from [module 1](./01-front-ends.mdx), Python 3 with NumPy, and the labs in `labs/shielding` and `labs/fixture`.
+
+## Source, path, victim
+
+Every interference problem has three parts: something that makes the energy, a path, and something that suffers. You can work on any of the three, and the cheapest is usually the path.
+
+On an RFSoC board the sources are regulators at a few hundred kilohertz with harmonics into the tens of megahertz, DDR4 and serial links at hundreds of megahertz and up, and the board's own DACs. The victims are the ADC inputs and the sample clock. The path is a trace, a wire, a slot or the air.
+
+One experiment tells you whether a line in your spectrum comes from outside: put a 50 Ω terminator on the SMA. If the line stays, it does not come through the connector.<FieldNote>Then move the terminator's job inwards. Terminate at the SMA, at the end of the cable, at the card. The first place where the line disappears is just behind the place where it gets in. Halving the path each time finds most leaks in under ten minutes.</FieldNote>
+
+## A slot is an antenna
+
+From a few megahertz up, a solid sheet of aluminium half a millimetre thick stops radio waves for every practical purpose. What matters is the openings, and of an opening, its **longest dimension**. Currents on the box must flow around a slot, and a slot half a wavelength long radiates as well as an antenna of that length. For shorter ones, a common rule says
+
+$$
+\text{shielding} = 20 \log_{10} \frac{\lambda}{2L}
+$$
+
+with $L$ for the length. The width hardly enters. A seam 100 mm long and as thin as paper leaks like a slot 100 mm long.
+
+<NumericAnswer
+  id="c250-seam-length"
+  title="How far apart may the screws be?"
+  prompt="A lid touches its box only at the screws. You want 20 dB of shielding at 3 GHz. By the rule above, what is the largest distance between screws, in mm?"
+  answer={5}
+  tolerance={0.1}
+  unit="mm"
+  traps={[
+    {value: 50, why: "That is half a wavelength at 3 GHz, where the rule gives 0 dB. You need ten times less."},
+    {value: 10, why: "That is a tenth of a wavelength. The rule has λ/2L, so 20 dB needs a twentieth."},
+  ]}
+  explain="20 dB is a factor of 10, so λ / 2L = 10 and L = λ/20 = 100 / 20 = 5 mm. Nobody puts a screw every 5 mm. That is why boxes for gigahertz use gaskets, which make contact everywhere along the seam."
+/>
+
+Many small holes are far better than one long slot of the same total area:
+
+<Quiz
+  id="c250-slot-or-holes"
+  title="Ventilation"
+  questions={[
+    {
+      prompt: "A panel needs 300 mm² of opening for air. Which is the best shield at 1 GHz?",
+      choices: [
+        {text: "One slot, 100 mm × 3 mm", why: "100 mm is a third of a wavelength. The rule gives 3.5 dB."},
+        {text: "Two slots, 50 mm × 3 mm each", why: "Better, and still 50 mm long: about 6 dB."},
+        "Twenty-four round holes of 4 mm",
+        {text: "All the same, since the area is the same", why: "Area decides the airflow. Length decides the leakage."},
+      ],
+      answer: 2,
+      explain: "4 mm is 1/75 of a wavelength, so one hole gives 31 dB. For several equal openings close together the usual rule takes off 10 log10 of their number, here 14 dB, which leaves 18 dB. In a thick panel each hole gains more, as a later section shows.",
+    },
+  ]}
+/>
+
+What closes a seam in practice:
+
+- **A conductive gasket**, squeezed as far as its maker says. It works by pressure. Too few screws and the cover bows between them.
+- **Bare metal under it.** Paint and anodizing are insulators. A handsome black box with an anodized seam is a box with a slot around its lid. Mask the contact surfaces or choose a conductive finish.
+- **Shield cans on the board** follow the same rule. UG583 wants ground vias under the can's wall every 3 mm. At 6 GHz, in a board with a permittivity of 3.1, that is about a ninth of a wavelength.
+
+## Boxes ring
+
+Now close the box properly and something new happens. A metal box is a cavity. Waves bounce between its walls, and when half a wavelength fits between them, they build up. The lowest such frequency depends on the two largest sides:
+
+$$
+f = \frac{c}{2} \sqrt{\frac{1}{a^2} + \frac{1}{d^2}}
+$$
+
+<NumericAnswer
+  id="c250-cavity"
+  title="Where does it ring?"
+  prompt="An instrument box is 300 mm wide, 120 mm high and 300 mm deep. At what frequency is its lowest resonance when empty, in MHz?"
+  answer={707}
+  tolerance={3}
+  unit="MHz"
+  traps={[
+    {value: 500, why: "That uses one side only. The wave needs two half-wave patterns at right angles."},
+    {value: 1346, why: "The lowest resonance uses the two largest sides, 300 and 300 mm. You included the 120 mm."},
+  ]}
+  explain="150 × √(1/0.3² + 1/0.3²) MHz = 150 × 4.714 = 707 MHz. Boards and cables inside lower it a little."
+/>
+
+Robinson and colleagues published a simple model of such a box with a slot, and checked it against measurements. `labs/shielding` has it:
+
+<Plot data={box} alt="Shielding in the middle of a box against frequency. It starts at 60 dB at 50 MHz and falls, then dives below zero to minus 18 dB near 700 MHz before recovering to about 20 dB. Lossy contents make the dip shallow. The slot rule runs smoothly from 29 dB to 3 dB and shows no dip" caption="Computed with the model of Robinson et al., 1998, for the first box in their paper." />
+
+<GutCheck
+  id="c250-gut-box-gain"
+  title="A shield that makes it worse"
+  ask="A field probe stands in the middle of a 300 × 120 × 300 mm box with one 100 mm slot. At each frequency the field is compared with and without the box. At 700 MHz it is stronger inside the closed box than in the open. Do you believe it?"
+  call="believe"
+  callWhy={{wrong: "Work out the box's first resonance. Which row is next to it?", check: "A finer sweep around 700 MHz would show a narrow dip. That would confirm it. Nothing here needs to be explained away."}}
+  reasons={[
+    "700 MHz is the box's own resonance. The slot feeds a cavity, and the field inside builds up over many bounces",
+    {text: "The box focuses the waves like a mirror", why: "Flat walls do not focus, and the effect would not be limited to one narrow band."},
+    {text: "The slot amplifies, as it is half a wavelength long", why: "The slot is 100 mm, and half a wavelength at 700 MHz is 214 mm."},
+  ]}
+  reason={0}
+  tell="Negative shielding at a box resonance is textbook behaviour. Two cures: put something lossy inside, such as absorber foam on the lid, or make the box smaller, so that it resonates above your band. And it is a warning about tests: shielding measured at three frequencies says nothing about the fourth."
+>
+
+| Frequency | Shielding |
+| --- | --- |
+| 200 MHz | 47.0 dB |
+| 400 MHz | 36.9 dB |
+| 600 MHz | 22.8 dB |
+| 700 MHz | **−8.7 dB** |
+| 800 MHz | 17.8 dB |
+
+Computed by `shielding.py --box 300 120 300 100 5`, with a little loss inside.
+
+</GutCheck>
+
+<Limits id="c250-box-shielding" />
+
+The same physics, used on purpose, explains UG583's narrow cells for each RF chain. A channel 4 mm wide is a waveguide that carries nothing below 37 GHz in air, or 21 GHz in the board material. Below that, a wave dies away by 27 dB for every 4 mm it travels along the cell. A shield can 25 mm wide with everything under it would carry waves from 6 GHz upwards, straight from one channel to the next.
+
+## Holes for air, holes for wires
+
+A deep hole is a waveguide too, and below its cutoff it is a superb attenuator:
+
+$$
+\text{round: } 32\ \text{dB} \times \frac{\text{depth}}{\text{diameter}} \qquad \text{rectangular: } 27\ \text{dB} \times \frac{\text{depth}}{\text{width}}
+$$
+
+This holds well below the cutoff frequency, which for a round hole of $d$ millimetres is $176/d$ GHz. A honeycomb of 3 mm cells, 12 mm deep, could give over 100 dB at 6 GHz and hardly slows the air.
+
+<NumericAnswer
+  id="c250-vent-depth"
+  title="A vent that shields"
+  prompt="Your vent has round holes of 5 mm. About how deep must they be for 80 dB at frequencies far below cutoff, in mm?"
+  answer={12.5}
+  tolerance={0.2}
+  unit="mm"
+  traps={[
+    {value: 14.8, why: "That uses 27 dB, the value for a rectangular hole."},
+    {value: 2.5, why: "That is the depth in diameters. Multiply by 5 mm."},
+  ]}
+  explain="80 / 32 = 2.5 diameters, which is 12.5 mm. In a 1 mm sheet the same hole gives only 6 dB from its depth."
+/>
+
+**Then somebody pulls a wire through the hole, and it is all over.** A tube with a conductor in it is a coaxial line, and a coaxial line has no cutoff. Every wire that enters a shielded box carries the outside in, unless one of two things is true:
+
+- **It is filtered at the wall.** A <Term>feedthrough capacitor</Term> sits in the metal itself and shorts RF to the box while DC and slow signals pass. The same capacitor on a board 50 mm further in is too late. Those 50 mm of wire are inside the box and radiate there.
+- **It has a shield that joins the wall all the way round.** Connectors with a metal shell do that. A cable screen that is twisted into a <Term>pigtail</Term> and led to a screw does not: 20 mm of thin wire is about 20 nH, which is 125 Ω at 1 GHz.
+
+## Cables leak
+
+A coaxial cable keeps its field inside, as well as its outer conductor is closed. A single braid is full of small holes. In the data sheet of their LMR-400 cable, Times Microwave put typical single-braid coax at **40 dB** of shielding, and their foil and braid at more than **90 dB**.
+
+<NumericAnswer
+  id="c250-cable-isolation"
+  title="Two cables side by side"
+  prompt="A DAC sends 0 dBm through a cable with 40 dB of shielding. An ADC's cable of the same kind lies right beside it. In the worst case, when everything that leaks out of one reaches the other's shield, what level arrives inside the ADC's cable, in dBm?"
+  answer={-80}
+  tolerance={0.5}
+  unit="dBm"
+  traps={[
+    {value: -40, why: "That is what leaks out. It has to get in again through the second shield."},
+    {value: -160, why: "Each cable's shielding counts once: 40 on the way out and 40 on the way in."},
+  ]}
+  explain="0 − 40 − 40 = −80 dBm. That is a fine level until you want to measure 80 dB of isolation on a board: your cables have it too. An RF-ADC shows −80 dBm easily in a long capture. Use double-shielded or semi-rigid cable, and keep transmit and receive cables apart."
+/>
+
+Before you measure any isolation, measure nothing: disconnect both cables from the board, terminate their ends, leave them where they lie, and read. What you see is the floor of your setup.
+
+## Connectors, torque and hands
+
+An SMA joint is a butt joint. Two flat metal rings press against each other, and the quality of that contact is the quality of the measurement. NI's guide gives 5 to 9 inch-pounds (56 to 100 N cm) for SMA connectors and 8 for precision 3.5 mm ones. Finger-tight is well below that. Turn the nut, never the cable: turning the cable grinds the contacts.
+
+<GutCheck
+  id="c250-gut-touched-cable"
+  title="It depends on how you hold it"
+  ask="You need the loss of a filter to within 0.1 dB. First you check the test cable. Do you go on and measure the filter?"
+  call="check"
+  callWhy={{believe: "Compare sweeps 2 and 4. Nobody touched the cable in either, and they differ by 0.3 dB.", wrong: "The readings are honest. It is the cable, or one of its connections, that is not fit for the job yet."}}
+  reasons={[
+    "The loss jumps by half a decibel when the cable moves and does not come back, so any result has at least that much doubt in it",
+    {text: "1.6 dB is too much loss for a test cable", why: "It is ordinary for a metre of thin cable at 6 GHz, and calibration removes it. What it cannot remove is a change."},
+    {text: "The hand adds capacitance to the cable", why: "A closed shield does not let your hand in. If your hand matters, the shield is open."},
+  ]}
+  reason={0}
+  tell="Wiggle first, measure second. A healthy cable moves by a few hundredths of a decibel. Clean and torque both ends and wiggle again. If it still jumps, test each connector in turn: hold the cable firmly a hand's width from one end and bend the rest. Then do what most labs do not: throw the bad cable away."
+>
+
+```text
+S21 of a 1 m test cable at 6 GHz (an example, not a measurement)
+  sweep 1   hands off            -1.62 dB
+  sweep 2   hands off            -1.62 dB
+  sweep 3   cable bent by hand   -2.11 dB
+  sweep 4   hands off            -1.94 dB
+```
+
+</GutCheck>
+
+<Limits id="c250-touch-test" />
+
+## Where does the measurement end?
+
+A network analyzer measures up to the plane where you connected the calibration standards, usually the ends of your cables. If the part under test sits on a board, two connectors and two traces stand between that plane and the part. Taking them out is called <Term>de-embedding</Term>.
+
+The quick way is to subtract. Build a second board, the **through coupon**, with the same connectors and traces but no part, and subtract its loss in decibels. That is fine while everything is well matched. The exact way uses matrices.
+
+S-parameters do not multiply along a chain, but they can be converted into **T-parameters**, which do. For a fixture half A, the device D and the other half B:
+
+$$
+T_\text{measured} = T_A\, T_D\, T_B \quad\Rightarrow\quad T_D = T_A^{-1}\, T_\text{measured}\, T_B^{-1}
+$$
+
+Matrices do not commute, so each inverse stays on its own side. And $T_A$ comes from the coupon: split it in the middle, half the loss and half the phase for each side.
+
+`labs/fixture/work/deembed.py` leaves the conversion, the split and the removal to you. Its data is a small filter on a test board, with a coupon from the same batch:
+
+```bash
+cd courses/c250-rf-hardware/labs/fixture
+make test
+python3 work/deembed.py data/board.s2p data/thru.s2p
+```
+
+```text
+insertion loss in dB      board     fixture      device
+  3300 MHz             1.66        1.25        0.41
+  3500 MHz             1.66        1.30        0.36
+  3750 MHz             1.60        1.36        0.24
+  4000 MHz             1.79        1.43        0.36
+  4200 MHz             1.92        1.48        0.44
+  most power out for 1 W in: 1.005 W
+```
+
+The data is synthetic, so we know the truth: the filter alone loses 0.23 dB at 3750 MHz. The method found 0.24. Look at the last line as well. 1.005 W is 0.02 dB of impossible gain somewhere in the sweep, because splitting the coupon ignores the small reflections at its connectors. That is the error of the method, and it is good to know its size.
+
+<GutCheck
+  id="c250-gut-deembedded-gain"
+  title="Now with better numbers"
+  ask="The same board, but the coupon of this batch was lost. Someone found one from last year's batch in a drawer. Do you send the result to the customer?"
+  call="wrong"
+  callWhy={{believe: "Read the signs in the last column, and then the last line.", check: "The program has already checked. A passive filter that gives out 1.195 W for 1 W is not a close call."}}
+  reasons={[
+    "The device has gain. More loss was removed than the fixture had, so this coupon's material is not the board's material",
+    {text: "The filter is better than expected, as the data sheet gives maximum values", why: "Better than expected is 0.1 dB of loss. Below zero is another kind of thing."},
+    {text: "De-embedding only works up to 3 GHz", why: "It works as far as the fixture is known. With the right coupon the same program was within 0.03 dB."},
+  ]}
+  reason={0}
+  tell="De-embedding can only subtract what you tell it to. Whenever loss goes in from a coupon, a formula or another batch, test the result for passivity before you look at anything else. And distrust the results that are merely too good: an old coupon that was 10% off instead of 40% would have given a fine-looking filter that is simply not true."
+>
+
+```text
+insertion loss in dB      board     fixture      device
+  3300 MHz             1.66        1.75       -0.09
+  3500 MHz             1.66        1.82       -0.15
+  3750 MHz             1.60        1.91       -0.31
+  4000 MHz             1.79        2.00       -0.20
+  4200 MHz             1.92        2.07       -0.15
+  most power out for 1 W in: 1.195 W   the device makes power: too much was removed
+```
+
+</GutCheck>
+
+<Plot data={deembedded} alt="Transmission of the filter board from 3200 to 4300 MHz: about minus 1.7 dB as measured, about minus 0.3 dB with the right coupon removed, and above 0 dB with the wrong one" caption="Synthetic data from labs/fixture. Everything above the 0 dB line is an error." />
+
+<NumericAnswer
+  id="c250-fixture-halves"
+  title="By subtraction"
+  prompt="A part on a test board shows 3.1 dB of loss at 5 GHz. The through coupon shows 2.2 dB. Two coupons from the same panel differ by 0.15 dB. What loss do you report for the part, in dB?"
+  answer={0.9}
+  tolerance={0.05}
+  unit="dB"
+  traps={[
+    {value: 2.0, why: "That removes half of the coupon. The coupon has both connectors and both traces, like the board, so all of it goes."},
+    {value: 5.3, why: "The fixture's loss is part of the 3.1 dB. Take it away."},
+  ]}
+  explain="3.1 − 2.2 = 0.9 dB. And say '0.9 dB, give or take 0.15', because no fixture is known better than its coupons agree. A part with 0.2 dB of loss cannot be measured on this board at all."
+/>
+
+<Ask id="c250-ask-deembed" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/fixture` and `labs/shielding`.
+- [ ] You ran `python3 shielding.py --box` with the size of a box you own, and know where it rings.
+- [ ] You wiggled the cable you use most, and know by how much it moves.
+- [ ] You have read the floor of your isolation setup with nothing connected.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The de-embedded device has steps in its phase | The coupon's phase was halved without unwrapping it | Use `np.unwrap` first. Start at a low enough frequency |
+| The result is right for a symmetric part and wrong for others | The two inverses are on the wrong sides | Left half from the left, right half from the right |
+| `box_shielding` returns `nan` at one frequency | That is exactly the cutoff, where the waveguide impedance is infinite | Step past it. The neighbours are fine |
+| On a bench: a spur follows your hand | A cable shield or a lid has no contact | Move along the cable with a finger and find the place where the effect is largest |
+
+<details>
+<summary>The labs: <code>deembed.py</code> (starter) and <code>shielding.py</code></summary>
+
+<CodeBlock language="python" title="labs/fixture/work/deembed.py">{starter}</CodeBlock>
+
+<CodeBlock language="python" title="labs/shielding/shielding.py">{shieldingSrc}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- The longest dimension of an opening decides. 20 dB needs slots shorter than λ/20.
+- A box resonates. At that frequency the field inside can be stronger than outside. Loss inside cures it.
+- Deep holes attenuate 32 dB per diameter, until a wire goes through. Filter wires in the wall, and join cable shields all the way round.
+- Single-braid cable has about 40 dB of shielding. Two such cables limit an isolation test to about 80 dB.
+- Wiggle first, measure second. Torque every connector.
+- After de-embedding, check for gain. A passive part that gives out power tells you that you removed too much.
+
+<Sources
+  from={{}}
+  note={<>M. P. Robinson et al., <a href="https://eprints.whiterose.ac.uk/90051/">Analytical Formulation for the Shielding Effectiveness of Enclosures with Apertures</a>, IEEE Trans. EMC 40(3), 1998 (box model, the slot rule as quoted from H. W. Ott, resonances at 700 and 440 MHz). AMD UG583 (shield cans, 4 mm RF cells, ground stitching). Times Microwave LMR-400 data sheet (shielding of single-braid and foil and braid coax). NI, <a href="https://www.ni.com/en/support/documentation/supplemental/15/rf-connector-care-with-ni-test-equipment.html">RF connector care with NI test equipment</a> (torque). Waveguide cutoff and attenuation follow from the dimensions: 27.3 dB per width for a rectangular opening and 32 dB per diameter for a round one. The pigtail figure uses 1 nH per millimetre of thin wire.</>}
+/>

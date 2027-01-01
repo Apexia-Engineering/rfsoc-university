@@ -5,12 +5,16 @@
 #   make test      run your work/bench.py on the good filter and on seven broken ones
 #   make good      run it on the good filter only, with the log
 #   make caught    print one line per broken filter
+#   make align     late or wrong? three failures compared at several shifts
 PYTEST_ARGS := -q -p no:cacheprovider --tb=line --show-capture=no
 CHECK_HDL := sv
 STARTER_HDL := sv
 include ../lab.mk
 
-.PHONY: good caught
+.PHONY: good caught align
+
+align:
+	@$(PYTHON) align.py
 
 good:
 	F8_SRC=work $(PYTHON) -m pytest -q -p no:cacheprovider -s tests -k good

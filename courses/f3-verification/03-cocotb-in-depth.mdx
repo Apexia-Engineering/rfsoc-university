@@ -1,0 +1,398 @@
+---
+title: "cocotb in depth: coroutines, triggers, drivers and the clock edge"
+sidebar_label: "3. cocotb in depth"
+sidebar_position: 3
+description: Know exactly what a signal reads as after each trigger, write AXI4-Stream drivers and monitors that behave like hardware, and recognize a race when a failure moves.
+tools: [cocotb, iverilog, ghdl, verilator]
+weight: core
+matters: Most of the time lost in verification goes to testbench faults that look like design faults. Nearly all of them happen within one clock edge.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import axis from '!!raw-loader!./labs/axis.py';
+import raceTb from '!!raw-loader!./labs/cocotb-depth/race/tb_race.sv';
+import stallPuzzle from './exercises/iq-pack-stall.wave.json';
+
+By the end of this module you can say what a signal will read as at any point in a cocotb test, write a driver, a sink and a monitor for AXI4-Stream that obey its rules, and tell a race in the testbench from a bug in the design.
+
+**You need:** [module 1](./01-testbench-architecture.mdx), and the handshake rules from [F7 module 8](../f7-building-blocks/08-axi4-stream.mdx) if you have not met them.
+
+## Many things at once, one at a time
+
+A testbench has a clock running, a driver sending, a sink stalling and two monitors watching, all at the same time. In cocotb each of them is a <Term>coroutine</Term>: a function written with `async def`, which runs until it reaches an `await`, and then steps aside until what it waits for has happened.
+
+```python
+async def watch(dut):
+    while True:
+        await RisingEdge(dut.clk)        # step aside until the next edge
+        if dut.valid.value == 1:
+            ...
+```
+
+Only one of them runs at any moment. A coroutine is never interrupted between two awaits, so ordinary Python variables are safe to share. And as long as your Python code is running, simulated time stands still.
+
+Four ways to run one, and what each means:
+
+| You write | It means |
+| --- | --- |
+| `await driver.send(packets)` | Run it now, and carry on here when it is finished |
+| `task = cocotb.start_soon(driver.send(packets))` | Start it beside me, and carry on here at once |
+| `await task` | Wait for that one to finish, and take its result |
+| `await gather(a(), b())`, `await select(a(), b())` | Wait for all of them, or for the first one |
+
+Two rules follow, and both produce tests that pass for the wrong reason.
+
+**A test ends when its own function returns.** Everything started with `start_soon` is cancelled at that moment. That was the first empty test in module 2.
+
+**Calling an `async` function does nothing.** `src.send(beats)` without `await` only creates the coroutine. Nothing is sent. Python does leave a note in the log, and the test passes:
+
+```text
+RuntimeWarning: coroutine 'AxisSource.send' was never awaited
+```
+
+Search your logs for `never awaited`. It is always a mistake.
+
+One good thing in return: if a task started with `start_soon` raises an exception, such as a failed `assert` in a monitor, the whole test fails at that moment. So a monitor can enforce a rule in the background without anybody asking it.
+
+## What you wait for
+
+Anything you can `await` in cocotb is a <Term id="sim-trigger">trigger</Term>. These are the ones you will use:
+
+| Trigger | You carry on | Use it for |
+| --- | --- | --- |
+| `RisingEdge(clk)` | Just as the clock rises, before any register has changed | Nearly everything |
+| `ClockCycles(clk, n)` | After n rising edges | Waiting, without a loop |
+| `ReadOnly()` | In the same instant, after everything has settled. You may look but not write | Reading combinational outputs |
+| `FallingEdge(clk)` | Half a clock later | Seeing settled values, at the cost of thinking in two edges |
+| `Timer(5, "ns")` | After that much time | Designs with no clock |
+| `with_timeout(x, 1, "us")` | When x happens, or with an error after 1 µs | Anything that might never happen |
+
+The first row hides the most important sentence on this page, so here it is as an experiment. The design is one register, `q <= d`, and one piece of combinational logic, `d_plus_1 = d + 1`. Before edge A, `d` and `q` are both 5. The test then writes 7 to `d`, and looks at all three signals after each trigger:
+
+```bash
+cd ~/rfsoc-university/courses/f3-verification/labs/cocotb-depth
+make phases
+```
+
+```text
+just after                            d    q  d+1
+edge A, before writing anything       5    5    6
+the line after d.value = 7            5    5    6
+ReadOnly, same instant                7    5    8
+FallingEdge, 5 ns later               7    5    8
+edge B                                7    5    8
+ReadOnly, same instant                7    7    8
+1 ns after edge B                     7    7    8
+```
+
+Go through it slowly.
+
+- **A write does not show at once.** On the line after `d.value = 7`, `d` still reads 5. cocotb collects the writes and applies them in the same instant, but after your code has stepped aside.
+- **At edge B, `q` still reads 5.** The flip-flop is about to take the 7. You are looking at it just before.
+- **After `ReadOnly()`, everything is settled.** Registers show their new values, and so does the logic behind them.
+
+So a test that waits for `RisingEdge`, reads, and then writes behaves exactly like a flip-flop on that clock. It sees what a flip-flop would see: the values from before the edge. What it writes changes just after the edge, as a flip-flop's output does. **Write every driver and monitor that way, and the timing takes care of itself.** You never need to add a small delay to make a test work. If you find yourself doing it, something else is wrong.
+
+<GutCheck
+  id="f3-gut-one-behind"
+  title="The register is late"
+  ask="A beginner drives d with 1, 2, 3, 4, one value per clock, and reads q on each rising edge of a plain register. They report a bug: q is always one behind. Do you believe that the design is right?"
+  call="believe"
+  callWhy={{
+    check: "The table above already has the answer. What does a register read as at the moment of the edge?",
+    wrong: "Count the edges. d becomes 1 just after one edge, and the register can only take it on the next.",
+  }}
+  reasons={[
+    "At the moment of the edge a register still shows its old value, so reading q there gives what it held before the edge",
+    {text: "The register has a latency of two clocks", why: "One register has one. Count it from just after the edge on which d changed."},
+    {text: "cocotb reads signals one clock late", why: "It reads them at the edge, before they change. That is the same moment at which every flip-flop reads its input."},
+  ]}
+  reason={0}
+  tell="Nothing is late. d takes the value 1 just after edge 1. The register takes it at edge 2 and shows it just after edge 2. So the first rising edge on which you can read q as 1 is edge 3. Two edges apart is what one register looks like from a second register's point of view, and the test is that second register. Compare with the model by counting valid items, not clocks, and the question never comes up."
+>
+
+```text
+rising edge     1    2    3    4    5    6
+d reads         0    1    2    3    4    4
+q reads         0    0    1    2    3    4
+```
+
+</GutCheck>
+
+<Quiz
+  id="f3-which-trigger"
+  title="Which trigger?"
+  questions={[
+    {
+      prompt: "`s_tready` is combinational: it depends on `m_tready` in the same clock. You have just written `m_tready.value = 1` and want to read what `s_tready` becomes. What do you wait for?",
+      choices: [
+        {text: "Nothing, read it on the next line", why: "The write has not even been applied yet. You would read the old value."},
+        "`ReadOnly()`",
+        {text: "`RisingEdge(clk)`", why: "You would get the right value of s_tready, but a whole clock later, when the transfer is already happening."},
+      ],
+      answer: 1,
+      explain: "`ReadOnly` lets the write take effect and the logic settle, all in the same instant. You cannot write anything until the next trigger: cocotb stops the test with 'Attempting settings a value during the ReadOnly phase.'",
+    },
+    {
+      prompt: "A driver does `await ReadOnly()` after each edge to read a settled `ready`, and writes its next value after the following `RisingEdge`. What is the trouble?",
+      choices: [
+        {text: "It cannot work at all, because ReadOnly forbids writing", why: "It writes after the next RisingEdge, which is allowed."},
+        "After the edge, a settled ready tells you about the next transfer, not about the one that has just happened",
+        {text: "ReadOnly slows the simulation down too much", why: "It costs a little. The problem is that the answer is about the wrong clock."},
+      ],
+      answer: 1,
+      explain: "Whether a beat moved at an edge depends on valid and ready as they were at that edge, which is exactly what you read right after `RisingEdge`. Look later and you see the situation that decides the following edge.",
+    },
+  ]}
+/>
+
+## A failure that moves
+
+Testbenches written in Verilog or VHDL have a trap here that catches everybody once. This design counts the clocks on which `d` is 1. The testbench holds `d` high for one clock, ten times. The answer has to be 10.
+
+<GutCheck
+  id="f3-gut-race"
+  title="Twenty, nothing, ten"
+  ask="Same design, same testbench. The second run adds one debug line that prints n. The third run uses another simulator. Would you trust this testbench's verdict, any of them?"
+  call="wrong"
+  callWhy={{
+    believe: "One of the three says PASS. But the same code gave three different answers, and at most one can be the truth.",
+    check: "What would you check? A result that changes when you print a number, or change the simulator, has already told you what kind of problem it has.",
+  }}
+  reasons={[
+    "The result depends on a print and on the simulator, so two things in it happen at the same instant and nobody has said which comes first",
+    {text: "Icarus has a bug and Verilator does not", why: "Both follow the standard, which lets a simulator run two blocks that wake at the same instant in either order."},
+    {text: "The counter counts some edges twice", why: "The counter is right, and the next run proves it. Ask what d is at the moment of the edge."},
+  ]}
+  reason={0}
+  tell="A failure that moves when you look at it is a race until proven otherwise. A real design bug gives the same wrong number every time. The ten-second check is to change something that cannot matter, such as adding a print, swapping the order of two files or using another simulator. If the result changes, stop reading the design and read the testbench, at the lines that write a signal on the clock edge."
+>
+
+```text
+Icarus, as written          FAIL: n = 20, expected 10
+Icarus, one debug line      FAIL: n = 0, expected 10
+Verilator, as written       PASS: n = 10, expected 10
+```
+
+</GutCheck>
+
+Here is the testbench. The guilty lines are `d = 1'b1;` and `d = 1'b0;`, right after `@(posedge clk)`:
+
+<details>
+<summary>The racy testbench: <code>race/tb_race.sv</code></summary>
+
+<CodeBlock language="systemverilog" title="labs/cocotb-depth/race/tb_race.sv">{raceTb}</CodeBlock>
+
+</details>
+
+At every rising edge two blocks wake up: the testbench, which changes `d`, and the counter, which reads it. Nothing says which goes first. If the testbench goes first, the counter sees the new `d`. If the counter goes first, it sees the old one. Icarus happens to alternate. On the edge where `d` rises the testbench runs first, so the counter sees 1. On the edge where `d` falls the counter runs first, so it sees 1 again. Each pulse counts twice: 20. The debug line contains a `#1` to print the settled value, which makes the testbench wait at a different moment, and that changes the order, so each pulse counts zero times.
+
+The cure is one character. `d <= 1'b1` reads everything first and changes `d` afterwards, when the counter has had its look. With `<=` the answer is 10 in both simulators, with and without the print:
+
+```text
+Icarus, d driven with <=    PASS: n = 10, expected 10
+Icarus, <= and debug line   PASS: n = 10, expected 10
+Verilator, d driven with <= PASS: n = 10, expected 10
+```
+
+`make race` runs all six. cocotb works like the `<=` version all by itself, because its writes land after the edge. That removes this race. It does not remove the one you can build in Python: if two tasks wake on the same edge, and one puts an expected value into a list which the other takes out, the result depends on who wakes first. Do not rely on an order. Collect on both sides, and compare later.
+
+<FieldNote>In VHDL the same protection is built into signal assignment, which always takes effect after a delta cycle. VHDL people still meet this race when the clock itself passes through an extra assignment, such as `clk_out <= clk_in`, because then one process wakes a delta later than the other.</FieldNote>
+
+## A driver that loses data politely
+
+Now the handshake. Here is a source that looks careful. It waits until the sink is ready, and only then offers the beat, for one clock:
+
+```python
+while bus.tready.value != 1:
+    await RisingEdge(clk)
+bus.tdata.value = data
+bus.tvalid.value = 1
+await RisingEdge(clk)
+bus.tvalid.value = 0
+```
+
+With a sink that is always ready, it sends 40 beats and 40 arrive. With a sink that stalls half of the time:
+
+```text
+offered 40, moved 36
+```
+
+What went wrong is in the middle. `tready` was 1 when the driver looked. That was for the edge that had just passed. By the next edge, on which the beat is on the pins, `tready` may be 0 again, and a clock later the driver takes the beat away. Four beats vanished, and no rule of the *sink* was broken.
+
+It breaks two rules of the *source*. Once valid is high it must stay high until the transfer. And a source must not wait for ready before it raises valid. The second one turns into a deadlock with a sink that waits for valid before it says it is ready, which a sink may do.
+
+<Parsons
+  id="f3-send-one-beat"
+  prompt="Build a correct source: offer one beat and keep offering it until it is taken. Three lines do not belong."
+  lines={[
+    "bus.tdata.value = data",
+    "bus.tvalid.value = 1",
+    "await RisingEdge(clk)",
+    "while bus.tready.value != 1:",
+    "    await RisingEdge(clk)",
+    "bus.tvalid.value = 0",
+  ]}
+  distractors={[
+    {text: "while bus.tready.value != 1: await RisingEdge(clk)  # first", why: "Waiting for ready before offering anything breaks the rule that a source may not wait for its sink, and can deadlock."},
+    {text: "await ReadOnly()", why: "After ReadOnly you cannot write, and a settled ready belongs to the next edge."},
+    {text: "await Timer(1, \"ns\")", why: "No delay is needed. Writes already land after the edge."},
+  ]}
+  swappable={[[0, 1]]}
+/>
+
+Read the finished version as hardware. The first `await RisingEdge` is the first edge on which the beat is on the pins. The `while` asks: was ready 1 *at that edge*? If not, wait for another one. When it was, the beat has moved, and valid can go down. If the next beat is ready at once, the driver sets valid back to 1 in the same instant, so the pin never moves and the stream runs at one beat per clock.
+
+The monitor asks the same question, in one line. After `RisingEdge`, `tvalid == 1 and tready == 1` means that a beat has just crossed.
+
+Now follow the design for this lab, `iq_pack`, through a stall. It joins a stream of I, Q, I, Q samples into complex words, and it has room for one finished pair and one waiting I.
+
+<WaveDraw puzzle={stallPuzzle} />
+
+## Sinks that ask hard questions
+
+A sink has one pin to play with, and three ways of playing are worth having:
+
+- **Always ready.** Shows the design's full speed. Finds nothing else.
+- **Random.** Low for a fraction of the clocks. Finds designs that drop, repeat or change data when they have to wait. Make the stall long enough to fill every storage place inside the design. The puzzle shows why.
+- **After valid.** Keeps ready at 0 until it sees valid. Legal, and the only one that finds a source which waits for ready.
+
+The last one matters because of the next result.
+
+<GutCheck
+  id="f3-gut-no-stall"
+  title="Patient, but never kept waiting"
+  ask="The sink held tready at 0 on 70 % of the clocks. Every one of 863 pairs arrived, in order and correct. The monitor counts a clock of backpressure whenever tvalid is 1 and tready is 0. Is this design sound?"
+  call="wrong"
+  callWhy={{
+    believe: "The data is right. Look at the other number. What would have to be true for it to be exactly zero?",
+    check: "You could look at a waveform, and you would find it at once. But zero, with this sink, can only mean one thing.",
+  }}
+  reasons={[
+    "tvalid was never 1 while tready was 0, so the design only says valid after it has seen ready, which AXI4-Stream forbids",
+    {text: "The sink did not really stall", why: "It did. The run took 3,519 clocks for 863 pairs, far more than two each."},
+    {text: "863 pairs are too few to trust", why: "The number of pairs is fine. A million would show the same zero."},
+  ]}
+  reason={0}
+  tell="A statistic that should be large and is exactly zero is as loud as an error. With a sink that is not ready most of the time, a source with data must spend most of its time waiting with tvalid high. Zero waiting means that tvalid is made from tready. It works with every sink that raises ready by itself, and hangs with the first one that waits for valid. In the lab that is the planted bug waits_for_ready, and the after-valid sink gets stuck after 0 beats."
+>
+
+```text
+gap = 0.3, stall = 0.7
+863 pairs checked, 0 clocks of backpressure
+```
+
+</GutCheck>
+
+So let the monitor count such things, and let the test insist on them: `assert out.stalls > 100`. A test that was meant to create backpressure should fail if there was none.
+
+## Monitors that enforce the rules
+
+Two rules can be checked on every clock, for free. If a beat was offered and not taken on the last edge, then on this edge it must still be there, and it must be the same beat:
+
+```python
+if offered is not None:
+    assert valid, "tvalid dropped before the beat was taken"
+    assert bus.beat() == offered, "the beat changed while it waited"
+```
+
+Why bother, if the scoreboard compares every value anyway? Because the rule check fails at the clock where the fault happens, and names it. The scoreboard fails later, at the first wrong value, which may be a hundred clocks on. And some faults never reach the scoreboard at all: a source that withdraws a beat and offers it again loses nothing with this sink, and everything with the next one.
+
+Here is the finished kit. The capstone uses it too.
+
+<details>
+<summary>The AXI4-Stream kit: <code>labs/axis.py</code></summary>
+
+<CodeBlock language="python" title="labs/axis.py">{axis}</CodeBlock>
+
+</details>
+
+<FieldNote>At work, use cocotbext-axi, which has sources, sinks and memories for AXI4, AXI4-Lite and AXI4-Stream, with pause generators and packet handling. Write your own once, as here, so that you know what it does when it does something you did not expect.</FieldNote>
+
+## Waiting for something that never comes
+
+A design that hangs gives no wrong value to compare. A test that waits with `while not done` then runs for ever, and CI kills it after hours with no message. So every wait needs a limit:
+
+- `await with_timeout(RisingEdge(dut.done), 1, "us")` raises `SimTimeoutError` when the time is up.
+- `@cocotb.test(timeout_time=1, timeout_unit="ms")` puts a <Term>watchdog</Term> on the whole test.
+- A limit in your own wait, which can say something useful: `m: stuck after 0 of 83 beats, 2000 clocks with nothing moving`.
+
+Prefer the last, and keep the second as the net under it. "Timed out" tells you that something did not happen. "Stuck after 0 of 83 beats" tells you that it never started, and that is already half of the diagnosis.
+
+## Counting clocks
+
+One bug in this lab never gives a wrong value, never breaks a rule and never hangs. The block pauses for a clock after each pair. Everything works, at two thirds of the speed:
+
+```text
+226 pairs took 675 clocks, not two each
+```
+
+On an RFSoC that bug loses data, because a converter does not wait. So measure the speed with nobody stalling, and compare with the best possible. Here each pair needs two input samples, and one sample moves per clock.
+
+<Limits id="f3-clocks-per-pair" />
+
+<NumericAnswer
+  id="f3-lost-throughput"
+  title="What does one pause cost?"
+  prompt="iq_pack receives samples on a 300 MHz clock and pauses for one clock after every pair, as in the planted bug. How many million samples per second get through?"
+  answer={200}
+  tolerance={0.5}
+  unit="million samples per second"
+  traps={[
+    {value: 150, why: "That would be one pause per sample. Here two samples move, then one clock is lost."},
+    {value: 100, why: "That is the number of pairs. Each pair is two samples."},
+    {value: 300, why: "That is the speed without the pause."},
+  ]}
+  explain="Three clocks for two samples: 300 × 2/3 = 200 million samples per second. A source that delivers 245.76 million would overflow whatever sits in front of it."
+/>
+
+## Lab: the kit
+
+`tests/axis_bench.py` holds the kit with its teeth taken out, and `tests/test_iq_pack.py` a test that uses it. The lab marks them with seven handshake bugs.
+
+1. Run `make phases` and `make race`, and explain each line to yourself. `make race` builds C++ for Verilator and takes about half a minute.
+2. Run `make grade`: one of seven.
+3. **The sink:** give it random stalls, then the after-valid mode.
+4. **The monitor:** add the two rules, and count the stalls.
+5. **The wait:** give up, with a message, when nothing moves.
+6. **The scoreboard:** compare `tlast` as well.
+7. **The tests:** full speed with a clock count, gaps and stalls with a minimum of backpressure, and a sink that waits for valid.
+
+```bash
+make grade
+make bug NAME=waits_for_ready
+make solution
+```
+
+<Ask id="f3-ask-race" />
+
+## Check your work
+
+- [ ] `make grade` and `make grade HDL=vhdl` end with seven of seven.
+- [ ] You can fill in the `make phases` table without looking.
+- [ ] There is no `Timer` in your driver, sink or monitor.
+- [ ] Every wait in your test has a limit.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `RuntimeError: Attempting settings a value during the ReadOnly phase.` | A write after `await ReadOnly()` | Write after the next `RisingEdge` |
+| `RuntimeWarning: coroutine '...' was never awaited`, and a pass | `await` or `start_soon` is missing | Add it, and count your checks |
+| The data is right but everything after one point is shifted | The driver lost or repeated a beat | Print the input monitor's list and compare it with what you sent |
+| The test hangs in the after-valid mode, on the good design | Your sink waits for valid and then never raises ready, or your source waits for ready | Draw the first four clocks on paper |
+| `the beat changed while it waited` on the good design | The monitor remembers a beat that had already moved | Forget the offered beat when it is taken |
+
+## What to remember
+
+- After `RisingEdge` you read what a flip-flop reads, and what you write lands after the edge. Nothing else is needed.
+- A failure that moves when you print something is a race. Drive with `<=` in Verilog.
+- Offer, hold, and only then look at ready. Never wait for ready first.
+- Count the clocks of backpressure. Zero, when you asked for plenty, is a finding.
+- Every wait gets a limit, and a message that says how far it got.
+
+<Sources
+  from={{}}
+  note={<>The <a href="https://docs.cocotb.org/en/stable/">cocotb documentation</a> on coroutines and tasks, triggers, and the timing model. IEEE Std 1800, <i>SystemVerilog</i>, clause 4 (scheduling: the order of blocks that wake together is not defined). Arm IHI 0051, <i>AMBA AXI-Stream Protocol Specification</i> (the handshake rules for transmitter and receiver). <a href="https://github.com/alexforencich/cocotbext-axi">cocotbext-axi</a>. Every table and message on this page is output from the lab, on Icarus Verilog, GHDL and Verilator.</>}
+/>

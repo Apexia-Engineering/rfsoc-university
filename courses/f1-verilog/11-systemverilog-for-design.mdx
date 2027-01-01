@@ -1,0 +1,321 @@
+---
+title: "SystemVerilog for design: packages, structs, enums and interfaces"
+sidebar_label: "11. SystemVerilog for design"
+sidebar_position: 11
+description: Give the wires of a design names and types with packages, enums, packed structs and interfaces, know what they cost in hardware, and know which of them your tools really accept.
+tools: [iverilog, verilator, cocotb]
+weight: useful
+matters: Large designs fail at the seams between blocks, and shared types let the compiler check those seams, if every tool in your flow understands them.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import pkg from '!!raw-loader!./labs/sv-types/rtl/capture_pkg.sv';
+import starter from '!!raw-loader!./labs/sv-types/rtl/burst_stats.sv';
+import beatIf from '!!raw-loader!./labs/sv-types/iface/beat_if.sv';
+import statsIf from '!!raw-loader!./labs/sv-types/iface/burst_stats_if.sv';
+import pick from '!!raw-loader!./labs/sv-types/unique/pick.sv';
+
+By the end of this module you can describe the data that flows between blocks once, in one file, and have every block use that description. You can unpack the same data correctly in Python. And before you use a feature, you know how to find out whether all your tools accept it.
+
+**You need:** modules 1 to 10.
+
+## The problem these features solve
+
+A receiver passes samples from block to block. With each sample travel a few facts about it: is it the last of a burst, was the converter out of range, which channel did it come from. In plain Verilog, each block has a port for each of these, and so does every connection between blocks. Somebody adds a fifth fact, and now twenty files need the same edit. In one of them, two wires get swapped. Both are one bit wide, so no tool complains.
+
+SystemVerilog lets you say: these wires belong together, this is what they are called, and this is the only place where it is written down.
+
+## A package: one place for shared words
+
+A <Term>package</Term> is a file of definitions that any module can use. It makes no hardware by itself. This is the lab's:
+
+<CodeBlock language="systemverilog" title="labs/sv-types/rtl/capture_pkg.sv">{pkg}</CodeBlock>
+
+Everything in it is reached with the package's name and two colons: `capture_pkg::beat_t`. You can also write `import capture_pkg::*;` and drop the prefix. The long form is more typing. In return, a reader sees at once where a name comes from, two packages can never clash, and it works in more tools, as the table below shows.
+
+A package has to be compiled before the files that use it. If you forget it, or list it last, you get errors about unknown names, or syntax errors on lines that look fine.
+
+### Enums, shared
+
+You met `enum` in module 6, for the states of a machine. In a package, it also names the values of a field. `RX_C` in a waveform or a log beats `2'b10`. In a testbench, `channel.name()` gives you the text:
+
+```systemverilog
+$display("%s: %0d samples", stats.channel.name(), stats.count);     // RX_C: 3 samples
+```
+
+Two habits. Give the enum an explicit width, `enum logic [1:0]`, or it will be a 32-bit `int`. And when you have to turn a plain number into an enum, such as a channel number from software, say so with a cast, `channel_t'(x)`. Verilator refuses the assignment without one, and Icarus lets it pass.
+
+### Packed structs
+
+A <Term>packed struct</Term> is a vector whose parts have names. `beat_t` is a 20-bit number. You can store it in a memory, pass it through a FIFO, compare it or send it through a port, and no block on the way needs to know what is inside. Where you need a part, you name it: `in_beat.sample`.
+
+**The first field is at the top.** That is the same order as in a concatenation `{last, overrange, channel, sample}`, and there are no gaps.
+
+```text
+ bit   19    18    17:16     15:0
+      last  over   channel   sample
+```
+
+<NumericAnswer
+  id="f1-beat-word"
+  title="One beat as a number"
+  prompt="A beat has last = 1, overrange = 0, channel = RX_C (which is 2) and sample = 5. What is the 20-bit word, in decimal?"
+  answer={655365}
+  tolerance={0.1}
+  traps={[
+    {value: 131077, why: "You left out last. It is bit 19, worth 524,288."},
+    {value: 89, why: "You put the first field at bit 0. In a packed struct the first field is at the top."},
+    {value: 917509, why: "You used 2 for the channel's two bits and also set overrange. Bit 18 is 0 here."},
+  ]}
+  hint="last is bit 19, channel is bits 17 and 16, sample is bits 15 to 0."
+  explain="1 × 2¹⁹ + 2 × 2¹⁶ + 5 = 524,288 + 131,072 + 5 = 655,365, or 0xA0005. In hexadecimal you can read the sample straight off the last four digits."
+/>
+
+What does all this cost? The lab has the same circuit twice, once with the package and once with seventeen separate signals and ports. `make compare` builds both:
+
+<GutCheck
+  id="f1-gut-struct-cost"
+  title="Structs for free?"
+  ask="A colleague suspects that the tool must have skipped something, because the nicer version costs exactly the same. Do you believe the numbers?"
+  call="believe"
+  callWhy={{
+    wrong: "What would a struct add? It is a way to name bits. Count the flip-flops by hand and you will get the same number for both.",
+    check: "Good instinct, and quick to do. The registers are the running statistics, the output and one valid bit. Add up their widths.",
+  }}
+  reasons={[
+    "A packed struct only names the bits of a vector, so the two files describe the same registers and the same logic",
+    {text: "Yosys does not support structs, so it ignored them", why: "If it had ignored them, there would be no flip-flops to count. It reads packed structs and turns them into plain vectors."},
+    {text: "Equal counts always mean equal circuits", why: "They do not: an adder and a subtractor cost the same. Here the match is what you should expect, and the lab's tests check the function."},
+  ]}
+  reason={0}
+  tell="Count: 29 bits of output, 29 bits of running statistics and 1 valid bit make 59. The report says 57. The missing two are the channel field of the running statistics, which nobody reads, because the channel comes from the last beat. When even the small difference has a name, you can trust the report."
+>
+
+```text
+package and structs    57 flip-flops, 89 LUTs, 9 carry blocks
+separate signals       57 flip-flops, 89 LUTs, 9 carry blocks
+```
+
+</GutCheck>
+
+## The same struct in software
+
+Sooner or later, these words end up in memory, and Python reads them. Nothing carries the field names across. You have to take the word apart yourself, in the right order:
+
+```python
+def unpack(word: int) -> dict:
+    return {
+        "last":      (word >> 19) & 1,
+        "overrange": (word >> 18) & 1,
+        "channel":   (word >> 16) & 3,
+        "sample":    ((word & 0xFFFF) ^ 0x8000) - 0x8000,   # sign extension
+    }
+```
+
+The last line is a compact way to get the sign back: it flips the top bit, then subtracts its weight. 5 stays 5, and 0xFFFB becomes −5.
+
+<GutCheck
+  id="f1-gut-field-order"
+  title="Noisy flags"
+  ask="A burst from one channel was captured and decoded in Python. The flags look busy. Is the hardware misbehaving?"
+  call="wrong"
+  callWhy={{
+    believe: "A burst has one last beat. This one seems to have four of them, in a strict pattern.",
+    check: "You can go further than that from here. Look down the columns last, over and chan, and read them as one binary number.",
+  }}
+  reasons={[
+    "last, over and chan are counting in binary: they hold the low bits of a rising sample, so the decoder has the field order upside down",
+    {text: "The converter is clipping on every second pair of samples", why: "A converter that clips gives large samples. Here the same column also marks a smooth ramp."},
+    {text: "The channel switches every four samples, so the channel multiplexer is broken", why: "It would be strange for a broken multiplexer to follow last and over in perfect binary order."},
+  ]}
+  reason={0}
+  tell="Flags that toggle every sample, every second sample and every fourth sample are not flags. They are the bottom bits of a counter or of a smooth signal. Whenever a one-bit field alternates perfectly, suspect the field order before the hardware. The sample column agrees: it never changes, because it holds the top bits."
+>
+
+The real burst: eight samples that rise from 288 to 295, on channel 2, with `last` on the eighth. The decoder's output:
+
+```text
+word     last over chan sample
+0x20120  0    0    0    8210
+0x20121  1    0    0    8210
+0x20122  0    1    0    8210
+0x20123  1    1    0    8210
+0x20124  0    0    1    8210
+0x20125  1    0    1    8210
+0x20126  0    1    1    8210
+0xA0127  1    1    1    -24558
+```
+
+The Python decoder puts `last` at bit 0 and the sample at bits 19 to 4.
+
+</GutCheck>
+
+C has structs too, and they are not the same. A C compiler puts the first field at the **lowest** address, and adds padding so that each field sits at an address it likes. The same four fields, as three `uint8_t` and an `int16_t`, take 6 bytes in C: 48 bits for 20 bits of content. So never cast a word from hardware to a C struct and hope. Shift and mask, or make each field a whole number of bytes and check the layout on both sides.
+
+<Limits id="f1-struct-bits" />
+
+## Interfaces: a cable with a name
+
+A struct bundles wires that go the same way. A handshake also has a wire that comes back. An <Term>interface</Term> bundles both, and its **modports** say who drives which wire:
+
+<CodeBlock language="systemverilog" title="labs/sv-types/iface/beat_if.sv">{beatIf}</CodeBlock>
+
+A module then has one port for the whole bundle:
+
+<CodeBlock language="systemverilog" title="labs/sv-types/iface/burst_stats_if.sv">{statsIf}</CodeBlock>
+
+At the top level, you make the cable once and plug both ends into it: `beat_if s (.clk);` and then `.in(s)`. For an AXI4 bus, with its dozens of signals, that turns pages of connections into one line.
+
+**Always write the modports.** Without them, a module can drive any wire of the bundle. AMD's synthesis guide warns that Vivado then treats the signals as bidirectional, and does not tell you.
+
+The price is tool support, and that leads to the next section. <FieldNote>A common compromise is to use interfaces inside a block that one team owns, and plain ports at its edge. The edge is where other tools, other languages and IP packagers come in, and a VHDL design cannot connect to an interface at all. Packed structs at the edge are still just vectors, so they get through almost everywhere.</FieldNote>
+
+<Quiz
+  id="f1-which-bundle"
+  title="Which one fits?"
+  questions={[
+    {
+      prompt: "A sample, its channel number and its `last` flag travel together through a FIFO. What describes them best?",
+      choices: [
+        "A packed struct in a package: it goes into the FIFO as one vector",
+        {text: "An interface", why: "An interface is a set of wires between modules. You cannot write one into a memory."},
+        {text: "Three FIFOs, one for each", why: "It works until one of them is read or written once more than the others. After that, every sample carries the wrong flag."},
+      ],
+      answer: 0,
+      explain: "What is stored together should be one word. Then the parts cannot come apart.",
+    },
+    {
+      prompt: "You need a stream with data, valid and a ready that flows the other way. Why is one struct not enough?",
+      choices: [
+        {text: "A struct cannot hold single bits", why: "It can. last is one."},
+        "All fields of a struct port go in one direction, and ready goes against the others",
+        {text: "ready has to be registered, and struct fields cannot be", why: "Any field can be a register. beat_t is registered all the time."},
+      ],
+      answer: 1,
+      explain: "Either use an interface with modports, or a struct for data and valid plus a separate ready port. The second works in every tool.",
+    },
+  ]}
+/>
+
+## What your tools really accept
+
+The language standard is large, and each tool supports a different part of it. So the useful question is whether **your** tools accept a feature, all of them. The lab finds out by trying. `make support` compiles one small example of each feature with the course's Icarus and Verilator and with Yosys:
+
+```text
+                                           Icarus   Verilator  Yosys
+package, used as p::name                   yes      yes        yes
+package, import in the module header       yes      yes        NO
+enum                                       yes      yes        yes
+packed struct                              yes      yes        yes
+packed struct from a package as a port     yes      yes        yes
+struct pattern '{last: 1, data: d}         NO       yes        NO
+memory of structs, read as mem[i].data     NO       yes        NO
+unpacked struct                            NO       yes        NO
+interface with modports as a port          NO       yes        yes
+type as a parameter                        yes      yes        NO
+unpacked array as a port                   yes      yes        NO
+function with return                       yes      yes        NO
+function that assigns its own name         yes      yes        yes
+inside {[0:9]}                             NO       yes        NO
+bit reversal with {<<{a}}                  NO       yes        NO
+size cast 5'(a), fill '0, .clk shorthand   yes      yes        yes
+assert property                            NO       yes        NO
+enum .name()                               yes      yes        -
+queue                                      yes      yes        -
+class                                      yes      yes        -
+covergroup                                 NO       NO         -
+```
+
+Three things to take from it:
+
+- **There is a common core** that works everywhere: packages with the full name, enums, packed structs, casts. This course's designs stay inside it, and that is why every lab simulates, lints and synthesizes.
+- **For most gaps there is a plain alternative.** Not `'{last: 1'b1, data: d}` but `{1'b1, d}`. Not `mem[i].data` but a wire `beat_t word; assign word = mem[i];` and then `word.data`. Not `return x;` but an assignment to the function's name.
+- **A NO is not always an error message.** Reading a field straight out of a memory of structs makes the course's Icarus stop with a failed internal assertion and the word `Aborted`. If a tool crashes on your code, look for the most modern line in it.
+
+The list changes with every release, so run it again when you upgrade. For Vivado, AMD publishes a table of supported constructs in its synthesis guide. It lists packages (also in module headers), enums, packed and unpacked structs, struct patterns, type parameters and interfaces with modports as supported, and assert statements as not supported. Everything that this course uses is in the supported part.
+
+### When a tool accepts it and ignores it
+
+The dangerous case is not NO. It is "yes, but". In this module, `unique` promises that exactly one grant bit is high:
+
+<CodeBlock language="systemverilog" title="labs/sv-types/unique/pick.sv">{pick}</CodeBlock>
+
+A synthesis tool may use the promise to build less logic. AMD's guide says that Vivado treats `unique case` as the older `parallel_case`, which means just that. So if the promise is ever broken, simulation and hardware may part ways. `make unique` breaks it on purpose:
+
+<GutCheck
+  id="f1-gut-unique-promise"
+  title="Both grants at once"
+  ask="All of your Icarus tests pass, and the code says `unique`. Is it safe to assume that the grants never overlap?"
+  call="check"
+  callWhy={{
+    believe: "Read the first line of the output. What does Icarus do with the word `unique`?",
+    wrong: "The design may be fine. Nothing here shows that two grants really do happen at once in your system. What you lack is anything that would tell you.",
+  }}
+  reasons={[
+    "Icarus says that it ignores `unique`, so an overlap would pass in silence, and the gates would answer differently",
+    {text: "The gates are wrong in the third row", why: "For grant = 11 you promised that it cannot happen, so the tool may give any answer. It did what you allowed."},
+    {text: "`unique` is only a hint for the reader", why: "Yosys used it: in the third row, the gates pick b, where the code picks a."},
+  ]}
+  reason={0}
+  tell="`sorry: ... qualities are ignored` is a tool telling you that a check you rely on is not there. Before you trust a promise, find out who checks it. Verilator does, when you run it with `--assert`: it stops at grant = 11 with `multiple matches found`. In Icarus, add your own check to the testbench."
+>
+
+```text
+unique/pick.sv:15: vvp.tgt sorry: Case unique/unique0 qualities are ignored.
+grant | your code  the gates
+  01  |   10         10
+  10  |   20         20
+  11  |   10         20
+```
+
+</GutCheck>
+
+## Lab: statistics of a burst
+
+`burst_stats` watches beats and, at the end of each burst, reports the channel, the number of samples, the largest size, and whether any sample was out of range. It is the kind of small block that sits beside a capture buffer and tells software whether a burst is worth reading.
+
+<CodeBlock language="systemverilog" title="labs/sv-types/rtl/burst_stats.sv">{starter}</CodeBlock>
+
+A hint about its shape: `now` is `so_far` with this beat included. On the last beat, `now` goes to the output and `so_far` goes to zero. On any other valid beat, `now` goes to `so_far`. With a struct, each of those is one assignment.
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/sv-types
+make test       # random bursts on Icarus, then your block behind an interface on Verilator
+make iface      # only the second part
+make compare    # the cost, with and without structs
+```
+
+The tests pack and unpack the structs in Python, in `tests/test_burst_stats.py`. Read those ten lines. You will write them again for every project.
+
+## Check your work
+
+- [ ] `make test` passes, both the Icarus part and the Verilator part.
+- [ ] `make cost` shows 57 flip-flops for your version, or you can explain the difference.
+- [ ] You ran `make support` and know which features your own versions accept.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| A syntax error on a line that looks right, or an unknown type | The package was not compiled, or not first | List `capture_pkg.sv` before the files that use it |
+| `sorry: constant selects in always_* processes are not currently supported` | Icarus cannot watch single fields in `always_comb`, so it watches the whole struct | Harmless. The result is the same |
+| `Aborted` from Icarus with a failed assertion | A field read straight from a memory of structs | Copy the word into a wire of the struct type first |
+| The peak is right for most bursts and too large for some | The peak of the last burst leaked into the next | Clear `so_far` when `last` arrives |
+| `count` is one too small | `so_far` went to the output where `now` belongs | The report must include the last beat |
+
+<Ask id="f1-ask-sv-interface" />
+
+## What to remember
+
+- Put shared types in a package and use them by their full name.
+- A packed struct is a vector with named parts, first field at the top. It costs nothing.
+- Software does not know your struct. Write the unpacking once, test it, and suspect the field order when flags toggle in binary.
+- Interfaces carry wires in both directions. Always give them modports, and check tool support first.
+- Try a feature on every tool in your flow before you build on it.
+- When a tool says "sorry, ignored", something you rely on is not being checked.
+
+<Sources
+  from={{}}
+  note={<>IEEE Std 1800-2017, <i>SystemVerilog</i> (packages, packed structures, interfaces, <code>unique case</code>). AMD <a href="https://docs.amd.com/r/en-US/ug901-vivado-synthesis/SystemVerilog-Constructs">UG901</a>, <i>Vivado Design Suite User Guide: Synthesis</i> (the table of SystemVerilog constructs, modports, <code>unique</code> as <code>parallel_case</code>). The support table, the counts and the logs were produced by the lab on this course's tool versions.</>}
+/>

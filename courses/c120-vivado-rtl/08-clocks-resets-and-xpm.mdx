@@ -1,0 +1,400 @@
+---
+title: "Clocking Wizard, resets and XPM macros"
+sidebar_label: "8. Clocks, resets and XPM"
+sidebar_position: 8
+description: List the clocks of a converter design, make one with the Clocking Wizard and read what it really gives, give every domain its own reset, and choose the right XPM macro for each crossing.
+tools: [vivado, ghdl, iverilog, cocotb]
+weight: core
+matters: A clock with the right number from the wrong source, or one reset for two clocks, passes every simulation and then fails on some power-ups.
+engineer_review: pending
+tool_check: pending
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import bridgeV from '!!raw-loader!./labs/reset-tree/rtl/reset_bridge.v';
+import bridgeVhd from '!!raw-loader!./labs/reset-tree/rtl/reset_bridge.vhd';
+import treeV from '!!raw-loader!./labs/reset-tree/rtl/reset_tree.v';
+import treeVhd from '!!raw-loader!./labs/reset-tree/rtl/reset_tree.vhd';
+import releasePuzzle from './exercises/rst-release.wave.json';
+
+By the end of this module you can name every clock of a converter design and the crystal behind it, set up a Clocking Wizard and check its real output, build one reset for each clock, and pick the XPM macro that fits a crossing.
+
+**You need:** modules 5 to 7, and [F7 module 6](../f7-building-blocks/06-clocking-resources.mdx), where you worked out MMCM settings by hand. The lab runs without Vivado.
+
+## The clocks of a converter design
+
+Before you add a clock, list the ones you have. Here is the base overlay of the RFSoC 4x2, leaving out its Ethernet and DDR4 parts:
+
+| Clock | MHz | Made by | Starts from | What runs on it |
+| --- | --- | --- | --- | --- |
+| `pl_clk0` | 100 | The processor's PLL | The PS crystal | Registers |
+| `pl_clk1` | 300 | The processor's PLL | The PS crystal | Input of the Clocking Wizard |
+| `clk_wiz_0` | 310 | An MMCM, from `pl_clk1` | The PS crystal | DMA engines and the memory port |
+| `clk_adc0`, `clk_adc2` | 307.2 | ADC tiles 224 and 226 | The board's RF clock chips | Received samples |
+| `clk_dac0`, `clk_dac2` | 307.2 | DAC tiles 228 and 230 | The board's RF clock chips | Transmitted samples |
+
+The fourth column is the one to learn from. There are two families, and they meet only inside a FIFO or a <Term>synchronizer</Term>. Within the second family, the four tile clocks have exactly the same frequency and an unknown phase to each other, so they also need a crossing, or the synchronization that [course 201](../c201-multi-tile-sync) is about.
+
+The tile clocks have one more property: they do not exist at power-up. They start when software has set up the clock chips and the tile has come up.
+
+## The Clocking Wizard
+
+The Clocking Wizard is a form in front of an <Term>MMCM</Term>. In Tcl, the base overlay's 310 MHz clock is this:
+
+```tcl
+set clk [create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wiz:6.0 clk_mem]
+set_property -dict [list \
+  CONFIG.CLKOUT1_REQUESTED_OUT_FREQ {310.000} \
+  CONFIG.RESET_TYPE {ACTIVE_LOW} \
+  CONFIG.RESET_PORT {resetn} \
+] $clk
+connect_bd_net [get_bd_pins ps/pl_clk1] [get_bd_pins clk_mem/clk_in1]
+```
+
+In a block design you do not type the input frequency: it comes with the connection. That is convenient, and it means that a change in the processor's settings changes this clock too. So read back what you got:
+
+1. **The actual frequency.** The wizard tries to meet your request and takes the nearest setting if it cannot. The form shows both values, side by side, with three decimals.
+2. **The settings.** `get_property CONFIG.MMCM_CLKFBOUT_MULT_F`, `MMCM_DIVCLK_DIVIDE` and `MMCM_CLKOUT0_DIVIDE_F` on the cell give M, D and O. The output is input × M / D / O. The VCO, input × M / D, lies between 800 and 1600 MHz on every speed grade.
+3. **The jitter.** `CONFIG.CLKOUT1_JITTER`, in picoseconds. Fine for logic, and never good enough for a converter's sample clock.
+4. **The limits of your part.** The RFSoC 4x2's board files name a speed grade -2 device, which allows 775 MHz at an MMCM output. A -1 part stops at 667 MHz.
+
+Three decimals hide more than you think. 307.200 MHz can be 307.1996 MHz, and that is 1.3 parts per million.
+
+<NumericAnswer
+  id="c120-fifo-overflow-time"
+  title="When does it overflow?"
+  prompt="A converter delivers exactly 307,200,000 beats a second into a FIFO of 8,192 beats. The reading side runs on an MMCM output of 307.196931 MHz. After how many seconds is the FIFO full? It starts empty."
+  answer={2.67}
+  tolerance={0.02}
+  unit="s"
+  traps={[
+    {value: 0.0000267, why: "That is the time to fill the FIFO with nobody reading. Only the difference between the two rates piles up."},
+    {value: 1.33, why: "The FIFO starts empty here, not half full."},
+    {value: 2670, why: "The difference is 3,069 beats a second. 8,192 / 3,069 is a few seconds."},
+  ]}
+  explain="307,200,000 − 307,196,931 = 3,069 beats too many each second, and 8,192 / 3,069 = 2.67 s. Two and a half seconds of good data, and then a loss every so often, for ever. 307.196931 MHz is what you get from a PS clock of 99.999001 MHz, 10 ppm low."
+/>
+
+### The right number from the wrong crystal
+
+Suppose the arithmetic works out perfectly. 100 MHz × 48 / 5 / 3.125 is exactly 307.2 MHz, and every limit is met:
+
+<GutCheck
+  id="c120-gut-exactly-307"
+  title="Exactly 307.200000 MHz"
+  ask="The RF Data Converter wants 307.2 MHz on m0_axis_aclk. A colleague makes it from pl_clk0 with a Clocking Wizard, and shows you that the error is zero. Would you connect it?"
+  call="wrong"
+  callWhy={{
+    believe: "The ratio is exact. But what is it a ratio of? Follow pl_clk0 back to its crystal, then follow the sample clock back to its own.",
+    check: "What would you measure? Two crystals never agree, so you already know that the two clocks drift apart. The only open question is how fast.",
+  }}
+  reasons={[
+    "It is locked to the processor's crystal and the samples are locked to the RF clock chips, so the two drift apart, however exact the ratio is",
+    {text: "An MMCM output has too much jitter for the interface", why: "The interface is ordinary logic behind a FIFO. Jitter of this size does not hurt it."},
+    {text: "The VCO is too slow at 960 MHz", why: "960 MHz is inside 800 to 1600. The settings are legal."},
+  ]}
+  reason={0}
+  tell="I do not ask for the number first, I ask for the crystal. Two crystals of 25 ppm each can be 50 ppm apart, and at 307.2 MHz that is 15,360 clocks every second. The converter's gearbox FIFO is made for clocks that are locked to each other, and it reports an overflow when they are not. The tile's own clk_adc0 is right by birth."
+>
+
+| Setting | Value |
+| --- | --- |
+| Input, `pl_clk0` | 100 MHz |
+| D, M, O | 5, 48, 3.125 |
+| Phase detector | 20 MHz, allowed: 10 to 500 |
+| VCO | 960 MHz, allowed: 800 to 1600 |
+| Output | 307.200000 MHz, error 0.0 ppm |
+
+Computed with `mmcm.py 100 307.2` from F7 module 6.
+
+</GutCheck>
+
+AMD's guide for the converter says the same: the stream clock must be frequency-locked to the sample clock. You can use the tile's own output clock, or a clock that the same chip on the board sends to the PL.
+
+### `locked` is part of the clock
+
+The output called <Term>locked</Term> goes high when the MMCM's loop has settled. Before that, its clocks may have any frequency. Treat `locked` as one half of the clock, and wire it to the reset of everything that runs on it.
+
+<Limits id="c120-mmcm-lock-time" />
+
+## One reset for each clock
+
+Why not one good <Term>reset</Term> for the whole design? Because its end would fall at a random moment for every clock but one. Here is the release of a reset that was made properly on the 100 MHz clock and then sent to two other domains. The table says how long after an edge of their own clock it arrived:
+
+| Release | In the 307.2 MHz domain | In the 310 MHz domain |
+| --- | --- | --- |
+| 1 | 444 ps | 648 ps |
+| 2 | 2,500 ps | 2,222 ps |
+| 3 | 1,300 ps | 570 ps |
+| 4 | 332 ps | 2,466 ps |
+| 5 | 2,388 ps | 814 ps |
+| 6 | 1,188 ps | 2,388 ps |
+
+Anywhere in the 3,255 ps period will do, except close to the next edge. There, some flip-flops leave reset on this edge and others on the one after it. A counter starts with half its bits, and a state machine begins in a state that is not in your code.
+
+<NumericAnswer
+  id="c120-release-odds"
+  title="What are the odds?"
+  prompt="Suppose a release goes wrong when it falls in a window of 0.1 ns around a clock edge. The clock runs at 307.2 MHz and the release is random. In what percentage of all power-ups does it go wrong?"
+  answer={3.07}
+  tolerance={0.05}
+  unit="%"
+  traps={[
+    {value: 0.0307, why: "That is the fraction. In percent it is 3.07."},
+    {value: 30.7, why: "0.1 ns out of 3.255 ns is about a thirtieth, not a third."},
+    {value: 1, why: "That would be a period of 10 ns. This clock has 3.255 ns."},
+  ]}
+  explain="The period is 1 / 307.2 MHz = 3.255 ns, and 0.1 / 3.255 = 3.07%. About one power-up in 33. The real width of the window depends on the flip-flops and on how far apart they are, but the pattern does not: rare, random, and gone when you look again."
+/>
+
+<GutCheck
+  id="c120-gut-six-good-starts"
+  title="Six out of six"
+  ask="Somebody power-cycles the board six times, and the design starts every time. Conclusion: one reset for all three clocks is fine. Do you agree?"
+  call="wrong"
+  callWhy={{
+    believe: "What is the chance of six good starts with a design that fails on 3% of them? Work it out before you accept the proof.",
+    check: "More tries would show it, perhaps a hundred. But you already know that the reset crosses into two domains with nothing to catch it.",
+  }}
+  reasons={[
+    "At 3% for each start, six in a row work 83% of the time, so this test says almost nothing",
+    {text: "A power cycle is not a real reset", why: "It is one. The release still lands at a random moment of each clock."},
+    {text: "The offsets in the table are all larger than zero, so timing is met", why: "They are all different. Timing analysis would need one number, and there is none."},
+  ]}
+  reason={0}
+  tell="0.97 to the power of 6 is 0.83. I never test a reset by switching on and off a few times: I count the clocks, count the reset bridges, and compare. If I cannot find the bridge for a domain in a minute, it is not there."
+>
+
+```text
+six power-ups, one shared reset
+started correctly: 6 of 6
+chance of this result if 3% of starts fail: 0.97^6 = 83%
+```
+
+</GutCheck>
+
+The cure is a <Term>reset bridge</Term> in each domain. It starts the reset at once, even if the clock stands still, and it ends the reset on an edge of its own clock:
+
+<WaveDraw puzzle={releasePuzzle} />
+
+### In a block design: Processor System Reset
+
+AMD's **Processor System Reset** is a reset bridge with a few extras. Use one for each clock, and connect four pins:
+
+| Pin | Connect to |
+| --- | --- |
+| `slowest_sync_clk` | The clock of this domain |
+| `ext_reset_in` | `pl_resetn0` of the processor. Active low unless you change it |
+| `dcm_locked` | `locked` of the Clocking Wizard that makes this clock. Leave it high if there is none |
+| `peripheral_aresetn` | Every AXI block in this domain |
+
+It also has `interconnect_aresetn`, which goes high 16 clocks before `peripheral_aresetn`, so that a bus is ready before its peripherals are. The base overlay has one of these blocks for each tile clock, one for `pl_clk0`, one for `pl_clk1` and one for the 310 MHz clock.
+
+If `dcm_locked` falls while the design runs, all its resets go active at once. That is what you want: a clock you cannot trust is not a clock.
+
+<GutCheck
+  id="c120-gut-different-times"
+  title="Three resets, three different times"
+  ask="You watch the resets of three domains after power-up. They do not rise together: one is 130 ns later than the other two. Is this healthy?"
+  call="believe"
+  callWhy={{
+    wrong: "Which rule would it break? Count in clocks of each domain instead of nanoseconds.",
+    check: "Divide each time by the period of its clock. The three results are the same, and that answers the question.",
+  }}
+  reasons={[
+    "Each reset lasts 20 clocks of its own clock, and a clock of the 100 MHz domain is three times as long",
+    {text: "The differences are too small to matter", why: "130 ns are 40 clocks at 307.2 MHz. That is not small. It is allowed, because nobody needs them to end together."},
+    {text: "AXI blocks do not use their reset", why: "They do, and it must be long enough. Every one of these is."},
+  ]}
+  reason={0}
+  tell="20 clocks of 10 ns are 200 ns, and 20 clocks of 3.26 ns are 65 ns. Of course they end at different times. What AXI needs is that the resets overlap while they are active, and that each one ends on an edge of its own clock. If all three rose at exactly the same instant, I would suspect one shared reset."
+>
+
+| Domain | Clock | `aresetn` rises after | In its own clocks |
+| --- | --- | --- | --- |
+| Registers | 100 MHz | 193.4 ns | 20 |
+| Received samples | 307.2 MHz | 62.7 ns | 20 |
+| Memory | 310 MHz | 63.7 ns | 20 |
+
+Simulated with the solution of the lab below.
+
+</GutCheck>
+
+## Lab: a reset tree
+
+`reset_bridge` is complete. Read it first: two short processes, and each has one job.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/reset-tree/rtl/reset_bridge.vhd">{bridgeVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="v" label="Verilog">
+
+<CodeBlock language="verilog" title="labs/reset-tree/rtl/reset_bridge.v">{bridgeV}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+`reset_tree` is yours. The starter makes one good reset and sends it to three clocks. Give each clock its own bridge, and let each bridge wait for its own clock to be good:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/reset-tree/rtl/reset_tree.vhd (the starter)">{treeVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="v" label="Verilog">
+
+<CodeBlock language="verilog" title="labs/reset-tree/rtl/reset_tree.v (the starter)">{treeV}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd courses/c120-vivado-rtl/labs/reset-tree
+make test HDL=vhdl       # or HDL=v
+```
+
+The test runs three clocks that share nothing, and watches every edge of every reset. It also starts one clock late, as a converter tile does, and takes `locked` away in the middle. Run it on the starter first. This is one of its messages:
+
+```text
+rf_aresetn rose 444 ps after an edge of rf_clk, not on it; dma_aresetn rose 648 ps after an edge of dma_clk, not on it
+```
+
+## XPM: crossings you do not write yourself
+
+<Term>XPM</Term> macros come with Vivado. They are instantiated like a module, have parameters instead of a form, and bring their own timing constraints. That last part is what makes them better than a home-made synchronizer: the tools know which paths to leave alone.
+
+Choose by what has to cross:
+
+| What crosses | Macro | The condition |
+| --- | --- | --- |
+| One level, such as an enable bit | `xpm_cdc_single` | It stays long enough for the far clock to see it twice |
+| Several bits that have nothing to do with each other | `xpm_cdc_array_single` | The same, for each bit |
+| A single-clock pulse | `xpm_cdc_pulse` | Pulses far enough apart |
+| A counter | `xpm_cdc_gray` | It changes by one at a time |
+| A register value, now and then | `xpm_cdc_handshake` | Wait for the acknowledge before the next one |
+| A reset | `xpm_cdc_async_rst` | None. It is a reset bridge |
+| A stream of samples | `xpm_fifo_axis` with `CLOCKING_MODE` set to `independent_clock` | The reading side keeps up |
+
+In a block design, the same macros are available as an IP called `xpm_cdc_gen`. A reset bridge of four stages, in both languages:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+```vhdl
+library xpm;
+  use xpm.vcomponents.all;
+...
+rf_bridge : xpm_cdc_async_rst
+  generic map (
+    DEST_SYNC_FF    => 4,
+    INIT_SYNC_FF    => 0,
+    RST_ACTIVE_HIGH => 0        -- 0: active low, in and out
+  )
+  port map (
+    src_arst  => rf_ok,
+    dest_clk  => rf_clk,
+    dest_arst => rf_aresetn
+  );
+```
+
+</TabItem>
+<TabItem value="v" label="Verilog">
+
+```verilog
+xpm_cdc_async_rst #(
+  .DEST_SYNC_FF(4),
+  .INIT_SYNC_FF(0),
+  .RST_ACTIVE_HIGH(0)           // 0: active low, in and out
+) rf_bridge (
+  .src_arst (ext_rst_n & rf_good),
+  .dest_clk (rf_clk),
+  .dest_arst(rf_aresetn)
+);
+```
+
+</TabItem>
+</Tabs>
+
+These follow AMD's libraries guide and have not been run here, because the models come with Vivado.
+
+<NumericAnswer
+  id="c120-pulse-width"
+  title="Long enough to be seen"
+  prompt="A flag on the 307.2 MHz clock goes through xpm_cdc_single into the 100 MHz domain. The far clock must see it at least twice. For how many whole clocks of 307.2 MHz must the flag stay high?"
+  answer={7}
+  tolerance={0.1}
+  unit="clocks"
+  traps={[
+    {value: 1, why: "3.3 ns is a third of a 100 MHz period. The far side misses it two times out of three."},
+    {value: 6, why: "6 x 3.255 = 19.5 ns, a little less than two periods of 10 ns. Sometimes only one edge falls inside."},
+    {value: 2, why: "Two clocks of the fast side are 6.5 ns. The condition counts edges of the slow side."},
+  ]}
+  explain="Two edges that are 10 ns apart always fall inside a pulse of at least 20 ns. 20 / 3.255 = 6.14, so 7 clocks. If the event is a single clock, use xpm_cdc_pulse, which stretches it for you."
+/>
+
+<Quiz
+  id="c120-pick-the-macro"
+  title="Which macro?"
+  questions={[
+    {
+      prompt: "Software writes a 32-bit frequency word on the 100 MHz clock. An NCO on the 307.2 MHz clock must take it over. Which macro?",
+      choices: [
+        {text: "xpm_cdc_array_single, 32 bits wide", why: "Each bit arrives on its own. For one clock the NCO may see some new bits and some old ones: a frequency nobody asked for."},
+        "xpm_cdc_handshake",
+        {text: "xpm_cdc_gray", why: "Gray code works for values that change by one. A frequency word jumps."},
+      ],
+      answer: 1,
+      explain: "The handshake holds the word still, crosses a single request bit, and lets the far side take all 32 bits at once. It is slow, and a register that a person changes does not need speed.",
+    },
+    {
+      prompt: "Samples go from clk_adc0 to clk_adc2. Both are 307.2 MHz and come from the same clock chip. What do you need between them?",
+      choices: [
+        {text: "Nothing, they are the same clock", why: "They have the same frequency and an unknown phase. A path between them has no defined setup time."},
+        {text: "xpm_cdc_array_single", why: "The bits of a sample belong together and would arrive torn apart."},
+        "A FIFO with independent clocks",
+      ],
+      answer: 2,
+      explain: "The FIFO never fills up, because the rates are equal, so a depth of 16 is enough. It only has to absorb the phase.",
+    },
+  ]}
+/>
+
+<FieldNote>In a review, look for two flip-flops in a row with no comment and no ASYNC_REG on them. Somebody built a synchronizer by hand, and the tools may put the two at opposite ends of the chip. Replacing it with an XPM macro takes five minutes and ends the discussion.</FieldNote>
+
+<Ask id="c120-ask-reset" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/reset-tree` for the language you use.
+- [ ] You can list the clocks of your design, each with the crystal it starts from.
+- [ ] The number of reset bridges in your design equals the number of its clocks.
+- [ ] You can name the macro for a level, a pulse, a word, a reset and a stream.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `locked` stays low | No input clock, or not the frequency the wizard was told | Measure the input. For a tile clock, set up the clock chips first |
+| The actual frequency differs from the request | No setting reaches it | Use an input that is related to it, such as 122.88 MHz |
+| `rf_aresetn is high, and rf_clk has never ticked` in the lab | The bridge ignores `rf_good` | Combine it with `ext_rst_n` at the bridge's input |
+| The design starts on some power-ups and not on others | A reset crosses into a domain with no bridge | Count clocks and bridges |
+| A converter tile never finishes its start-up | Its stream reset is never released | Check `dcm_locked` and the clock of the reset block ([module 9](./09-rf-data-converter-ip.mdx)) |
+
+## What to remember
+
+- For every clock, know the crystal. The same number from two crystals is two clocks.
+- The Clocking Wizard gives the nearest frequency it can. Read the actual one.
+- `locked` belongs to the clock. Everything on that clock waits for it.
+- One reset bridge for each clock. Starts at once, ends on an edge.
+- Choose an XPM macro by what crosses: level, pulse, counter, word, reset or stream.
+
+<Sources
+  from={{}}
+  note={<>AMD PG065, <i>Clocking Wizard</i> (actual frequency, precedence, reset, locked). AMD PG164, <i>Processor System Reset Module</i> (pins, 16-clock sequence, dcm_locked). AMD UG974, <i>UltraScale Architecture Libraries Guide</i> (XPM macros). AMD PG247, <i>SmartConnect</i> (resets must overlap). AMD PG269 (the stream clock must be frequency-locked to the sample clock). AMD DS926 (MMCM limits for both speed grades). Clocks and reset blocks of the base overlay: <code>base.tcl</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>.</>}
+/>

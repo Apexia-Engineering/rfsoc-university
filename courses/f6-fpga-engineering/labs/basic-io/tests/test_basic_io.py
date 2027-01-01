@@ -20,4 +20,9 @@ def test_input_filter():
 def test_i2c_master(monkeypatch, rise, stretch):
     monkeypatch.setenv("RISE", str(rise))
     monkeypatch.setenv("STRETCH", str(stretch))
-    f6lab.run(LAB, ["i2c_master"], "i2c_master", "cocotb_i2c", {"QUARTER": 10}, tag=f"i2c_{rise}_{stretch}")
+    f6lab.run(LAB, ["i2c_master"], "i2c_master", "cocotb_i2c", {"QUARTER": 10}, tag=f"i2c_{rise}_{stretch}",
+              testcase=["write_then_read_back", "nobody_home"])
+
+
+def test_i2c_scan():
+    f6lab.run(LAB, ["i2c_master"], "i2c_master", "cocotb_i2c", {"QUARTER": 6}, tag="scan", testcase="scan_finds_one_device")

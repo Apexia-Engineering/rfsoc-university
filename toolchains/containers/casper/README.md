@@ -6,7 +6,7 @@ The CASPER toolflow is tested on Ubuntu 20.04 with specific MATLAB and Vivado re
 
 | Inside the image | Mounted from your host |
 | --- | --- |
-| Ubuntu 20.04, Python 3.8, mlib_devel (branch `m2022a`), casperfpga and its requirements, device-tree-xlnx | MATLAB and Simulink (licensed by MathWorks) |
+| Ubuntu 20.04, Python 3.8, mlib_devel (branch `m2022a`) and its requirements, device-tree-xlnx (branch `xlnx_rel_v2023.1`) | MATLAB and Simulink (licensed by MathWorks) |
 | `startsg.local` pointing at the mount paths | Vivado and Model Composer (licensed by AMD) |
 
 ## Build and run
@@ -26,4 +26,4 @@ Inside: `cd /opt/casper/mlib_devel && ./startsg` starts MATLAB with the CASPER l
 
 ## Other branches
 
-For MATLAB R2021a with Vivado 2021.1, build with `--build-arg MLIB_BRANCH=m2021a` and the matching `MATLAB_ROOT`, `XILINX_ROOT` and `COMPOSER_ROOT` paths. RFDC yellow-block fixes often land in the `-dev` branch first; S5 explains when to switch.
+For MATLAB R2021a with Vivado 2021.1, build with `--build-arg MLIB_BRANCH=m2021a` and the matching `MATLAB_ROOT`, `XILINX_ROOT`, `COMPOSER_ROOT` and `DT_BRANCH` values. casperfpga, which talks to the board, runs outside this container: S5 module 6 installs it.

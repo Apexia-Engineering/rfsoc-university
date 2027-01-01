@@ -40,7 +40,7 @@ def sinad_db(snr: float, *harmonics_dbc: float) -> float:
 
 
 def enob(sinad: float) -> float:
-    """The number of ideal bits whose quantization noise alone would give this SINAD."""
+    """The number of ideal bits whose quantization noise alone would give this SINAD, for a full-scale tone."""
     # Turn 6.02 N + 1.76 around.
     raise NotImplementedError("enob")
 

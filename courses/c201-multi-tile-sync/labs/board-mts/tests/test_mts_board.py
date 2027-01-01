@@ -30,6 +30,13 @@ def test_sync_removes_whole_samples_and_leaves_the_cable(name):
         assert c["ps"] == pytest.approx(37.0 if ch == last else 0.0, abs=0.3)
 
 
+def test_a_capture_slip_moves_one_channel_and_not_its_tile():
+    b = mb.SimBoard("ZCU208", slipped="12")
+    b.sync(-1, "error")
+    got = mb.measure(b, mb.on_grid(mb.TONES[4000.0], 4000.0, b.n))["channels"]
+    assert round(got["12"]["ps"] / 250) == -8 and round(got["10"]["ps"] / 250) == 0
+
+
 def test_inverted_inputs_of_the_4x2_are_named():
     b = mb.SimBoard("RFSoC4x2")
     b.sync(-1, "error")

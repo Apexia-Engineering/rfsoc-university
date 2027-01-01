@@ -64,7 +64,7 @@ def demo(kind: str) -> np.ndarray:
         c = np.arange(n + 4096)
         return np.delete(c, slice(40000, 44096)).astype(np.uint16).astype(np.int16)
     k = np.arange(n)
-    x = np.round((4000 * np.cos(2 * np.pi * 0.13 * k) + rng.normal(0, 40, n)) / 4).astype(np.int16) * 4
+    x = np.round((4000 * np.cos(2 * np.pi * 1065 / 8192 * k) + rng.normal(0, 40, n)) / 4).astype(np.int16) * 4
     return np.tile(x[: n // 8], 8) if kind == "repeat" else x
 
 

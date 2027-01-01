@@ -48,6 +48,8 @@ async def bins_in_order(dut):
             if t == 0:
                 assert int(dut.out_first.value), f"frame {f}: out_first is low on its first word"
                 assert clock - ended[f] == 3, f"frame {f} started {clock - ended[f]} clocks after its last word, expected 3"
+            assert dut.q.value.is_resolvable, (f"frame {f}, clock {t}: the output is X: some addresses were never written, "
+                                               "so others were written more than once")
             got = c230lab.unpack(int(dut.q.value), L, 32, signed=False)
             want = [(f << 16) | (t * L + k) for k in range(L)]
             assert got == want, (f"frame {f}, clock {t}: lanes hold bins {[g & 0xffff for g in got]}, "

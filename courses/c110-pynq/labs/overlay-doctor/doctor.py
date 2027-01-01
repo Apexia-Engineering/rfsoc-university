@@ -57,7 +57,7 @@ def metadata(loaded: dict, hwh_path: Path) -> list[str]:
             out.append(f"{name} is at 0x{have[name]['phys_addr']:X} in the loaded overlay "
                        f"and at 0x{disk[name]['phys_addr']:X} in the .hwh")
     if out:
-        out.append("PYNQ is using old metadata. Clear its record with clear_global_state() from pynq.pl_server.global_state, then load again")
+        out.append("PYNQ is using old metadata. Run PL.reset(), then load again (module 5)")
     return out
 
 

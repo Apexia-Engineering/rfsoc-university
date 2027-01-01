@@ -39,6 +39,18 @@ def test_pll_phase_detectors_match_ug1437():
     assert lmx()["pd_mhz"] == pytest.approx(24.576)
 
 
+def test_wide_register_fields_use_all_their_bits():
+    # PLL2_P is 3 bits and 0 means 8; the reference divider spans two registers.
+    assert lmk(x162=0xA4)["vco_mhz"] == pytest.approx(6.4 * 5 * 192)
+    assert lmk(x162=0x04)["vco_mhz"] == pytest.approx(6.4 * 8 * 192)
+    assert lmk(x155=0x01)["pll1_pd_mhz"][1] == pytest.approx(10 / (256 + 125))
+    assert lmk(x155=0x01)["pll1_pd_mhz"][0] == pytest.approx(10 / 125)        # the other input has its own divider
+
+
+def test_holdover_is_allowed_in_the_stock_file():
+    assert lmk()["holdover"] and not lmk(x150=0x12)["holdover"]
+
+
 def test_lmx_makes_the_tile_reference_on_port_a_only():
     d = lmx()
     assert d["vco_mhz"] == pytest.approx(7864.32)

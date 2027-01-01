@@ -6,7 +6,7 @@ description: "Nyquist zones, converter specs, jitter, spurs and frequency planni
 
 An RFSoC digitizes signals at 3, 4 or 6 GHz without a mixer. That works beautifully when somebody has done the thinking first: which Nyquist zone, which filter, how clean a clock, how much gain, where every spur will land. This course teaches that thinking. By the end you can take a band and a data sheet, predict what a Gen 3 RF data converter will give you, and plan a receiver that survives a design review.
 
-It is also the course where you learn to judge results. Every module asks what a good number looks like, what a suspicious one looks like, and which ones are impossible whatever the plot says. Thermal noise at −174 dBm/Hz is a floor nobody goes under. A 14-bit converter cannot show 95 dB of SNR. SNR does not improve because the frequency went up. A product that grows by 1 dB per dB is not third order. After this course you will see such things at a glance.
+It is also the course where you learn to judge results. Every module asks what a good number looks like, what a suspicious one looks like, and which ones are impossible whatever the plot says. Nothing at room temperature is quieter than −174 dBm in a hertz. A 14-bit converter cannot show 95 dB of SNR over its whole band. SNR does not improve because the frequency went up. A product that grows by 1 dB per dB is not third order. After this course you will see such things at a glance.
 
 <CourseMeta id="f5-rf-sampling" />
 
