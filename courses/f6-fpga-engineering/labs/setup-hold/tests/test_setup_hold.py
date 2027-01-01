@@ -45,13 +45,17 @@ def hold_skew(c: slack.Corner) -> float:
 
 
 def test_worked_example():
-    wns, whs = slack.worst(slack.EXAMPLE, 3.255, 0.0, 0.035)
+    both = slack.LONG + slack.SHORT
+    wns, whs = slack.worst(both, 3.255, 0.0, 0.035)
     assert (wns, whs) == (pytest.approx(0.300), pytest.approx(0.030))
+    # The long path sets the setup slack at the slow corner, the short path the hold slack at the fast one.
+    assert slack.setup_slack(slack.LONG[0], 3.255, 0.035) == pytest.approx(wns)
+    assert slack.hold_slack(slack.SHORT[1], 0.0, 0.0) == pytest.approx(whs)
     # A slower clock moves setup by exactly the change in period, and hold by nothing.
-    wns2, whs2 = slack.worst(slack.EXAMPLE, 4.255, 0.0, 0.035)
+    wns2, whs2 = slack.worst(both, 4.255, 0.0, 0.035)
     assert (wns2 - wns, whs2 - whs) == (pytest.approx(1.0), pytest.approx(0.0))
     # Extra data delay helps hold and costs setup, one for one.
-    slower = [replace(c, data=(c.data[0] + 0.1, c.data[1] + 0.1)) for c in slack.EXAMPLE]
+    slower = [replace(c, data=(c.data[0] + 0.1, c.data[1] + 0.1)) for c in both]
     wns3, whs3 = slack.worst(slower, 3.255, 0.0, 0.035)
     assert (wns3 - wns, whs3 - whs) == (pytest.approx(-0.1), pytest.approx(0.1))
 

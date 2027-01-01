@@ -1,0 +1,317 @@
+---
+title: "Debug and gotchas"
+sidebar_label: "13. Debug and gotchas"
+sidebar_position: 13
+description: Find out why an overlay does not work, in an order that rules out the cheap causes first, and recognise the faults that cost everybody a day the first time.
+tools: [pynq, pytest]
+weight: core
+matters: Each of these faults has a check that takes about a minute. The lost day goes into checking in the wrong order.
+board_check: pending
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import doctorPy from '!!raw-loader!./labs/overlay-doctor/doctor.py';
+
+By the end of this module you can take an overlay that does not work and find the cause in order, files first and RTL last, decode a DMA's status word, and recognise eight faults that everybody who builds overlays meets sooner or later.
+
+**You need:** modules [2](./02-overlays-and-mmio.mdx) to [9](./09-your-own-overlay.mdx). This page collects what they taught and adds what falls between them. The lab runs on a laptop with made-up files and registers, and on the board with real ones.
+
+## Check in the order of cost
+
+When something is wrong, the newest part of the design looks guilty. It is the part you wrote, and it is the part you would rather open. Resist. An hour in the waveform viewer is wasted if the board is running last week's <Term>bitstream</Term>.
+
+Work from the cheapest check to the dearest. Each step only makes sense when the ones before it are fine:
+
+```mermaid
+flowchart TD
+  A["1. Files<br/>do .bit and .hwh belong together?"] --> B["2. Loaded<br/>is this bitstream the one in the chip?"]
+  B --> C["3. Clocks<br/>is every clock running that the next step needs?"]
+  C --> D["4. Registers<br/>does the ID read what you expect?"]
+  D --> E["5. Movement<br/>do samples arrive, and does TLAST?"]
+  E --> F["6. Content<br/>are they the right samples, in the right order?"]
+```
+
+Steps 1 and 2 touch no hardware. Step 3 reads status from blocks that always have a clock. Only step 4 touches yours. The **overlay doctor** in the lab does the first two and the DMA part of the fifth:
+
+```bash
+cd courses/c110-pynq/labs/overlay-doctor
+make files BIT=spectrum.bit        # needs no board
+make board BIT=spectrum.bit        # on the board, as root
+```
+
+It prints one line per step. `FIX` marks the first step with a finding. Anything after it says `then`, because it may only be an effect of the first. This report comes from files and registers made up for the lab's tests:
+
+```text
+ok   the .bit and the .hwh belong together
+ok   this bitstream is the one in the chip
+FIX  PYNQ's metadata matches the .hwh
+       leds_gpio is at 0xA0040000 in the loaded overlay and at 0xA0090000 in the .hwh
+       PYNQ is using old metadata. Run PL.reset(), then load again (module 5)
+then no DMA is stuck
+       capture/axi_dma: waiting for data or for TLAST. If data is flowing, TLAST never comes. If not, look upstream: clock, tile, start bit
+```
+
+<Parsons
+  id="c110-debug-order"
+  title="It does not work"
+  prompt="A new overlay loads without an error, and the first capture never returns. Put the checks in the order you would do them. Two do not belong at this point."
+  lines={[
+    "Compare the part and the dates inside the .bit and the .hwh",
+    "Check that this bitstream is the one in the chip",
+    "Read the tile state and the lock status from the converter IP",
+    "Read your block's ID register",
+    "Read the packetizer's status and the DMA's status word",
+    "Capture a known tone and look at the order of the samples",
+  ]}
+  distractors={[
+    {text: "Add an ILA to the stream and build again", why: "A good tool, and an hour or more per try. Use it when the cheap checks have told you which wire to look at."},
+    {text: "Reinstall PYNQ", why: "It destroys the evidence and rarely is the cause. Everything you suspect can be read in a minute."},
+  ]}
+/>
+
+## The eight
+
+### 1. The .hwh is from another build
+
+- **Symptom.** The overlay loads. A block is missing, or has the wrong driver, or a register reads something absurd.
+- **Cause.** You copied the new `.bit` and forgot the `.hwh`, or the other way round. PYNQ takes names, addresses and interrupts from the `.hwh`, and it does not check that the two match.
+- **Check.** `make files BIT=...` compares the part and the dates written inside the files. The `.hwh` must be a little older than the `.bit`, by the length of a build.
+- **Fix.** Copy both from one build with one command. [Module 5](./05-bit-and-hwh.mdx) has the details.
+
+### 2. You fixed the .hwh, and nothing changed
+
+- **Symptom.** The right `.hwh` is on the disk. PYNQ still uses the old address.
+- **Cause.** PYNQ saves the parsed <Term id="hwh">metadata</Term> under the hash of the `.bit`. Same bitstream, same saved copy.
+- **Check.** Compare `ol.ip_dict[name]['phys_addr']` with the file. The doctor does it for every block.
+- **Fix.** `PL.reset()`, then load again.
+
+### 3. A stale overlay object
+
+- **Symptom.** `RuntimeError: Overlay not currently loaded`. Or worse: no error, and registers that answer with nonsense.
+- **Cause.** Another notebook, another kernel or another cell loaded a different overlay. The `Overlay` object notices, and refuses to hand out drivers. But a driver you took from it **earlier** is an ordinary object with an address in it. It goes on reading and writing that address, whatever stands there now.
+- **Check.** Look at JupyterLab's list of running kernels. Compare the hash of your `.bit` with PYNQ's own record of what it loaded last.
+- **Fix.** One kernel owns the hardware. After a new overlay, build every driver object again.
+
+Two warnings from earlier belong here. [Module 2](./02-overlays-and-mmio.mdx) showed that `is_loaded()` on an overlay made with `download=False` always says True. So use the hash in PYNQ's record, or an ID register. And this is what an object that outlived its overlay looks like:
+
+<GutCheck
+  id="c110-gut-odd-packetsize"
+  title="A very large packet"
+  call="wrong"
+  callWhy={{
+    believe: "The packet size of a 4096-sample capture is 512 beats. A register does not change from that to 1.4 billion by itself.",
+    check: "One look at the number in hexadecimal is enough, and then it is certain.",
+  }}
+  reasons={[
+    "In hexadecimal the value is 0x53504543, the letters SPEC: this address now belongs to another design's ID register",
+    {text: "The register was never written, so it holds a random value", why: "It held 512 this morning. And registers in a fabric start from a defined value, not from noise."},
+    {text: "The read failed", why: "A failed read raises an error, kills the process or hangs the board. This one returned a perfectly good word from the wrong block."},
+    {text: "The value overflowed", why: "Nothing counts in this register. It holds what software wrote."},
+  ]}
+  reason={0}
+  tell="When a register reads something absurd, print it in hexadecimal before you explain it. Round patterns are defaults, repeated digits are test values, and letters are names. The base overlay keeps ADC_A's packet generator at 0xB00B0000, and our spectrum overlay keeps its core there. The old object cannot know that the ground under it has changed."
+>
+
+A notebook has used the base overlay all morning. After lunch, in the same kernel, with nothing changed in the code:
+
+```text
+>>> ch = base.radio.receiver.channel[3]        # made this morning
+>>> ch.packet_generator.packetsize             # before lunch
+512
+>>> ch.packet_generator.packetsize             # after lunch
+1397769539
+```
+
+Over lunch, a colleague tried the spectrum overlay of module 12 from a notebook of their own. (An example worked out from the address maps of the two designs.)
+
+</GutCheck>
+
+### 4. The clocks are not right
+
+- **Symptom.** A tile stays below state 15. Captures wait for ever. Or everything runs and every frequency is off by the same number of ppm.
+- **Cause.** The clock chips were not programmed, one did not lock, or the register file is for another frequency.
+- **Check.** `health.py` from [module 7](./07-xrfdc.mdx) for the first two: it reads each <Term>tile</Term>'s state and lock. For the third, a measurement with another clock in it, from [module 8](./08-xrfclk.mdx). Lock proves nothing about frequency.
+- **Fix.** `init_rf_clks()`, then `StartUp()` on the tile. The 4x2's image programs the chips at boot, so this bites mostly after a custom clock file or on another board.
+
+### 5. One read, and the board is gone
+
+- **Symptom.** You read one register. The notebook hangs, then SSH, then the network.
+- **Cause.** The block's clock is not running, or nothing lives at that address and nothing answers. AXI has no time limit of its own, so the processor waits, and everything else that needs the bus waits behind it. Sometimes an error does come back. A read then kills the process with `Bus error`. A write can bring down Linux itself, because its error arrives later and belongs to nobody: the console shows `Kernel panic - not syncing: Asynchronous SError Interrupt`.
+- **Check.** Not by trying again. Power-cycle, and find out on paper which clock drives that block's register port. In our spectrum overlay it is the converter's clock.
+- **Fix.** Start the clocks first. Make the first access to a new block a read of its ID. In your own designs, put the register port on a clock that always runs, or put AMD's AXI Firewall in front of a block that may fall silent: it watches for a hung block and cuts it off from the rest of the bus.
+
+Keep a serial console open while you bring up a new design. The network dies with the bus, and the last line on the serial port is often the only witness.<FieldNote>Before the first run of a new design, type `sync` in a terminal. It writes the SD card's pending data. If the board has to be switched off a minute later, your notebook is on the card and the file system is in order.</FieldNote>
+
+<Limits id="c110-first-read-time" />
+
+### 6. The DMA hangs
+
+- **Symptom.** `wait()` never returns. After an interrupt, the next `transfer()` says `DMA channel not idle`.
+- **Cause.** The <Term>DMA</Term> waits for <Term>TLAST</Term>, and it has not come. Either no data arrive, or they arrive without an end.
+- **Check.** The status word, and the packetizer's own status. Then ask for a transfer much shorter than the packet: an error at once means that data flow and the framing is wrong, and silence means no data.
+- **Fix.** The cause first. Then reset the engine, because `stop()` waits for the same thing that `wait()` does: write `0x4` to offset `0x30`, and call `recvchannel.start()`.
+
+The status word of the receive side is at offset `0x34`. You can decode it by hand, or:
+
+```bash
+python3 doctor.py --dmasr 0x4011
+```
+
+| Word | In plain words |
+| --- | --- |
+| `0x00000000` | running and not idle: waiting for data or TLAST, **or never used yet** |
+| `0x00001002` | idle, the last transfer finished |
+| `0x00000001` | stopped |
+| `0x00004011` | halted by an internal error: the packet was longer than the buffer |
+| `0x00004041` | halted: the address leads nowhere |
+
+<GutCheck
+  id="c110-gut-dma-not-idle"
+  title="Busy before it starts"
+  call="believe"
+  callWhy={{
+    check: "The second register settles it. The length is zero, so nobody has asked for a transfer yet.",
+    wrong: "A stuck DMA would show the length it is waiting for. This one shows none.",
+  }}
+  reasons={[
+    "The idle bit is also 0 before the first transfer, and the length of 0 shows that there was none",
+    {text: "0x00000000 means that the block has no clock", why: "Then the read would not have come back with zeros. It would not have come back at all."},
+    {text: "Status words should be ignored until the first error", why: "They are the cheapest evidence there is. You have to know what they say at rest."},
+  ]}
+  reason={0}
+  tell="Learn what healthy looks like before you need it. AMD's product guide has a note that the idle bit stays 0 until the first transfer in this mode. So read the word together with the length register. Running, not idle, length 0: ready. Running, not idle, length 65536: waiting."
+>
+
+You have just loaded an overlay. Before the first capture, a cautious colleague reads the DMA and says that it is stuck already, because the idle bit is 0:
+
+```text
+S2MM_DMASR   (0x34)  0x00000000
+S2MM_LENGTH  (0x58)  0x00000000
+```
+
+</GutCheck>
+
+<NumericAnswer
+  id="c110-timeout"
+  title="How long is too long?"
+  prompt="A driver needs a time limit for its longest transfer: 67,108,863 bytes (the largest that 26 length bits allow) of complex samples at 307.2 MSPS, 4 bytes each. How long does that transfer take, in ms? The limit should then be a few times that."
+  answer={54.6}
+  tolerance={0.4}
+  unit="ms"
+  traps={[
+    {value: 218.5, why: "You divided bytes by 307.2 MHz. Each sample has 4 bytes, so the data come at 1228.8 MB/s."},
+    {value: 6.83, why: "That is the rate of the base overlay, 2457.6 MSPS. This path runs at 307.2."},
+    {value: 13.65, why: "That is a quarter of it. You divided by the 4 bytes once too often."},
+  ]}
+  explain="67,108,863 bytes / 1228.8 MB/s = 54.6 ms. A limit of 0.5 s is generous and still finds a hang before you reach for the keyboard. Work the limit out from the data rate. A guess is either too short on the longest capture or so long that you interrupt it yourself."
+/>
+
+### 7. The data are old
+
+- **Symptom.** A capture looks right and does not change. Or its second half never does.
+- **Cause.** One of three copies was not refreshed: the processor's cache, the buffer after an early TLAST, or a Python name that points at the same array as another.
+- **Check.** Fill the buffer with a pattern no signal makes, such as `0x7FFF`, before the transfer. Wherever the pattern is still there afterward, nothing was written. Compare raw words between two captures, as in [module 11](./11-dashboards.mdx).
+- **Fix.** `invalidate()` before reading, a check of `transferred` after each transfer, and `.copy()` when you want to keep a record.
+
+### 8. The data are new and wrong
+
+- **Symptom.** The spectrum is mirrored, shifted by half the band, or has one line too many.
+- **Cause.** Order or sign. The distance between the lines says which.
+- **Check.** The table in [module 9](./09-your-own-overlay.mdx), with one tone away from the centre. Test the plotting code first, with a tone made in NumPy.
+- **Fix.** The wire or the line of code that the distance points to. Then keep the tone test for good.
+
+## Cut the path in half
+
+If none of the eight fits, do not read the whole design. Cut it. Put a known signal in at one point, look at the next point where you can see, and ask one question: right or wrong?
+
+| Put in | Look at | If right, these are fine |
+| --- | --- | --- |
+| a NumPy array | the plot | plotting code |
+| a counter in the fabric, in place of the samples | memory | packetizer, FIFO, DMA, cache, driver |
+| a tone through the DAC and a cable | memory | everything, if the frequency and level are right |
+| a generator with its own reference | the spectrum | the clocks too |
+
+Each test halves what is left. Of eight blocks, three tests find the one. A counter is the best signal for the digital part, because every sample has its own number: a missing one, a repeated one and two exchanged ones all look different. A tone is the best signal for the whole, because its frequency, level and phase each test something else.
+
+And change **one** thing at a time. If you reload the overlay, restart the kernel and swap the cable together, and it works, you have learned nothing and it will be back.<FieldNote>Write down what you saw before you explain it. "The line is at −113.6 MHz" stays true. "The FFT is broken" may not. Half of all long debugging sessions are spent defending the first explanation.</FieldNote>
+
+<Quiz
+  id="c110-debug-quiz"
+  title="Which of the eight?"
+  questions={[
+    {
+      prompt: "Your `.hwh` had a wrong address. You copied the right file over it, restarted the kernel, and loaded the overlay. The old address is still there. Why?",
+      choices: [
+        {text: "The kernel still holds the old overlay object", why: "You restarted it. Nothing in its memory survived."},
+        "PYNQ took the metadata it had saved for this bitstream, and never opened the new file",
+        {text: "The address is part of the bitstream, so only a new build can change it", why: "The hardware's address is, and the new file now describes it correctly. What is old is PYNQ's idea of it."},
+      ],
+      answer: 1,
+      explain: "The saved copy is a file on the SD card, filed under the hash of the `.bit`. A restart of the kernel does not touch it. `PL.reset()` does.",
+    },
+    {
+      prompt: "You fill a buffer with 0x7FFF, capture, and find that the last quarter still reads 0x7FFF. `wait()` returned normally. What is the most likely cause?",
+      choices: [
+        "TLAST came after three quarters of the packet",
+        {text: "The signal clipped in the last quarter", why: "Clipping does not hold one value for thousands of samples in both I and Q."},
+        {text: "The cache was not invalidated", why: "The cache keeps lines of 64 bytes here and there. It does not make one clean block at the end."},
+      ],
+      answer: 0,
+      explain: "The DMA ended the transfer where TLAST told it to. `transferred` will say so. The pattern shows exactly how far the data got.",
+    },
+    {
+      prompt: "A counter put into the stream in place of the samples arrives perfectly. A loopback tone shows a second line half the band away. Where is the fault?",
+      choices: [
+        {text: "In the packing of samples into beats", why: "The counter went through the same packing and came out in order."},
+        {text: "In the DMA or the cache", why: "The counter used them too."},
+        "In front of the point where the counter was put in, or in the plotting",
+      ],
+      answer: 2,
+      explain: "That is what cutting in half is for. Everything behind the counter is proven. Two places are left, and a NumPy tone rules one of them out in ten seconds.",
+    },
+  ]}
+/>
+
+<Ask id="c110-ask-board-froze" />
+
+## Check your work
+
+- [ ] `make test` in `labs/overlay-doctor` passes.
+- [ ] You can decode `0x00004011` without the program.
+- [ ] On the board: `make board BIT=...` reports `ok` for a healthy overlay. Then replace its `.hwh` with another one and see which line says `FIX`.
+- [ ] Your own design has an ID register on a clock that always runs.
+
+## If it does not work
+
+| What you see | Most likely | Go to |
+| --- | --- | --- |
+| A block is missing from the overlay | Wrong `.hwh` | 1 |
+| A fixed address is still the old one | Saved metadata | 2 |
+| `Overlay not currently loaded` | Another overlay was loaded | 3 |
+| Tile state below 15, or a constant ppm error | Clocks | 4 |
+| The board stops answering | No clock, or no block at that address | 5 |
+| `wait()` never returns, `DMA channel not idle` | No TLAST | 6 |
+| The same data again | A copy that was not refreshed | 7 |
+| Mirrored, shifted, or doubled | Order or sign | 8 |
+
+<details>
+<summary>The overlay doctor: <code>labs/overlay-doctor/doctor.py</code></summary>
+
+<CodeBlock language="python" title="labs/overlay-doctor/doctor.py">{doctorPy}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Check in the order of cost: files, loaded, clocks, registers, movement, content.
+- Fix the first finding, then look again. The later ones may be its effects.
+- A driver object keeps its address after the overlay is gone.
+- Start the clocks before you read a register, and read the ID first.
+- Know what healthy status words look like before you need them.
+- Cut the path in half with a known signal. Change one thing at a time.
+
+<Sources
+  from={{}}
+  note={<>PYNQ source: <code>overlay.py</code> (<code>is_loaded</code>, the constructor with <code>download=False</code>), <code>pl_server/embedded_device.py</code> and <code>global_state.py</code> (saved metadata and the bitstream hash), <code>lib/dma.py</code>. AMD PG021 for the DMA status bits and the note on the idle bit. AMD <a href="https://docs.amd.com/r/en-US/pg293-axi-firewall/Introduction">PG293, AXI Firewall</a>. AMD's Vitis tutorials, <a href="https://docs.amd.com/r/2025.1-English/Vitis-Tutorials-Vitis-Platform-Creation/SError-Interrupt-on-xrt_cu_hls_init">SError interrupt</a>, for the kernel message after an access to an address that does not exist. The doctor's reports come from the lab's made-up files.</>}
+/>

@@ -4,7 +4,7 @@
 
     python3 bench.py                 one table, 65536 samples per block
     python3 bench.py --block 4096
-    python3 bench.py --sweep         rates for blocks from 64 to 262,144 samples
+    python3 bench.py --sweep         rates for blocks from 64 to 65,536 samples
     python3 bench.py --json out.json
 
 Rules of the house:
@@ -169,7 +169,7 @@ def main() -> None:
     args = ap.parse_args()
     load = f"{os.getloadavg()[0]:.1f}" if hasattr(os, "getloadavg") else "unknown"
     print(f"{cpu_name()}, {os.cpu_count()} cores, NumPy {np.__version__}, load average {load}")
-    sizes = [2**k for k in range(6, 19, 2)] if args.sweep else [args.block]
+    sizes = [2**k for k in range(6, 17, 2)] if args.sweep else [args.block]
     results = {n: table(n, args.budget) for n in sizes}
     names = list(results[sizes[0]])
     print(f"{'million samples per second':28}" + "".join(f"{n:>10}" for n in sizes))

@@ -28,7 +28,7 @@ BUILD_ID, CTRL_ID = 0x424C4431, 0x52464354
 FABRIC_KHZ = 307200
 PLAY, PICK_B, TRIGGER = 1, 2, 4
 BUSY, DONE, OVERFLOW, GAP = 1, 2, 4, 8
-LOOP = 16128                                # 384 x 42: 1300 MHz and its neighbours 300 kHz apart all close
+LOOP = 16128                                # 384 x 42: 1300 MHz closes exactly, on a grid of 19 kHz
 
 
 class Analyzer:

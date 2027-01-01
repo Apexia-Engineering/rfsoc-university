@@ -1,212 +1,260 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Apexia LLC
 # SPDX-License-Identifier: MIT
-"""Phase, delay and scatter between ADC channels of a ZCU208, from simultaneous captures.
+"""Measure, align and watch every RF-ADC channel of a ZCU208 (8) or ZCU216 (16).
 
-    python3 board_align.py --board [--pair A C] [--save run1.json]
-    python3 board_align.py --simulate [--swapped] [--save run1.json]
-    python3 board_align.py --solve run1.json run2.json      cables as they were, then swapped
-    python3 board_align.py --board --watch 60 --log drift.csv   one line every 10 s for 60 minutes
+    python3 board_align.py --board    [--save run1.json] [--freeze]
+    python3 board_align.py --simulate [--shifted] [--save run2.json]
+    python3 board_align.py --board --separate                   move the leads between two runs
+    python3 board_align.py --solve run1.json run2.json          the same from two saved runs
+    python3 board_align.py --board --watch 60 --log drift.csv   a line every 10 s for 60 minutes
 
-It uses AMD's RFSoC-MTS overlay, which plays one waveform memory on the DACs and captures three
-ADC channels on one trigger at 4.0 GSPS, real samples, 65536 per channel:
+The board part uses the fine mixer overlay of https://github.com/strath-sdr/rfsoc_mts. All DACs play
+one waveform memory, and one trigger captures every ADC: complex samples at 500 MSPS around the NCO.
+We fill the memory with a comb of nine tones. The memory holds a whole number of cycles of each, so
+every tone sits on one FFT bin of a capture.
 
-    A = ADC tile 224, channel 0      B = ADC tile 224, channel 2      C = ADC tile 225, channel 0
-
-Send one DAC through a splitter to two of them. The comb is played from the DAC memory, which holds
-a whole number of cycles of every tone, so each tone sits on one FFT bin of a capture.
+A capture sees DAC, wiring and ADC together. Two captures with the ADC leads moved one channel along
+take them apart, exactly as for a splitter (module 5). --separate does both without reloading the
+overlay, and silences the DACs while you move the leads.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
 import time
+from pathlib import Path
 
 import numpy as np
 
-FS = 4000.0                                    # MSPS, converters and memories
-N = 65536                                      # samples in the DAC memory and in each capture
-TONES = [1605.0, 1635, 1665, 1695, 1725, 1785, 1815, 1845, 1905]     # clear of 1750 = 7 fs/16
-NAMES = "ABC"
+LAB = Path(__file__).resolve().parent
+sys.path[:0] = [str(LAB.parent), str(LAB.parent / "frac-delay")]
+import c210lab  # noqa: E402
+import fd  # noqa: E402
+
+os.environ.setdefault("C210_SRC", "work")
+aligner = c210lab.load(LAB.parent / "align" / "tests" / "x", "aligner")
+calsig = c210lab.load(LAB.parent / "cal-signals" / "tests" / "x", "calsig")
+
+FC = 750.0                                                       # MHz: first zone on both boards
+OFFSETS = np.array([-155.0, -125, -95, -65, -15, 25, 55, 115, 155])          # MHz from FC
 
 
-# ------------------------------------------------------------------------------- signal
-def tone_bins(tones=TONES):
-    """Odd bins near the tones: never a multiple of fs/16, where the calibration is blind."""
-    return np.array([2 * round((f / FS * N - 1) / 2) + 1 for f in tones])
+def comb(n, fs, peak=16000, seed=7):
+    """(samples, frequencies): one period of the comb, peak on I or Q of `peak` counts.
+
+    Bins are odd, so no tone lands on FC itself, which is a multiple of fs/16 where the ADC's own
+    calibration is blind.
+    """
+    k = np.array([2 * round((f / fs * n - 1) / 2) + 1 for f in OFFSETS])
+    rng, best = np.random.default_rng(seed), None
+    for _ in range(20):                                           # start phases with a low peak
+        x = np.exp(2j * np.pi * (np.outer(np.arange(n), k) / n + rng.random(len(k)))).sum(axis=1)
+        top = max(np.abs(x.real).max(), np.abs(x.imag).max())
+        if best is None or top < best[0]:
+            best = (top, x)
+    return best[1] / best[0] * peak, FC + k * fs / n, k
 
 
-def waveform(peak=16000, seed=7):
-    """One period of the comb as int16. Start phases are searched for a low peak."""
-    t, best = np.arange(N), None
-    k = tone_bins()
-    rng = np.random.default_rng(seed)
-    for _ in range(12):
-        x = np.sum([np.cos(2 * np.pi * b * t / N + p) for b, p in zip(k, rng.uniform(0, 2 * np.pi, len(k)))], axis=0)
-        if best is None or np.abs(x).max() < np.abs(best).max():
-            best = x
-    return np.rint(best / np.abs(best).max() * peak).astype(np.int16)
-
-
-# ------------------------------------------------------------------------------- sources
 class Board:
-    """The RFSoC-MTS overlay. Import and wiring: see that repository's notebooks."""
+    """All ADC channels through the rfsoc_mts overlay."""
 
-    def __init__(self, sync=True):
-        from rfsoc_mts import mtsOverlay
+    def __init__(self, fc=FC):
+        from rfsoc_mts.overlay import Overlay
 
-        self.ol = mtsOverlay("mts.bit")
-        self.ol.dac_player[:] = waveform()
-        self.ol.init_tile_sync()
-        self.ol.verify_clock_tree()
-        if sync:
-            self.ol.sync_tiles()
+        self.ol = Overlay(bitfile_name="mts-mixers.xsa", dac_mts_tiles=0b1111, adc_mts_tiles=0b1111,
+                          sync_on_init=False)
+        self.ol.configure_rfdcs(dac_freq=fc, adc_freq=fc)
+        self.ol.mts.mts_sync()                     # tiles, then all NCOs on one SYSREF edge
+        block = self.ol.adc_reftile.blocks[0]
+        self.fs = block.BlockStatus["SamplingFreq"] * 1e3 / block.DecimationFactor
+        self.names = [h.replace("adc_", "") for h in self.ol.signal_capture.bram_hierarchies]
+        self.n = self.ol.signal_capture.length // 2
+        self.ol.signal_player.disable()
+        self.ol.signal_player.load_signal(comb(self.ol.signal_player.length // 2, self.fs)[0])
+        self.ol.signal_player.enable()
+
+    def move_leads(self):
+        self.ol.signal_player.disable()
+        input("DACs are silent. Move every ADC lead pair one channel along, the last one to the first. Enter: ")
+        self.ol.signal_player.enable()
+        time.sleep(0.1)
 
     def capture(self):
-        y = np.zeros((3, N), dtype=np.int16)
-        self.ol.internal_capture(y)
-        return y
+        return self.ol.signal_capture.capture_adc(iq=True) / 32768.0
 
-    def freeze(self, on: bool):
-        """Freeze or release the background calibration of both channels of tiles 224 and 225."""
-        blocks = [b for tile in self.ol.xrfdc.adc_tiles[:2] for b in tile.blocks[:2]]
-        for block in blocks:
-            block.CalFreeze = {"DisableFreezePin": 1, "FreezeCalibration": int(on)}
+    def freeze(self, on):
+        tiles = self.ol.mts.adc_dict["Tiles"]
+        blocks = [self.ol.rfdc.adc_tiles[t].blocks[b] for t, d in tiles.items() for b in d["Blocks"]]
+        for b in blocks:
+            b.CalFreeze = {"DisableFreezePin": 1, "FreezeCalibration": int(on)}
         time.sleep(0.01)
-        print("calibration frozen:", [block.CalFreeze["CalFrozen"] for block in blocks])
+        print("calibration frozen:", [b.CalFreeze["CalFrozen"] for b in blocks])
 
 
 class Simulated:
-    """Stands in for the board. The sizes of its errors are choices, not measurements."""
+    """Stands in for a ZCU208. The sizes of its errors are choices, not measurements."""
 
-    def __init__(self, swapped=False, seed=1):
-        self.rng = np.random.default_rng(seed)
-        self.x = np.fft.rfft(waveform() / 32768.0)
-        self.f = np.arange(N // 2 + 1) * FS / N
-        self.delay = np.array([0.0, 21.0, -37.0])          # ps, converter, balun and leads
-        self.cable = np.array([0.0, 6.0, 9.0])             # ps, splitter port and its cable
-        if swapped:
-            self.cable = self.cable[[2, 1, 0]]             # A and C trade cables
-        self.gain_db = np.array([0.0, -0.3, 0.4])
-        self.start = 0.0
+    def __init__(self, shifted=False, channels=8, seed=3):
+        rng = np.random.default_rng(seed)
+        self.fs, self.n = 500.0, 4096
+        self.names = [f"{t}{b}" for t in range(channels // 2) for b in (0, 2)]
+        self.chan = self._errors(rng, channels, 25.0, 0.3)
+        self.wire = self._errors(rng, channels, 40.0, 0.4)            # DAC, leads and DC blocks
+        if shifted:
+            self.wire = [np.roll(v, -1) for v in self.wire]
+        self.rng = np.random.default_rng(seed + 10 + shifted)
+        self.x = np.fft.fft(comb(self.n, self.fs)[0] / 32768.0) * 10 ** (-10 / 20)
+
+    def move_leads(self):
+        self.wire = [np.roll(v, -1) for v in self.wire]
+
+    @staticmethod
+    def _errors(rng, n, ps, db):
+        return rng.uniform(-ps, ps, n), rng.normal(0, db, n)
 
     def capture(self):
-        # the DAC memory runs freely, so every capture starts at a random point of the waveform
-        slip = int(self.rng.integers(N))
-        scatter = self.rng.normal(0, 0.010, 3)             # 10 fs from capture to capture
+        b = np.fft.fftfreq(self.n, 1 / self.fs)
+        start = self.rng.integers(self.n)                              # the DAC memory runs freely
         out = []
-        for d, g in zip(self.delay + self.cable + scatter, self.gain_db):
-            spec = self.x * 10 ** ((g - 20) / 20) * np.exp(-2j * np.pi * self.f * (d * 1e-6 - slip / FS))
-            noise = self.rng.normal(0, 10 ** ((-154 + 10 * np.log10(FS / 2 * 1e6)) / 20) / np.sqrt(2), N)
-            out.append(np.rint((np.fft.irfft(spec, N) + noise) * 8192) * 4)          # 14 bits, left-aligned
-        return np.array(out).astype(np.int16)
+        for i in range(len(self.names)):
+            delay = self.chan[0][i] + self.wire[0][i] + self.rng.normal(0, 0.010)
+            gain = self.chan[1][i] + self.wire[1][i]
+            h = 10 ** (gain / 20) * np.exp(-2j * np.pi * (FC + b) * delay * 1e-6 + 2j * np.pi * b / self.fs * start)
+            noise = self.rng.normal(size=self.n) + 1j * self.rng.normal(size=self.n)
+            level = 10 ** ((-154 + 10 * np.log10(self.fs * 1e6)) / 20) / np.sqrt(2)
+            y = np.fft.ifft(self.x * h) + level * noise
+            out.append((np.rint(y.real * 32768) + 1j * np.rint(y.imag * 32768)) / 32768)
+        return np.array(out)
 
-    def freeze(self, on: bool):
+    def freeze(self, on):
         pass
 
 
-# ------------------------------------------------------------------------------- analysis
-def analyse(captures, pair=("A", "C")):
-    """Phase and delay of the second channel against the first, over several captures.
+def amplitudes(y, k):
+    return np.fft.fft(y, axis=1)[:, k] / y.shape[1]
 
-    The fitted delay and phase come from the average of all captures. `scatter` is the standard
-    deviation of one capture's phase at the middle tone, and `limit` what the noise alone allows:
-    sqrt(1 / (2 SNR_a) + 1 / (2 SNR_c)) with the SNR measured in the tone's FFT bin.
-    """
-    i, j = (NAMES.index(p) for p in pair)
-    k, f = tone_bins(), tone_bins() * FS / N
+
+def measure(source, captures=32):
+    """Average ratio of every channel to the first one at every tone, with scatter and noise limit."""
+    _, f, k = comb(source.n, source.fs)
+    mid = len(k) // 2
     ratios, limits = [], []
-    for y in captures:
-        if np.array_equal(y[i], y[j]):
-            raise ValueError(f"{pair[0]} and {pair[1]} hold the same samples: this is one channel read twice")
-        s = np.fft.rfft(y.astype(float), axis=1) / N
-        ratios.append(s[j, k] / s[i, k])
-        floor = np.median(np.abs(s[:, k[0] : k[-1]]) ** 2, axis=1) / np.log(2)      # median to mean, for noise
-        snr = np.abs(s[:, k[len(k) // 2]]) ** 2 / floor
-        limits.append(np.sqrt(1 / (2 * snr[i]) + 1 / (2 * snr[j])))
+    for _ in range(captures):
+        y = source.capture()
+        for i in range(1, len(y)):
+            if np.array_equal(y[i], y[0]):
+                raise ValueError(f"channels {source.names[0]} and {source.names[i]} hold the same samples")
+        spec = np.fft.fft(y, axis=1) / source.n
+        ratios.append(spec[:, k] / spec[0, k])
+        empty = np.setdiff1d(np.arange(20, int(0.4 * source.n)), k % source.n)
+        floor = np.mean(np.abs(spec[:, empty]) ** 2, axis=1)
+        snr = np.abs(spec[:, k[mid]]) ** 2 / floor
+        limits.append(np.sqrt(1 / (2 * snr) + 1 / (2 * snr[0])))
     ratios = np.array(ratios)
     mean = ratios.mean(axis=0)
-    mid = float(f[len(k) // 2])
-    slope, at_mid = np.polyfit(f - mid, np.unwrap(np.angle(mean)), 1)
-    line = slope * (f - mid) + at_mid
-    one = ratios[:, len(k) // 2] / mean[len(k) // 2]
-    return {
-        "pair": "".join(pair), "captures": len(captures), "f_mid": mid,
-        "phase_deg": float(np.degrees(np.angle(np.exp(1j * at_mid)))),
-        "delay_ps": float(-slope / (2 * np.pi) * 1e6),
-        "gain_db": float(20 * np.log10(np.abs(mean)).mean()),
-        "misfit_deg": float(np.degrees(np.sqrt(np.mean((np.unwrap(np.angle(mean)) - line) ** 2)))),
-        "scatter_deg": float(np.degrees(np.std(np.angle(one)))),
-        "limit_deg": float(np.degrees(np.mean(limits))),
-        "ratio": [[float(z.real), float(z.imag)] for z in mean],
-    }
-
-
-def solve(run1, run2):
-    """Separate channels from cables: run1 as wired, run2 with the two cables swapped.
-
-    run1 = chan * cable and run2 = chan / cable, tone by tone. The square root has two answers 180
-    degrees apart; the one with the cable ratio nearest to 1 is taken, so cables may differ by up to
-    90 degrees.
-    """
-    a, b = (np.array([complex(*z) for z in r["ratio"]]) for r in (run1, run2))
-    cable = np.sqrt(a / b)                     # numpy returns the root with the smaller angle
-    chan = a / cable
-    return chan, cable
+    scatter = np.degrees(np.angle(ratios[:, :, mid] / mean[:, mid]).std(axis=0))
+    return {"names": source.names, "fs": source.fs, "f": f, "ratio": mean, "scatter": scatter,
+            "limit": np.degrees(np.mean(limits, axis=0))}
 
 
 def report(r):
-    print(f"{r['pair'][1]} against {r['pair'][0]}, {r['captures']} captures, {len(TONES)} tones, middle {r['f_mid']:.1f} MHz")
-    print(f"  phase   {r['phase_deg']:9.3f} deg at the middle tone")
-    print(f"  delay   {r['delay_ps']:9.3f} ps from the slope, misfit {r['misfit_deg']:.3f} deg rms")
-    print(f"  gain    {r['gain_db']:9.3f} dB")
-    print(f"  scatter {r['scatter_deg']:9.4f} deg rms per capture; noise alone allows {r['limit_deg']:.4f}")
+    print(f"{len(r['names'])} channels at {r['fs']:g} MSPS, {len(r['f'])} tones around {FC:g} MHz, against channel {r['names'][0]}")
+    print(f"{'channel':>8s}{'phase':>11s}{'delay':>11s}{'gain':>9s}{'scatter':>11s}{'noise limit':>13s}")
+    for i, name in enumerate(r["names"]):
+        gain, _, phase, delay = aligner.describe(r["f"], r["ratio"][i], FC)
+        turn = (phase + 180) % 360 - 180
+        print(f"{name:>8s}{turn:9.2f} deg{delay * 1e6:8.2f} ps{gain:6.2f} dB{r['scatter'][i]:8.4f} deg{r['limit'][i] if i else 0:10.4f} deg")
+
+
+def apply(r, source):
+    """Solve for shifts and taps, correct a NEW capture in software, and return its worst errors."""
+    shifts, taps = aligner.solve(r["f"], r["ratio"], FC, r["fs"])
+    _, _, k = comb(source.n, source.fs)
+    y = source.capture()
+    nu = np.fft.fftfreq(source.n)
+    fixed = []
+    for i in range(len(y)):
+        h = (taps[i][0] + 1j * taps[i][1]) / 2**fd.COEF_F
+        fixed.append(np.fft.fft(y[i]) * fd.response(h, nu) * np.exp(-2j * np.pi * nu * shifts[i]))
+    a = np.array(fixed)[:, k]
+    w = a / a[0]
+    return float(np.degrees(np.abs(np.angle(w))).max()), float(np.abs(20 * np.log10(np.abs(w))).max())
+
+
+def save(r, path):
+    flat = {**r, "f": list(map(float, r["f"])), "scatter": list(map(float, r["scatter"])),
+            "limit": list(map(float, r["limit"])), "ratio": [[[z.real, z.imag] for z in row] for row in r["ratio"]]}
+    Path(path).write_text(json.dumps(flat), encoding="utf-8")
+
+
+def load(path):
+    r = json.loads(Path(path).read_text(encoding="utf-8"))
+    r["f"] = np.array(r["f"])
+    r["ratio"] = np.array(r["ratio"])[..., 0] + 1j * np.array(r["ratio"])[..., 1]
+    return r
+
+
+def separate(run1, run2):
+    """(channels, wiring): each relative to its first element, tone by tone."""
+    pairs = [calsig.split_tree(run1["ratio"][:, t], run2["ratio"][:, t]) for t in range(len(run1["f"]))]
+    return np.array([p[0] for p in pairs]).T, np.array([p[1] for p in pairs]).T
+
+
+def report_parts(run1, run2):
+    chan, wire = separate(run1, run2)
+    print(f"{'channel':>8s}{'ADC phase':>13s}{'ADC delay':>12s}{'wiring phase':>15s}{'wiring delay':>14s}")
+    for i, name in enumerate(run1["names"]):
+        c, w = (aligner.describe(run1["f"], z[i], FC) for z in (chan, wire))
+        print(f"{name:>8s}{c[2]:9.2f} deg{c[3] * 1e6:9.2f} ps{w[2]:11.2f} deg{w[3] * 1e6:11.2f} ps")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--board", action="store_true")
     ap.add_argument("--simulate", action="store_true")
-    ap.add_argument("--swapped", action="store_true", help="simulation: the two cables change places")
-    ap.add_argument("--pair", nargs=2, default=["A", "C"], choices=list(NAMES))
+    ap.add_argument("--shifted", action="store_true", help="simulation: every ADC lead moved one channel along")
     ap.add_argument("--captures", type=int, default=32)
-    ap.add_argument("--freeze", action="store_true", help="freeze the background calibration while measuring")
+    ap.add_argument("--freeze", action="store_true", help="freeze the background calibration after half a second")
     ap.add_argument("--save")
+    ap.add_argument("--separate", action="store_true", help="measure, wait while you move the ADC leads, measure again")
     ap.add_argument("--solve", nargs=2, metavar=("RUN1", "RUN2"))
     ap.add_argument("--watch", type=float, metavar="MINUTES")
     ap.add_argument("--log", default="drift.csv")
     a = ap.parse_args()
     if a.solve:
-        runs = [json.load(open(p, encoding="utf-8")) for p in a.solve]
-        chan, cable = solve(*runs)
-        f = tone_bins() * FS / N
-        for name, z in (("channels", chan), ("cables", cable)):
-            slope = np.polyfit(f, np.unwrap(np.angle(z)), 1)[0]
-            print(f"{name:9s} phase {np.degrees(np.angle(z[len(f) // 2])):8.3f} deg, delay {-slope / (2 * np.pi) * 1e6:8.3f} ps")
+        report_parts(*(load(p) for p in a.solve))
         return
     if a.board == a.simulate:
         ap.error("choose --board or --simulate")
-    source = Board() if a.board else Simulated(a.swapped)
-    source.capture()                                       # throw one away after a change
+    source = Board() if a.board else Simulated(a.shifted)
+    source.capture()                                              # throw the first one away
     if a.freeze:
-        time.sleep(0.5)                                    # let the calibration learn from the comb first
+        time.sleep(0.5)                                           # many time constants of the calibration
         source.freeze(True)
     if a.watch:
-        end = time.time() + 60 * a.watch
         with open(a.log, "w", encoding="utf-8") as log:
-            log.write("seconds,phase_deg,delay_ps\n")
+            log.write("seconds," + ",".join(source.names) + "\n")
             start = time.time()
-            while time.time() < end:
-                r = analyse([source.capture() for _ in range(4)], a.pair)
-                log.write(f"{time.time() - start:.1f},{r['phase_deg']:.4f},{r['delay_ps']:.4f}\n")
+            while time.time() < start + 60 * a.watch:
+                r = measure(source, 4)
+                phase = np.degrees(np.angle(r["ratio"][:, len(r["f"]) // 2]))
+                log.write(f"{time.time() - start:.1f}," + ",".join(f"{p:.4f}" for p in phase) + "\n")
                 log.flush()
                 time.sleep(10)
         return
-    r = analyse([source.capture() for _ in range(a.captures)], a.pair)
+    r = measure(source, a.captures)
+    if a.separate:
+        source.move_leads()
+        report_parts(r, measure(source, a.captures))
+        return
     report(r)
+    deg, db = apply(r, source)
+    print(f"after correction in software, new capture: worst phase {deg:.3f} deg, worst gain {db:.3f} dB")
     if a.save:
-        with open(a.save, "w", encoding="utf-8") as out:
-            json.dump(r, out)
+        save(r, a.save)
 
 
 if __name__ == "__main__":

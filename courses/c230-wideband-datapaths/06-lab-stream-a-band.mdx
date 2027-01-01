@@ -1,0 +1,347 @@
+---
+title: "Lab: stream a full band to a server"
+sidebar_label: "6. Lab: stream a band"
+sidebar_position: 6
+description: Stream numbered packets to yourself on a laptop and account for every one, prepare a server for 80 Gb/s, receive the full band of an RFSoC 4x2 with a bitstream that already works, and then replace it with your own design.
+tools: [python, casper, vivado]
+weight: useful
+matters: Most people meet a fast link for the first time when everything about it is new. This lab adds one unknown at a time, which is how experienced engineers bring up anything.
+board_check: pending
+tool_check: pending
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import meter from '!!raw-loader!./labs/udp-stream/work/lossmeter.py';
+import receiver from '!!raw-loader!./labs/udp-stream/receiver.py';
+
+By the end of this lab you have a receiver that accounts for every packet of a stream, a server prepared for a 100 Gb/s link, and a plan, in four stages, that takes you from a laptop talking to itself to a full band of RF on a server.
+
+**You need:** for stage 1, any computer with Python and NumPy. For stages 2 and 3, a Linux server with a 100 Gb/s network card, a QSFP28 cable, and an RFSoC 4x2 set up for CASPER as in [S5](../s5-casper-setup). For stage 4, Vivado and [course 120](../c120-vivado-rtl). Stage 1 is the only one that has been run for this page.
+
+## The idea: one unknown at a time
+
+If you connect a new bitstream to a new network card through a new cable and read it with a new program, and nothing arrives, you have four suspects and no evidence. So change one thing at a time:
+
+```mermaid
+flowchart LR
+  S1["Stage 1<br/>your receiver,<br/>laptop only"] --> S2["Stage 2<br/>the server<br/>and its settings"]
+  S2 --> S3["Stage 3<br/>the link, with a<br/>known-good bitstream"]
+  S3 --> S4["Stage 4<br/>your own<br/>design"]
+```
+
+Each stage ends with a check that must pass before the next one starts.
+
+## Stage 1: talk to yourself
+
+`sender.py` makes packets with the header from [lesson 5](./05-100gbe.mdx) and 8 kB of a steady tone. It can hold packets back or swap them on purpose. `receiver.py` puts each packet where its timestamp says and prints an account.
+
+The heart of the receiver is yours to write: a small class that looks at nothing but sequence numbers.
+
+<CodeBlock language="python" title="labs/udp-stream/work/lossmeter.py (starter)">{meter}</CodeBlock>
+
+There are three cases. A number at or beyond the one you expect means that everything in between is missing, for now. A number below it that is on the missing list was late, and comes off the list. A number below it that is not on the list has been here before.
+
+<Parsons
+  id="c230-lossmeter-order"
+  prompt="Order the body of LossMeter.add. One line does not belong."
+  lines={[
+    "if sequence >= self.next:",
+    "    self.missing.update(range(self.next, sequence))",
+    "    self.next = sequence + 1",
+    "elif sequence in self.missing:",
+    "    self.missing.remove(sequence)",
+    "    self.late += 1",
+    "else:",
+    "    self.repeated += 1",
+    "    return False",
+    "self.received += 1",
+    "return True",
+  ]}
+  distractors={[
+    {text: "    self.next = sequence", why: "Then the packet you just received is expected again, and the next one looks like a gap of one."},
+  ]}
+/>
+
+```bash
+cd courses/c230-wideband-datapaths/labs/udp-stream
+make test
+```
+
+When the tests pass, open two terminals. Start the receiver first:
+
+```bash
+python3 receiver.py --total 5000
+python3 sender.py --packets 5000 --mbps 200 --lose 0.001 --swap 0.001
+```
+
+```text
+sent 4995 of 5000 packets in 1.64 s: 200 Mb/s of samples; 5 held back, 6 swapped
+
+listening; asked for a 4194304 byte buffer, the kernel reports 8388608
+received 4995 of 5000 packets in 1.61 s: 203 Mb/s of samples
+lost 5 (0.100%), late 6, repeated 0, not ours 0
+the kernel dropped 0 at this socket, so 5 went missing before it
+```
+
+Five held back, five lost. Six swapped, six late. The ledger adds up, so the receiver can be trusted with a question you do not know the answer to. Ask it one: send as fast as Python can.
+
+```bash
+python3 receiver.py --total 5000
+python3 sender.py --packets 5000 --mbps 0
+```
+
+<GutCheck
+  id="c230-gut-flat-out"
+  title="Two thirds of it are gone"
+  call="believe"
+  callWhy={{
+    wrong: "The loopback interface never drops a packet, but the receiving socket can. The kernel itself counts 3232 drops there.",
+    check: "The check is already on the page: lost by sequence number, 3232, and dropped at the socket, 3232. They agree.",
+  }}
+  reasons={[
+    {text: "The network is faulty", why: "There is no network. The packets never leave the computer's memory."},
+    "The sender outran the receiver, the socket buffer filled, and the kernel's own count explains every missing packet",
+    {text: "The sequence numbers are wrong", why: "In the slow run they agreed with what was held back, to the packet. Nothing in the numbering changed."},
+    {text: "The receiver's loss counter has a bug at high rates", why: "Then it would disagree with the kernel, which counts on its own."},
+  ]}
+  reason={1}
+  tell="A bad number can be a good measurement. Two counts that know nothing of each other agree to the last packet, so I believe the result and go after the cause: 1.4 Gb/s into a Python loop that keeps about 0.4. Note also where the loss is. It is not in the link. It never is, until you have proved it."
+>
+
+```text
+sent 5000 of 5000 packets in 0.24 s: 1356 Mb/s of samples; 0 held back, 0 swapped
+
+listening; asked for a 4194304 byte buffer, the kernel reports 8388608
+received 1768 of 5000 packets in 0.27 s: 428 Mb/s of samples
+lost 3232 (64.640%), late 0, repeated 0, not ours 0
+the kernel dropped 3232 at this socket, so 0 went missing before it
+```
+
+(Measured on a small two-core virtual machine that was busy with other work. Your numbers will differ.)
+
+</GutCheck>
+
+Be honest about what this tells you. One full band is 78,643 Mb/s. This receiver kept up with 200. Python is the right tool for learning how to account for packets and for taking short snapshots. It is the wrong one for recording a full band without a gap, by a factor of more than a hundred.
+
+<NumericAnswer
+  id="c230-snapshot"
+  title="What can Python do at full rate?"
+  prompt="A full band arrives at 1.2 million packets per second, each with 8 kB of samples. The socket buffer holds 256 whole packets, and Python is too slow to take any while they arrive. How long a stretch of signal without a gap do you get, in µs?"
+  answer={213.3}
+  tolerance={1}
+  unit="µs"
+  traps={[
+    {value: 0.833, why: "That is one packet. The buffer holds 256 of them."},
+    {value: 213333, why: "Check the unit: 256 / 1.2×10⁶ s is 213 millionths of a second."},
+  ]}
+  explain="256 / 1.2×10⁶ = 213 µs, or 524,288 complex samples in a row. That is plenty for a spectrum with 5 kHz bins. The buffer catches the burst at full speed, and Python reads it at its leisure. For a first look at a new link, this is all you need."
+/>
+
+**Stage 1 is done when** the tests pass, and in a slow run the lost packets equal the ones held back.
+
+<details>
+<summary>The receiver: <code>labs/udp-stream/receiver.py</code></summary>
+
+<CodeBlock language="python" title="labs/udp-stream/receiver.py">{receiver}</CodeBlock>
+
+</details>
+
+## Stage 2: prepare the server
+
+Start with the one thing no setting can fix. A PCI Express lane of generation 3 carries 8 GT/s with a 128b/130b code, so a card in 16 lanes gets $16 \times 8 \times 128/130 = 126$ Gb/s, before protocol overhead. In 8 lanes it gets 63. Plenty of servers have slots that look like 16 and are wired as 8.
+
+<NumericAnswer
+  id="c230-pcie"
+  title="Is the slot fast enough?"
+  prompt="Your 100 Gb/s card sits in a slot that runs at generation 4 with 8 lanes (16 GT/s per lane, 128b/130b). What is its raw rate, in Gb/s?"
+  answer={126}
+  tolerance={0.5}
+  unit="Gb/s"
+  traps={[
+    {value: 63, why: "That is generation 3. Generation 4 is twice as fast per lane."},
+    {value: 128, why: "Almost: the 128b/130b code takes a small share."},
+    {value: 252, why: "That is 16 lanes."},
+  ]}
+  explain="8 × 16 × 128/130 = 126 Gb/s, the same as 16 lanes of generation 3, and enough for one full band at 79.5. Look at what the slot really negotiated: a dusty connector can drop it to fewer lanes."
+/>
+
+Then go through this list, with the name of your interface in place of `eth0`. These are standard Linux commands. Read each value before you change it.
+
+```bash
+sudo lspci -vv | grep -E "Ethernet|LnkSta:"     # speed and width the slot negotiated
+sudo ip link set eth0 mtu 9000                  # jumbo frames
+sudo ip addr add 10.17.16.10/24 dev eth0        # the address the packets are sent to
+ethtool -g eth0                                 # ring sizes: maximum and current
+sudo ethtool -G eth0 rx 8192                    # use the maximum your card reports
+ethtool --show-fec eth0                         # must match the FPGA's setting
+sudo sysctl -w net.core.rmem_max=67108864       # let a program ask for a large socket buffer
+```
+
+**Stage 2 is done when** the slot has the speed and width you need, `ip link show eth0` says `mtu 9000`, and your stage 1 receiver still passes on this machine.
+
+## Stage 3: a band of real signal, from a bitstream that works
+
+CASPER's 100GbE tutorial comes with a ready bitstream for the RFSoC 4x2, `rfsoc4x2_tut_100g_stream_rfdc.fpg`. It runs the ADCs at 3932.16 MSPS, mixes and decimates by 2, and sends the I and Q of one input as UDP packets. Each has a 64-byte header, with a packet count in its first 8 bytes, and 8192 bytes of samples. Because other people have run it, a problem at this stage is in your cable, your server or your settings.
+
+<NumericAnswer
+  id="c230-casper-rate"
+  title="How much will arrive?"
+  prompt="That design sends I and Q of 16 bits each at 1966.08 MSPS. How many Gb/s of samples is that?"
+  answer={62.9}
+  tolerance={0.1}
+  unit="Gb/s"
+  traps={[
+    {value: 31.5, why: "That counts one 16-bit number per sample. There are two, I and Q."},
+    {value: 125.8, why: "That uses the ADC's rate, 3932.16 MSPS. The data has been decimated by 2."},
+  ]}
+  explain="1966.08×10⁶ × 32 = 62.9 Gb/s, in 960,000 packets per second. Write down what you expect before you look. If the NIC's byte counter shows something else, you learn more from the ratio than from any manual."
+/>
+
+These steps follow the tutorial. They have not been run for this page.
+
+1. Turn off every transmitter and connect a signal of a known frequency and a safe level to one ADC input ([101 module 2](../c101-first-light/02-rf-safety.mdx) has the limits).
+2. Connect the QSFP28 cable. The bitstream uses RS-FEC.
+3. Program the board with `casperfpga`, choose an input, and tell the FPGA which MAC address the server's card has. The FPGA cannot find that out by itself:
+
+   ```python
+   import casperfpga
+   rfsoc = casperfpga.CasperFpga('<address of the board>')
+   rfsoc.upload_to_ram_and_program('rfsoc4x2_tut_100g_stream_rfdc.fpg')
+   rfsoc.write_int('adc_chan_sel', 0)
+   rfsoc.gbes['onehundred_gbe'].set_single_arp_entry('10.17.16.10', 0x0c42a1a39a06)   # your card's MAC
+   ```
+
+4. Look at the link before you look at the data: `ethtool eth0` should say that a link is detected at 100000 Mb/s.
+5. Watch the NIC's own counters for ten seconds: `ip -s link show eth0`, twice, and subtract. Expect 9.6 million packets.
+6. Look at one packet: `sudo tcpdump -i eth0 -c 1 -xx udp`. The tutorial sends to address 10.17.16.10, port 60000. If you see something else, use that.
+7. Ask the FPGA as well. `rfsoc.read_uint('gbe_ovflow_reg')` and `rfsoc.read_uint('fifo_full')` are this design's own overflow flags.
+8. Take a snapshot with the receiver from stage 1, which also reads CASPER's header:
+
+```bash
+sudo env C230_SRC=work "$(which python3)" receiver.py --raw eth0 --format casper --total 256 --rcvbuf 33554432 --save snapshot.npy
+```
+
+It needs root, because it reads whole frames from the interface. Then look at the spectrum, and compare the peak with your generator. This design mixes with 983.04 MHz, so zero on your axis is 983.04 MHz at the input.
+
+```python
+import numpy as np
+x = np.load("snapshot.npy").astype(float)
+z = x[0::2] + 1j * x[1::2]
+print("empty packets:", int((~x.reshape(-1, 4096).any(axis=1)).sum()))
+s = np.abs(np.fft.fft(z.reshape(-1, 4096) * np.hanning(4096), axis=1)) ** 2
+```
+
+<Limits id="c230-wire-rate" />
+
+<GutCheck
+  id="c230-gut-wire-half"
+  title="The counter says half"
+  call="check"
+  callWhy={{
+    believe: "You expected 62.9 Gb/s of samples, which is 63.7 on the interface. This is half of that, and a round factor deserves a reason.",
+    wrong: "Not yet. The counters are probably right. What is open is whether your expectation or the design is off by 2.",
+  }}
+  reasons={[
+    {text: "The cable loses half the packets", why: "Then there would be FCS errors by the million. There are none, and losing exactly half is not what bad cables do."},
+    {text: "The NIC counts bits, not bytes", why: "That would be a factor of 8."},
+    "Exactly half, with no errors: a setting differs by 2, such as real samples in place of I and Q, a decimation of 4, or only every other packet sent",
+    {text: "The server is too slow", why: "The NIC counts packets as they arrive, before any software has to be fast. And a slow server loses an irregular share."},
+  ]}
+  reason={2}
+  tell="Errors in analog things are any number. Errors in digital settings are powers of two. Exactly half, twice or four times as much means a configuration, so I would read one packet's count and the next one's: if they go up by 1, every packet arrives and there are simply fewer of them. If they go up by 2, somebody is dropping every other one."
+>
+
+```text
+expected     960,000 packets/s     63.7 Gb/s at the interface
+counted      480,012 packets/s     31.9 Gb/s at the interface
+bad FCS            0
+```
+
+(An example, made up to be consistent.)
+
+</GutCheck>
+
+On a ZCU208, CASPER ships a ready bitstream for the first part of the same tutorial. It sends a counter instead of ADC samples, over the four SFP28 ports as one 100 Gb/s link. That tests the link, the card and your receiver in the same way, and you need a cable that splits one QSFP28 end into four SFP28 ends.
+
+**Stage 3 is done when** the packet rate is what you calculated, the snapshot has no empty packets, and your tone is at the right frequency.
+
+## Stage 4: your own design
+
+Now one thing is new: the FPGA. Everything in it has been built or named in this course:
+
+```mermaid
+flowchart LR
+  A["RF-ADC<br/>I/Q, 2457.6 MSPS"] -->|"256 bits<br/>307.2 MHz"| G["gearbox<br/>256 to 512"]
+  T["test counter"] -.-> G
+  G --> F["async FIFO<br/>+ overflow flag"]
+  F -->|"512 bits<br/>322.27 MHz"| P["packetizer"]
+  P --> C["CMAC"]
+  C --> Q["QSFP28"]
+```
+
+Start with the part that open tools cannot prove: does the packetizer run at the CMAC's clock? The lab `labs/packetizer-vivado` implements it alone for your part, and then generates a CMAC core with the settings of PYNQ's base overlay and RS-FEC switched on.
+
+```bash
+cd courses/c230-wideband-datapaths/labs/packetizer-vivado
+make test
+```
+
+This script has not been run yet. If the packetizer misses timing, the path to look at first is `m_tready` into the clock enables of a thousand registers. AXI calls the cure a register slice, and F7 calls it a skid buffer.
+
+Build the rest in this order, with a check at each step:
+
+1. **Counter in, loopback on.** Feed the gearbox with a counter instead of ADC data, and set the transceivers to internal loopback. The CMAC's receive side should give back frames whose payload counts without a hole.
+2. **Counter in, cable on.** The server of stage 3 should now see 1.2 million packets per second. `receiver.py --raw eth0 --total 256` checks the header, and the saved samples must be the counter.
+3. **ADC in.** Turn the multiplexer to the converter, with the same known tone.
+4. **Let it run.** Read `dropped`, the FIFO's overflow flag and the CMAC's `tx_unfout` after an hour. All three must be zero.
+
+Continuous recording of a full band needs a receiver in C that owns its cores. CASPER's community has open-source ones for its telescopes, and DPDK has examples. Plan the storage too: at 9.83 GB/s, a terabyte lasts 102 seconds. Most systems never store a full band. They reduce it on the server, or before it ever leaves the FPGA.
+
+<Quiz
+  id="c230-where-reduce"
+  title="Before or after the wire?"
+  questions={[
+    {
+      prompt: "You need the power spectrum of a full band, averaged over 10 ms, and nothing else. Where should the FFT be?",
+      choices: [
+        "In the FPGA: then only a few megabits per second cross the network",
+        {text: "On the server, because software is easier to change", why: "It is. But you would pay for it with a 100 Gb/s link and most of a large server, to throw away all but a tiny part of the data."},
+        {text: "On both, to compare", why: "As a test, yes. As a system you would build the expensive half and then not need it."},
+      ],
+      answer: 0,
+      explain: "4096 bins of 48 bits every 10 ms is 20 Mb/s, which a 1 Gb/s port carries with ease. Send raw samples when you do not know yet what you are looking for, or when somebody has to be able to ask new questions later.",
+    },
+  ]}
+/>
+
+## Check your work
+
+- [ ] Stage 1 passes, and you can explain each line of the receiver's report.
+- [ ] You wrote down the expected packet rate before each measurement, and the two agreed.
+- [ ] For every stage you can name the one thing that was new.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Stage 1 loses packets even at 200 Mb/s | The socket buffer is small or the machine is busy | Look at the kernel's drops in the report; raise `net.core.rmem_max` and ask for more with `--rcvbuf` |
+| No link in stage 3 | FEC does not match, or the optics are not the kind the card accepts | `ethtool --show-fec eth0`, then another cable |
+| The NIC counts packets and the receiver sees none | The MTU, or another UDP port | `tcpdump` first, then the port with `--port` |
+| The snapshot has empty packets | The buffer held fewer than 256 packets | Ask for a larger `--rcvbuf`, and check what the kernel reports it gave you |
+| Your tone is mirrored or off by a fixed amount | The mixer's frequency or sign is not what you assumed | Move the generator by 1 MHz and see which way the line goes |
+
+<Ask id="c230-ask-bringup" />
+
+## What to remember
+
+- Add one unknown at a time, and do not go on until it has passed.
+- Calculate the packet rate first. Then measure it.
+- A receiver earns trust on losses you caused yourself.
+- Exact factors of two are settings. Irregular losses are overloads.
+- The cheapest way to move data is to reduce it before it leaves the chip.
+
+<Sources
+  from={{}}
+  note={<>CASPER, <a href="https://casper-toolflow.readthedocs.io/projects/tutorials/en/latest/tutorials/rfsoc/tut_100g.html">"Tutorial 4: 100GbE"</a>, and its design files in <a href="https://github.com/casper-astro/tutorials_devel">tutorials_devel</a> (packet format, rates, bitstreams). AMD PG203 (bring-up and loopback). The CMAC settings in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>'s RFSoC 4x2 base overlay. PCI-SIG, <i>PCI Express Base Specification</i> (lane rates and line code). Linux manual pages for <code>ethtool</code>, <code>ip</code>, <code>packet</code> and <code>udp</code>.</>}
+/>

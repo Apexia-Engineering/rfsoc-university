@@ -109,39 +109,45 @@ module packetizer #(
         header[42*8 +: 176] = {rts, rseq, stream_id, 7'd0, gap_q[rslot[PW-1:0]], 8'd1, 16'h5346};  // little-endian
     end
 
-    // ------------------------------------------------ read side
-    logic          busy;
+    // ------------------------------------------------ read side: two steps, both held when the MAC is not ready
+    logic          busy;                   // past the header, inside a packet
     logic [BW-1:0] rbeat;
-    logic          ready_packet, step;
+    logic          ready_packet, step, go;
+    logic          b_valid, b_head, b_last;
+    logic [511:0]  rdata, header_r;
     assign ready_packet = (wslot != rslot) || (wbeat != '0);   // YOUR TURN: when is it safe to start a frame?
     assign step         = !m_tvalid || m_tready;
+    assign go           = busy || ready_packet;
     assign m_tkeep      = '1;
 
     always_ff @(posedge clk) begin
         if (step) begin
-            m_tvalid <= 1'b0;
-            m_tlast  <= 1'b0;
+            // step 1: pick the header or a beat, and read the memory (a registered read, so it maps to block RAM)
+            b_valid  <= go;
+            b_head   <= !busy;
+            b_last   <= busy && (rbeat == LAST);
+            header_r <= header;
+            rdata    <= mem[{rslot[PW-1:0], rbeat}];
             if (!busy) begin
-                if (ready_packet) begin
-                    m_tdata  <= header;
-                    m_tvalid <= 1'b1;
-                    busy     <= 1'b1;
-                end
+                busy <= ready_packet;
             end else begin
-                m_tdata  <= mem[{rslot[PW-1:0], rbeat}];
-                m_tvalid <= 1'b1;
-                m_tlast  <= (rbeat == LAST);
-                rbeat    <= (rbeat == LAST) ? '0 : rbeat + 1'b1;
+                rbeat <= (rbeat == LAST) ? '0 : rbeat + 1'b1;
                 if (rbeat == LAST) begin
                     busy  <= 1'b0;
-                    rslot <= rslot + 1'b1;
+                    rslot <= rslot + 1'b1; // the slot is free: its last beat has been read
                     sent  <= sent + 1'b1;
                 end
             end
+            // step 2: onto the bus
+            m_tvalid <= b_valid;
+            m_tlast  <= b_last;
+            m_tdata  <= b_head ? header_r : rdata;
         end
         if (rst) begin
             m_tvalid <= 1'b0;
             m_tlast  <= 1'b0;
+            b_valid  <= 1'b0;
+            b_last   <= 1'b0;
             busy     <= 1'b0;
             rbeat    <= '0;
             rslot    <= '0;

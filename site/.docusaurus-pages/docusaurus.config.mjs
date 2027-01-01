@@ -515,6 +515,9 @@ export default {
     }
   },
   "onBrokenAnchors": "ignore",
+  "plugins": [
+    null
+  ],
   "baseUrlIssueBanner": true,
   "storage": {
     "type": "localStorage",
@@ -524,7 +527,6 @@ export default {
   "staticDirectories": [
     "static"
   ],
-  "plugins": [],
   "scripts": [],
   "headTags": [],
   "clientModules": [],

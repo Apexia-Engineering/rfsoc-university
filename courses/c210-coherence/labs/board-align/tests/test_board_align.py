@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Apexia LLC
 # SPDX-License-Identifier: MIT
-"""The analysis, on simulated captures whose delays are known."""
+"""The whole analysis on a simulated ZCU208 whose errors are known."""
 import sys
 from pathlib import Path
 
@@ -11,47 +11,53 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import board_align as b  # noqa: E402
 
 
-def test_tones_are_on_odd_bins_and_away_from_the_blind_ones():
-    k = b.tone_bins()
-    assert np.all(k % 2 == 1)
-    step = b.N / 16
-    assert np.min(np.abs(k / step - np.rint(k / step))) * step > 200
-
-
-def test_waveform_repeats_and_fits():
-    x = b.waveform()
-    assert x.dtype == np.int16 and np.abs(x).max() == 16000
-    spec = np.abs(np.fft.rfft(x))
-    assert set(np.argsort(spec)[-len(b.TONES):]) == set(b.tone_bins())
+def test_the_comb_fits_both_boards():
+    for n in (4096, 2048):                                # ZCU208 and ZCU216 memories
+        x, f, k = b.comb(n, 500.0)
+        assert max(np.abs(x.real).max(), np.abs(x.imag).max()) == pytest.approx(16000)
+        assert np.all(k % 2 == 1) and np.abs(f - b.FC).min() > 10 and np.abs(f - b.FC).max() < 165
+        spec = np.abs(np.fft.fft(x))
+        assert set(np.argsort(spec)[-len(k):]) == set(k % n)
 
 
 @pytest.fixture(scope="module")
 def runs():
-    out = []
-    for swapped in (False, True):
-        s = b.Simulated(swapped)
-        out.append(b.analyse([s.capture() for _ in range(12)]))
-    return out
+    return [b.measure(b.Simulated(s), 12) for s in (False, True)]
 
 
-def test_delay_phase_and_scatter(runs):
+def test_scatter_is_near_the_noise_limit(runs):
     r = runs[0]
-    assert r["delay_ps"] == pytest.approx(-28.0, abs=0.1)
-    want = 360 * r["f_mid"] * 28e-6
-    assert r["phase_deg"] == pytest.approx((want + 180) % 360 - 180, abs=0.05)
-    assert 0.7 * r["limit_deg"] < r["scatter_deg"] < 1.6 * r["limit_deg"]
+    assert np.all(r["scatter"][1:] < 3 * r["limit"][1:]) and np.all(r["scatter"][1:] > 0.5 * r["limit"][1:])
 
 
-def test_swap_separates_cables_from_channels(runs):
-    chan, cable = b.solve(*runs)
-    f = b.tone_bins() * b.FS / b.N
-    for z, want in ((chan, -37.0), (cable, 9.0)):
-        slope = np.polyfit(f, np.unwrap(np.angle(z)), 1)[0]
-        assert -slope / (2 * np.pi) * 1e6 == pytest.approx(want, abs=0.1)
+def test_moving_the_leads_separates_adc_and_wiring(runs):
+    chan, wire = b.separate(*runs)
+    s = b.Simulated()
+    for z, truth in ((chan, s.chan[0]), (wire, s.wire[0])):
+        for i in range(8):
+            delay = b.aligner.describe(runs[0]["f"], z[i], b.FC)[3] * 1e6
+            assert delay == pytest.approx(truth[i] - truth[0], abs=0.15)
+
+
+def test_correction_holds_on_a_new_capture(runs):
+    deg, db = b.apply(runs[0], b.Simulated())
+    assert deg < 0.1 and db < 0.02
 
 
 def test_one_channel_read_twice_is_refused():
-    y = b.Simulated().capture()
-    y[2] = y[0]
+    s = b.Simulated()
+    once = s.capture()
+    once[5] = once[0]
+    s.capture = lambda: once
     with pytest.raises(ValueError, match="same samples"):
-        b.analyse([y])
+        b.measure(s, 1)
+
+
+def test_separate_works_in_one_session():
+    s = b.Simulated()
+    first = b.measure(s, 6)
+    truth = s.chan[0].copy()
+    s.move_leads()
+    chan, _ = b.separate(first, b.measure(s, 6))
+    got = [b.aligner.describe(first["f"], z, b.FC)[3] * 1e6 for z in chan]
+    assert got == pytest.approx(list(truth - truth[0]), abs=0.2)

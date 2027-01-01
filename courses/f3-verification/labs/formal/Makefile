@@ -8,6 +8,7 @@
 #   make depth      one bug, looked for in 5 clocks and then in 12
 #   make vacuous    what one careless assumption hides
 #   make corner     two claims about all 2^64 inputs of a complex multiplier
+#   make silent     a failing assertion that four out of five runs do not count as a failure
 #   make tools      what each open tool accepts of SystemVerilog's assertions
 #   make check      CI
 #   make clean
@@ -16,7 +17,7 @@
 PYTHON ?= python3
 PROVE  := $(PYTHON) prove.py
 
-.PHONY: test grade solution depth vacuous corner tools check clean
+.PHONY: test grade solution depth vacuous corner silent tools check clean
 
 test:
 	@$(PROVE)
@@ -38,12 +39,17 @@ corner:
 	@! $(PROVE) --file corner/im_sum.sv --top im_sum --depth 1
 	@$(PROVE) --file corner/re_sum.sv --top re_sum --depth 1
 
+silent:
+	@silent/silent.sh
+
 tools:
 	@$(PYTHON) sva_support.py
 
 # The reference catches every bug, the starter does not, and the demonstrations still say what the
 # lesson says they do.
-check: solution depth corner
+# Verilator builds C++, which is slow, so CI leaves it out of `silent`.
+check: export VERILATOR := 0
+check: solution depth corner silent
 	@mkdir -p build
 	@if $(PROVE) --grade --first > build/starter.log 2>&1; then \
 	  echo "check: the starter properties pass the grade, so the exercise proves nothing"; exit 1; \

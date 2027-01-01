@@ -259,6 +259,15 @@ def feedback_late(_: argparse.Namespace | None = None) -> Loop:
     return k
 
 
+def histogram(_: argparse.Namespace | None = None) -> Loop:
+    k = Loop("histogram", "count[x[n]] += 1, where two samples in a row may want the same bin", 4096)
+    k.add("x[n]", "load", memory="x", width=8)
+    k.add("count[b]", "load", "x[n]", ("count[b] =", 1), memory="count", width=13)
+    k.add("+ 1", "add", "count[b]", width=13)
+    k.add("count[b] =", "store", "+ 1", memory="count")
+    return k
+
+
 def floats(_: argparse.Namespace | None = None) -> Loop:
     k = Loop("floats", "sum += x[n] in floating point", 1024)
     k.add("x[n]", "load", memory="x")
@@ -282,7 +291,7 @@ def dot(a: argparse.Namespace | None = None) -> Loop:
 
 
 KERNELS = {"energy": energy, "forgotten": forgotten, "window": window, "window2": window_fixed, "feedback": feedback,
-           "feedback2": feedback_late, "floats": floats, "dot": dot}
+           "feedback2": feedback_late, "floats": floats, "histogram": histogram, "dot": dot}
 
 
 # ---------------------------------------------------------------- printing

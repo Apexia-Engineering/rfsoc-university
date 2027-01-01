@@ -1,0 +1,352 @@
+---
+title: "Capstone: spectrum analyzer in RTL"
+sidebar_label: "15. Capstone"
+sidebar_position: 15
+description: Put the shared spectrum analyzer core behind your own RF data path, pass its acceptance tests in simulation, build the design for the RFSoC 4x2, and run the same tests on the board.
+tools: [iverilog, verilator, cocotb, vivado, pynq]
+weight: core
+matters: A working instrument with written acceptance tests is the best thing you can show in an interview. This is that instrument.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+rfsoc_book:
+  chapters: [5, 10]
+  note: Chapter 5 covers windows, averaging and the FFT as a measurement, and chapter 10 complete receivers on the RFSoC.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import iqSelect from '!!raw-loader!./labs/capstone/hdl/iq_select.v';
+import rfCtrl from '!!raw-loader!./labs/capstone/hdl/rf_ctrl.v';
+import buildTcl from '!!raw-loader!./labs/rf-build/scripts/build.tcl';
+import driver from '!!raw-loader!./labs/capstone/sw/analyzer.py';
+
+By the end of this module you have a real-time spectrum analyzer: 307.2 MHz wide, 4096 bins, up to 65,536 averages, without losing a sample inside a run. You integrate its core into the data path of the last four modules, and you hold the result to six acceptance tests, first in simulation and then on the board.
+
+**You need:** modules 11 to 14, and the virtual environment active. The simulation part needs no Vivado and no board. The second half needs Vivado with a license that covers the RFSoC ([S2](../s2-vivado-vitis)), an RFSoC 4x2 that runs PYNQ, a 50 Ω terminator, and the loopback cable from [S4](../s4-pynq-bringup/01-kit-contents.mdx).
+
+Every Tier 1 course builds the same instrument, in its own way. The [capstone page](pathname:///capstone) compares them.
+
+## The instrument in numbers
+
+```mermaid
+flowchart LR
+  A["RF-ADC<br/>4915.2 MSPS"] --> M["mixer<br/>NCO 1228.8 MHz"] --> D["decimate<br/>by 16"]
+  D -->|"307.2 MSPS, I/Q"| W["Hann<br/>window"] --> F["FFT<br/>4096"] --> P["|X|²"] --> V["average<br/>2^k frames"] --> R["RAM"] --> L["AXI4-Lite"]
+```
+
+Work the numbers out once, and you can judge everything the instrument will ever show you:
+
+| Number | From | Result |
+| --- | --- | --- |
+| Span | One complex sample per clock | 307.2 MHz, of which the middle 245.76 MHz is inside the decimation filter's passband |
+| Bin spacing | 307.2 MHz / 4096 | 75 kHz |
+| Resolution bandwidth | 75 kHz × 1.5, the noise bandwidth of a Hann window | 112.5 kHz |
+| One frame | 4096 / 307.2 MHz | 13.33 µs |
+| 256 averages | 256 × 13.33 µs | 3.41 ms |
+
+Decimating by 16 is what makes this simple: one sample arrives per clock, so a streaming FFT that takes one sample per clock keeps up for ever.
+
+<NumericAnswer
+  id="c120-capstone-bin"
+  title="Which bin?"
+  prompt="The NCO is at 1228.8 MHz and the bins are 75 kHz apart. Bin 0 is the centre. Which bin does a tone at 1300 MHz peak in?"
+  answer={949}
+  tolerance={0.1}
+  traps={[
+    {value: 949.33, why: "That is where the tone is. The peak is in the nearest bin, a whole number."},
+    {value: 2997, why: "You counted from the lowest frequency. The core puts bin 0 at the centre, and the frequencies below the NCO into bins 2048 to 4095."},
+    {value: 474.7, why: "That uses 150 kHz bins. The FFT has 4096 points at 307.2 MSPS."},
+  ]}
+  explain="(1300 − 1228.8) / 0.075 = 949.33, so the peak is in bin 949, at 1299.975 MHz. PEAK_BIN should read 949."
+/>
+
+## Integration is decisions
+
+The core is given, in `capstone/` at the top of the repository, with its own model and tests. Read its [README](https://github.com/Apexia-Engineering/rfsoc-university/blob/main/capstone/README.md) for the formats and the registers. What is left for you is the part that goes wrong in real projects: the connections. There are four decisions.
+
+**Who joins I and Q?** ADC_A is the upper converter of tile 226. Its I comes on `m22_axis` and its Q on `m23_axis`. `iq_select` joins them in the first register, I in the low half, and a control bit can pick ADC_B (`m20` and `m21`) instead.
+
+**Which clock?** The core has one clock, and it must be the sample clock. So everything that touches samples runs on the clock of the ADC tile, and the processor's bus crosses into it inside SmartConnect.
+
+**How much address space?** The window with the results ends at 0x8FFF. That is more than 32 KB, so the slave gets 64 KB. Give it 32 and the last 512 bins answer with somebody else's registers, or not at all.
+
+**What goes to `overflow_in`?** A zero. The input exists for designs with something in front of the core that can lose a sample. Here there is one register. Connecting the capture path's overflow flag would be a mistake, because that FIFO is on another branch, and a loss there does not touch the spectrum.
+
+<details>
+<summary><code>iq_select.v</code> and <code>rf_ctrl.v</code></summary>
+
+<CodeBlock language="verilog" title="labs/capstone/hdl/iq_select.v">{iqSelect}</CodeBlock>
+
+<CodeBlock language="verilog" title="labs/capstone/hdl/rf_ctrl.v">{rfCtrl}</CodeBlock>
+
+</details>
+
+## First, in simulation
+
+The acceptance tests read a folder of spectra and do not care where it came from. So let the RTL fill one. Verilator turns `iq_select` and the core into a C++ program, fast enough for 256 averages of 4096 points at full size. A bench plays the converter, writes the registers as the processor would, and reads the 32 KB of results through AXI4-Lite:
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/capstone
+make accept
+```
+
+```text
+flow 120, RTL in simulation, source: simulated
+PASS    1. ID: reads 0x53504543
+PASS    2. Tone: peak at 1299.975 MHz, -25 kHz from 1300.000; -12.67 dBFS, -0.26 dB from the 101 lab
+PASS    3. Resolution: peaks at 1299.825 and 1300.125 MHz, -18.7 and -18.6 dBFS, with a 22.8 dB dip between them
+PASS    4. Averaging: scatter 5.31 dB with 1 frame, 0.263 dB with 256: 16.1 times less in linear power; the mean floor moved -0.11 dB
+PASS    5. Floor: median -103.4 dBFS per bin, 0.42 dB from lowest to highest over 1106.0 to 1351.6 MHz
+MISSING 6. No gaps: no soak in capture.json
+5 of 6 passed
+STATUS 0010 after 118933 clocks, PEAK_BIN 949
+```
+
+Five of six. The sixth asks for 60 seconds without a gap. That is 18 billion clocks, and no simulator will do it for you. It says MISSING, and it should. A test that cannot run must not say PASS.
+
+<GutCheck
+  id="c120-gut-quarter-decibel"
+  title="A quarter of a decibel"
+  ask="Test 2 passes, but look at the numbers. The tone was sent at 1300.000 MHz with an amplitude of 0.25, which is −12.04 dBFS. The analyzer says 1299.975 MHz and −12.67 dBFS. Is the core inaccurate?"
+  call="believe"
+  callWhy={{
+    wrong: "Work out where 1300 MHz lies between two bins, and what a Hann window does to a tone there.",
+    check: "You can check it with two sums on paper, and both come out. What would you still want to measure?",
+  }}
+  reasons={[
+    "The tone lies a third of a bin from bin 949, and a Hann window reads a tone at that place 0.63 dB low",
+    {text: "The fixed-point arithmetic loses 0.6 dB", why: "The core's rounding is far below the noise. Its output agrees with the model in every bit."},
+    {text: "The loopback has a loss of 0.6 dB", why: "There is no cable in this simulation. The samples go straight in."},
+  ]}
+  reason={0}
+  tell="25 kHz is a third of a 75 kHz bin, and that explains both numbers at once. A peak bin can be half a bin away from the tone, 37.5 kHz, and then a Hann window reads 1.42 dB low. So I never argue about less than a decibel and a half on a tone until I know where it sits between two bins. If I need the level, I put the tone on a bin: 1299.975 would read −12.04."
+>
+
+```text
+sent      1300.000 MHz    -12.04 dBFS
+read      1299.975 MHz    -12.67 dBFS    bin 949
+```
+
+</GutCheck>
+
+<Limits id="c120-tone-vs-101" />
+
+### Learn what failure looks like
+
+`acceptance.py` can break the instrument in seven ways. Do this before you have a board, and you will recognize the real thing:
+
+```bash
+cd ~/rfsoc-university/capstone
+python3 model/acceptance.py --simulate /tmp/broken --fault iq-swapped
+```
+
+<GutCheck
+  id="c120-gut-same-frame"
+  title="Averaging that does not average"
+  ask="A build passes the tone test and the resolution test. The display even gets a little calmer with 256 averages. The student is happy with it. Are you?"
+  call="wrong"
+  callWhy={{
+    believe: "The tone is right, so the FFT works. Now look only at test 4. By how much should 256 averages calm the noise?",
+    check: "The report has already checked it for you, twice: tests 4 and 5 fail. What do they have in common?",
+  }}
+  reasons={[
+    "256 averages must cut the scatter 16 times, to about 0.27 dB. It stayed at 4.6 dB: the same frame was added 256 times",
+    {text: "The input has many spurs, as test 5 says", why: "786 of them, in a terminated input? They are the peaks of one frame of noise that never got averaged away."},
+    {text: "The averaging setting was not written", why: "Then the run would take one frame and the scatter would stay at 5.6 dB, and FRAMES would read 1."},
+  ]}
+  reason={0}
+  tell="I know this number by heart: the scatter of averaged noise falls with the square root of the number of averages. 256 averages give 16 times less, about a quarter of a decibel. 4.6 dB is the scatter of a single frame. So 256 additions took place, and they all added the same thing. Frames that are not independent do not average. I would look at the address or the trigger of the input buffer."
+>
+
+```text
+PASS    2. Tone: peak at 1299.975 MHz, -25 kHz from 1300.000; -12.67 dBFS, -0.26 dB from the 101 lab
+PASS    3. Resolution: peaks at 1299.825 and 1300.125 MHz, -18.7 and -18.6 dBFS, with a 22.8 dB dip between them
+FAIL    4. Averaging: scatter 5.87 dB with 1 frame, 4.571 dB with 256: 1.8 times less in linear power; the mean floor moved -3.44 dB
+FAIL    5. Floor: median -104.8 dBFS per bin, 7.81 dB from lowest to highest over 1106.0 to 1348.1 MHz; 786 bins stand out, ...
+```
+
+From `acceptance.py --simulate --fault same-frame`, with the end of the last line cut off.
+
+</GutCheck>
+
+<Limits id="c120-scatter-cut" />
+
+## Then, in Vivado
+
+`labs/rf-build/scripts/build.tcl` builds the whole design: the converter, the analyzer, the capture path, the player and the build id. Read it from top to bottom once. It is about 250 lines, and nothing in it is hidden in a project file.
+
+```bash
+cd ../rf-build
+make test
+```
+
+It stops with an error if timing is not met, and it leaves `rf.bit`, `rf.hwh` and `rf.xsa` in `build/`, with the timing, methodology, CDC and utilization reports beside them. The processor sees six slaves:
+
+| Address | Block | Clock |
+| --- | --- | --- |
+| 0xA000_0000 | `build_info` | 100 MHz, always there |
+| 0xA001_0000 | `rf_ctrl` | The ADC tile's |
+| 0xA002_0000 | `spectrum_core` | The ADC tile's |
+| 0xA003_0000 | `wave_ctrl`, the waveform table | 100 MHz |
+| 0xA004_0000 | `axi_dma` | 300 MHz |
+| 0xA008_0000 | `rfdc` | 100 MHz |
+
+We have no Vivado where these pages are written. The RTL is tested in simulation, and the script was run through an interpreter that checks that every pin exists, every clock is connected and no two addresses overlap. It has not been run in Vivado. If it stops for you, please [tell us where](https://github.com/Apexia-Engineering/rfsoc-university/issues/new).
+
+<details>
+<summary><code>build.tcl</code></summary>
+
+<CodeBlock language="tcl" title="labs/rf-build/scripts/build.tcl">{buildTcl}</CodeBlock>
+
+</details>
+
+What should the report say? The core's README estimates 46 DSP slices and about 20 block RAMs with an open synthesizer. Our data path adds 16 block RAMs for the waveform and 17 for the capture FIFO. If Vivado reports 200 DSP slices, or 300 block RAMs, something has been built out of the wrong parts. Find out what before you look at timing.
+
+<NumericAnswer
+  id="c120-capstone-bram"
+  title="A figure to expect"
+  prompt="Estimate the block RAMs (36 Kb) of the whole design from the numbers above: 20.5 for the core, 16 for the waveform, 17 for the capture FIFO. What is the sum, as a share of the 1080 in the chip, in percent?"
+  answer={5}
+  tolerance={0.3}
+  unit="%"
+  traps={[
+    {value: 53.5, why: "That is the number of block RAMs. Divide by 1080."},
+    {value: 0.05, why: "As a fraction, yes. The question asks for percent."},
+  ]}
+  explain="53.5 / 1080 = 5.0%. The IP blocks add some more of their own. An analyzer like this is small on an RFSoC, and there would be room for one on each of the four ADCs."
+/>
+
+## And on the board
+
+`labs/capstone/sw/analyzer.py` drives the design from PYNQ. Its constructor is the bring-up procedure of this whole course in order:
+
+1. Program the clock chips.
+2. Load the bitstream.
+3. Read `build_info`, the block on the PS clock. Is it the right design?
+4. Read the two measured clocks. Are they at 307.2 MHz?
+5. Only now, touch the blocks behind them.
+6. Set the mixers to what the base overlay uses, so that levels can be compared with the 101 labs.
+
+First get the reference for test 2, with AMD's base overlay and your own cable, DAC_A to ADC_A. ADC_A is receiver 3:
+
+```bash
+cd /home/xilinx/jupyter_notebooks/rfsoc-university/courses/c101-first-light/labs/measure
+python3 measure.py --board --tone 1300 --gain 0.25 --tx 1 --rx 3
+```
+
+Write down the level of the tone. Then, from your computer, `make board` in `labs/rf-build` copies the bitstream and the `.hwh` to the board, and on the board:
+
+```bash
+cd /home/xilinx/jupyter_notebooks/rfsoc-university/courses/c120-vivado-rtl/labs/capstone/sw
+python3 analyzer.py /home/xilinx/rf.bit -12.4        # your level in place of -12.4
+```
+
+It asks for the loopback cable, plays and measures, asks for the terminator, measures the floor, runs for a minute, and prints the same report that you saw in simulation.
+
+| Test | How this design does it |
+| --- | --- |
+| 1. ID | Reads address 0 of the core |
+| 2. Tone | The player sends 1300 MHz at gain 0.25, which means an amplitude of √2 × 0.25 |
+| 3. Resolution | One table holds both tones, 300 kHz apart, so one DAC is enough |
+| 4. Averaging | 1 frame and 256 frames with a terminator on ADC_A |
+| 5. Floor | The same data. Name the spurs that you can explain in `known_spurs_mhz` |
+| 6. No gaps | Runs of 256 averages, one after the other, for 60 seconds. Then bit 3 of `STATUS` must be 0 |
+
+<Quiz
+  id="c120-soak"
+  title="What test 6 proves"
+  questions={[
+    {
+      prompt: "Test 6 passes: thousands of runs in 60 seconds, and STATUS bit 3 is still 0. What have you shown?",
+      choices: [
+        {text: "That the analyzer saw every sample for 60 seconds", why: "Between two runs the core is blind while software reads the result. Those samples were never looked at."},
+        "That inside each run, a sample arrived on every clock",
+        {text: "That the ADC did not clip", why: "That is bit 2, input overflow. Read it as well."},
+      ],
+      answer: 1,
+      explain: "The gap bit watches the clocks of a run. For a spectrum that is what counts, because every frame is 4096 samples in a row. Never to miss a short pulse is a different requirement: real-time analyzers take overlapping frames and have no pause between runs.",
+    },
+  ]}
+/>
+
+<GutCheck
+  id="c120-gut-two-mirrors"
+  title="Six of six"
+  ask="Your design passes all six tests in loopback. The next day you connect a signal generator at 1300 MHz to ADC_A, and the peak is at 1157.6 MHz. The loopback still passes. Which result is right about your design?"
+  call="check"
+  callWhy={{
+    believe: "If the loopback were the whole truth, the generator would read right as well. A generator has no reason to lie by 142 MHz.",
+    wrong: "Be careful which one you call wrong. Both measurements are real. What do they have in common, and what not?",
+  }}
+  reasons={[
+    "I and Q are swapped twice, in the transmitter and in the receiver, so the loopback cancels the error and the generator shows it",
+    {text: "The generator is set to the wrong frequency", why: "Look at the distance to the NCO: 71.2 MHz on both sides. Such a coincidence is a mirror."},
+    {text: "The ADC folds the tone from another Nyquist zone", why: "1300 MHz is in the first zone at 4915.2 MSPS. Nothing folds."},
+  ]}
+  reason={0}
+  tell="1228.8 plus 71.2 is 1300, and 1228.8 minus 71.2 is 1157.6. That is a mirror around the NCO, so I and Q are swapped somewhere. That the loopback looks right only says that it happens twice. A loopback tests the transmitter against the receiver. It can never test either of them against the truth. One signal from outside does."
+>
+
+```text
+loopback, DAC_A to ADC_A, 1300 MHz      peak at 1299.975 MHz
+generator at 1300.000 MHz on ADC_A      peak at 1157.625 MHz
+```
+
+The second frequency is what `acceptance.py --fault iq-swapped` reports for a swapped receiver.
+
+</GutCheck>
+
+<FieldNote>You need no generator to find a double mirror. Move only the receiver's NCO, say by 10 MHz, and look at the loopback again. In a healthy design the tone stays at its true frequency on the axis. If both sides are mirrored, it moves by 20 MHz.</FieldNote>
+
+<details>
+<summary>The driver: <code>labs/capstone/sw/analyzer.py</code></summary>
+
+<CodeBlock language="python" title="labs/capstone/sw/analyzer.py">{driver}</CodeBlock>
+
+</details>
+
+## Make it yours
+
+A capstone that everybody can download proves little. One that you changed proves a lot. Three changes, in order of effort:
+
+1. **Peak hold.** Keep the largest power of each bin instead of the mean. One comparison replaces one addition in `averager.sv`, and a new register bit selects it. What happens to the noise floor? Predict it before you look.
+2. **Both converters.** Two cores, one on ADC_A and one on ADC_B, and the difference of their spectra in software. Timing will tell you something about placement.
+3. **No blind time.** Two result RAMs that take turns, so a run can start while software reads the last one. Then test 6 can really claim every sample.
+
+Write a test first for each of them. The core's test bench touches only its ports, so it can test your version as well.
+
+<Ask id="c120-ask-capstone" />
+
+## Check your work
+
+- [ ] `make check` passes in `labs/capstone`, and `make accept` shows five PASS and one MISSING.
+- [ ] You have looked at two of the seven faults, and you can say which test catches each one and why.
+- [ ] The build meets timing, and its DSP and block RAM counts are near the estimate.
+- [ ] On the board, `acceptance.py my-capture` says `6 of 6 passed`, and you can explain every spur that you named.
+- [ ] A signal from outside, not from your own DAC, reads at its true frequency.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `fabric clock measures 0.000 MHz` from the driver | The ADC tile has no clock | Power cycle, run the driver again, read the tile's state |
+| `no result after 5.0 s`, `FRAMES` stuck at 0 | No samples reach the core | ILA on `iq_valid`; is the tile's reset released? |
+| The ID reads 0x52464354 | A new `.bit` with an old `.hwh` | Copy both (module 14) |
+| The peak is mirrored about 1228.8 MHz | I and Q swapped | Look at `iq_select`; test with a signal from outside |
+| Test 2: level 6 dB low | One of I and Q is missing, or the mixer's scale differs from the base overlay's | `health.py` from [module 16](./16-debug-and-gotchas.mdx) on a capture |
+| Test 4: 256 averages change little | The frames are not independent | Is the input a constant, or a buffer that repeats? |
+| Test 5: a line at exactly 1228.8 MHz | An offset in the ADC's data | Name it as a known spur, and check that it is weak |
+| Bit 2 of `STATUS` is set | The ADC clipped at least once since the last reset | Lower the level, then reset and look again |
+
+## What to remember
+
+- Write down what the instrument must do before you build it, and let a program decide whether it does.
+- Integration is four questions: who joins the samples, which clock, how much address space, and where flags come from.
+- Simulate the real size once. Verilator makes that affordable.
+- A missing test result is not a pass.
+- A loopback cannot find an error that transmitter and receiver share.
+
+<Sources
+  from={{}}
+  note={<>The shared core, its model and its acceptance tests in <a href="https://github.com/Apexia-Engineering/rfsoc-university/tree/main/capstone">capstone/</a> in this repository. AMD PG269 v2.6, <i>Zynq UltraScale+ RFSoC RF Data Converter</i> (stream ports of a dual tile, mixer and decimation settings). AMD's RFSoC 4x2 base design in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (converter parameters and mixer settings). Real Digital, <i>RFSoC 4x2 Reference Manual</i>, Rev A6 (ADC and DAC pin table). F. J. Harris, "On the use of windows for harmonic analysis with the discrete Fourier transform", Proc. IEEE 66(1), 1978 (noise bandwidth and scalloping of the Hann window).</>}
+/>

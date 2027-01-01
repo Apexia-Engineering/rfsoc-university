@@ -27,7 +27,7 @@ def dot(taps: int, banks: int) -> sched.Loop:
 
 
 CASES = [
-    *((make(None), ports, mhz) for make in (sched.energy, sched.window, sched.window_fixed, sched.feedback, sched.feedback_late, sched.floats)
+    *((make(None), ports, mhz) for make in (sched.energy, sched.window, sched.window_fixed, sched.feedback, sched.feedback_late, sched.floats, sched.histogram)
       for ports in (1, 2) for mhz in (100, 307.2)),
     *((dot(t, b), 2, 307.2) for t, b in ((4, 1), (16, 1), (16, 4), (16, 8), (15, 4))),
 ]
@@ -67,6 +67,11 @@ def test_ii_and_depth_match_the_three_logs_in_ug1399() -> None:
     assert (r.ii, r.depth) == (4, 4)
     r = sched.schedule(sched.feedback_late())
     assert (r.ii, r.depth) == (2, 3)
+
+
+def test_histogram_needs_two_clocks() -> None:
+    """UG1399, Managing Pipeline Dependencies: read and write take turns, 'resulting in a loop II of 2'."""
+    assert sched.schedule(sched.histogram()).ii == 2
 
 
 def test_a_loop_without_an_output_disappears() -> None:

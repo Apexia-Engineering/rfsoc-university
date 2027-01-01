@@ -1,0 +1,295 @@
+---
+title: "Exporting the XSA"
+sidebar_label: "14. Exporting the XSA"
+sidebar_position: 14
+description: Hand a finished design to Vitis, PetaLinux and PYNQ, know what is in the archive and what is not, and build in a register that says which source code is running and whether its clocks are.
+tools: [vivado, iverilog, cocotb]
+weight: useful
+matters: Half of the "hardware bugs" that software people report are a new bitstream with an old address map, or the other way round. A build id ends that discussion in one read.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import buildInfo from '!!raw-loader!./labs/build-info/hdl/build_info.v';
+import clockMeter from '!!raw-loader!./labs/build-info/hdl/clock_meter.v';
+import xsaInfo from '!!raw-loader!./labs/build-info/xsa_info.py';
+
+By the end of this module you can export a design in the form that each kind of software needs, open the archive and read it without Vivado, and tell within one second of loading a bitstream which commit it was built from and whether the converter clocks run at the right frequency.
+
+**You need:** [module 13](./13-timing-and-cdc.mdx), and the virtual environment active. The lab runs without Vivado and without a board.
+
+## One design, four customers
+
+| Who | Takes | And does with it |
+| --- | --- | --- |
+| Vitis, for a program without an operating system | A fixed <Term>XSA</Term> with the bitstream | Makes a platform, writes `xparameters.h` with your addresses, builds the boot loader from `psu_init` |
+| PetaLinux and the newer Yocto flow | The same XSA, turned into a device tree source first ([S3 module 3](../s3-petalinux-yocto/03-project-from-xsa.mdx)) | Describes your blocks to Linux, and packs the bitstream into the boot image |
+| PYNQ | A `.bit` and a `.hwh`, side by side, with the same name | Loads the first, reads addresses, clocks and interrupts from the second |
+| Vivado Lab Edition, on the bench | The `.bit` and the `.ltx` | Programs the chip over JTAG and finds the ILA probes |
+
+The XSA is a zip file, and for the first three it holds the same two things: the bits, and the description of the block design. What it cannot hold is anything about the board: the clock chips have to be programmed by somebody, whoever the customer is.
+
+## Fixed or extensible
+
+`write_hw_platform` can write two kinds, and the word in its options decides what can be done with the result:
+
+| | <Term>fixed platform</Term> | <Term>extensible platform</Term> |
+| --- | --- | --- |
+| Written | After implementation, with the bitstream | Usually before synthesis |
+| Open connections | None: the logic is finished | Bus, clock and interrupt ports that you marked as available |
+| Who continues | A software developer | The Vitis linker, `v++`, which adds kernels and then builds the bitstream |
+| You want it for | Everything in this course | C++ or AI kernels added to a hardware platform |
+
+```tcl
+write_hw_platform -fixed -force -include_bit -file rf.xsa
+```
+
+One forgotten option costs people an hour here. Without `-include_bit` the archive is written, nothing complains, and there is no bitstream in it.
+
+<Quiz
+  id="c120-fixed-extensible"
+  title="Which export?"
+  questions={[
+    {
+      prompt: "A colleague writes a bare-metal program for your finished spectrum analyzer. Which export does she need?",
+      choices: [
+        "Fixed, with the bitstream",
+        {text: "Extensible, so that she can add her program to it", why: "Extensible means that hardware kernels can be added. A program is not hardware. It runs on the processor and needs the finished design."},
+        {text: "Just the .bit file", why: "Then her program does not know where your registers are, and there is no psu_init to start the DDR."},
+      ],
+      answer: 0,
+      explain: "Her program needs the addresses, the settings of the processing system, and the bits. A fixed XSA holds all three.",
+    },
+  ]}
+/>
+
+<Parsons
+  id="c120-export-order"
+  title="From routed design to hand-off"
+  prompt="Put the steps of the script in order. One line does not belong."
+  lines={[
+    "wait_on_run impl_1",
+    "open_run impl_1",
+    "set slack [get_property SLACK [get_timing_paths -setup -max_paths 1]]",
+    "if {$slack < 0} { puts \"timing is not met\"; exit 1 }",
+    "write_hw_platform -fixed -force -include_bit -file rf.xsa",
+  ]}
+  distractors={[{text: "generate_target all [get_files rf.bd]", why: "That writes the .hwh again, after the bitstream was made. If anything in the block design changed in between, the two no longer belong together."}]}
+  explain="A design that misses timing still produces a bitstream and a perfect-looking archive. So the script looks at the slack before it writes anything that somebody could pick up and use."
+/>
+
+## Look inside
+
+`xsa_info.py` reads an archive with nothing but Python. Here it is on the file that Real Digital ships with its RFSoC 4x2 package:
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/build-info
+python3 xsa_info.py design_1_wrapper.xsa
+```
+
+```text
+design_1_wrapper.xsa: Vivado 2024.1, xczu48dr-ffvg1517-2, fixed (for software)
+  exported      Wed Aug 20 15:38:25 2025
+  block design  Wed Aug 20 15:25:16 2025   design_1.hwh
+  bitstream     2025/08/20 15:36:44   design_1_wrapper_new.bit
+  13 files, 16.1 MB; 8 blocks; 5 address ranges seen by the processor
+    0x00A0000000 to 0x00A000FFFF        64 KiB  axi_gpio_0
+    0x00A0010000 to 0x00A001FFFF        64 KiB  axi_gpio_1
+    0x00A0020000 to 0x00A002FFFF        64 KiB  axi_gpio_2
+    0x00A0030000 to 0x00A003FFFF        64 KiB  axi_gpio_3
+    0x00A0040000 to 0x00A004FFFF        64 KiB  axi_gpio_4
+```
+
+<GutCheck
+  id="c120-gut-three-times"
+  title="Three times in one archive"
+  ask="Look at the three times in the output above. They all differ. Someone is worried that the address map and the bitstream come from different builds. Are you?"
+  call="believe"
+  callWhy={{
+    wrong: "Put the three steps in the order in which Vivado does them. When is the .hwh written, and when the .bit?",
+    check: "Careful is good. But the order and the distances already tell you that they belong together.",
+  }}
+  reasons={[
+    "The block design is written first, the bitstream eleven minutes later after the build, and the export two minutes after that",
+    {text: "Vivado would refuse to export files from different builds", why: "It packs what it finds in the project. It is quite possible to get a mixed pair."},
+    {text: "The times do not matter, because both files name the same part", why: "Every build for this board names the same part. That says nothing about the build."},
+  ]}
+  reason={0}
+  tell="Block design, build, export: that is the order the tool works in, and eleven minutes is a fair time for a small design. I would worry if the .hwh were newer than the .bit. Then somebody has changed and regenerated the block design after the bitstream was made, and the addresses may have moved."
+>
+
+```text
+  block design  Wed Aug 20 15:25:16 2025
+  bitstream     Wed Aug 20 15:36:44 2025
+  exported      Wed Aug 20 15:38:25 2025
+```
+
+</GutCheck>
+
+Look at the two names as well: `design_1.hwh` and `design_1_wrapper_new.bit`. PYNQ loads `rf.bit` and then looks for `rf.hwh` beside it. With Vivado's own names it finds nothing. `--pynq` unpacks the pair with one name:
+
+```bash
+python3 xsa_info.py rf.xsa --pynq overlay      # overlay/rf.bit and overlay/rf.hwh
+```
+
+[110](../c110-pynq) takes the `.hwh` apart in detail. What matters here is that **the two files are one thing.** Copy them together, always. Copying only the new `.bit` is how the next gut check happens.
+
+## A register that knows who it is
+
+Every design in this course has an ID register. It answers the question "is anybody there?". Two more questions are worth a register each: **which source code is this?** and **are the clocks running?**
+
+| Address | Name | What it says |
+| --- | --- | --- |
+| 0x00 | `ID` | 0x424C4431, "BLD1" |
+| 0x04 | `GIT` | The first 8 digits of the commit |
+| 0x08 | `FLAGS` | Bit 0: there were changes that were not committed |
+| 0x0C | `STAMP` | When the bitstream was written |
+| 0x10 | `ADC_KHZ` | The frequency of the ADC tile's clock, measured, in kHz |
+| 0x14 | `DAC_KHZ` | The same for the DAC tile's clock |
+| 0x18 | `SCRATCH` | Read and write, does nothing |
+
+The build script asks git for the commit and passes it to the block as a parameter:
+
+```tcl
+catch {exec git rev-parse --short=8 HEAD} hash
+set_property CONFIG.GIT_HASH 0x$hash [get_bd_cells build_info]
+```
+
+The <Term>build id</Term> is only as good as the habit behind it. If bit 0 of `FLAGS` is set, no commit describes this bitstream, and nobody can ever build it again. Use such a build on your desk, and never give it away.
+
+**Keep the time out of the source.** A build date in a parameter changes the netlist, so no two builds are alike, and a build that met timing by 11 ps on Tuesday may miss it on Wednesday for no reason you can see. Xilinx chips have a better place. The configuration logic holds a 32-bit word, `USR_ACCESS`, that `write_bitstream` fills in at the very end. One line of constraints turns it into a time stamp, and the primitive `USR_ACCESSE2` lets your logic read it:
+
+```tcl
+set_property BITSTREAM.CONFIG.USR_ACCESS TIMESTAMP [current_design]
+```
+
+The word packs the day (5 bits, at the top), the month (4), the year since 2000 (6), the hour (5), the minute (6) and the second (6).
+
+<NumericAnswer
+  id="c120-usr-access-day"
+  title="Read a time stamp"
+  prompt="STAMP reads 0x70B69A5E. On which day of the month was this bitstream written?"
+  answer={14}
+  tolerance={0.1}
+  traps={[
+    {value: 7, why: "That is the top hex digit, 4 bits. The day has 5 bits."},
+    {value: 30, why: "That reads the lowest bits. They are the seconds."},
+  ]}
+  explain="0x70 is 0111 0000, and the top five bits, 01110, are 14. The next four, 0001, are the month: January. python3 xsa_info.py --stamp 0x70B69A5E prints 14 Jan 2027 09:41:30."
+/>
+
+<GutCheck
+  id="c120-gut-wrong-id"
+  title="The right answer to another question"
+  ask="A new bitstream was copied to the board. The Python driver reads the ID of the spectrum core and gets a number. It says that the core is broken. Is it?"
+  call="wrong"
+  callWhy={{
+    believe: "A broken core would read 0, or hang the bus. This is a clean answer. Whose?",
+    check: "One step is enough: write the number as four letters.",
+  }}
+  reasons={[
+    "0x52464354 is RFCT, the ID of rf_ctrl: the address map the driver uses belongs to another build",
+    {text: "The bytes are in the wrong order", why: "Swapped, SPEC would read CEPS, 0x43455053. This is a different word."},
+    {text: "The bitstream was not loaded", why: "Then nothing would answer with an ID that exists in our design."},
+  ]}
+  reason={0}
+  tell="I read IDs as letters. This one says RFCT, so the bus works, the bitstream is loaded and the block next door is alive at the address where the core used to be. Somebody copied the .bit and forgot the .hwh. That is the whole reason to give every block its own ID instead of 0xDEADBEEF."
+>
+
+```text
+>>> hex(spec.read(0))
+'0x52464354'
+
+expected 0x53504543, "SPEC"
+```
+
+An example of what a driver sees. The two numbers are the IDs in this course's RTL.
+
+</GutCheck>
+
+## Measure your clocks before you use them
+
+On an RFSoC the clock of your sample logic comes out of a converter tile, and the tile gets its reference from clock chips that **software** programs after power-up. Until then that clock does not exist. And a register block on a clock that does not exist cannot answer, so the processor that reads it waits for ever. On a board with Linux, that is a frozen board.
+
+`build_info` runs on a clock from the processing system, which is there from the start. In it, `clock_meter` counts the edges of another clock for one millisecond, so the result is a frequency in kHz:
+
+<CodeBlock language="verilog" title="labs/build-info/hdl/clock_meter.v">{clockMeter}</CodeBlock>
+
+Read it before you touch anything else:
+
+```python
+if abs(info.read(0x10) - 307200) > 31:          # 100 parts per million
+    raise RuntimeError("no converter clock: program the clock chips first")
+```
+
+<Limits id="c120-fabric-khz" />
+
+<NumericAnswer
+  id="c120-meter-resolution"
+  title="How fine is the meter?"
+  prompt="The meter counts whole edges of a 307.2 MHz clock. For how many milliseconds does it have to count for one edge to be one part per million?"
+  answer={3.255}
+  tolerance={0.01}
+  unit="ms"
+  traps={[
+    {value: 1, why: "In one millisecond it counts 307,200 edges, so one edge is 3.3 parts per million."},
+    {value: 0.307, why: "You need a million edges. Divide a million by the frequency, not the other way round."},
+  ]}
+  explain="One part per million needs a million edges, and 1,000,000 / 307.2 MHz = 3.255 ms. The meter compares your clock with the PS clock, so it also shows the error of that one, usually some tens of parts per million."
+/>
+
+The lab tests both blocks: `make check` in `labs/build-info`. One test runs the meter on two clocks at once, one gives it a clock that is dead.
+
+<details>
+<summary><code>build_info.v</code> and <code>xsa_info.py</code></summary>
+
+<CodeBlock language="verilog" title="labs/build-info/hdl/build_info.v">{buildInfo}</CodeBlock>
+
+<CodeBlock language="python" title="labs/build-info/xsa_info.py">{xsaInfo}</CodeBlock>
+
+</details>
+
+## What to keep
+
+A hand-off is complete when somebody else can rebuild it and somebody in three years can find out what it was:
+
+- **In git:** the RTL, the Tcl, the constraints. Not the project folder.
+- **With a release:** `rf.bit`, `rf.hwh`, `rf.xsa`, the `.ltx` if there is one, and `timing.txt`. The name of the release is the commit.
+- **In the chip:** the same commit, in a register.
+
+<FieldNote>Let the driver print the build id every time it starts, and put it into every data file it writes. It costs one line. When somebody brings you a strange spectrum from last March, the first question is which bitstream it was, and now the file answers it.</FieldNote>
+
+<Ask id="c120-ask-build-id" />
+
+## Check your work
+
+- [ ] `make check` passes in `labs/build-info`.
+- [ ] `xsa_info.py` shows your own export as fixed, with a bitstream that is newer than its block design.
+- [ ] On the board, `GIT` equals `git rev-parse --short=8 HEAD` of the source you built from, and bit 0 of `FLAGS` is 0.
+- [ ] `ADC_KHZ` and `DAC_KHZ` read 307,200 within 31.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| PYNQ cannot find a block that is in the design | The `.hwh` has another name than the `.bit`, or comes from another build | Copy them as a pair, with one name |
+| A register answers with another block's ID | An old `.hwh` or an old XSA with a new bitstream | Export again, and compare the times |
+| The board freezes at the first register access | That block's clock is not running | Read `ADC_KHZ` first. Program the clock chips |
+| `ADC_KHZ` is 0 after the clocks were programmed | The ADC tile has not started | Read the tile's state with the RFdc driver |
+| `GIT` is 0 | The build ran outside a git clone | Build from a clone, not from a zip download |
+| Vitis says that the platform has no bitstream | Exported without `-include_bit` | Export again |
+
+## What to remember
+
+- An XSA is a zip: bits, block design, processor setup. It knows nothing about your board's clock chips.
+- Fixed is for software. Extensible is for adding hardware kernels.
+- `.bit` and `.hwh` are one thing in two files.
+- Commit in a register, time stamp in `USR_ACCESS`, and never a dirty build outside your desk.
+- Read a block on a clock that is always there first. Ask it whether the other clocks are running.
+
+<Sources
+  from={{}}
+  note={<>AMD UG835, <i>Vivado Design Suite Tcl Command Reference</i> (write_hw_platform). AMD UG1701, <i>Embedded Design Development Using Vitis</i> (<a href="https://docs.amd.com/r/en-US/ug1701-vitis-accelerated-embedded/Fixed-Platforms-versus-Extensible-Platforms">fixed and extensible platforms</a>). AMD UG570, <i>UltraScale Architecture Configuration</i> (USR_ACCESSE2 and its time stamp format). AMD UG908, <i>Programming and Debugging</i> (bitstream settings). The exported hardware in Real Digital's <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a> repository.</>}
+/>

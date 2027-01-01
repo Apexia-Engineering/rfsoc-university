@@ -1,0 +1,422 @@
+---
+title: "Constrained random stimulus and coverage"
+sidebar_label: "4. Random and coverage"
+sidebar_position: 4
+description: Work out whether a random test can have met a corner case at all, bend the odds until it must, and use coverage to know when to stop.
+tools: [cocotb, iverilog, ghdl, verilator]
+weight: core
+matters: "'How do you know you have tested enough?' is asked in every design review and in most interviews. This module is the answer, with numbers."
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import dutSv from '!!raw-loader!./labs/coverage/rtl/cmult.sv';
+import dutVhd from '!!raw-loader!./labs/coverage/rtl/cmult.vhd';
+import fcov from '!!raw-loader!./labs/fcov.py';
+import odds from './figures/hit-odds.json';
+import closure from './figures/coverage-closure.json';
+
+By the end of this module you can calculate the chance that a random test has met a given case, change the random numbers so that the hard cases turn up on purpose, and measure which cases were reached. You will also know what a coverage figure of 100 % does not say.
+
+**You need:** modules 1 to 3, and a little probability: if something happens with chance $p$, it fails to happen with chance $1 - p$.
+
+## Random finds what you did not think of
+
+A <Term>directed test</Term> checks a case that somebody thought of. Its weakness is in that sentence. Random vectors go where nobody looked, they cost nothing to write, and a machine can send them all night. Nearly every serious testbench uses them.
+
+They have a weakness too, and it can be calculated. Take the smallest example there is: the absolute value of a 16-bit sample.
+
+```systemverilog
+if (x < 0) y <= -x;
+else       y <= x;
+```
+
+It is right for 65,535 inputs and wrong for one. The input −32,768 has no positive partner in 16 bits, so `-x` comes back as −32,768. Is a random test going to find it?
+
+<GutCheck
+  id="f3-gut-ten-thousand"
+  title="Ten thousand vectors, no failure"
+  ask="Someone tested that block with 10,000 uniform random samples and no failure. Would you sign it off?"
+  call="check"
+  callWhy={{
+    believe: "Ten thousand sounds like a lot. Compare it with the number of inputs there are.",
+    wrong: "Nothing in this result is wrong. It is simply not evidence for what you want to know. How many of the 65,536 inputs can it have covered?",
+  }}
+  reasonPrompt="What do you check first?"
+  reasons={[
+    "How likely 10,000 tries are to hit the one input that matters: about 14 %, so a pass is what you would expect even with the bug in",
+    {text: "Whether the random generator is good enough", why: "Any common generator is good enough for this. A perfect one has the same 14 %."},
+    {text: "Whether 20,000 vectors pass as well", why: "They probably would, and it would prove as little: 26 %. First work out how many you would need."},
+  ]}
+  reason={0}
+  tell="Turn 'a lot' into a probability. One input in 65,536, 10,000 tries: about one chance in seven. So six out of seven such tests pass with the bug still there. The lab shows it happening: of 200 runs with different seeds, 26 find the bug and 174 pass. Nobody who sees only one of the 174 has any way of knowing."
+>
+
+```text
+seed 1: PASS, 10000 vectors
+```
+
+</GutCheck>
+
+`make odds` runs that experiment with 200 <Term>seed</Term>s:
+
+```text
+seed 1: PASS, 10000 vectors
+seed 2: PASS, 10000 vectors
+seed 3: PASS, 10000 vectors
+seed 4: FAIL at vector 4809, abs(-32768) = -32768
+...
+200 seeds of 10000 vectors: 26 found the bug, 174 passed
+```
+
+## The arithmetic of luck
+
+The chance that $N$ independent vectors all miss a case of probability $p$ is $(1-p)^N$. So the chance of at least one hit is
+
+$$
+P = 1 - (1 - p)^N \approx 1 - e^{-Np}
+$$
+
+Everything depends on the product $Np$, the number of hits you expect. At $Np = 1$ you have a 63 % chance of having seen it. At $Np = 3$ it is 95 %. That gives a rule you can use in your head: **to be 95 % sure, run three divided by p.**
+
+<Plot data={odds} alt="Chance of at least one hit against the number of random vectors, on a logarithmic axis. The curve for a case of 1 in 1,296 reaches 95 percent near 4,000 vectors, 1 in 65,536 near 200,000, and 1 in 2 to the 32 near 13 billion." caption="Calculated. Each curve takes two decades to go from hopeless to certain. Running ten times longer helps only if you were already close." />
+
+<NumericAnswer
+  id="f3-odds-thousand"
+  title="A thousand vectors"
+  prompt="What is the chance, in percent, that 1,000 uniform random 16-bit samples contain −32,768 at least once?"
+  answer={1.51}
+  tolerance={0.03}
+  unit="%"
+  traps={[
+    {value: 98.49, why: "That is the chance of missing it. You want one minus that."},
+    {value: 0.0015, why: "That is the chance for one vector, 1/65,536, in percent. You have a thousand tries."},
+    {value: 3.05, why: "That uses 1/32,768. There are 65,536 values, and one of them is −32,768."},
+  ]}
+  explain="1 − (1 − 1/65536)^1000 = 1.51 %. While Np is small, the answer is nearly Np itself: 1000/65536 = 1.53 %."
+/>
+
+<NumericAnswer
+  id="f3-vectors-needed"
+  title="How many, then?"
+  prompt="How many uniform random vectors do you need for a 95 % chance of hitting one given 16-bit value? Give it in thousands."
+  answer={196.3}
+  tolerance={1.5}
+  unit="thousand"
+  traps={[
+    {value: 65.5, why: "As many vectors as there are values gives Np = 1, and that is only a 63 % chance. Many values come up twice, so others do not come up at all."},
+    {value: 62.3, why: "That is 95 % of 65,536. Random picks repeat, so you need far more."},
+  ]}
+  explain="ln(0.05) / ln(1 − 1/65536) = 196,327. By the rule of thumb: 3 × 65,536 = 196,608. Trying all 65,536 values in a loop takes a third of the time and is certain."
+/>
+
+## A corner that luck will never reach
+
+Now a real block. Every digital mixer is a complex multiplier, and this is the one for the lab:
+
+<Tabs groupId="hdl">
+<TabItem value="verilog" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/coverage/rtl/cmult.sv">{dutSv}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/coverage/rtl/cmult.vhd">{dutVhd}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Look at the imaginary part, $a_r b_i + a_i b_r$. Each product of two 16-bit numbers fits in 32 bits. The sum needs 33, and a designer in a hurry keeps 32. When does that go wrong?
+
+The largest product is −32,768 × −32,768 = $2^{30}$. Two of them add up to exactly $2^{31}$, and the largest 32-bit number is $2^{31} - 1$. The next largest product, −32,768 × −32,767, is already 32,768 smaller, and then the sum fits. So of all $2^{64}$ possible inputs, **exactly one** overflows: all four numbers at −32,768. And when it does, the largest positive answer turns into the largest negative one.
+
+Is that input realistic? An ADC that clips hands you −32,768 on both I and Q as often as the signal is too strong. Whether the other side of the multiplier can reach it depends on how its table was scaled. It can happen, and a test must include it.
+
+<NumericAnswer
+  id="f3-never"
+  title="Waiting for it"
+  prompt="Your testbench sends 10,000 uniform random vectors per second to cmult. On average, how many million years until all four inputs are −32,768 at once?"
+  answer={58.5}
+  tolerance={0.6}
+  unit="million years"
+  traps={[
+    {value: 0.0136, why: "That is for two inputs at once, 2^32 vectors, and it is in years. Four 16-bit inputs give 2^64."},
+    {value: 0.0585, why: "Check the powers of ten: that is in billion years."},
+  ]}
+  hint="There are 2^64 equally likely vectors. A year has 3.156 × 10^7 seconds."
+  explain="2^64 = 1.845 × 10^19 vectors, at 10^4 per second, is 1.845 × 10^15 seconds. Divided by 3.156 × 10^7 that is 58.5 million years. More machines will not save this test."
+/>
+
+## Bend the odds
+
+The uniform distribution is a choice, and for finding faults it is a poor one. Faults live at the edges: the most negative value, the most positive, and zero. So give the edges a large share of the vectors:
+
+```python
+def pick(rng):
+    """One input. Half the time a value where something can go wrong, half the time anything."""
+    if rng.random() < 0.5:
+        return rng.choice([-32768, 0, 32767])
+    return rng.randint(-32768, 32767)
+```
+
+Each input is now −32,768 with a chance of 1/2 × 1/3 = 1/6. All four at once: $(1/6)^4$ = 1 in 1,296. In the lab's run it turned up at vector 858. From 58 million years to a tenth of a second, with three lines.
+
+This is called <Term>constrained random</Term>. The word *constrained* has two meanings in it, and it helps to keep them apart:
+
+- **Legal.** Some inputs must never be sent, because the specification forbids them: a source may not withdraw a beat, a packet may not have 257 samples. These rules belong in the driver. Break one and every failure that follows is your own fault.
+- **Interesting.** Among the legal inputs, some deserve more attention. These are weights, and you may change them at any time.
+
+The same thinking goes for everything that is not a number. Lengths: mostly short, sometimes the maximum, often 1. Gaps and stalls: none at all for a while, then many, and not an even 50 % for ever. Resets: now and then, in the middle of something.
+
+<FieldNote>Do not remove the uniform half. Weighted edges find the bugs you can imagine. The uniform half is there for the ones you cannot: a carry chain broken at bit 11, or a table with one wrong entry.</FieldNote>
+
+## How would you know?
+
+After a run, can you say which of these cases really came up? Not from a PASS. So write down the cases that matter, and count. That is <Term>functional coverage</Term>.
+
+Three words: a **point** is one thing worth knowing about a transaction, such as the value of $a_r$. Its **bins** are the kinds of value you want to tell apart. A **cross** counts every combination of the bins of several points.
+
+```python
+def kind(v):
+    return "low" if v == -32768 else "high" if v == 32767 else "zero" if v == 0 else "neg" if v < 0 else "pos"
+
+inputs = [Point(name, kind, ["low", "neg", "zero", "pos", "high"]) for name in ("ar", "ai", "br", "bi")]
+cov = Coverage(*inputs, Cross(*inputs))
+
+cov.sample(ar=..., ai=..., br=..., bi=...)      # once per vector, with what really went in
+print(cov.report())
+```
+
+Large simulators have this built in, in SystemVerilog, and call it a covergroup. The idea fits in a page of Python, and the course's version is one you can read:
+
+<details>
+<summary>The coverage helper: <code>labs/fcov.py</code></summary>
+
+<CodeBlock language="python" title="labs/fcov.py">{fcov}</CodeBlock>
+
+</details>
+
+Note who writes the list: you do. The tool can only count. That is the strength and the weakness of the method, and the lab's starter shows the weakness.
+
+<GutCheck
+  id="f3-gut-six-bins"
+  title="Coverage 100 %"
+  ask="The lab's first test stops when its coverage is complete, and it is, after 150 vectors. Would you accept this as the end of the job?"
+  call="check"
+  callWhy={{
+    believe: "100 % of what? The report lists everything that was counted. Read it as a list of questions. Which ones are missing?",
+    wrong: "The report is honest, and every vector was compared with the model. What you need to look at is the list, not the count.",
+  }}
+  reasonPrompt="What do you check?"
+  reasons={[
+    "What was counted: six bins, all about the outputs, and nothing about the inputs",
+    {text: "Whether the count of 1 for one bin is enough", why: "It is thin, and worth raising. But with a hundred hits each, these six bins would still say nothing about the inputs."},
+    {text: "Whether 150 vectors can be enough for anything", why: "For a small list, 150 can be plenty. The number of vectors follows from the list."},
+  ]}
+  reason={0}
+  tell="Coverage is a fraction, so read the bottom of the fraction first. Six bins for a block with four 16-bit inputs is not a plan. An experienced reviewer reads the list of bins against the specification, line by line, and asks for what is missing. Here that is every special value of every input, and every combination of them. Two bugs were sitting there."
+>
+
+```text
+150 vectors checked
+coverage 100.0 % after 150 samples
+  pr: 3 of 3 bins
+    low                            4
+    inside                       144
+    high                           2
+  pi: 3 of 3 bins
+    low                            1
+    inside                       147
+    high                           2
+```
+
+</GutCheck>
+
+Now add the missing points and crosses, with the random numbers still uniform. The list grows to 801 bins.
+
+<GutCheck
+  id="f3-gut-falling-coverage"
+  title="From 100 % to 7.4 %"
+  ask="You extended the list and ran again, with many more vectors than before. This is the new report. Your colleague says that you have broken the testbench. Do you believe the report?"
+  call="believe"
+  callWhy={{
+    check: "You can check it with one line of arithmetic. How many hits on −32,768 do you expect from 20,000 uniform samples?",
+    wrong: "Work out how often a uniform 16-bit number is exactly 0. Is 'never, in 20,000' a surprise?",
+  }}
+  reasons={[
+    "Uniform numbers almost never hit one exact value: 20,000 vectors give 0.3 expected hits per special bin, so empty bins are what you should see",
+    {text: "Coverage always falls when you add vectors", why: "More vectors can only fill bins, never empty them. It fell because the list got longer."},
+    {text: "The model must have changed", why: "Coverage does not involve the model. It counts what went in and what came out."},
+  ]}
+  reason={0}
+  tell="20,000 divided by 65,536 is 0.3. So each special bin should be empty about three times out of four, and one lonely hit somewhere is exactly what chance looks like. Nothing got worse today. The testing was always this thin, and now it shows. A coverage figure that drops after somebody thought about it is good news."
+>
+
+```text
+20000 vectors checked
+coverage 7.4 % after 20000 samples
+  ar: 2 of 5 bins
+    low                            0   HOLE
+    neg                         9997
+    zero                           0   HOLE
+    pos                        10003
+    high                           0   HOLE
+  ai: 3 of 5 bins
+    low                            0   HOLE
+    neg                        10025
+    zero                           0   HOLE
+    pos                         9974
+    high                           1
+  ...
+```
+
+</GutCheck>
+
+## Closing the holes
+
+Switch on the weights, and run until every bin is hit:
+
+<Plot data={closure} alt="Coverage against the number of vectors. With weighted stimulus it climbs steadily and reaches 100 percent at about 7,850 vectors. With uniform stimulus it stops at about 7 percent and stays there." caption="Simulated: the lab's own stimulus and its 801 bins, one seed each. The uniform curve is not slow. It has stopped." />
+
+Two things in that picture are worth remembering. The uniform curve is flat: **when coverage stops rising, more of the same will not help.** And the weighted curve needs most of its time for the last few percent. That is always so. If $n$ bins are equally likely, hitting all of them takes about $n(\ln n + 0.58)$ tries, because near the end almost every try lands in a bin you already have.
+
+<NumericAnswer
+  id="f3-coupon"
+  title="The last bin"
+  prompt="A test has 64 bins that are all equally likely. About how many random vectors does it take, on average, to hit every one at least once?"
+  answer={304}
+  tolerance={4}
+  unit="vectors"
+  traps={[
+    {value: 64, why: "That would need every vector to land in a new bin. Once half of the bins are full, half of the vectors are wasted."},
+    {value: 128, why: "Two per bin on average still leaves about one bin in seven empty."},
+    {value: 266, why: "That is n ln n without the constant. Add 0.58 n, which is 37 more."},
+  ]}
+  explain="64 × (ln 64 + 0.58) = 64 × 4.74 = 303. The exact sum 64 × (1/1 + 1/2 + ... + 1/64) gives 304. People know it as the coupon collector's problem."
+/>
+
+What is left at the end is a list of holes, and each hole has one of three causes. Working through them is called <Term>coverage closure</Term>:
+
+1. **The stimulus cannot reach it.** Change a weight, or write a directed test.
+2. **It cannot happen.** Then take the bin out, and write down the reason next to it. In the capstone, "the FIFO is empty and a beat leaves" is such a bin. Be careful here: "cannot happen" is what the designer believes, and a bin that is hit although it was thought impossible is a discovery.
+3. **The design does not let it happen, and it should.** That is a bug, found by the coverage and not by the scoreboard.
+
+<Limits id="f3-expected-hits" />
+
+## The other coverage
+
+Simulators can also measure <Term>code coverage</Term>: which lines of the design ran, which way each `if` went, which bits toggled. You do not write a list. The tool does it all. So it is tempting to treat 100 % as the finish line. `make codecov` measures it with Verilator, for the absolute value block and a test with two vectors, 5 and −5:
+
+<GutCheck
+  id="f3-gut-every-line"
+  title="Every line has run"
+  ask="Both checks pass, and every line of the design was run. Is the block tested?"
+  call="check"
+  callWhy={{
+    believe: "Every line ran. For how many different values of x?",
+    wrong: "The measurement is right. What does it measure?",
+  }}
+  reasons={[
+    "Running a line once does not try the values for which it goes wrong, and only two of 65,536 inputs were used",
+    {text: "The counts of 1 are too low", why: "With a million runs of 5 and −5 the counts would be high and the block just as untested."},
+    {text: "Line coverage should be replaced by toggle coverage", why: "Toggle coverage asks a little more, but −32,768 could still be missing. No automatic measure knows which value matters."},
+  ]}
+  reason={0}
+  tell="Code coverage answers one question well: what have I never run? 60 % means that 40 % of the design is untested, without doubt. 100 % means only that nothing was forgotten completely. This block is at 100 % and returns −32,768 as the absolute value of −32,768. Use it as an alarm when it is low, and never as a certificate when it is high."
+>
+
+```text
+PASS: 2 checks
+Total coverage (5/5) 100.00%
+
+ 000002     always_ff @(posedge clk) begin
+ 000001         if (x < 0) begin
+ 000001             y <= -x;
+ 000001         end else begin
+ 000001             y <= x;
+                end
+            end
+```
+
+</GutCheck>
+
+| | Code coverage | Functional coverage |
+| --- | --- | --- |
+| Who writes the list | The tool, from the code | You, from the specification |
+| A low figure means | Untested code, or dead code | Cases you wanted and did not reach |
+| 100 % means | Every line ran | Every case **on your list** happened |
+| It cannot see | Code that is missing, and values that matter | Cases you did not think of |
+
+And neither says that an answer was *right*. If you delete the scoreboard, both figures stay exactly where they are. Coverage tells you where the light fell. The checks tell you what was there.
+
+<Quiz
+  id="f3-coverage-claims"
+  title="What may you conclude?"
+  questions={[
+    {
+      prompt: "Line coverage is 100 %, functional coverage is 100 %, and every test passes. Which statements are safe? Choose every one that is.",
+      choices: [
+        {text: "The design has no bugs", why: "No test result says that. A missing bin, or a wrong model, hides any number of them."},
+        "Every line of the design ran at least once",
+        "Every case on the coverage list came up at least once",
+        {text: "Every case on the list gave the right answer", why: "Only if the checks were running when it came up, and if the model is right. Coverage counts cases, not correct answers. A test with no scoreboard has the same coverage."},
+      ],
+      answer: [1, 2],
+      explain: "Coverage is about the stimulus. Confidence needs three things together: a complete list, an independent check, and planted bugs to prove that the check works.",
+    },
+  ]}
+/>
+
+## Lab: close it
+
+Everything you change is in `tests/stimulus.py`. The test around it is finished: it sends vectors until the coverage is complete or 20,000 have gone.
+
+1. `make test`, then `make report`. 100 %. `make grade`: four of six.
+2. Add points for the four inputs, and cross them. Run `make test` again. It fails now, and the message lists the holes. Read `make report`.
+3. Work out on paper how often a uniform number hits one of your special bins.
+4. Change `pick` until the coverage closes. How many vectors does it take? Try weights of 0.2 and 0.9 as well. Is more always better?
+5. `make grade`: six of six.
+
+```bash
+cd ~/rfsoc-university/courses/f3-verification/labs/coverage
+make test && make report
+make grade
+make odds N=100000
+make codecov
+```
+
+The reference closes after 5,850 vectors with seed 1. Other seeds need between 5,000 and 10,000.
+
+<Ask id="f3-ask-enough" />
+
+## Check your work
+
+- [ ] `make grade` ends with six of six, and the coverage is at 100 % with more than 600 bins.
+- [ ] For any case in your list, you can give its probability per vector and how many vectors make it 95 % sure.
+- [ ] You can explain why the coverage figure fell in step 2, and why that was good.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `742 bins never hit: ar: low; ar: zero; ...` | The stimulus is still uniform | Weight the special values in `pick` |
+| `... fell into '...', which is not a bin` | `classify` returns a name that is not in the list of bins | Make the names match, or return `None` for values you do not care about |
+| A cross has holes, but the points have none | Each value comes up, but not together | That is what crosses are for. Raise the weights |
+| `sum_32_bits` stays MISSED at 100 % | The cross of all four inputs is missing | Pairs are not enough for a fault that needs all four |
+| `make codecov` stops with an error | Verilator or a C++ compiler is missing | [S1](../s1-free-sim-tools) installs both. Read `build/codecov/build.log` |
+
+## What to remember
+
+- Chance of a hit: about $1 - e^{-Np}$. For 95 %, run $3/p$ vectors.
+- Uniform random numbers do not visit edges. Weight them, and keep a uniform share for surprises.
+- Coverage is a fraction. Read the list before the percentage.
+- A flat coverage curve means: change the stimulus. Waiting does not help.
+- Low code coverage is an alarm. High code coverage is not a certificate. Neither checks an answer.
+
+<Sources
+  from={{}}
+  note={<>A. Piziali, <i>Functional Verification Coverage Measurement and Analysis</i>, Springer. IEEE Std 1800, <i>SystemVerilog</i>, clauses 18 (constrained random) and 19 (functional coverage), for the terms. The <a href="https://verilator.org/guide/latest/">Verilator guide</a> on coverage. W. Feller, <i>An Introduction to Probability Theory and Its Applications</i>, volume 1 (waiting times and the coupon collector). The probabilities are derived on this page. All reports are output from the lab.</>}
+/>

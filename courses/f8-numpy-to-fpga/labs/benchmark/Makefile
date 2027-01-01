@@ -4,7 +4,7 @@
 # F8 module 7: benchmark the filter honestly.
 #   make test      check your work/speedup.py, and that every version is bit-true
 #   make bench     time Python, NumPy, SciPy and C on this machine
-#   make sweep     the same for blocks from 64 to 262,144 samples
+#   make sweep     the same for blocks from 64 to 65,536 samples
 #   make trap      a benchmark that measures nothing, and the same one fixed
 include ../lab.mk
 

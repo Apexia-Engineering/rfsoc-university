@@ -1,0 +1,334 @@
+---
+title: "Basic FPGA I/O: noisy inputs, clean outputs and an I2C bus"
+sidebar_label: "10. Basic FPGA I/O"
+sidebar_position: 10
+description: Bring a slow, noisy signal into an FPGA safely, drive a pin without glitches, size a pull-up resistor, and run an I2C bus one quarter-bit at a time.
+tools: [vivado, ghdl, iverilog, cocotb]
+weight: useful
+matters: The first day with any new board is spent on buttons, LEDs, clock chips and I2C. Getting these wrong costs days, and the cure is usually one resistor or one flip-flop.
+engineer_review: pending
+tool_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import i2cVhd from '!!raw-loader!./labs/basic-io/rtl/i2c_master.vhd';
+import i2cSv from '!!raw-loader!./labs/basic-io/rtl/i2c_master.sv';
+import bounceFig from './figures/debounce.json';
+import riseFig from './figures/i2c-rise.json';
+import filterPuzzle from './exercises/input-filter.wave.json';
+
+By the end of this module you can take a signal from a button, a sensor or another chip and turn it into something your logic can trust, drive a pin that never glitches, work out the pull-up resistor for an I2C bus, and read and write a register in a chip on that bus with a design you have tested.
+
+**You need:** [module 9](./09-multiple-clocks.mdx) for the synchronizer, [module 2](./02-top-level-and-constraints.mdx) for pins and I/O standards, and the lab `labs/basic-io`.
+
+Everything in this module is slow. A button moves a few times a second, an I2C bus carries 400,000 bits a second, and your fabric clock runs at 300 MHz. That difference is the main tool. You have hundreds or thousands of clocks to look at each bit, so look often and decide late.
+
+## Three questions for every pin
+
+Before any code, answer these from the board's schematic.
+
+1. **What voltage?** Pins come in banks, and a bank has one supply, VCCO. A Zynq UltraScale+ has two kinds: **HP** banks work up to 1.8 V and are the fast ones, **HD** banks work from 1.2 V to 3.3 V and are meant for slow signals, up to 250 Mb/s. A 3.3 V signal on a 1.8 V pin does not "probably work". The data sheet's absolute maximum is 0.55 V above VCCO, and past that you may destroy the bank.
+2. **Who drives the wire when nobody drives it?** An unconnected input floats and reads as noise. A wire that is only ever pulled low needs a resistor that pulls it up.
+3. **Which clock does it belong to?** If the answer is "none", it needs a synchronizer, every time. That covers buttons, switches, "power good" lines, interrupt lines from other chips and the two wires of I2C.
+
+Constraints tell Vivado the first two answers and part of the third:
+
+```tcl
+set_property -dict {PACKAGE_PIN AV12 IOSTANDARD LVCMOS18} [get_ports button]
+set_property PULLTYPE PULLUP [get_ports {i2c_scl i2c_sda}]
+set_false_path -from [get_ports button]
+```
+
+`AV12` is the first push button of the RFSoC 4x2 in Real Digital's constraint file. For any other pin, look in your board's own file. The false path is right for an input that goes straight into a synchronizer, because there is no clock edge to compare it with.<FieldNote>The chip's internal pull-up is weak and its value varies a lot from chip to chip. It is good enough to keep an unused button from floating. It is not good enough for an I2C bus: fit real resistors.</FieldNote>
+
+## A clean level from a dirty pin
+
+Press a button and its contact rattles. For a few milliseconds it opens and closes again and again. A person sees one press. A circuit at 300 MHz sees every bounce.
+
+```text
+20 presses: 46 rises, 92 changes of q
+```
+
+That is the lab's starter, which believes each look at the pin. It counts 46 presses where there were 20.
+
+The cure is to change your mind slowly. Look at the pin at a fixed rate, and accept a new level only after it has looked the same $N$ times in a row. Any disagreement starts the count again.
+
+<Plot data={bounceFig} alt="A pin that bounces for about five milliseconds and the filtered signal, which rises once, about eight milliseconds after the last bounce." caption="Simulated: one look per millisecond, eight looks must agree. The output rises once, after the pin has been quiet for eight looks." />
+
+Two numbers set the filter, and both come from the real world:
+
+- **The time between looks** times $N$ must be longer than the bounce. Cheap buttons settle within about 5 to 10 ms.
+- **The delay** is that same time. A person does not notice 20 ms and starts to notice 100.
+
+Choose 8 looks at 1 ms. You need a tick every millisecond, and [module 5](./05-fpga-clocks.mdx) showed how to make one without making a second clock.
+
+<NumericAnswer
+  id="f6-tick-bits"
+  title="Bits for a tick"
+  prompt="Your clock is 307.2 MHz and you want one look every 1 ms. How many bits does the tick counter need?"
+  answer={19}
+  tolerance={0.1}
+  unit="bits"
+  traps={[
+    {value: 18, why: "2^18 = 262,144, which is less than the 307,200 clocks in a millisecond."},
+    {value: 20, why: "20 bits work, and one of them never changes. 2^19 = 524,288 is already enough."},
+  ]}
+  explain="1 ms is 307,200 clocks. 2^18 = 262,144 is too small, 2^19 = 524,288 is enough. Without the tick, the filter itself would need to count 8 × 307,200 clocks, in a counter of 22 bits for every button."
+/>
+
+<WaveDraw puzzle={filterPuzzle} />
+
+<Limits id="f6-debounce-time" />
+
+The same idea works for anything slow. A serial receiver looks 16 times per bit and takes the looks in the middle, far from the edges. A "power good" signal gets a filter of a few microseconds so that a spike does not shut the board down. In each case ask how long the shortest **real** change is, and ignore everything shorter.
+
+<Quiz
+  id="f6-filter-order"
+  title="Filter first, or synchronize first?"
+  questions={[
+    {
+      prompt: "A colleague removes the two synchronizer flip-flops from the filter, because \"the pin is only looked at once per millisecond and must agree eight times\". Is that safe?",
+      choices: [
+        {text: "Yes, a metastable look is just one wrong look", why: "It would be, if the undecided level reached only one place. Here the pin drives the comparison, the counter and the output."},
+        "No: one undecided level can reach several flip-flops, and each may read it differently",
+        {text: "No, because the filter would be one clock too fast", why: "One clock in a millisecond does not matter."},
+      ],
+      answer: 1,
+      explain: "The raw pin would feed the logic for every bit of the counter and for `q`. If it changes at the clock edge, some bits can count and others clear, and the counter lands on a value nobody planned. Two flip-flops cost nothing. Put them first.",
+    },
+  ]}
+/>
+
+## A clean output
+
+Drive every output pin **from a flip-flop**, never from logic. While a LUT's inputs change one after another, its output can jump for a fraction of a nanosecond. Inside the chip the next register ignores that. Outside, a chip-select line or a clock enable that jumps is a real event to the chip on the other end.
+
+There is a flip-flop next to each pin, the <Term>IOB register</Term>. Ask for it, and the delay from clock to pin is short and the same in every build:
+
+```tcl
+set_property IOB TRUE [get_ports {spi_cs_n spi_mosi}]
+```
+
+Vivado can use it only if the register drives the pin and nothing else. If your logic also reads the value, keep a second copy of the register.
+
+Two more settings belong to outputs. **Drive strength** is how much current the pin can supply, and **slew** is how fast its edge is. Start with slow slew and modest drive for anything under about 50 MHz. A fast edge on a long wire rings, and the far end can count one edge as two.
+
+## I2C: two wires shared by everyone
+
+Most boards carry a few small chips that must be set up before anything works: clock generators, power supplies, temperature sensors. Many of them sit on an <Term>I2C</Term> bus. It has two wires, SCL for the clock and SDA for data, and each chip on it has a 7-bit address.
+
+The trick of I2C is that **nobody ever drives a 1**. Every chip can pull a wire low or let it go. A <Term>pull-up resistor</Term> brings it high when all have let go. This is called <Term>open drain</Term>, and it means that two chips can never fight: the worst that can happen is that both pull low.
+
+In HDL, an open-drain pin is a tri-state buffer that only knows two states:
+
+```vhdl
+scl <= '0' when scl_low = '1' else 'Z';
+scl_in <= scl;                              -- what the wire really does
+```
+
+Read the wire back. It is not always what you asked for, and that is a feature: a slow device may hold SCL low to ask for more time, which is called clock stretching.
+
+### The resistor decides the speed
+
+When the bus lets go, only the resistor $R$ charges the wire's capacitance $C$: every pin, every centimetre of trace. The voltage climbs as $V(t) = V_{DD}\,(1 - e^{-t/RC})$.
+
+<Plot data={riseFig} alt="Four exponential rises for 1.5, 2.2, 4.7 and 10 kilohm into 150 picofarad, with lines at 30 and 70 percent of 3.3 volt." caption="Computed: 3.3 V, 150 pF. The bus counts as low below 30 % and as high above 70 %." />
+
+The standard measures the rise from 30 % to 70 % of the supply. The line passes a fraction $x$ of the supply at $t = -RC \ln(1-x)$, so
+
+$$
+t_r = RC\,\ln\frac{1 - 0.3}{1 - 0.7} = 0.847\,RC
+$$
+
+It allows 1000 ns at 100 kHz and 300 ns at 400 kHz. That gives the **largest** resistor. The smallest comes from the other side: a device must be able to pull the wire down to 0.4 V, and the standard only asks it to sink 3 mA.
+
+<NumericAnswer
+  id="f6-pullup-max"
+  title="The largest pull-up"
+  prompt="Your 400 kHz bus has 150 pF of capacitance, and the rise from 30 % to 70 % may take 300 ns. What is the largest pull-up resistor you may fit, in kilohms?"
+  answer={2.36}
+  tolerance={0.03}
+  unit="kΩ"
+  traps={[
+    {value: 2, why: "That leaves out the 0.847: 30 % to 70 % is less than one full time constant."},
+    {value: 7.87, why: "That uses the 1000 ns limit of a 100 kHz bus."},
+  ]}
+  explain="R = 300 ns / (0.847 × 150 pF) = 2.36 kΩ. The common 4.7 kΩ gives 597 ns: fine at 100 kHz, twice too slow at 400 kHz."
+/>
+
+<NumericAnswer
+  id="f6-pullup-min"
+  title="The smallest pull-up"
+  prompt="The same bus runs from 3.3 V. Each device is only guaranteed to sink 3 mA at 0.4 V. What is the smallest resistor, in ohms?"
+  answer={967}
+  tolerance={5}
+  unit="Ω"
+  traps={[
+    {value: 1100, why: "That is 3.3 V / 3 mA. The device leaves 0.4 V on the wire, so only 2.9 V are across the resistor."},
+    {value: 133, why: "That is 0.4 V / 3 mA. The 0.4 V are across the device. The resistor sees the rest."},
+  ]}
+  explain="(3.3 − 0.4) V / 3 mA = 967 Ω. So anything from about 1 to 2.3 kΩ works here, and 2.2 kΩ is a good choice."
+/>
+
+<Limits id="f6-i2c-rise-time" />
+
+<GutCheck
+  id="f6-gut-shark-fin"
+  title="Shark fins"
+  ask="The scope shows a 100 kHz I2C bus with 4.7 kΩ pull-ups. The falling edges are sharp, the rising edges are slow curves that take about 600 ns. Is this bus healthy?"
+  call="believe"
+  callWhy={{check: "You can measure it, and the number is 597 ns from 30 % to 70 %. At 100 kHz the limit is 1000 ns.", wrong: "It looks wrong next to a processor's clean square waves. An open-drain bus always looks like this: a transistor pulls it down, a resistor lets it up."}}
+  reasons={[
+    "Only a resistor pulls the wire up, so the rising edge is always an exponential, and 600 ns is allowed at 100 kHz",
+    {text: "The probe rounds off the edges", why: "A probe would round the falling edges as well. Here they are sharp."},
+    {text: "The device drives a weak 1", why: "No device on an I2C bus drives a 1 at all."},
+  ]}
+  reason={0}
+  tell="Sharp down, soft up is the signature of open drain. Worry when the curve has not reached 70 % before the clock should fall again, or when both edges are sharp: then somebody is driving a 1, and sooner or later two chips will fight. At 400 kHz this same picture would be a fail."
+>
+
+| On the screen | |
+| --- | --- |
+| Clock | 100 kHz |
+| Rising edge | a curve, 597 ns from 30 % to 70 % |
+| Falling edge | straight down at this time scale |
+
+The rise is computed for 4.7 kΩ and 150 pF: it is the third curve in the figure above.
+
+</GutCheck>
+
+### One bit in four quarters
+
+Cut each bit into four equal parts, and every rule of the bus becomes simple:
+
+| Quarter | SCL | SDA |
+| --- | --- | --- |
+| 0 | low | change it to the next bit |
+| 1 | let go, and **wait until it really is high** | still |
+| 2 | high | still. Read it here. |
+| 3 | pull low | still |
+
+Data only ever changes while SCL is low. That leaves two special signals free: SDA falling while SCL is high is a **START**, and SDA rising while SCL is high is a **STOP**. After every eight bits the receiver gets a ninth clock to pull SDA low, the **acknowledge**.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/basic-io/rtl/i2c_master.vhd">{i2cVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/basic-io/rtl/i2c_master.sv">{i2cSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+<NumericAnswer
+  id="f6-i2c-speed"
+  title="The catch in equal quarters"
+  prompt="A 400 kHz bus requires SCL to be low for at least 1.3 µs and high for at least 0.6 µs. With four equal quarters, SCL is low for half of each bit. What is the fastest clock you may run, in kHz?"
+  answer={384.6}
+  tolerance={1}
+  unit="kHz"
+  traps={[
+    {value: 400, why: "At 400 kHz a bit is 2.5 µs and half of it is 1.25 µs. That is shorter than the 1.3 µs the low phase needs."},
+    {value: 526, why: "1.3 + 0.6 = 1.9 µs would allow that, but only with unequal halves, and the rise time has to fit too."},
+  ]}
+  explain="Low for 1.3 µs means a bit of at least 2.6 µs: 384.6 kHz. Most devices forgive the missing 50 ns, which is exactly why this mistake survives until one does not."
+/>
+
+### Talking to a register
+
+A device with registers takes their number first. To read, you write the number, then **start again** without a stop and turn the bus round.
+
+<Parsons
+  id="f6-i2c-read"
+  title="Read one register"
+  prompt="Put the steps in order to read register 0x20 of the device at address 0x50. Two steps do not belong."
+  lines={["START", "write 0xA0", "write 0x20", "START again", "write 0xA1", "read a byte, answer NACK", "STOP"]}
+  distractors={[
+    {text: "write 0x50", why: "The address is the top seven bits of the first byte. 0x50 shifted left by one is 0xA0 for a write and 0xA1 for a read."},
+    {text: "read a byte, answer ACK", why: "An acknowledge asks for another byte. The device would then hold SDA for its next bit, and your STOP could not rise."},
+  ]}
+/>
+
+The address trap is worth a second look. Data sheets disagree about what "the address" is. Some print the 7-bit number, 0x50. Others print the first byte on the wire, 0xA0. If nobody answers, try the number shifted by one place before you suspect the board.
+
+<GutCheck
+  id="f6-gut-everybody-home"
+  title="A very full bus"
+  ask="Two designs each ask all 112 ordinary addresses whether anybody is there. The board has one device. Do you trust the second scan?"
+  call="wrong"
+  callWhy={{believe: "112 devices on one small board? Count the chips.", check: "You can skip the software. Put a meter on SDA: it sits at 0 V."}}
+  reasonPrompt="What is going on?"
+  reasons={[
+    "SDA is stuck low, and low means \"yes\"",
+    {text: "The device answers to every address", why: "Possible in theory for a broken chip. But then SDA would still go high between bits, and a read of random addresses would not all succeed."},
+    {text: "The clock is too fast", why: "A bus that is too fast gives missing answers, not extra ones."},
+  ]}
+  reason={0}
+  tell="On I2C, silence is 1 and an answer is 0. A wire that is stuck low answers every question with yes. A missing pull-up, a short, an unpowered device that drags the line down, or a device stuck in the middle of a byte all look like this. Nobody at any address is the opposite fault: SDA never moves from high, or the address is off by one shift. First check for any bus: both wires must read high when it is idle."
+>
+
+```text
+scan, healthy bus: 1 answered: 0x50
+scan, SDA held low: 112 answered: 0x08 0x09 0x0a 0x0b ... 0x77
+```
+
+Both lines are from the lab's simulation, `test_i2c_scan`.
+
+</GutCheck>
+
+<FieldNote>A device can hold SDA low for ever if the master was reset in the middle of a read: it is waiting for clocks that never come. The cure is to send up to nine clock pulses with SDA released, then a STOP. Put that into your design's start-up. It costs a few microseconds and saves a power cycle.</FieldNote>
+
+## SPI in one paragraph
+
+The other small bus is SPI. It has a clock, one data line each way and a select line per chip, all driven in the ordinary way, so it is faster and needs no pull-ups. It has no addresses and no acknowledge, which means that a chip that is not there gives no error: you simply read all ones or all zeros. Always read an identity register first and compare it with the data sheet. Change data on one clock edge and sample it on the other, and the timing takes care of itself at any speed up to tens of megahertz. The clock chips on the RFSoC 4x2, which [101 module 5](../c101-first-light/05-clock-tree.mdx) follows, are set up over SPI.
+
+## Lab: one filter and one bus
+
+```bash
+cd courses/f6-fpga-engineering/labs/basic-io
+make test            # add HDL=sv for SystemVerilog
+```
+
+1. Finish `input_filter`. The starter believes each look. Count looks that disagree with `q`, and start again at any look that agrees.
+2. Read `i2c_master` with the table of quarters next to it, and find the line that waits for a slow device. Remove that condition and run the tests again. The stretching device then sees clocks it was not ready for, and the test ends with `no acknowledge for 0x20`.
+
+The tests model the board as well as the chip: pull-ups that take several clocks to lift the wire, a device that stretches the clock for 200 clocks after each byte, and an address where nobody lives.
+
+On a real board, wrap the master in a top level with two open-drain pins, give `QUARTER` the value for your clock (200 at 307.2 MHz gives 384 kHz), and put an ILA on `scl_in`, `sda_in`, `scl_low` and `sda_low`. Those four signals show every I2C fault there is.
+
+## Check your work
+
+- [ ] `make test` passes, and 20 presses count as 20.
+- [ ] You can say why the filter's output is late by eight looks and why that does not matter for a button.
+- [ ] For a bus with 100 pF at 400 kHz and 1.8 V, you can give both ends of the resistor range. (About 720 Ω to 3.5 kΩ. Below 2 V the standard asks a device for only 2 mA at 20 % of the supply, so the minimum is (1.8 − 0.36) V / 2 mA.)
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `20 presses gave 46 rises` | The filter passes every look | Change `q` only when the count reaches `SAMPLES - 1` |
+| `10 spikes got through` | The count keeps its value when the pin agrees with `q` again | Set the count to 0 in that case |
+| `the master never finished: is something holding SCL low?` | SCL never rises in the test or on the board | Pull-up missing, or your own design still pulls it low |
+| On a board, nobody answers | Address off by one shift, device without power, SDA and SCL swapped | Look at SDA during the ninth clock with a scope: does anyone pull it low? |
+| On a board, it works at 100 kHz and not at 400 kHz | The rise time is too long | Smaller pull-ups, see the limits above |
+| A register reads 0xFF | Nobody drives SDA during the read: wrong register, or a device that is still starting up | Read the identity register first |
+
+<Ask id="f6-ask-debounce" />
+
+## What to remember
+
+- A pin has a voltage, a resting level and a clock. Know all three before you write code.
+- Synchronize first, filter second. Accept a new level only after it has stayed.
+- Outputs come from flip-flops, best from the one in the I/O block.
+- On I2C nobody drives a 1. The pull-up sets the rise time: $0.847\,RC$.
+- Silence on I2C is 1, an answer is 0. A bus stuck low says yes to everything.
+
+<Sources
+  from={{}}
+  note={<>NXP UM10204, <i>I2C-bus specification and user manual</i> (bus rules, timing limits and pull-up sizing). AMD UG571 (HP and HD banks, IOB registers), UG912 (IOB and PULLTYPE properties) and UG903 (false paths on asynchronous inputs). Simulation results are from <code>labs/basic-io</code>. The bounce times are typical values: measure your own button.</>}
+/>

@@ -1,0 +1,357 @@
+---
+title: "Lab: align 8 or 16 channels across temperature"
+sidebar_label: "7. Lab: align the channels"
+sidebar_position: 7
+description: Turn measured tones into whole-sample shifts and filter taps, hold 8 or 16 simulated channels within one degree through an hour of warm-up, check the hardware bit for bit, and take the same method to a ZCU208 or ZCU216.
+tools: [python, ghdl, iverilog, cocotb, pynq]
+weight: core
+matters: This is the whole job in one exercise, from a comb in the splitter to channels that stay together while the board warms up, and it is a project you can show in an interview.
+board_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [18]
+  note: MIMO and beamforming, which start where this lab ends.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import warmUp from './figures/warm-up.json';
+import aligner from '!!raw-loader!./labs/align/work/aligner.py';
+import alignVhd from '!!raw-loader!./labs/align/rtl/chan_align.vhd';
+import alignSv from '!!raw-loader!./labs/align/rtl/chan_align.sv';
+import boardAlign from '!!raw-loader!./labs/board-align/board_align.py';
+
+By the end of this lab you have software that measures eight channels with a <Term>tone comb</Term>, computes the corrections for hardware you can build, and decides by itself when to measure again. It keeps every channel within one degree during the first hour after power-on, which is the worst hour there is. Then you take the same code to a real board.
+
+**You need:** modules 1 to 6, Python 3, and the simulators from [S1](../s1-free-sim-tools). The labs are `labs/align` and `labs/board-align`. The last part needs a ZCU208 or a ZCU216.
+
+## The receiver
+
+```mermaid
+flowchart LR
+  S["Comb of nine tones"] --> T["8-way splitter and cables"] --> R["8 channels: gain, tilt, delay, phase, all moving with temperature"]
+  R --> W["Whole-sample shift"] --> F["16 complex taps"] --> O["Aligned channels"]
+  R --> M["Measure the tones"] --> A["Your aligner"]
+  A -- "shifts and taps" --> W
+  A -- "when to measure next" --> M
+```
+
+Everything on the left is simulated by `labs/rx.py` and `labs/align/align.py`. The channels differ by up to 120 ps, by some tenths of a decibel and by any phase, and the <Term>splitter tree</Term> adds errors of its own. Channel 5 also has a cable that is 1.2 m too long. At power-on the board starts to warm up, by 25 °C with a time constant of 10 minutes, and a little more at one end than at the other. Each channel's phase moves by about half a degree per °C, give or take a tenth.
+
+Run it with the untouched starter first:
+
+```bash
+cd courses/c210-coherence/labs/align
+python3 align.py
+```
+
+The starter corrects gain and phase at one frequency only, and it leaves one channel almost 180 degrees wrong at the band edges. Say what is missing before you read on. There are three things.
+
+## Step 1: four numbers per channel
+
+`work/aligner.py` has three functions to complete. The first, `describe`, takes one channel's ratio to channel 0 at the nine tones and returns four numbers: gain, gain slope, phase and delay. Two straight lines through nine points do it. The units are chosen so that MHz times delay is a number of cycles, which makes the delay come out in microseconds.
+
+Why a straight line, and not the nine values themselves? Because the line averages the noise of nine tones, and because it tells you what the channel does *between* them. The price is that a channel with ripple in its band does not fit a line. `board_align.py` uses the same four numbers, so look at what remains after the fit when you measure a real one.
+
+## Step 2: shifts and taps
+
+`solve` turns these numbers into settings for the hardware. Work in this order:
+
+1. **Take the splitter out.** Divide the measured amplitudes by the splitter's own response, which you know from the swap in [module 5](./05-calibration-signals.mdx).
+2. **Split each delay** into whole samples and a rest between −0.5 and +0.5.
+3. **Hold the early channels back.** You cannot make a late channel earlier. You can only delay all the others until they are as late as the latest one.
+4. **Fit the taps** to the inverse of what remains, which makes each filter an <Term>equalizer</Term>, as in [module 4](./04-fractional-delay.mdx).
+
+<NumericAnswer
+  id="c210-hold-back"
+  title="Who waits?"
+  prompt="Against channel 0, channel 5 is 3.17 samples late and channel 2 is 0.6 samples early. All other channels are within a tenth of a sample. How many whole samples do you delay channel 2?"
+  answer={4}
+  tolerance={0.01}
+  unit="samples"
+  traps={[
+    {value: 3, why: "That is right for channel 0. Channel 2 is 0.6 samples early, which rounds to one whole sample more."},
+    {value: 3.77, why: "The shift register moves whole samples only. The rest goes into the taps."},
+    {value: 0, why: "Channel 2 is the earliest of all, so it has to wait the longest."},
+  ]}
+  explain="Round each delay: channel 5 is +3, channel 0 is 0 and channel 2 is −1. The latest is at 3, so channel 5 gets 0, channel 0 gets 3 and channel 2 gets 3 − (−1) = 4. The taps then move channel 2 by the remaining 0.4 samples, and channel 5 by 0.17."
+/>
+
+<Quiz
+  id="c210-sign-doubles"
+  title="Worse than before"
+  questions={[
+    {
+      prompt: "You load your first corrections. Every channel's phase error is now exactly twice what it was before. What happened?",
+      choices: [
+        {text: "The corrections were applied twice", why: "Applied twice with the right sign, an error e would become −e, which has the same size as before."},
+        "The corrections have the wrong sign",
+        {text: "The splitter was not taken out", why: "That would leave a few degrees of error, different in each channel. It would not double anything."},
+        {text: "The taps were not committed", why: "Then nothing would change at all."},
+      ],
+      answer: 1,
+      explain: "An error e with a correction of +e instead of −e becomes 2e. It is the friendliest bug in this business, because it announces itself. An error that stays the same means the correction is not in use. An error that only gets smaller means it was measured badly.",
+    },
+  ]}
+/>
+
+## Step 3: when to measure again
+
+Every calibration costs time on the air. Too often is waste, and too seldom lets the channels drift apart. `next_interval` uses a fact you get for free: at each calibration you can see how far the channels have moved since the last one.
+
+If the worst channel moved by $m$ degrees in $t$ seconds, half of your limit takes about $t \times \frac{\text{limit}/2}{m}$ seconds at the same speed. Aim for that, and never more than double the last interval, because one quiet period proves little.
+
+<NumericAnswer
+  id="c210-next-interval"
+  title="The next appointment"
+  prompt="The limit is 1 degree. The last calibration was 4 minutes ago, and the worst channel has moved 0.8 degrees since. After how many minutes do you calibrate next?"
+  answer={2.5}
+  tolerance={0.02}
+  unit="minutes"
+  traps={[
+    {value: 5, why: "That aims for the whole limit. The drift may speed up, so aim for half of it."},
+    {value: 8, why: "That is double the last interval, the most you may ever wait. The channel has moved too far for that."},
+    {value: 4, why: "0.8 degrees in 4 minutes is already close to the limit. Shorten the interval."},
+  ]}
+  explain="4 × 0.5 / 0.8 = 2.5 minutes. During the warm-up the interval starts at one minute and grows by itself as the board settles."
+/>
+
+<details>
+<summary><code>labs/align/work/aligner.py</code> (starter)</summary>
+
+<CodeBlock language="python" title="labs/align/work/aligner.py">{aligner}</CodeBlock>
+
+</details>
+
+```bash
+make test
+```
+
+## What you should see
+
+With a complete aligner, `python3 align.py` prints:
+
+```text
+8 channels, 1800 to 2200 MHz (simulated)
+before calibration: worst phase 179.7 deg, combining loss 19.1 dB
+  minute     rise   worst phase        loss
+       1    2.4 C      0.27 deg   0.0000 dB
+       2    4.5 C      0.24 deg   0.0000 dB
+       5    9.8 C      0.09 deg   0.0000 dB
+      10   15.8 C      0.10 deg   0.0000 dB
+      20   21.6 C      0.15 deg   0.0000 dB
+      30   23.8 C      0.18 deg   0.0000 dB
+      45   24.7 C      0.09 deg   0.0000 dB
+      60   24.9 C      0.01 deg   0.0000 dB
+11 calibrations; worst phase at any time 0.40 deg
+```
+
+Eleven calibrations in an hour: six in the first nine minutes, and two in the last half hour. Now run it in two other ways, and compare:
+
+```bash
+python3 align.py --once            # calibrate at power-on and never again
+python3 align.py --ignore-tree     # calibrate as before, but believe the splitter
+```
+
+<Plot data={warmUp} alt="Worst phase error over 60 minutes. Calibrated once, it climbs to 2.7 degrees and levels off. Tracked, it stays below 0.4 degrees in a sawtooth whose teeth get longer. Tracked with the splitter ignored, it stays flat at 2.8 degrees." caption="Three ways to spend the first hour (simulated). The flat line at the top is the most instructive one." />
+
+Look at the top line. With the splitter ignored, the channels are recalibrated just as often, and the error never moves from 2.8 degrees. **More calibrations do not help, because the error is in the calibration.** And from inside, everything looks perfect: each time, the aligner sees channels that agree to a few hundredths of a degree.
+
+Look at the loss column as well. 2.8 degrees cost 0.003 dB when you add the channels. If you only ever look at the combining gain, you will never find this error. It shows when you subtract: two channels that are 2.8 degrees apart cancel to −26 dB and no further.
+
+<GutCheck
+  id="c210-gut-warm-up"
+  title="A channel that is failing?"
+  call="believe"
+  callWhy={{
+    check: "A longer record would show the same curve going flat. What you have is enough to recognize a warm-up: it is fast at first and slows down all the time.",
+    wrong: "A failing part does not follow the temperature sensor. This curve does, minute by minute.",
+  }}
+  reasons={[
+    "The drift slows down steadily and levels off, with the same time constant as the temperature",
+    {text: "2.7 degrees is too small to matter", why: "That depends on the use. The question is whether the curve is healthy, and it is, whatever its size."},
+    {text: "Phase always drifts in one direction", why: "It can go either way. What gives the warm-up away is the shape, not the direction."},
+  ]}
+  reason={0}
+  tell="I divide one column by the other: 0.11 degrees per °C at minute 1 and at minute 60. A constant ratio means that temperature explains everything, and nothing is broken. This is how every receiver starts its day. The cure is half an hour of patience, or a calibration that follows."
+>
+
+Worst phase error of eight channels that were calibrated once, at power-on (simulated). The note says: *phase keeps drifting, one amplifier is probably failing.*
+
+```text
+  minute     rise   worst phase
+       1    2.4 C      0.27 deg
+       2    4.5 C      0.50 deg
+       5    9.8 C      1.08 deg
+      10   15.8 C      1.74 deg
+      20   21.6 C      2.38 deg
+      30   23.8 C      2.62 deg
+      60   24.9 C      2.75 deg
+```
+
+</GutCheck>
+
+<GutCheck
+  id="c210-gut-twins"
+  title="The best pair in the receiver"
+  call="wrong"
+  callWhy={{
+    believe: "A difference of a hundredth of a degree would be excellent. No difference at all, four times in a row, is not a good match. It is one channel.",
+    check: "You are right to look closer, but there is no honest explanation for two converters that share every digit of their noise.",
+  }}
+  reasons={[
+    "Channels 3 and 4 agree to the last digit in every capture, noise included, so they are the same samples",
+    {text: "0.01 degrees is below the noise limit", why: "The other channels show what this receiver does: about 0.01 degrees from capture to capture. That part is healthy."},
+    {text: "All channels should have exactly 0 after a calibration", why: "In a new capture every channel has new noise. Exact zeros would be just as suspicious."},
+  ]}
+  reason={0}
+  tell="Good channels agree closely. They never agree exactly. When two columns move together in the last digit I stop looking at the RF and go to the wiring of the data: a stream connected twice, an address used twice, a wrong index in the capture loop. The ten-second check: unplug channel 4. If its column does not change, you have your proof."
+>
+
+Phase against channel 0 after a calibration, four new captures, in degrees (simulated, with one fault built in):
+
+```text
+  ch 1     ch 2     ch 3     ch 4     ch 5     ch 6     ch 7
+-0.017   -0.004   -0.011   -0.011   -0.011   -0.005   -0.015
+-0.009    0.006    0.011    0.011    0.009    0.009   -0.009
+-0.035   -0.006   -0.008   -0.008   -0.018    0.003   -0.008
+-0.012    0.018    0.008    0.008    0.003    0.021    0.000
+```
+
+</GutCheck>
+
+Try sixteen channels with `--channels 16`. Nothing in your code should need to change. The worst of sixteen is worse than the worst of eight, simply because there are more chances, so the tracker calibrates more often: 18 times instead of 11.
+
+## The hardware
+
+`labs/align/rtl/chan_align` is the alignment stage for a real design: a shift of 0 to 15 samples and the complex filter of module 4 in every channel, a loading port for the processor, and one `commit` for all.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/align/rtl/chan_align.vhd">{alignVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="verilog" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/align/rtl/chan_align.sv">{alignSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+make test-hdl
+```
+
+The test loads four channels one after another, commits once, streams random samples with gaps, and compares all four outputs with the Python model bit for bit. Note the sentence in the header about changed shifts: when only the taps change, the switch is clean on one sample. When a *whole-sample* shift changes, the filter still holds old samples for a moment, so drop the next 32 outputs. After the first calibration that should not happen again, because drift moves channels by thousandths of a sample. The exception is a delay close to half a sample, which may round up today and down tomorrow. Real designs keep the old shift in that case and let the taps reach a little further.
+
+It takes one sample per clock. At 614.4 MSPS you need it twice as wide. [F4](../f4-dsp-for-fpgas) explains how, and [course 230](../c230-wideband-datapaths) does it at full speed.
+
+## On a real board
+
+:::caution[Not yet run on a board]
+These steps are written from the sources of the overlay and the driver. The analysis is tested on simulated captures. If you run it, please tell us what you got.
+:::
+
+You do not need to build an overlay. The University of Strathclyde publishes one, [rfsoc_mts](https://github.com/strath-sdr/rfsoc_mts), that does what this lab needs: it synchronizes all tiles, resets all NCOs on one SYSREF edge, plays one waveform on every DAC, and captures **every** ADC on one trigger. That is 8 channels on a ZCU208 and 16 on a ZCU216, as complex samples at 500 MSPS.
+
+### Connect
+
+Follow the setup notebook that comes with the overlay. It uses differential leads from the DACs straight to the ADCs, with a DC block in each lead, and no baluns. One Carlisle cable on each side gives you four channels on a ZCU208. All eight need two on each side.
+
+Read the safety rules of your board first: [S7](../s7-zcu208-216-bringup) explains the levels and the connectors. Connect and move leads only while the DACs are silent.
+
+What you measure now is a chain: DAC, leads, DC blocks and ADC. That is fine for the first three experiments. Experiment 4 takes it apart.
+
+### Measure
+
+With the course repository and the overlay installed on the board:
+
+```bash
+cd courses/c210-coherence/labs/board-align
+python3 board_align.py --board
+```
+
+It prints one line per channel. On the **simulated** board (`--simulate` instead of `--board`) it looks like this:
+
+```text
+8 channels at 500 MSPS, 9 tones around 750 MHz, against channel 00
+ channel      phase      delay     gain    scatter  noise limit
+      00     0.00 deg    0.00 ps  0.00 dB  0.0000 deg    0.0000 deg
+      02    -9.91 deg   36.69 ps  1.55 dB  0.0134 deg    0.0134 deg
+      10   -18.56 deg   68.74 ps  1.17 dB  0.0139 deg    0.0136 deg
+      12    -6.89 deg   25.48 ps  0.12 dB  0.0132 deg    0.0145 deg
+      20     5.99 deg  -22.25 ps  0.15 dB  0.0132 deg    0.0144 deg
+      22   -19.58 deg   72.49 ps  0.53 dB  0.0135 deg    0.0141 deg
+      30    -5.62 deg   20.77 ps -0.34 dB  0.0142 deg    0.0148 deg
+      32    -1.64 deg    6.06 ps  0.10 dB  0.0153 deg    0.0145 deg
+after correction in software, new capture: worst phase 0.037 deg, worst gain 0.005 dB
+```
+
+Your phases and delays will be different. Judge them like this before you believe them:
+
+| Look at | What you should find | If not |
+| --- | --- | --- |
+| Delay and phase together | The phase in degrees is about −0.27 times the delay in ps, because 1 ps is 0.27 degrees at 750 MHz and this chain is nothing but delay | A constant extra phase means that an NCO was not reset with the others |
+| Size of the delays | Tens of picoseconds: a few millimetres of lead, and converters within ±10 ps | A whole ADC sample is 250 ps on the ZCU208 and 500 ps on the ZCU216. That much means MTS did not do its job |
+| A channel near ±180 degrees | Should not happen | P and N of one lead pair are exchanged |
+| Scatter | Between the noise limit and a few times that | Lower than the limit: same data twice. Much higher: a loose lead, or no common clock |
+| The last line | Worst phase well below 0.1 degrees | Wrong sign, wrong channel order, or the board moved between the two captures |
+
+For the last line, and for every check through the same path, these are the limits:
+
+<Limits id="c210-align-residual" />
+
+### Four experiments
+
+1. **Restart.** Load the overlay again five times and compare the phases. They should agree to a fraction of a degree ([module 3](./03-nco-phase.mdx)).
+2. **Warm-up.** Start from a cold board: `python3 board_align.py --board --watch 60 --log drift.csv`. Plot the file. How long does your board take to settle?
+3. **Freeze.** Repeat a quiet ten minutes with `--freeze` and compare the Allan deviations ([module 6](./06-measuring-coherence.mdx)).
+4. **Separate.** Measure, move every ADC lead pair one channel along, and measure again, without reloading anything in between. The swap of module 5 then takes the chain apart. The "splitter" is now a DAC with its leads, and the mathematics does not care. The script silences the DACs and waits for you:
+
+```bash
+python3 board_align.py --board --separate
+```
+
+To align channels for a real antenna or sensor you need one more thing that the kit does not contain: a splitter with known errors, and a balun for each channel. The XM655 card has two balun circuits for each band on the ADC side, so it can serve two or three channels at a time, with channel 0 always among them.
+
+<details>
+<summary><code>labs/board-align/board_align.py</code></summary>
+
+<CodeBlock language="python" title="labs/board-align/board_align.py">{boardAlign}</CodeBlock>
+
+</details>
+
+<Ask id="c210-ask-recal" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/align`, and `align.py` keeps both 8 and 16 channels below 1 degree.
+- [ ] You ran `--once` and `--ignore-tree` and can explain the shape of both curves.
+- [ ] `make test-hdl` passes, and you can say what happens in the 32 samples after a shift changes.
+- [ ] With a board: you have a drift curve of its first hour, and you know its restart repeatability.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The worst phase is twice what it was before | The taps hold the channel and not its inverse | Negate the phase and the gain, and turn the sign of the delay in `want` |
+| Everything is fine except channel 5, which is off by hundreds of degrees at the band edges | Its three whole samples are neither in `shifts` nor in the taps | Put the whole samples in `shifts` and the rest in the taps |
+| `test_whole_samples_go_to_the_shift` gives `[0, 3, -1, 0]` | You delayed the late channel | The latest channel gets 0. The others wait: `whole.max() - whole` |
+| The error is flat at about 3 degrees, however often you calibrate | The splitter is still in the measurement | Divide by `tree` before anything else |
+| The interval stays at 60 s for ever | The ratio is upside down, so a small movement asks for a short interval | Check `next_interval` against the cases in the test |
+| On the board: `ModuleNotFoundError: rfsoc_mts` | The overlay is not installed in this Python | Follow the quick start of its README, on an image that it supports |
+
+## What to remember
+
+- Four numbers describe a good channel: gain, slope, phase and delay. Whole samples go to a shift register, and the rest into complex taps.
+- You can only delay. So the latest channel sets the time for all.
+- Let the last movement decide the next calibration. Warm-up needs minutes, steady state needs half hours.
+- A calibration loop cannot see its own splitter. Only a check from outside can.
+- Judge the result with a subtraction, not with a sum. And distrust two channels that agree to the last digit.
+
+<Sources
+  from={{}}
+  note={<>University of Strathclyde, <a href="https://github.com/strath-sdr/rfsoc_mts">rfsoc_mts</a> (BSD 3-Clause): the overlay, its setup notebooks for the ZCU208 and ZCU216, and its Python classes, which <code>board_align.py</code> calls. The <code>xrfdc</code> package in <a href="https://github.com/Xilinx/PYNQ">PYNQ</a> 4.1.0. AMD PG269 (MTS, dynamic update events, calibration freeze) and DS926 (channel to channel delay skew). Mini-Circuits ZN8PD-642W-S+ data sheet, for the size of the simulated splitter errors. All tables and the plot on this page come from the course's own simulation.</>}
+/>

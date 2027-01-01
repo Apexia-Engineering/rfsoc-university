@@ -15,7 +15,8 @@ The arithmetic is the one AMD documents in UG906 and UG903:
     hold slack  = (launch clock + data) - (requirement + capture clock - pessimism removed + uncertainty + hold)
 
 Setup uses the slowest data and launch clock and the fastest capture clock. Hold
-uses the opposite. The delays in EXAMPLE are round numbers for learning.
+uses the opposite. The delays in LONG and SHORT are round numbers
+for learning, not those of a real chip.
 """
 from __future__ import annotations
 
@@ -74,8 +75,14 @@ class Corner:
         return self.shared[1] - self.shared[0]
 
 
-EXAMPLE = [
+# Two paths between the same two regions of a chip, on the same clock: one with several
+# LUTs, one straight from a flip-flop to the next.
+LONG = [
     Corner("slow", (2.10, 2.40), (2.05, 2.34), (1.50, 1.72), (2.20, 2.76), 0.03, 0.05),
+    Corner("fast", (1.20, 1.36), (1.26, 1.43), (0.86, 0.97), (1.15, 1.42), 0.02, 0.04),
+]
+SHORT = [
+    Corner("slow", (2.10, 2.40), (2.05, 2.34), (1.50, 1.72), (0.34, 0.42), 0.03, 0.05),
     Corner("fast", (1.20, 1.36), (1.26, 1.43), (0.86, 0.97), (0.19, 0.24), 0.02, 0.04),
 ]
 
@@ -106,7 +113,7 @@ def explain(c: Corner, kind: str, req: float, unc: float) -> str:
 
 
 def worst(corners: list[Corner], setup_req: float, hold_req: float, unc: float) -> tuple[float, float]:
-    """(WNS, WHS) of this path over all corners. Hold inside one clock has no uncertainty term here."""
+    """(worst setup slack, worst hold slack) over these corners. Hold inside one clock has no uncertainty term here."""
     return min(setup_slack(c, setup_req, unc) for c in corners), min(hold_slack(c, hold_req, 0.0) for c in corners)
 
 
@@ -126,12 +133,14 @@ def main() -> int:
         s, h = edges(*a.edges, a.shift, a.mcp, a.mcp_hold, "start" if a.setup_start else "end", "end" if a.hold_end else "start")
         print(f"setup requirement {s:7.3f} ns\nhold requirement  {h:7.3f} ns")
         return 0
-    corners = [replace(c, data=(c.data[0] + a.add_delay, c.data[1] + a.add_delay)) for c in EXAMPLE]
-    print(explain(corners[0], "setup", a.period, a.uncertainty))
-    print(explain(corners[1], "hold", 0.0, 0.0))
-    print("\ncorner   setup slack   hold slack")
-    for c in corners:
-        print(f"{c.name:6}{setup_slack(c, a.period, a.uncertainty):14.3f}{hold_slack(c, 0.0, 0.0):13.3f}")
+    paths = {name: [replace(c, data=(c.data[0] + a.add_delay, c.data[1] + a.add_delay)) for c in path]
+             for name, path in (("long", LONG), ("short", SHORT))}
+    print("LONG PATH,", explain(paths["long"][0], "setup", a.period, a.uncertainty))
+    print("\nSHORT PATH,", explain(paths["short"][1], "hold", 0.0, 0.0))
+    print("\npath   corner   setup slack   hold slack")
+    for name, path in paths.items():
+        for c in path:
+            print(f"{name:7}{c.name:6}{setup_slack(c, a.period, a.uncertainty):14.3f}{hold_slack(c, 0.0, 0.0):13.3f}")
     return 0
 
 
