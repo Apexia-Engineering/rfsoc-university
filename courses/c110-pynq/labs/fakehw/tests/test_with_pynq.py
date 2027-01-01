@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """PYNQ's own drivers on the fake blocks. Skipped where pynq is not installed, as in CI.
 
-On a laptop: python3.12 -m venv v && . v/bin/activate && PYNQ_REMOTE=1 pip install pynq pytest
+On a laptop: python3.12 -m venv v && . v/bin/activate && pip install pynq pytest
 Nothing here touches a board: the device below is a dictionary of fake blocks.
 """
 import asyncio
@@ -74,8 +74,11 @@ def board(monkeypatch):
         "btns/ip2intc_irpt": {"controller": "intc", "index": 1, "fullpath": "btns/ip2intc_irpt"},
     }
     monkeypatch.setattr(pynq.Device, "_active_device", dev, raising=False)
-    monkeypatch.setattr(pynq_interrupt._InterruptController, "_controllers", [])
-    monkeypatch.setattr(pynq_interrupt._InterruptController, "_uio_devices", {121: FakeUio(m, m.intc)})
+    uio = {121: FakeUio(m, m.intc)}
+    dev._interrupt_state = {"timestamp": dev.timestamp, "controllers": {}, "uio": uio}
+    if hasattr(pynq_interrupt._InterruptController, "_controllers"):  # before 4.1 the class kept this state
+        monkeypatch.setattr(pynq_interrupt._InterruptController, "_controllers", [])
+        monkeypatch.setattr(pynq_interrupt._InterruptController, "_uio_devices", uio)
     m.dev = dev
     return m
 

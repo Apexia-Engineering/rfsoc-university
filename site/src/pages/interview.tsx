@@ -166,7 +166,10 @@ function Drill({
   const [tally, setTally] = useState({yes: 0, no: 0});
   const main = useRef<HTMLButtonElement>(null);
   const top = useRef<HTMLElement>(null);
-  useEffect(() => top.current?.scrollIntoView({block: 'start'}), []);
+  useEffect(() => {
+    // In braces: some browsers return a promise here, and an effect must not return one.
+    top.current?.scrollIntoView({block: 'start'});
+  }, []);
   const restart = useCallback(() => {
     setDeck(dealRef.current());
     setAt(0);
@@ -177,7 +180,9 @@ function Drill({
   const key = pool.map((x) => x.q.id).join();
   useEffect(restart, [key, restart]);
   // Keep the keyboard on the button that comes next, so Enter alone drives the drill.
-  useEffect(() => main.current?.focus({preventScroll: true}), [at, open, deck]);
+  useEffect(() => {
+    main.current?.focus({preventScroll: true});
+  }, [at, open, deck]);
 
   const x = deck[at];
   const answer = (s: 'yes' | 'no') => {

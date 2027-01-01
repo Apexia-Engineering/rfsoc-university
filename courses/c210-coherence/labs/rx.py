@@ -30,6 +30,9 @@ BAND = (1800.0, 2200.0)
 
 # Noise of one RF-ADC after the decimation filter, for a full scale of |x| = 1.
 # AMD DS926 gives -154 dBFS/Hz for an idle dual tile; over 614.4 MHz that is -66.1 dBFS.
+# All levels here are meant at the ADC's input. In the complex samples of a real chip, tone and noise
+# both read 6.02 dB lower (half of a real tone goes to the negative frequencies), so the ratio of the
+# two, which is all that phase errors depend on, is the same.
 NOISE_DBFS = -154.0 + 10 * np.log10(FS * 1e6)
 
 # Delay that differs between two channels from one capture to the next and comes from neither

@@ -19,6 +19,11 @@ def edges(t: np.ndarray, size: np.ndarray) -> np.ndarray:
     return t[i] + (half - size[i]) / (size[i + 1] - size[i]) * (t[i + 1] - t[i])
 
 
+def clear_pulse(t: np.ndarray, size: np.ndarray) -> bool:
+    """One step up, one step down, and quiet outside."""
+    return len(edges(t, size)) == 2 and np.median(size[size > size.max() / 2]) > 5 * np.median(size[size < size.max() / 2])
+
+
 def judge(d: dict[str, np.ndarray]) -> tuple[list[str], list[str]]:
     """(what was measured, what is wrong with it)"""
     facts, wrong = [], []
@@ -26,9 +31,9 @@ def judge(d: dict[str, np.ndarray]) -> tuple[list[str], list[str]]:
 
     size = np.abs(d["trace"])
     e = edges(d["t"], size)
-    plateau, quiet = np.median(size[size > size.max() / 2]), size[d["t"] < e[0] - 0.02] if len(e) else size
-    if len(e) != 2 or plateau < 5 * np.median(size[size < size.max() / 2]):
+    if not clear_pulse(d["t"], size):
         return facts, [f"found {len(e)} edges where one pulse should give 2: no clear pulse in the window"]
+    plateau, quiet = np.median(size[size > size.max() / 2]), size[d["t"] < e[0] - 0.02]
     facts.append(f"1. time of flight {e[0]:.3f} us, pulse length {e[1] - e[0]:.3f} us, height {plateau:.0f}, "
                  f"before it {np.median(quiet):.1f}")
     if abs(e[1] - e[0] - length) > 0.01:

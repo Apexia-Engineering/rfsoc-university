@@ -100,7 +100,7 @@ Why a straight line, and not the nine values themselves? Because the line averag
 
 Every calibration costs time on the air. Too often is waste, and too seldom lets the channels drift apart. `next_interval` uses a fact you get for free: at each calibration you can see how far the channels have moved since the last one.
 
-If the worst channel moved by $m$ degrees in $t$ seconds, half of your limit takes about $t \times \frac{\text{limit}/2}{m}$ seconds at the same speed. Aim for that, and never more than double the last interval, because one quiet period proves little.
+If the worst channel moved by $m$ degrees in $t$ seconds, half of your limit takes about $t \times \frac{\text{limit}/2}{m}$ seconds at the same speed. Aim for that, and never more than double the last interval, because one quiet period proves little.<FieldNote>Store every set of corrections with its time and the board temperature, not only the newest. It costs a few bytes, and it is the cheapest health monitor a receiver can have. Temperature moves all channels slowly and together. A step in one channel, on a quiet day, is a connector or a cable, and you can see when it happened.</FieldNote>
 
 <NumericAnswer
   id="c210-next-interval"
@@ -258,7 +258,11 @@ You do not need to build an overlay. The University of Strathclyde publishes one
 
 ### Connect
 
-Follow the setup notebook that comes with the overlay. It uses differential leads from the DACs straight to the ADCs, with a DC block in each lead, and no baluns. One Carlisle cable on each side gives you four channels on a ZCU208. All eight need two on each side.
+Follow the setup notebook that comes with the overlay. It uses differential leads from the DACs straight to the ADCs and no baluns. One Carlisle cable on each side gives you four channels on a ZCU208. All eight need two on each side. [Course 201](../c201-multi-tile-sync/06-open-mts-example.mdx#cable-it) goes through the cabling step by step.
+
+:::warning[A DC block in every lead]
+Never connect a DAC pin to an ADC pin directly. The DAC's pins sit at a DC level that can exceed the absolute maximum of an ADC pin, so a forgotten DC block can damage the chip. Count them before you load the overlay: two for each channel.
+:::
 
 Read the safety rules of your board first: [S7](../s7-zcu208-216-bringup) explains the levels and the connectors. Connect and move leads only while the DACs are silent.
 
@@ -279,25 +283,29 @@ It prints one line per channel. On the **simulated** board (`--simulate` instead
 8 channels at 500 MSPS, 9 tones around 750 MHz, against channel 00
  channel      phase      delay     gain    scatter  noise limit
       00     0.00 deg    0.00 ps  0.00 dB  0.0000 deg    0.0000 deg
-      02    -9.91 deg   36.69 ps  1.55 dB  0.0134 deg    0.0134 deg
-      10   -18.56 deg   68.74 ps  1.17 dB  0.0139 deg    0.0136 deg
-      12    -6.89 deg   25.48 ps  0.12 dB  0.0132 deg    0.0145 deg
-      20     5.99 deg  -22.25 ps  0.15 dB  0.0132 deg    0.0144 deg
-      22   -19.58 deg   72.49 ps  0.53 dB  0.0135 deg    0.0141 deg
+      02    -9.91 deg   36.69 ps  1.55 dB  0.0141 deg    0.0134 deg
+      10   -18.56 deg   68.74 ps  1.17 dB  0.0138 deg    0.0136 deg
+      12    -6.89 deg   25.50 ps  0.12 dB  0.0136 deg    0.0145 deg
+      20     5.99 deg  -22.24 ps  0.15 dB  0.0141 deg    0.0144 deg
+      22   -19.58 deg   72.50 ps  0.53 dB  0.0136 deg    0.0141 deg
       30    -5.62 deg   20.77 ps -0.34 dB  0.0142 deg    0.0148 deg
-      32    -1.64 deg    6.06 ps  0.10 dB  0.0153 deg    0.0145 deg
-after correction in software, new capture: worst phase 0.037 deg, worst gain 0.005 dB
+      32    -1.64 deg    6.06 ps  0.10 dB  0.0160 deg    0.0145 deg
+peaks -9.5 to -7.6 dB from the level at which the ADC clips
+after correction in software, new capture: worst phase 0.053 deg, worst gain 0.005 dB
 ```
 
-Your phases and delays will be different. Judge them like this before you believe them:
+With two cables you get four lines, and the script names the channels in which it found no signal. Your phases and delays will be different. Judge them like this before you believe them:
 
 | Look at | What you should find | If not |
 | --- | --- | --- |
 | Delay and phase together | The phase in degrees is about −0.27 times the delay in ps, because 1 ps is 0.27 degrees at 750 MHz and this chain is nothing but delay | A constant extra phase means that an NCO was not reset with the others |
 | Size of the delays | Tens of picoseconds: a few millimetres of lead, and converters within ±10 ps | A whole ADC sample is 250 ps on the ZCU208 and 500 ps on the ZCU216. That much means MTS did not do its job |
 | A channel near ±180 degrees | Should not happen | P and N of one lead pair are exchanged |
+| Peaks | 3 dB or more below clipping, and alike | A level near 0 dB: the ADC clips and every number is wrong. One channel about 15 dB low: the overload protection of that ADC may have switched its attenuator in, and it stays in until it is cleared |
 | Scatter | Between the noise limit and a few times that | Lower than the limit: same data twice. Much higher: a loose lead, or no common clock |
 | The last line | Worst phase well below 0.1 degrees | Wrong sign, wrong channel order, or the board moved between the two captures |
+
+The line about the peaks needs a second look, because it is easy to misjudge in your own scripts. The complex samples of a real signal hold half of its amplitude. An ADC that clips therefore shows about half of full scale in I and Q, not full scale, and a test for "close to 32767" never fires.
 
 For the last line, and for every check through the same path, these are the limits:
 
@@ -341,7 +349,7 @@ To align channels for a real antenna or sensor you need one more thing that the 
 | `test_whole_samples_go_to_the_shift` gives `[0, 3, -1, 0]` | You delayed the late channel | The latest channel gets 0. The others wait: `whole.max() - whole` |
 | The error is flat at about 3 degrees, however often you calibrate | The splitter is still in the measurement | Divide by `tree` before anything else |
 | The interval stays at 60 s for ever | The ratio is upside down, so a small movement asks for a short interval | Check `next_interval` against the cases in the test |
-| On the board: `ModuleNotFoundError: rfsoc_mts` | The overlay is not installed in this Python | Follow the quick start of its README, on an image that it supports |
+| On the board: `ModuleNotFoundError: rfsoc_mts` | The overlay is not installed in this Python | Follow the quick start of its README, on a PYNQ image of release 4.1.0 or newer |
 
 ## What to remember
 

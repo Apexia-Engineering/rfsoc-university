@@ -59,6 +59,8 @@ def trace(soc, program: type, cfg: dict, rounds: int = 50) -> tuple[np.ndarray, 
 
 def measure(soc, cfg: dict) -> dict[str, np.ndarray]:
     t, first, _ = trace(soc, One, cfg)
+    if not verdict.clear_pulse(t, np.abs(first)):
+        raise SystemExit("no clear pulse in the window: check the cable, the two channel numbers and the trigger time")
     runs = []
     for _ in range(8):
         prog = One(soc, reps=200, final_delay=5.0, cfg=cfg)

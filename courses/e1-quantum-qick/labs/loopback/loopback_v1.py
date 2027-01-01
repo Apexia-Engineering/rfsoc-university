@@ -62,6 +62,8 @@ def measure(soc: QickConfig, **fixed: object) -> dict[str, np.ndarray]:
         return avg_i[0][0] + 1j * avg_q[0][0]
 
     t, first = trace()
+    if not verdict.clear_pulse(t, np.abs(first)):
+        raise SystemExit("no clear pulse in the window: check the cable, the two channel numbers and the trigger time")
     runs = [point() for _ in range(8)]
     gains = np.linspace(0, 32000, 21).astype(int)
     means = [point(gain=int(g)) for g in gains]                             # one run per point: no sweep on the board

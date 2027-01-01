@@ -53,7 +53,7 @@ def running_average() -> None:
     for i in range(3):
         bits = np.real(ex.singles(b, ex.shot(Q, PI / 2), 10000) * np.exp(1j * cal.angle)) > cal.threshold
         series.append({"name": f"run {i + 1}", "x": n.astype(float), "y": np.cumsum(bits)[n - 1] / n})
-    series += [{"name": "one standard error", "x": n.astype(float), "y": 0.49 + s * 0.5 / np.sqrt(n), "dash": True} for s in (1, -1)]
+    series += [{"name": "one standard error", "x": n.astype(float), "y": np.clip(0.49 + s * 0.5 / np.sqrt(n), 0, 1), "dash": True} for s in (1, -1)]
     series[-1]["name"] = "minus one standard error"
     save("running-average", "SIMULATED · QUARTER TURN · 2.5 US READOUT", {"label": "shots averaged", "log": True},
          {"label": "fraction read as excited", "min": 0, "max": 1}, series)
@@ -113,7 +113,7 @@ def clouds() -> None:
         mid = (edges[1:] + edges[:-1]) / 2
         save(name, note, {"label": "distance from the threshold, along the line (ADC units)"}, {"label": "shots per bin", "log": True, "min": 0.8},
              [{"name": n, "x": mid, "y": np.maximum(np.histogram(v, edges)[0], 0.8), "style": "step"}
-              for n, v in (("prepared ground", a), ("prepared excited", c))], lines=[{"x": 0, "label": "threshold"}])
+              for n, v in (("prepared ground", a), ("prepared excited", c))], bands=[{"x0": -0.15, "x1": 0.15, "label": "threshold"}])
         floor = judge.floor_errors(r.snr, ex.READ, Q.t1, Q.p_th)
         print(f"{name}: {r.snr:.2f} sigma, P(e|g) {100 * r.p_eg:.2f} %, P(g|e) {100 * r.p_ge:.2f} %, fidelity {100 * r.fidelity:.1f} %, "
               f"overlap {100 * r.overlap:.2f} %, floors {100 * floor[0]:.1f} and {100 * floor[1]:.1f} %")
