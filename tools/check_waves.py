@@ -103,10 +103,13 @@ def width(s: dict) -> int:
     return int(s.get("width", 1)) if s.get("bus") else 1
 
 
-def as_int(v) -> int:
+def as_int(v, radix: str = "dec") -> int:
+    """A lane value as a number. In a `"radix": "hex"` lane, strings are hex, as on the page."""
     if v is None:
         raise ValueError("inputs must have a value in every cycle")
-    return int(v, 16) if isinstance(v, str) and v.lower().startswith("0x") else int(v)
+    if isinstance(v, str) and (radix == "hex" or v.lower().startswith("0x")):
+        return int(v, 16)
+    return int(v)
 
 
 def vhdl_tb(p: dict, v: dict) -> str:
@@ -118,7 +121,7 @@ def vhdl_tb(p: dict, v: dict) -> str:
         w = width(s)
         typ = "std_logic" if w == 1 else f"std_logic_vector({w - 1} downto 0)"
         decl.append(f"  signal {name} : {typ};")
-        vals = ", ".join(str(as_int(x)) for x in s["given"])
+        vals = ", ".join(str(as_int(x, s.get("radix", "dec"))) for x in s["given"])
         consts.append(f"  constant V_{name} : int_array(0 to {n - 1}) := ({vals});")
         if w == 1:
             apply.append(f"      {name} <= '1' when V_{name}(k) /= 0 else '0';")
@@ -181,7 +184,7 @@ def verilog_tb(p: dict, v: dict) -> str:
         w = width(s)
         decl.append(f"  reg {'' if w == 1 else f'[{w - 1}:0] '}{name};")
         decl.append(f"  reg [31:0] V_{name} [0:{n - 1}];")
-        init += [f"    V_{name}[{k}] = {as_int(x)};" for k, x in enumerate(s["given"])]
+        init += [f"    V_{name}[{k}] = {as_int(x, s.get('radix', 'dec'))};" for k, x in enumerate(s["given"])]
         apply.append(f"      {name} = V_{name}[k];")
         ports.append(f".{name}({name})")
     for name in v["outputs"]:
@@ -194,12 +197,11 @@ def verilog_tb(p: dict, v: dict) -> str:
     gmap = f" #({', '.join(f'.{k}({val})' for k, val in generics.items())})" if generics else ""
     return f"""`timescale 1ns / 1ps
 module tb_wave;
-  reg {clk};
+  reg {clk} = 1'b1;  // no edge at time 0: cycle 0 is the starting state
 {chr(10).join(decl)}
   integer k;
   {v['top']}{gmap} dut ({', '.join(ports)});
   initial begin
-    {clk} = 1'b1;  // no edge at time 0: cycle 0 is the starting state
 {chr(10).join(init)}
     for (k = 0; k < {n}; k = k + 1) begin
 {chr(10).join(apply)}
@@ -254,7 +256,7 @@ def expected(p: dict) -> dict[tuple[str, int], str]:
         lane = s.get("answer", s.get("given"))
         for k, x in enumerate(lane):
             if x is not None:
-                want[(name, k)] = str(as_int(x))
+                want[(name, k)] = str(as_int(x, s.get("radix", "dec")))
     return want
 
 

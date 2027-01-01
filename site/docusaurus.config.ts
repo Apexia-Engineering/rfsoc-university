@@ -31,6 +31,7 @@ const REFERENCE = [
   {to: '/rfsoc-book', label: 'Learn with the RFSoC Book'},
   {to: '/what-matters', label: 'What matters for a job'},
   {to: '/without-a-board', label: 'Learn without buying a board'},
+  {to: '/capstone', label: 'The Tier 1 capstone'},
 ];
 
 const config: Config = {

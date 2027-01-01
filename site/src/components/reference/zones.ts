@@ -33,15 +33,17 @@ export const KINDS: [string, string][] = [
   ['freq', 'Frequency and sample rate'],
   ['time', 'Time and latency'],
   ['data', 'Data size and data rate'],
+  ['angle', 'Angle and phase'],
   ['elec', 'Volts, watts and heat'],
   ['count', 'Counts, ratios and percent'],
 ];
 export function kindOf(unit?: string): string {
   const u = (unit ?? '').trim();
   if (/^dB/.test(u)) return 'db';
+  if (/^(degrees?|radians?)\b(?! per °C)/.test(u)) return 'angle';
   if (/^(m|k|M|G|T)?Hz\b|[SH]PS\b|^ppm|^ppb|samples\/s/.test(u)) return 'freq';
-  if (/^([KMGT]i?)?(B|b|bit|bits|byte|bytes|words?)(\/|ps|\b)/.test(u) && !/^bits?\b(?!\/)/.test(u)) return 'data';
-  if (/^(f|p|n|µ|u|m)?s\b|^(seconds?|minutes?|hours?|days?|clocks?|cycles?)\b|^clock/.test(u)) return 'time';
+  if (/^([kKMGT]i?)?(B|b|bytes?|words?)(\/|ps|\b)|^bits?\//.test(u)) return 'data';
+  if (/^(f|p|n|µ|u|m)?s\b|^(core )?(seconds?|min|minutes?|hours?|days?|years?|clocks?|cycles?)\b/.test(u)) return 'time';
   if (/^(m|µ|u|k|n)?(V|A|W|Ω|ohm|ohms)(pp|rms|pk|pp?d)?\b|°C|^K\b/.test(u)) return 'elec';
   return 'count';
 }

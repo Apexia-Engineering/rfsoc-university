@@ -32,6 +32,7 @@ for (const l of lessons) {
   const n = moduleNumber(l);
   if (n !== undefined && !byModule.has(`${l.course}#${n}`)) byModule.set(`${l.course}#${n}`, l);
 }
+export const hasLessons = (course: string): boolean => lessons.some((l) => l.course === course);
 export const lessonOfModule = (course: string, n: number): Lesson | undefined => byModule.get(`${course}#${n}`);
 
 const courseOrder = new Map(catalog.courses.map((c, i) => [c.id, i]));

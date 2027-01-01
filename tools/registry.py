@@ -50,7 +50,12 @@ def lesson_files(course: Path) -> list[Path]:
 def front_matter(path: Path) -> dict:
     text = path.read_text(encoding="utf-8")
     m = re.match(r"---\n(.*?)\n---", text, re.S)
-    return (yaml.safe_load(m.group(1)) or {}) if m else {}
+    if not m:
+        return {}
+    try:
+        return yaml.safe_load(m.group(1)) or {}
+    except yaml.YAMLError as e:
+        raise SystemExit(f"{path.relative_to(ROOT)}: the front matter is not valid YAML\n{e}") from None
 
 
 def slug(path: Path) -> str:

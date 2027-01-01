@@ -8,7 +8,7 @@ import {useLocation} from '@docusaurus/router';
 import useBaseUrl from '@docusaurus/useBaseUrl';
 import {courseById} from '@site/src/lib/catalog';
 import {WEIGHT, type Weight} from '@site/src/components/LessonFoot';
-import {codeOf, courseCounts, lessonById, lessonOfModule, useLessonPath} from './lib';
+import {codeOf, courseCounts, hasLessons, lessonById, lessonOfModule, useLessonPath} from './lib';
 import styles from './styles.module.css';
 
 export const PAGES: {to: string; label: string}[] = [
@@ -171,7 +171,7 @@ export function WeightPill({weight}: {weight?: Weight}): React.ReactElement | nu
 
 /**
  * A module by course and number: `<Module c="f4-dsp-for-fpgas" n={3} />`. Links to the lesson once it
- * exists and to the course page until then, so the page never goes stale or dead.
+ * exists. Until then it links to the course page and says that the module is planned.
  */
 export function Module({c, n, text, showWeight = false}: {c: string; n?: number; text?: string; showWeight?: boolean}): React.ReactElement {
   const path = useLessonPath();
@@ -189,6 +189,7 @@ export function Module({c, n, text, showWeight = false}: {c: string; n?: number;
         </span>{' '}
         {text ?? lesson?.title ?? planned}
       </Link>
+      {!(n === undefined ? hasLessons(c) : lesson) && <span className={styles.planned}> planned</span>}
       {showWeight && <WeightPill weight={lesson?.weight} />}
     </span>
   );
