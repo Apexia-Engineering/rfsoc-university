@@ -23,7 +23,8 @@ export type PlotData = {
   x: Axis;
   y: Axis;
   series?: Series[];
-  marks?: {x: number; y: number; label: string}[];
+  /** A labelled dot, or, with no y, a labelled vertical line. */
+  marks?: {x: number; y?: number; label: string}[];
   /** Shaded ranges on x, such as a passband. */
   bands?: {x0: number; x1: number; label?: string}[];
   /** Horizontal limit lines. */
@@ -297,6 +298,15 @@ export default function Plot({data, alt, caption}: {data: PlotData; alt: string;
           </g>
           {(data.marks ?? []).map((m, i) => {
             const right = X(m.x) > W - 150;
+            if (m.y === undefined || m.y === null)
+              return (
+                <g key={i}>
+                  <line className={styles.limit} x1={X(m.x)} x2={X(m.x)} y1={M.t} y2={H - M.b} />
+                  <text className={styles.mark} x={X(m.x) + (right ? -6 : 6)} y={M.t + 11} textAnchor={right ? 'end' : 'start'}>
+                    {m.label}
+                  </text>
+                </g>
+              );
             return (
               <g key={i}>
                 <circle className={styles.dot} cx={X(m.x)} cy={Y(m.y)} r={3.5} />
