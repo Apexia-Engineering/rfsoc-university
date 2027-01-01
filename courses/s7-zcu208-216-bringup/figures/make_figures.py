@@ -106,7 +106,7 @@ def reference_phase():
     """The same 1000 MHz generator tone, captured with the board's reference right, 0.5 and 1 ppm off."""
     n, step = 32768, 512
     rng = np.random.default_rng(8)
-    sigma = np.sqrt(10 ** (-152.5 / 10) * st.FS / 2)
+    sigma = np.sqrt(10 ** ((ac.NSD_DBFS_HZ + ac.COMPLEX_DB) / 10) * st.FS / 2)
     t = np.arange(n) / st.FS
     series = []
     for ppm in (0.0, 0.5, 1.0):

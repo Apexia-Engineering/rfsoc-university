@@ -1,0 +1,348 @@
+---
+title: "Thermal design and enclosures: a budget for the die"
+sidebar_label: "5. Thermal and enclosures"
+sidebar_position: 5
+description: Build a junction temperature budget that includes the board, the warm air and the leakage, find where a fan really works, and measure the thermal resistance of a finished box with two readings.
+weight: useful
+matters: An RFSoC that runs on an open bench can overheat in its box. A budget done in an afternoon tells you whether the box needs a bigger fan or a different plan.
+engineer_review: pending
+tool_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/thermal/work/thermal.py';
+import dieFlow from './figures/die-flow.json';
+import fan from './figures/fan.json';
+
+By the end of this module you can estimate the die temperature of an RFSoC in a closed box to within about ten degrees, say what a colleague's estimate left out, choose a fan by its curve and not by the number on its label, and measure the real thermal resistance of a finished unit. Ten degrees sounds crude. It is enough to tell a safe design from one that needs a simulation.
+
+**You need:** Python 3, and the lab in `labs/thermal`. For the measurement at the end, a running board whose die temperature you can read, such as the one in [S7 module 2](../s7-zcu208-216-bringup/02-power-fans-levels.mdx).
+
+## The limit
+
+DS926 allows an E or I grade RFSoC to run up to a **die temperature of 100 °C**. At 125 °C it may be damaged. The chip measures its own temperature with its system monitor, and the monitor can be off by 3 °C even with a good external reference. AMD draws the conclusion for you: **a reading of 97 °C is the most you may accept.**
+
+Design for less. A dusty filter, a hot room or a worn fan each cost several degrees, and a cooler chip also draws less power, as we will see.
+
+## Heat flows like current
+
+Heat in watts flows from hot to cold through **thermal resistances**, in °C per watt. Temperature plays the part of voltage:
+
+$$
+T_\text{die} = T_\text{air} + P \times \theta
+$$
+
+UG1075, AMD's packaging guide, lists resistances for the XCZU48DR in the lidded FFVG1517 package:
+
+| Symbol | From the die to | Value |
+| --- | --- | --- |
+| <Term>θJC</Term> | the top of the lid | 0.16 °C/W |
+| θJB | the board | 1.93 °C/W |
+| θJA | still air, no heatsink, on a standard test board | 6.8 °C/W |
+| θJA with 750 feet per minute of air | moving air, no heatsink | 3.4 °C/W |
+
+<NumericAnswer
+  id="c250-no-heatsink"
+  title="Without a heatsink"
+  prompt="A design burns 43 W. The chip sits in still air at 25 °C with no heatsink. What die temperature does θJA predict, in °C?"
+  answer={317}
+  tolerance={2}
+  unit="°C"
+  traps={[
+    {value: 292, why: "That is the rise above the air. Add the 25 °C."},
+    {value: 171, why: "That uses the value for a strong breeze, 3.4 °C/W. Even then it is far too hot."},
+  ]}
+  explain="25 + 43 × 6.8 = 317 °C. The chip would not live to reach it. Even a storm without a heatsink gives 171 °C. That is all θJA is good for: it tells you at once that a heatsink is needed."
+/>
+
+AMD prints a warning with the table, and it deserves respect: these values come from a standard test, they are for comparing packages, and they must not go into a thermal simulation. For that AMD offers models. We use θJC and θJB for a first estimate only, and the lab keeps the margin honest.
+
+Look at θJC again. It is tiny. Between the lid and the air there is much more:
+
+- **The thermal interface**, or <Term>TIM</Term>: paste or a pad between lid and heatsink. A 0.05 mm film of paste over the whole lid is about 0.01 °C/W by itself, and around 0.05 with its contact surfaces. A 0.5 mm soft pad of the same conductivity has ten times the film's resistance, 0.1 °C/W.
+- **The heatsink to air**: 0.3 to 1 °C/W for something that fits in a box, and it depends on the airflow. This is nearly always the largest term.
+
+<NumericAnswer
+  id="c250-clamp-force"
+  title="How hard to press"
+  prompt="UG1075 asks for 20 to 50 PSI between heatsink and package. The lid is 40 mm × 40 mm. What is the smallest total force, in newtons? One PSI is 6895 Pa."
+  answer={221}
+  tolerance={3}
+  unit="N"
+  traps={[
+    {value: 32, why: "That multiplies PSI by square centimetres. Use pascals and square metres, or PSI and square inches."},
+    {value: 552, why: "That is the upper end, 50 PSI."},
+    {value: 55, why: "That divides the force over the four screws. The question asks for the total."},
+  ]}
+  explain="20 × 6895 × 0.0016 m² = 221 N, the weight of 22 kg. Four screws carry 55 N each, through springs so that the force stays the same as things expand. A heatsink held by a clip and good hope does not do this, and its TIM is then far thicker than planned."
+/>
+
+## Air has to carry it away
+
+The heat ends up in the air that passes through the box. Air at room temperature weighs 1.18 kg per cubic metre and takes 1007 J to warm each kilogram by one degree. Divide the watts by the heat capacity of the air that flows past each second:
+
+$$
+\Delta T_\text{air} = \frac{P}{\rho\, c_p\, Q} \approx 1.78 \times \frac{P\ [\text{W}]}{Q\ [\text{CFM}]}
+$$
+
+Fans are sold in <Term>CFM</Term>, cubic feet per minute, which is why the handy form uses it.
+
+<NumericAnswer
+  id="c250-air-flow"
+  title="Size the airflow"
+  prompt="A box burns 120 W in total. You allow the air to warm by 10 °C between inlet and outlet. How much airflow do you need, in CFM?"
+  answer={21.3}
+  tolerance={0.3}
+  unit="CFM"
+  traps={[
+    {value: 12, why: "That leaves out the 1.78, which holds the density and heat capacity of air and the unit conversion."},
+    {value: 213, why: "Check the division: 1.78 × 120 / 10."},
+  ]}
+  explain="1.78 × 120 / 10 = 21.3 CFM, moving through the box. A fan whose label says 21 CFM will not do it, as the next section but one shows."
+/>
+
+<Limits id="c250-air-rise" />
+
+## Four estimates of one chip
+
+Take an example: an RFSoC that burns 43 W, on a board that burns another 40 W in regulators, memory, clocks and amplifiers, in a box with 14 CFM of real airflow and 25 °C outside. `labs/thermal` computes the die temperature four times, each time with one more effect:
+
+```bash
+cd courses/c250-rf-hardware/labs/thermal
+make test
+python3 work/thermal.py
+```
+
+```text
+room 25 C, 14 CFM, 0 m: chip 43 W at 25 C, rest of the board 40 W
+  top path only, room air                71.9 C
+  + air already warmed by the board      77.0 C
+  + the board as a second path           75.1 C
+  + leakage at the real temperature      81.8 C
+```
+
+1. **The simple sum.** Room temperature, plus 43 W through lid, TIM and heatsink. This is what people write on a slide.
+2. **The air is not room air.** By the time it reaches the heatsink it has passed the rest of the board and taken 40 W along. At 14 CFM that is 5 °C. If the RFSoC stands first in the airflow you save them, and the parts behind it pay.
+3. **The board is a second way out**, through θJB and the board's own surface. Here it takes 2 W and helps by 2 °C. But it works in both directions. If the regulators around the chip make the board hotter than the die, heat flows **into** the chip.
+4. **Leakage.** Transistors leak even when they do nothing, and they leak more when hot. In this example 5 W at 25 °C has become 13 W at 82 °C. More heat makes the chip hotter still. The loop usually settles. When it does not, that is thermal runaway.
+
+The example's heatsink, board area and leakage are assumptions, written at the top of the lab's file. Yours come from the heatsink maker, your layout and AMD's Power Design Manager.
+
+<GutCheck
+  id="c250-gut-ignored-board"
+  title="25 degrees of margin"
+  ask="A slide from a design review. Same chip, same box as above. Do you sign off the thermal design?"
+  call="wrong"
+  callWhy={{believe: "The arithmetic is right. Ask what the air temperature is at the heatsink, and where the other 40 W of this box go.", check: "You have all the numbers to do it now. The lab's four lines show that the answer is about 82 °C, not 72."}}
+  reasons={[
+    "It uses room air and the chip alone. The board's 40 W warm the same air, and leakage at 80 °C adds several watts that the 25 °C power estimate does not show",
+    {text: "θJC should be 6.8 °C/W", why: "6.8 is for a chip with no heatsink. With one, θJC and the heatsink's own resistance are the right terms."},
+    {text: "Heatsinks work worse than their data sheets say", why: "They may. But two effects that are certain are missing already."},
+  ]}
+  reason={0}
+  tell="Any estimate that has only one source of heat in it describes a chip on an open bench. Ask three questions of every thermal slide: what is the air temperature at the fins, what else is in the box, and at which temperature was the power estimated? Here the real margin at 25 °C is 15 °C. At the 45 °C that the specification probably promises, there is none."
+>
+
+```text
+chip power (estimated at 25 C)             43 W
+heatsink + TIM + lid at 14 CFM             1.09 C/W
+room                                       25 C
+die = 25 + 43 x 1.09                       72 C
+limit (sensor)                             97 C
+margin                                     25 C      OK
+```
+
+</GutCheck>
+
+Now raise the room to 45 °C, an ordinary value for equipment in a rack:
+
+<Plot data={dieFlow} alt="Die temperature against airflow from 8 to 40 CFM. At 25 degrees room the full estimate falls from 105 to 60 degrees and the first estimate lies 6 to 16 degrees lower. At 45 degrees room the die is above the 97 degree line below about 20 CFM" caption="The lab's model. Each curve flattens: the first few CFM are worth a lot, the last few hardly anything." />
+
+At 6 CFM and 45 °C the lab prints `runs away` instead of a number. The leakage grows faster than the heatsink can follow. Real chips shut down before that, or should.
+
+<GutCheck
+  id="c250-gut-double-fan"
+  title="Twice the air, hardly any cooler"
+  ask="To gain margin, the airflow is doubled from 20 to 40 CFM. The die goes from 72 °C to 60 °C in the model. 'Half the thermal resistance should give half the rise,' says a colleague, 'so the heatsink must be badly mounted.' Do you believe the 60 °C?"
+  call="believe"
+  callWhy={{wrong: "Find out which parts of the resistance depend on air at all. The lid, the paste and the metal of the heatsink do not.", check: "A test is never wrong. But try the sum first: the rise above the room went from 47 to 35 °C, and the model explains it."}}
+  reasons={[
+    "Only the heatsink's surface gains from more air, and less than in proportion. Lid, TIM and the metal itself stay as they are",
+    {text: "The fan heats the air", why: "A little, a watt or two. Not enough to matter here."},
+    {text: "The temperature sensor is saturated", why: "60 °C is in the middle of its range."},
+  ]}
+  reason={0}
+  tell="Cooling has diminishing returns, and the noise does not: twice the speed is about eight times the fan power and far more sound. When the curve is flat, stop buying air. Improve the TIM, spread the heat with a better base, lower the power, or bring cooler air to the fins."
+>
+
+| Airflow | Die temperature, 25 °C room |
+| --- | --- |
+| 10 CFM | 94.1 °C |
+| 20 CFM | 72.3 °C |
+| 40 CFM | 60.2 °C |
+
+Computed by `python3 thermal.py --flow`.
+
+</GutCheck>
+
+## The number on the fan
+
+The CFM on a fan's label is its flow **in free air**, with nothing in front of it. The other number in its data sheet, the static pressure, is what it builds up when nothing flows at all. In your box it works somewhere in between: where the pressure it can build equals the pressure your box needs to push that much air through. The box's need grows with the square of the flow.
+
+<Plot data={fan} alt="Fan curve falling from 60 pascals at no flow to 40 CFM at no pressure. Two parabolas for the box cross it: an open box at about 22 CFM, and one with a blocked filter at 13 CFM" caption="An example fan and two boxes, computed. The crossing is the airflow you get." />
+
+The 40 CFM fan moves 22 CFM through this box, and 13 CFM once the filter is full of dust. So:
+
+- **Choose the fan at the crossing, not at the label.** For a first guess, count on half the free-air figure.
+- **Plan for the dirty filter.** It is the normal state of a filter.
+- **Two fans side by side help an open box. Two fans in a row help a tight one.** Side by side they add flow, in a row they add pressure.
+
+Fans obey simple laws when the speed changes and the box stays: flow goes with speed, pressure with speed squared, and power with speed cubed.
+
+<NumericAnswer
+  id="c250-fan-law"
+  title="Slow it down"
+  prompt="A fan takes 6 W at full speed. You run it at 60% speed. About how much power does it take, in watts?"
+  answer={1.3}
+  tolerance={0.05}
+  unit="W"
+  traps={[
+    {value: 3.6, why: "Power does not go with speed. It goes with flow times pressure, so with the cube."},
+    {value: 2.16, why: "That is the square, which is the law for pressure."},
+  ]}
+  explain="6 × 0.6³ = 1.3 W, for 60% of the airflow. This is why a larger fan that turns slowly beats a small one at full speed, and why you hear the difference."
+/>
+
+### Thin air
+
+Fans move volume, and heat needs mass. At 3000 m the air has about 70% of its sea-level density in the same warm room, so the same CFM carry 30% less heat and the heatsink works worse too:
+
+```bash
+python3 work/thermal.py --altitude 3000
+```
+
+```text
+room 25 C, 14 CFM, 3000 m: chip 43 W at 25 C, rest of the board 40 W
+  top path only, room air                82.7 C
+  + air already warmed by the board      90.1 C
+  + the board as a second path           84.5 C
+  + leakage at the real temperature      95.5 C
+```
+
+From 82 to 96 °C with nothing changed but the address. Observatories and mountain relay stations are exactly where RFSoCs end up.
+
+## The box itself
+
+Good boxes look alike because the same few rules shape them:
+
+- **One path for the air**, from an inlet, past the parts in order of how cool they must stay, to an outlet. Air takes the easiest way, so close the gaps beside the heatsink. Air that flows around the fins cools nothing.
+- **Inlet and outlet of similar size**, each with at least the open area of the fan. Keep them apart, or the box breathes its own exhaust.
+- **Hot parts in reach.** Regulators, clock chips and RF amplifiers have limits too. A large copper area or a thermal pad to the lid often does for them.
+- **Openings let radio waves through as well as air.** A honeycomb or a field of small deep holes passes air and blocks RF. [Module 6](./06-emi-fixtures.mdx) gives the sizes.
+- **Derate everything else.** A power supply that delivers its full rating at 50 °C often allows only half of it at 70 °C. Read its derating curve at the temperature **inside** your box.
+
+Several companies make enclosures for RFSoC boards, and Apexia, which publishes this course, is one of them. Whatever you buy or build, ask for a measured die temperature, at a stated power, airflow and room temperature.
+
+## Measure the finished unit
+
+A budget ends when you can measure. The simplest useful experiment needs two power levels and no thermometer except the chip's own:
+
+1. Run the board at low power until the die temperature stops moving. That takes ten to thirty minutes. Note die temperature and power.
+2. Load the logic until it draws much more. Wait again. Note both.
+3. Divide the differences.
+
+$$
+\theta_\text{effective} = \frac{T_2 - T_1}{P_2 - P_1}
+$$
+
+The sensor's offset error is the same in both readings and drops out. So does an unknown air temperature, as long as it did not change.
+
+<NumericAnswer
+  id="c250-two-point"
+  title="Two readings"
+  prompt="At 20 W the die reads 49 °C. At 40 W it reads 71 °C. The room stayed at 25 °C. What die temperature do you expect at 50 W?"
+  answer={82}
+  tolerance={0.5}
+  unit="°C"
+  traps={[
+    {value: 88.8, why: "That scales 71 °C with the power. Temperature is not proportional to power, only its rise above the air is, and the air inside is not at 0 °C."},
+    {value: 82.5, why: "That takes the rise above the room at 40 W and scales it. Close, but the two readings show that at no power the die would sit at 27 °C, not 25."},
+  ]}
+  explain="(71 − 49) / (40 − 20) = 1.1 °C/W, and 71 + 10 × 1.1 = 82 °C. The line meets zero power at 27 °C: the chip's surroundings are 2 °C above the room, because other parts warm them."
+/>
+
+Feed the result back. Vivado's power report uses this one number for the whole cooling system, so that its leakage figure is right for your box. From AMD's application note XAPP1377, with a local air temperature of 44.6 °C and 3.4 °C/W:
+
+```tcl
+set_operating_conditions -ambient_temp 44.6 -thetaja 3.4
+```
+
+<FieldNote>XAPP1377 describes the calculation in words as power divided by temperature rise, which is upside down. The unit settles it: °C per watt can only be degrees divided by watts. When a formula and its unit disagree, believe the unit, in AMD's documents and in your own.</FieldNote>
+
+<Limits id="c250-theta-effective" />
+
+<Quiz
+  id="c250-thermal-debug"
+  title="Something is hot"
+  questions={[
+    {
+      prompt: "A unit that ran at 75 °C for months now reads 90 °C at the same load and room temperature. What do you look at first?",
+      choices: [
+        {text: "The heatsink's material", why: "Aluminium does not change in a few months."},
+        "The air filter, then the fan's speed",
+        {text: "The chip's sensor", why: "Possible and rare. Airflow problems are common and take a minute to check."},
+      ],
+      answer: 1,
+      explain: "Airflow is the part that ages. After the filter and the fan, look for a cable that has moved into the air path, and then at the TIM, which can dry out.",
+    },
+    {
+      prompt: "You take the lid off the box to have a look, and the die gets hotter. Why?",
+      choices: [
+        "The fan now pulls air through the open top instead of past the heatsink",
+        {text: "Room light warms the board", why: "A watt at most, and usually far less."},
+        {text: "It cannot be: open boxes run cooler", why: "With natural convection, yes. With a fan, the lid is part of the air duct."},
+      ],
+      answer: 0,
+      explain: "Forced air needs walls. Do thermal tests with the box closed, exactly as it will be used.",
+    },
+  ]}
+/>
+
+<Ask id="c250-ask-thermal" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/thermal`.
+- [ ] You changed `BOARD_W` to 90 and can explain what the board path does then.
+- [ ] You can do 1.78 × watts / CFM in your head.
+- [ ] For a board you can reach, you have two temperature and power readings and the °C/W that they give.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `two_paths` gives a die cooler than the air | A sign: heat from die to board is (Tj − Tb) / θJB in both equations | Check that the watts through the top and off the board add up to the total |
+| `settle` never returns | You loop until the numbers are exactly equal | Stop when a step is smaller than 0.000001 °C, and stop above a limit |
+| The air rise is 2000 times too small | Cubic feet per minute used as cubic metres per second | Multiply CFM by `CFM`, which is 4.72×10⁻⁴ |
+| On a board: temperature still climbs after an hour | The box warms the room, or warms its own inlet | Measure the air at the inlet, not on the wall |
+
+<details>
+<summary>The starter: <code>labs/thermal/work/thermal.py</code></summary>
+
+<CodeBlock language="python" title="labs/thermal/work/thermal.py">{starter}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- The die may reach 100 °C. With the sensor's error, 97 °C is the most you may read.
+- The heatsink and the air are the budget. θJC is small change, and θJA only proves that you need a heatsink.
+- Air warms by 1.78 × watts / CFM. Count every watt in the box that the air meets before it reaches the chip.
+- A first estimate that ignores the board and the leakage is about 10 °C too low in our example, and worse at high room temperatures.
+- A fan delivers what the crossing of two curves says, often half of its label.
+- Two power levels and the chip's own sensor give you the true °C/W.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1075, Zynq UltraScale+ packaging and pinouts, v1.13 (thermal resistance data for FFVG1517, pressure range, advice against using the values for simulation). AMD <a href="https://docs.amd.com/r/en-US/xapp1377-heatsinks-thermal">XAPP1377</a>, Designing thermal solutions for AMD embedded devices (interface materials, effective θJA, the Vivado constraint). AMD DS926 (junction temperature range, sensor error). The air formula uses 1.184 kg/m³ and 1007 J/(kg °C) at 25 °C. The fan, the heatsink, the board's 1 °C/W and the leakage that doubles every 40 °C are example values, chosen for the lab. The Vivado command has not been run for this page.</>}
+/>

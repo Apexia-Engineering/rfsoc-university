@@ -49,7 +49,7 @@ AMD's quick start uses DAC tile 0, channel 0 into ADC tile 0, channel 0, at 200 
 1. Power off. Carlisle cables on **JHC1** (DACs) and **JHC5** (ADCs).
 2. The first pair of leads from JHC1, `0_228`, to the P and N SMAs of a 10 MHz to 1 GHz circuit on the **DAC** side.
 3. The first pair from JHC5, `0_224`, to a 10 MHz to 1 GHz circuit on the **ADC** side.
-4. A kit SMA cable between the two single-ended SMAs. AMD's picture uses **J13** and **J17**.
+4. A kit SMA cable between the two single-ended SMAs. AMD's steps use the circuits that end in **J13** and **J17**. The other low-band circuit on each side is the same.
 5. Power on. Double-click DAC tile 0, then DAC 0, and press **Generate**. Double-click ADC tile 0, then the first ADC, and press **Acquire**.
 
 No DC blocks are needed here, because the balun circuits contain them. A kit low-pass filter in the cable removes the DAC's image above 2500 MHz and gives a cleaner picture.
@@ -68,13 +68,22 @@ AMD's quick start pages show what this setup gave them. These are the readings i
 
 Learn these by heart, roughly. A fresh Gen 3 board in a plain loopback gives you **an SNR in the fifties and an SFDR in the sixties**. They are not records. They are what a healthy board gives without trying.
 
+FundA is also the first real measurement you can hold against the budget from [module 2](./02-power-fans-levels.mdx). Ask the planner for the same path, with the DAC at full scale:
+
+```bash
+cd courses/s7-zcu208-216-bringup/labs/xm655-planner
+python3 xm655.py --freq 200 --budget --gain 0.7071 --path low low
+```
+
+It predicts −2.75 dBFS at the ADC with typical baluns. AMD read −1.54 and −1.80, about 1 dB better. That is how good a budget made from data sheets is: trust it to a decibel or two, never to a tenth. (The planner's last line, for complex captures, does not apply here. This tool shows real samples.)
+
 <GutCheck
   id="s7-gut-eval-numbers"
   title="Only 55 dB from a 14-bit converter?"
   call="believe"
   callWhy={{
     check: "You could compare it with the data sheet, and it would agree. These are normal numbers for a wideband converter.",
-    wrong: "Fourteen ideal bits would give 86 dB, but no converter at this speed has fourteen ideal bits. Its own noise sets the limit, and 55 dB over 2.2 GHz is close to what the data sheet promises.",
+    wrong: "Fourteen ideal bits would give 86 dB, but no converter at this speed has fourteen ideal bits. Its own noise sets the limit, and DS926's noise figure for this tile comes to about 61 dB over 2.2 GHz for the ADC alone.",
   }}
   reasons={[
     "A converter this fast is limited by its own noise, and the tool counts that noise over the whole 2.2 GHz band",
@@ -82,7 +91,7 @@ Learn these by heart, roughly. A fresh Gen 3 board in a plain loopback gives you
     {text: "The Hann window throws away 31 dB", why: "A Hann window costs 1.8 dB of noise bandwidth, not 31."},
   ]}
   reason={0}
-  tell="Turn SNR into noise in each hertz before you judge it: 55 dB over 2212 MHz is −55 − 93.4 = −148.4 dBFS/Hz. DS926 gives −154 for this tile with a clean source. The loopback adds the DAC's own noise, so a few decibels worse is right."
+  tell="Turn SNR into noise in each hertz before you judge it: 55 dB over 2212 MHz is −55 − 93.4 = −148.4 dBFS/Hz, or about −150 with the window's 1.8 dB taken off. For a strong tone near this frequency DS926 gives −154 as typical and −150.4 as its limit, with a clean source. This source is a DAC with no filter behind it, so some of its noise folds in from higher zones. Four decibels worse than typical is believable. Fourteen would not be."
 >
 
 ```text
@@ -115,7 +124,7 @@ Readings from the acquisition screenshot in AMD's ZCU208 quick start.
 
 ### The window setting changes everything
 
-UG1309 has one line you must not miss: the metrics are only valid for a coherent tone with no window. Coherent here means that a whole number of cycles fits in the capture. The tool helps by moving your 200 MHz to the nearest frequency that fits. If the tone comes from a generator of your own, nothing moves it, and then you need a window.
+UG1309 has one line you must not miss: the metrics are only valid for a coherent tone with no window. Coherent here means that a whole number of cycles fits in the capture. The tool helps by moving your 200 MHz to a frequency that fits: in both of AMD's screenshots the tone sits at 202.5 MHz, which is exactly bin 375 on the ZCU208. If the tone comes from a generator of your own, nothing moves it, and then you need a window.
 
 <GutCheck
   id="s7-gut-no-window"
@@ -213,7 +222,9 @@ ADC 227   state 15  running;  PLL locked
 all tiles running
 ```
 
-`--fake` starts a pretend board on your own computer, so you can try it now. With a real one, close the Windows program first and run `python3 rftool_client.py --board zcu216`. Try `--send "GetPLLLockStatus 0 2"` too: type 0 is ADC, 1 is DAC, and the second number is the tile, 0 to 3.
+`--fake` starts a pretend board on your own computer, so you can try it now. With a real one, close the Windows program first and run `python3 rftool_client.py --board zcu216`. Try `--send "GetPLLLockStatus 0 2"` too, on either board: type 0 is ADC, 1 is DAC, and the second number is the tile, 0 to 3. The last number of the answer is 2 for locked and 1 for not.
+
+**Send only commands that begin with `Get`** until you know the hardware well. They read. The `Set` commands and `RfclkWriteReg` change real settings, the DAC's output current among them, and nothing asks whether you are sure.
 
 The **state** column is the most useful number on the board when something is wrong. Each tile starts up through a fixed list of steps, numbered 0 to 15, and stops at the first one it cannot finish. The number says what it is waiting for.
 
@@ -261,6 +272,7 @@ The **state** column is the most useful number on the board when something is wr
 - If a number changes when you change the window, it was never about the converter.
 - The XM650 at 4700 MHz tests every channel without touching a cable. Look for it at 276.3 MHz.
 - A tile's state number names what it is waiting for.
+- Commands that begin with `Get` are safe. The others change the hardware.
 
 <details>
 <summary>The client: <code>labs/rftool-client/rftool_client.py</code></summary>
@@ -271,5 +283,5 @@ The **state** column is the most useful number on the board when something is wr
 
 <Sources
   from={{}}
-  note={<>AMD, <a href="https://docs.amd.com/r/en-US/ug1433-zcu216-rfsoc-eval-tool">UG1433</a> (protocol, ports, commands) and <a href="https://docs.amd.com/r/en-US/ug1309-rf-data-converter-interface">UG1309</a> (menus, metric definitions, the note on coherent tones). AMD's quick starts for the <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/569017820">ZCU208</a> and the <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/246153525">ZCU216</a> (setup steps and the screenshots quoted here), <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/769229009">network details</a>, and its <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/799015000">multi-tile example</a> with the XM650 at 4700 MHz. AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269</a> (power-on states) and <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a> (noise spectral density).</>}
+  note={<>AMD, <a href="https://docs.amd.com/r/en-US/ug1433-zcu216-rfsoc-eval-tool">UG1433</a> (protocol, ports, commands) and <a href="https://docs.amd.com/r/en-US/ug1309-rf-data-converter-interface">UG1309</a> (menus, metric definitions, the note on coherent tones). AMD's quick starts for the <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/569017820">ZCU208</a> and the <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/246153525">ZCU216</a> (setup steps and the screenshots quoted here), <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/769229009">network details</a>, and its <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/799015000">multi-tile example</a> with the XM650 at 4700 MHz. AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269</a> (power-on states) and <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a> (noise spectral density, typical and limit).</>}
 />

@@ -90,7 +90,21 @@ def live(loop: Loop) -> list[Op]:
 
 
 def place(ops: list[Op], ii: int, usable: float, ports: dict[str, int], pipelined: bool) -> dict[str, tuple[int, float]] | None:
-    """Give every operation the earliest clock that all its rules allow, or None if this II cannot work."""
+    """Give every operation the earliest clock that all its rules allow, or None if this II cannot work.
+
+    With II clocks for each iteration a multiplier can do II products, so first try the fewest that could
+    do the work, and take more only if that cannot be scheduled. That is the binding step. A loop that is
+    not pipelined gets all it can use: HLS goes for speed first."""
+    n = sum(o.kind == "mul" for o in ops)
+    if not pipelined:
+        return try_place(ops, ii, usable, {**ports, MUL: n}, False)
+    return try_place(ops, ii, usable, {**ports, MUL: math.ceil(n / ii)}, pipelined) or try_place(ops, ii, usable, {**ports, MUL: n}, pipelined)
+
+
+MUL = "the multipliers"
+
+
+def try_place(ops: list[Op], ii: int, usable: float, limit: dict[str, int], pipelined: bool) -> dict[str, tuple[int, float]] | None:
     earliest = {o.name: (0, 0.0) for o in ops}
     for _ in range(4 * len(ops) + 4):
         start, busy = {}, {}
@@ -107,10 +121,11 @@ def place(ops: list[Op], ii: int, usable: float, ports: dict[str, int], pipeline
                     raise ValueError(f"'{o.name}' needs {delay} ns and a clock has only {usable:.2f} ns to use")
             if clocks:
                 ns = 0.0 if ns == 0.0 else ns            # its inputs are registered where it starts
-            if o.memory:
-                for _ in range(ii):                      # every II clocks the same ports are wanted again
-                    slot = (o.memory, cycle % ii if pipelined else cycle)
-                    if busy.get(slot, 0) < ports.get(o.memory, 2):
+            needs = MUL if o.kind == "mul" else o.memory
+            if needs:
+                for _ in range(ii):                      # every II clocks the same unit is wanted again
+                    slot = (needs, cycle % ii if pipelined else cycle)
+                    if busy.get(slot, 0) < limit[needs]:
                         break
                     cycle, ns = cycle + 1, 0.0
                 else:
@@ -273,7 +288,7 @@ KERNELS = {"energy": energy, "forgotten": forgotten, "window": window, "window2"
 # ---------------------------------------------------------------- printing
 def table(loop: Loop, res: Result) -> str:
     ops = live(loop)
-    wide = max(len(o.name) for o in ops)
+    wide = max(9, *(len(o.name) for o in ops))
     rows = ["  ".join([f"{'operation':<{wide}}", "kind ", *(f"{c:>3}" for c in range(res.depth))])]
     for o in ops:
         c, _ = res.start[o.name]

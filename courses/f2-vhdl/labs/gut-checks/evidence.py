@@ -38,6 +38,7 @@ class Case:
     generics: list[list[str]] = field(default_factory=lambda: [[]])  # one run for each list
     synth: str = ""  # also synthesize this entity, and show the command
     status: bool = False  # also show the run command and its exit status
+    same_netlist: str = ""  # the lab design that must give the same netlist as the edited one
 
 
 PROBE = """
@@ -85,7 +86,8 @@ CASES: dict[str, Case] = {
     ),
     "same-time": Case(["gut-checks/rtl/mux2_gates.vhd"], "tb_mux2"),
     # Module 5: op is missing from the sensitivity list.
-    "stale": Case(["operators/solution/alu8.vhd"], "tb_alu_op", [("process (all)", "process (a, b)")]),
+    "stale": Case(["operators/solution/alu8.vhd"], "tb_alu_op", [("process (all)", "process (a, b)")],
+                  same_netlist="operators/solution/alu8.vhd"),
     # Module 6: comparing raw vectors, and an adder that wraps as specified.
     "raw-compare": Case(
         ["operators/solution/alu8.vhd"], "tb_alu_lt", [("if signed(a) < signed(b) then", "if a < b then")]
@@ -240,6 +242,11 @@ def run(name: str) -> str:
         out += said
     if case.status:
         out = f"$ ghdl -r {STD} {case.tb} --assert-level=error\n{out}$ echo $?\n{code}\n"
+    if case.same_netlist:
+        good = LABS / case.same_netlist
+        netlists = [call("synth", STD, "--out=verilog", str(f), "-e", good.stem) for f in (names[0], good)]
+        if netlists[0][0] or netlists[0] != netlists[1]:
+            raise SystemExit(f"{name}: synthesis no longer gives the same netlist as {case.same_netlist}")
     if case.synth:
         args = ["synth", STD, names[0], "-e", case.synth]
         out += f"\n$ ghdl {' '.join(args)}\n" + call(*args)[1]

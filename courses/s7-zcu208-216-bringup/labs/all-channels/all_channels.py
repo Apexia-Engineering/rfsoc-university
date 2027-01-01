@@ -76,7 +76,7 @@ def judge(channels: list[Channel]) -> tuple[list[tuple[Channel, str, str]], list
         for c in group:
             rows.append((c, *_one(c, ref)))
         if len(levels) >= 3 and levels[-1] - levels[0] < TOO_EQUAL_DB:
-            problems.append(f"{len(levels)} channels agree to {levels[-1] - levels[0]:.3f} dB: you are probably "
+            problems.append(f"{len(levels)} channels agree to {levels[-1] - levels[0]:.4f} dB: you are probably "
                             "reading one channel several times")
     same: dict[bytes, list[str]] = {}
     for c in channels:

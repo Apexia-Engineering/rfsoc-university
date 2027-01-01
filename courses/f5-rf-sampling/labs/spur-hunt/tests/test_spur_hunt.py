@@ -49,8 +49,8 @@ def test_gain_images_keep_their_size_and_timing_images_grow_with_frequency(f):
     pattern = np.array([1.0, -1.0] * 4)                 # every other sub-ADC: one image, at f + 4 fs/8
     for adc, expected in ((rfs.Adc(gains=1 + 1e-3 * pattern), -60.0),
                           (rfs.Adc(skews_fs=50 * pattern), 20 * math.log10(2 * math.pi * f * 1e6 * 50e-15))):
-        _, p = rfs.spectrum(adc.sample([(f, 0.0)], n))
-        assert rfs.line_level(p, image) == pytest.approx(expected, abs=0.1)
+        _, p = rfs.spectrum(adc.sample([(f, -3.0)], n))      # below full scale, so nothing clips
+        assert rfs.line_level(p, image) + 3 == pytest.approx(expected, abs=0.1)
 
 
 @pytest.fixture(scope="module")

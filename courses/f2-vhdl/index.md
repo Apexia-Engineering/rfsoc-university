@@ -32,5 +32,5 @@ Take them in order: each builds on the one before.
 Modules 1 to 14 and 17 adapt *Free Range VHDL* by Bryan Mealy and Fabrizio Tappero (CC BY-SA 3.0) and *FPGAs with VHDL: First Steps* by Helen DeBlumont, used and adapted with her permission. Each page names the chapters it draws on. The examples, labs and exercises are new, and the course updates both books to VHDL-2008, current Vivado and Zynq UltraScale+. Modules 15 and 16 are Apexia additions.
 
 :::note[Status]
-**In review.** Every lesson is written, and CI runs every lab and proves every puzzle answer on each change. If something did not work for you, [report it](https://github.com/Apexia-Engineering/rfsoc-university/issues/new?template=lesson-error.yml) with the message you saw.
+**In review.** Every lesson is written. On each change, CI runs every simulation lab, proves every puzzle answer, and checks that the gut checks still show what the tools print. Two things are still open: a run of module 17's Vivado build, and a read-through by an engineer. If something did not work for you, [report it](https://github.com/Apexia-Engineering/rfsoc-university/issues/new?template=lesson-error.yml) with the message you saw.
 :::

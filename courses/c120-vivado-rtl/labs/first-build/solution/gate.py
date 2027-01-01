@@ -7,7 +7,7 @@
 
 numbers.json comes from c120::numbers in labs/tcl/c120.tcl. A value Vivado could not give is null.
 expect.json is what you worked out before the build: one number of registers, or [lowest, highest]
-where the tool has a choice, and the block RAMs if the design has any. Exit code 0: go. Exit code 1: stop.
+where the tool has a choice, and the same for block RAMs if the design has any. Exit code 0: go. Exit code 1: stop.
 """
 from __future__ import annotations
 
@@ -49,12 +49,12 @@ def judge(n: dict, expect: dict) -> list[str]:
         reasons.append(f"setup slack {n['wns']} ns is as long as the slowest clock's whole period")
 
     # 4. Is the design still in there, and did Vivado use everything you gave it?
-    want = expect["core_registers"]
-    low, high = want if isinstance(want, list) else (want, want)
-    if not low <= n["core_registers"] <= high:
-        reasons.append(f"{n['core_registers']} registers in the core, {want} expected")
-    if n["core_bram36"] != expect.get("core_bram36", n["core_bram36"]):
-        reasons.append(f"{n['core_bram36']} block RAMs in the core, {expect['core_bram36']} expected")
+    for key, what in (("core_registers", "registers"), ("core_bram36", "block RAMs")):
+        if key in expect:
+            want = expect[key]
+            low, high = want if isinstance(want, list) else (want, want)
+            if not low <= n[key] <= high:
+                reasons.append(f"{n[key]} {what} in the core, {want} expected")
     if n["critical_warnings"] > 0:
         reasons.append(f"{n['critical_warnings']} critical warnings")
     return reasons

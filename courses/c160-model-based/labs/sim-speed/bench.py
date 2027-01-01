@@ -6,14 +6,15 @@
     python3 bench.py                 about half a minute
     python3 bench.py --rate 307.2    compare with another sample rate, in MSPS
 
-All four return the same checksum, so all four did the same work.
+All four return the same checksum, so all four did the same work. The time is processor time,
+which on a quiet machine is the time you wait, and on a busy one is less.
 """
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
@@ -72,16 +73,22 @@ def verilator_way(n: int) -> int:
     return int(subprocess.run([BUILD / "obj/Vfir_core", str(n)], check=True, text=True, capture_output=True).stdout)
 
 
-WAYS = {"NumPy, whole array at once": (numpy_way, 2_000_000), "Python, sample by sample": (loop_way, 50_000),
-        "Icarus, event by event": (icarus_way, 50_000), "Verilator, compiled": (verilator_way, 2_000_000)}
+WAYS = {"NumPy, whole array at once": (numpy_way, 20_000_000), "Python, sample by sample": (loop_way, 50_000),
+        "Icarus, event by event": (icarus_way, 50_000), "Verilator, compiled": (verilator_way, 20_000_000)}
 
 
-def speed(name: str, scale: float = 1.0) -> tuple[float, int, int]:
+def cpu() -> float:
+    """Seconds of processor time so far, this process and the programs it has run."""
+    return sum(os.times()[:4])
+
+
+def speed(name: str, scale: float = 1.0) -> float:
+    """Samples per second of processor time."""
     fn, n = WAYS[name]
     n = max(200, int(n * scale))
-    t0 = time.perf_counter()
-    got = fn(n)
-    return n / (time.perf_counter() - t0), got, n
+    t0 = cpu()
+    fn(n)
+    return n / max(cpu() - t0, 0.01)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -91,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     build()
     print(f"{'':<28}{'samples a second':>17}{'of real time':>14}{'one second takes':>18}")
     for name in WAYS:
-        rate, _, _ = speed(name)
+        rate = speed(name)
         slow = a.rate * 1e6 / rate
         took = f"{slow:.0f} s" if slow < 120 else f"{slow / 60:.0f} min" if slow < 7200 else f"{slow / 3600:.1f} h"
         print(f"{name:<28}{rate:>17,.0f}{'1/' + format(slow, ',.0f'):>14}{took:>18}")

@@ -27,6 +27,7 @@ catalog:
 
 lessons:
 	node site/scripts/check-lessons.mjs --all
+	node site/scripts/test-explorers.mjs
 
 labs:
 	$(PYTHON) tools/run_labs.py --ci sim

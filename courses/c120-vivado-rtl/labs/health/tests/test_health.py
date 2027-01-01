@@ -15,7 +15,7 @@ CAUGHT_BY = {
     "stuck-q": {"alive", "I and Q"},
     "q-is-i": {"I and Q"},
     "bytes-swapped": {"wrapping"},
-    "unsigned": {"wrapping", "continuity"},
+    "unsigned": {"wrapping", "continuity", "lanes"},   # one cause, three symptoms
     "shifted-right": {"alignment"},
     "lanes-reversed": {"lanes"},
     "lane-late": {"lanes"},

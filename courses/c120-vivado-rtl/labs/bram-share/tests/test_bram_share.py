@@ -31,10 +31,10 @@ def test_logic():
     c120lab.run(LAB, CORE, "bram_share", "cocotb_bram_share")
 
 
-def test_it_fits_in_two_block_rams():
+def test_it_becomes_block_ram():
     got = c120lab.cells([c120lab.source(LAB, n) for n in CORE], "bram_share", LAB / "build" / c120lab.hdl() / "cells")
     expect = json.loads((LAB / "expect.json").read_text())
-    assert got["ramb36"] + got["ramb18"] / 2 == expect["core_bram36"]
+    assert expect["core_bram36"][0] <= got["ramb36"] + got["ramb18"] / 2 <= expect["core_bram36"][1]
     assert expect["core_registers"][0] <= got["registers"] <= expect["core_registers"][1]
 
 

@@ -16,6 +16,6 @@ def test_same_answer_four_ways():
 
 
 def test_array_beats_loop():
-    fast, _, _ = bench.speed("NumPy, whole array at once", 0.2)
-    slow, _, _ = bench.speed("Python, sample by sample", 0.2)
+    fast = bench.speed("NumPy, whole array at once", 0.2)
+    slow = bench.speed("Python, sample by sample", 0.2)
     assert fast > 5 * slow

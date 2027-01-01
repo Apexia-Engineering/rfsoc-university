@@ -17,9 +17,14 @@
 
 #include <cmath>
 
+#ifndef TWIDDLE_BITS
+#define TWIDDLE_BITS 18                                   // make compare TWIDDLES=12 tries fewer
+#endif
+
 typedef ap_fixed<24, 2, AP_RND_CONV, AP_WRAP> data_t;     // FFT data, Q2.22
-typedef ap_fixed<18, 2, AP_RND, AP_WRAP> twiddle_t;       // Q2.16, so 1.0 fits exactly
+typedef ap_fixed<TWIDDLE_BITS, 2, AP_RND, AP_WRAP> twiddle_t;  // Q2.16, so 1.0 fits exactly
 typedef ap_fixed<25, 3> wide_t;                           // a sum or difference of two data_t
+typedef ap_fixed<26 + TWIDDLE_BITS, 6> product_t;         // the sum of two wide_t * twiddle_t, exact
 typedef ap_uint<5> log2_t;                                // 0 to 16
 typedef ap_uint<30> count_t;                              // up to 4096 * 65536 samples, and a few
 
@@ -86,10 +91,10 @@ STAGE:
         y.re = halve<25, 3>(k == 0 ? old.re : old.im);
         y.im = halve<25, 3>(k == 0 ? old.im : wide_t(-old.re));
       } else {
-        const ap_fixed<44, 6> p_re = old.re * w_re[k] - old.im * w_im[k];
-        const ap_fixed<44, 6> p_im = old.re * w_im[k] + old.im * w_re[k];
-        y.re = halve<44, 6>(p_re);
-        y.im = halve<44, 6>(p_im);
+        const product_t p_re = old.re * w_re[k] - old.im * w_im[k];
+        const product_t p_im = old.re * w_im[k] + old.im * w_re[k];
+        y.re = halve(p_re);
+        y.im = halve(p_im);
       }
       keep.re = x.re;
       keep.im = x.im;

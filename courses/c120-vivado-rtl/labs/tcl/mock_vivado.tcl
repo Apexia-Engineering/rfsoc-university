@@ -149,6 +149,11 @@ proc make_wrapper {args} {
   close $f
 }
 
+# ---------------------------------------------------------------- IP outside the block design
+proc create_ip {args} { lassign [opts $args {}] o r; lappend ::ips [dict get $o -module_name] }
+proc get_ips {n} { if {$n ni $::ips} { mock_err "no IP $n" }; return $n }
+set ::ips {}
+
 # ---------------------------------------------------------------- runs and reports
 proc launch_runs {args} {
   set run [lindex $args 0]; set d $::folder/$::project.runs/$run; file mkdir $d
@@ -159,7 +164,7 @@ proc launch_runs {args} {
   set ::prop($run,STATUS) [expr {$run eq [mock_env STOPS none] ? "stopped by the mock" : "Complete!"}]
   if {$run eq "impl_1"} {
     set f [open $d/$::prop(sources_1,TOP).bit w]; puts $f bits; close $f
-    if {[lsearch $::files *debug*] >= 0} { set f [open $d/$::prop(sources_1,TOP).ltx w]; puts $f probes; close $f }
+    if {[llength $::ips]} { set f [open $d/$::prop(sources_1,TOP).ltx w]; puts $f probes; close $f }
     set h $::folder/$::project.gen/sources_1/bd/$::bd/hw_handoff; file mkdir $h
     set f [open $h/$::bd.hwh w]; puts $f hwh; close $f
   }

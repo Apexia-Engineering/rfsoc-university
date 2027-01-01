@@ -27,6 +27,10 @@ class Finding:
     ok: bool | None                     # None: cannot tell from this capture
     text: str
 
+    def __post_init__(self) -> None:
+        if self.ok is not None:
+            self.ok = bool(self.ok)     # a NumPy bool is not `True`
+
     def __str__(self) -> str:
         return f"{ {True: 'ok', False: 'LOOK', None: '?'}[self.ok]:5}{self.check:12}{self.text}"
 

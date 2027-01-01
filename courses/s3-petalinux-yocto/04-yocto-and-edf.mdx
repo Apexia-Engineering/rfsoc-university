@@ -1,0 +1,285 @@
+---
+title: "The Yocto path and AMD EDF-based platforms"
+sidebar_label: "4. Yocto and EDF"
+sidebar_position: 4
+description: Learn the five words you need to read a Yocto build, boot an EDF image on a ZCU208 without building anything, build your own for the RFSoC 4x2, and tell a fast build from a stuck one.
+tools: [vivado]
+weight: core
+matters: This is where AMD's Linux work happens now, and the Yocto Project is used far beyond AMD, so the skill moves with you.
+engineer_review: pending
+tool_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import buildEdf from '!!raw-loader!./labs/build-4x2/build_edf.sh';
+
+By the end of this module you can read a Yocto build's output, get Linux onto a ZCU208 or ZCU216 with no build at all, and start your own build for the RFSoC 4x2 with AMD's <Term>EDF</Term> layers.
+
+**You need:** the host from [module 1](./01-why-a-vm.mdx) with the packages from [module 2](./02-install-petalinux.mdx), or AMD's build container. For the 4x2, also the system device tree from [module 3](./03-project-from-xsa.mdx).
+
+## Five words
+
+- A **<Term>recipe</Term>** says how to build one thing: where its source is, how to compile it, what to install. U-Boot has one, the kernel has one, and so does every library.
+- A **<Term>Yocto layer</Term>** is a folder of recipes and settings. AMD has layers for its chips; you add one for your board. A later layer can change what an earlier one does, without editing it.
+- A **<Term>Yocto machine</Term>** is the board you build for, chosen with `MACHINE=`. It picks the processor options, the device tree and the boot files.
+- An **image** is a recipe too. It lists the packages that go into a root file system.
+- **<Term>BitBake</Term>** reads all of it, works out which task depends on which, and runs them.
+
+```mermaid
+flowchart LR
+  XSA[XSA from Vivado] --> SDT[sdtgen: system device tree]
+  SDT --> GMC[gen-machine-conf: a machine]
+  L1[AMD layers] --> BB[BitBake]
+  L2[Your layer] --> BB
+  GMC --> BB
+  BB --> BOOT[boot.bin]
+  BB --> IMG[Disk image: kernel and root file system]
+```
+
+If you know PetaLinux, this is the same work with the cover off:
+
+| PetaLinux | EDF |
+| --- | --- |
+| `petalinux-create` | `repo init` and `repo sync`, then a layer of your own |
+| `petalinux-config --get-hw-description` | `gen-machine-conf parse-sdt` |
+| `petalinux-config -c kernel` | `bitbake -c menuconfig virtual/kernel` |
+| `petalinux-config -c rootfs` | `IMAGE_INSTALL` in your layer or in `conf/local.conf` |
+| `petalinux-build` | `bitbake <image>` |
+| `petalinux-package boot` | `bitbake xilinx-bootbin` |
+| `project-spec/meta-user` | your layer |
+
+## Match the release
+
+EDF has its own release numbers, year and month, and each goes with one Vivado. Use the tag in the right column with `repo init`:
+
+| Hardware exported from | Manifest tag |
+| --- | --- |
+| Vivado 2025.2 | `amd-edf-rel-v25.11.1` |
+| Vivado 2026.1 | `amd-edf-rel-v26.06.1` |
+| Vivado 2026.2 | `amd-edf-rel-v26.11` |
+
+The `v26.11` release also moves to a new Yocto series, with the larger memory minimum from module 1, and some commands in it differ. Read the EDF pages for your release: the address of each page has the release in it.
+
+## The fastest way: build nothing
+
+<Tabs groupId="board">
+<TabItem value="zcu208" label="ZCU208 and ZCU216" default>
+
+AMD publishes a ready disk image for each, on the [EDF downloads page](https://edf.docs.amd.com/en/latest/downloads-and-release-notes.html) under **Evaluation Board Disk Images**. It holds everything, from the FSBL to the root file system. The ZCU208 has one from `v26.06` on, the ZCU216 from `v26.11`. Use a card of 16 GB or more.
+
+```bash
+lsblk -d -o NAME,SIZE,MODEL,TRAN             # find the card: see S4, module 2
+xz -dc edf-platform-disk-image-*zcu208*.wic.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
+```
+
+Set the board to boot from SD, connect the serial port at 115200 baud and switch on. Log in as `amd-edf`. It makes you choose a password the first time, and SSH refuses you until you have done that.
+
+</TabItem>
+<TabItem value="4x2" label="RFSoC 4x2">
+
+AMD publishes no EDF image for the RFSoC 4x2. Your two choices are the PYNQ image from [S4](../s4-pynq-bringup/02-flash-the-image.mdx), whose boot files were built with EDF, and your own build below.
+
+An image for another board will not do, even one with the same chip. The processor would start with the wrong DDR settings and the wrong pins.
+
+</TabItem>
+</Tabs>
+
+## Build your own
+
+Get the layers, with `repo`, a small tool that checks out many Git repositories at once:
+
+```bash
+mkdir -p ~/bin ~/yocto/edf && cd ~/yocto/edf
+curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo && chmod a+x ~/bin/repo
+export PATH=~/bin:$PATH
+git config --global user.name "Your Name" && git config --global user.email "you@example.com"
+repo init -u https://github.com/Xilinx/yocto-manifests.git \
+    -b refs/tags/amd-edf-rel-v26.06.1 -m default-edf.xml
+repo sync
+source edf-init-build-env
+```
+
+The last command puts you in `build/`, with `conf/local.conf` and `conf/bblayers.conf` written for you. Run it in every new terminal.
+
+<Tabs groupId="board">
+<TabItem value="zcu208" label="ZCU208" default>
+
+AMD's layers already know this board, so no hardware export is needed. The boot files and the disk image are two builds, because one disk image serves every RFSoC board:
+
+```bash
+MACHINE=zynqmp-zcu208-sdt-full bitbake xilinx-bootbin
+MACHINE=amd-cortexa53-common   bitbake edf-linux-disk-image
+```
+
+Results land in `tmp/deploy/images/<machine>/`. [Module 5](./05-boot-bin-and-sd-card.mdx) puts the two together on one card.
+
+</TabItem>
+<TabItem value="4x2" label="RFSoC 4x2">
+
+There is no machine for the 4x2, so make one from your system device tree. `make edf` in `labs/build-4x2` runs this script. Like the rest of that lab, it is written from the documentation and not yet run:
+
+<CodeBlock language="bash" title="labs/build-4x2/build_edf.sh">{buildEdf}</CodeBlock>
+
+`gen-machine-conf` reads the system device tree and writes a machine into a layer of your own. The name must not be one that AMD's layers already use, or BitBake takes theirs. The PYNQ project builds its 4x2 boot files the same way, and [its script](https://github.com/Xilinx/PYNQ/blob/master/sdbuild/scripts/build_edf_boot.sh) is the best public example.
+
+</TabItem>
+</Tabs>
+
+<Quiz
+  id="s3-edf-two-machines"
+  title="Two machines for one board"
+  questions={[
+    {
+      prompt: "For a ZCU208 you build `xilinx-bootbin` for `zynqmp-zcu208-sdt-full` and the disk image for `amd-cortexa53-common`. Why two machines?",
+      choices: [
+        {text: "To build faster on two computers", why: "Both run one after the other on the same computer."},
+        "The boot files depend on the board, and the kernel and root file system only on the processor",
+        {text: "One is for the processor and one for the programmable logic", why: "Both are for the A53 processors. The logic comes from your bitstream."},
+      ],
+      answer: 1,
+      explain: "DDR settings, pins and the device tree belong to one board. A program compiled for a Cortex-A53 runs on any of them, so AMD builds that part once for all.",
+    },
+  ]}
+/>
+
+## Why the second build takes minutes
+
+Every task gets a fingerprint: a number worked out from its recipe, its settings, its source and the fingerprints of everything it depends on. Finished results are kept under that number in the **<Term>shared state cache</Term>**. Before BitBake runs a task it looks for its fingerprint, first on your disk, then on AMD's server. If it is there, the result is copied and the task is skipped.
+
+So the time a build takes depends on **how much hangs on what you changed**, and not on how big the change was.
+
+| You change | What is built again |
+| --- | --- |
+| Your own program | The program, its package and the image |
+| A line in your device tree | The device tree and `boot.bin` |
+| A kernel option | The kernel, its modules, and whatever is built against them |
+| The compiler, or a processor flag in the machine | Almost everything |
+
+BitBake tells you what it found, before it starts. This line is from AMD's example of a first PetaLinux build for a large board:
+
+```text
+Sstate summary: Wanted 7412 Local 0 Mirrors 5469 Missed 1943 Current 0 (73% match, 0% complete)
+```
+
+*Wanted* is the number of results it looked for. *Local* came from your disk, *Mirrors* from the network, and *Missed* must be built here. *Current* is what this build folder already has in place.
+
+<NumericAnswer
+  id="s3-sstate-percent"
+  title="Read the summary"
+  prompt="A first build prints `Sstate summary: Wanted 3200 Local 0 Mirrors 2368 Missed 832 Current 0`. What match percentage does it report, to the nearest whole percent?"
+  answer={74}
+  tolerance={0.6}
+  unit="%"
+  traps={[
+    {value: 26, why: "That is the missed share: 832 / 3200."},
+    {value: 285, why: "That is found over missed. Divide what was found by what was wanted."},
+  ]}
+  explain="(0 + 2368) / 3200 = 74%. The other 832 results are your waiting time."
+/>
+
+<Limits id="s3-sstate-match" />
+
+## Suspiciously fast, and apparently stuck
+
+New users misjudge both. Here is how to tell.
+
+<GutCheck
+  id="s3-gut-fast-build"
+  title="Forty seconds"
+  call="believe"
+  callWhy={{
+    check: "The check is already on the screen: the summary says how many tasks ran, and that the rest did not need to.",
+    wrong: "A build that did nothing would say that everything was current. This one ran nine tasks, which is about right for a one-line change in a device tree.",
+  }}
+  reasons={[
+    {text: "It said all succeeded, so it must be right", why: "It always says that when nothing failed. What convinces you is the number of tasks that ran."},
+    "Nine tasks ran and the rest were reused, which fits a change to one small recipe",
+    {text: "The computer is fast", why: "No computer compiles a kernel and a root file system in 40 seconds. The work was not done again, and it did not have to be."},
+  ]}
+  reason={1}
+  tell="Subtract the two numbers. Attempted minus not rerun is what was really done. Zero means your edit did not reach the build, and that is the case to worry about: the file is in the wrong place, or the recipe does not list it."
+>
+
+You change one line in `board.dtsi` and build `xilinx-bootbin` again. It is back in 40 seconds. (An example in BitBake's format.)
+
+```text
+Sstate summary: Wanted 9 Local 0 Mirrors 0 Missed 9 Current 412 (0% match, 97% complete)
+NOTE: Executing Tasks
+NOTE: Tasks Summary: Attempted 1287 tasks of which 1278 didn't need to be rerun and all succeeded.
+```
+
+</GutCheck>
+
+Look at that `0% match`. After a small edit, the only results BitBake wants are the ones that changed, and of course nobody has those. On a second build, read *Current* and not the match.
+
+A **stuck** build is rarer than people think. The screen shows the running tasks with their times, and some take long: the kernel's compile, and the first big download. Before you press **Ctrl+C**, ask three questions:
+
+1. **Is the computer busy?** Run `top`. Compilers near 100% mean work is being done.
+2. **Is the log growing?** `tail -f` the task's own log. It is `temp/log.do_compile` in that recipe's folder under `tmp/work/`.
+3. **Is it a download?** A `do_fetch` task with an idle processor is waiting for the network. A proxy or firewall is the usual reason.
+
+<GutCheck
+  id="s3-gut-stuck"
+  title="Twenty-six minutes on one task"
+  call="check"
+  callWhy={{
+    believe: "A long compile keeps a processor busy. This task has used no processor at all.",
+    wrong: "Nothing has failed yet, and BitBake is still waiting on purpose. Find out what the task waits for before you kill it.",
+  }}
+  reasons={[
+    {text: "The kernel always takes this long", why: "The kernel's compile may. This task is do_fetch: it has compiled nothing."},
+    "A download with an idle processor is waiting for the network",
+    {text: "BitBake has crashed", why: "A crashed BitBake does not keep its clock running. It is waiting for a child process."},
+  ]}
+  reason={1}
+  tell="The name of the task says what it should be busy with. do_compile needs a processor and do_fetch needs a network. When the one it needs is idle, it is waiting, and it may wait for hours before it gives up and says so."
+>
+
+An example of the screen, in BitBake's format, with `top` open beside it:
+
+```text
+Currently  1 running tasks (2214 of 6840)  32% |##########                       |
+0: linux-xlnx-6.12+gitAUTOINC+3f587f532e-r0 do_fetch - 26m14s (pid 30518)
+
+top:  %Cpu(s):  0.4 us,  0.3 sy,  0.0 ni, 99.2 id,  0.1 wa
+```
+
+</GutCheck>
+
+<FieldNote>Once a build works, move the two caches out of the build folder: set `DL_DIR` and `SSTATE_DIR` in `conf/local.conf` to folders that all your builds share. Then deleting a broken build folder costs you minutes and not hours, and you will do it without fear.</FieldNote>
+
+When a build fails, scroll **up** to the first line that starts with `ERROR:`. It names the recipe, the task and a log file. The messages at the very end are often from other jobs that were told to stop.
+
+<Ask id="s3-ask-sstate" />
+
+## Check your work
+
+- [ ] You can say what a recipe, a layer, a machine and an image are, in your own words.
+- [ ] You know which manifest tag goes with your Vivado.
+- [ ] `tmp/deploy/images/<machine>/boot.bin` exists, or your ZCU208 booted AMD's ready image.
+- [ ] You built twice and compared the two task summaries.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `repo init` fails with `manifest '…' not available` | The file name after `-m` is not in that tag | Use `default-edf.xml`, and check the tag's spelling |
+| `The TMPDIR: … can't be located on nfs.` | The build folder is on a network drive | Build on a local disk, or point `TMPDIR` at one in `conf/local.conf` |
+| A layer `fails to parse` after you changed release | Layers and collections were renamed in `v26.11`, and the Yocto series changed | Start a fresh workspace for the new release, and read its migration notes |
+| The match is 0% on a first build | The cache server cannot be reached | `curl -I https://edf.amd.com/sswreleases/` from the same terminal; set `https_proxy` if you are behind one |
+| Linux on the 4x2 shows about 8 GB of memory | The generated machine still has the full-size high bank | The override in `board.dtsi` did not get in: see [module 3](./03-project-from-xsa.mdx) |
+
+## What to remember
+
+- Recipe, layer, machine, image, BitBake. Everything else is detail.
+- One EDF release goes with one Vivado release. The tag name says which.
+- On a ZCU208 or ZCU216, start from AMD's ready image.
+- A build's time depends on how much hangs on your change. Attempted minus not rerun is what was done.
+- A busy processor is work. An idle one under `do_compile` or `do_fetch` is waiting.
+
+<Sources
+  from={{}}
+  note={<><a href="https://edf.docs.amd.com/en/latest/">AMD EDF documentation</a>: Operating System Integration and Development, Setting Up the Yocto Environment, Source Downloads and Shared State Cache, Common Specifications (machine names), Running gen-machine-conf, Downloads, Release Notes. AMD UG1144, Building a PetaLinux System Image (the shared state line). The tags in <a href="https://github.com/Xilinx/yocto-manifests">Xilinx/yocto-manifests</a>. The Yocto Project <a href="https://docs.yoctoproject.org/scarthgap/overview-manual/concepts.html">Overview and Concepts Manual</a>, Shared State Cache. BitBake's source, <code>lib/bb/ui/knotty.py</code>, for the progress format. The <a href="https://github.com/Xilinx/PYNQ/tree/master/sdbuild">PYNQ image build</a> and its RFSoC 4x2 board files.</>}
+/>
