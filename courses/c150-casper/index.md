@@ -2,6 +2,7 @@
 title: "150 · CASPER"
 sidebar_position: 0
 description: "Simulink yellow blocks and casperfpga, from first compile to 100GbE."
+image: /img/social/c150.png
 ---
 
 Draw a spectrometer, build it, and run it from Python. CASPER is the toolflow that radio astronomers wrote for themselves, and its library of filter banks, FFTs and accumulators is open to everybody. In this course you learn to use it on an RFSoC 4x2, and to judge what comes out.

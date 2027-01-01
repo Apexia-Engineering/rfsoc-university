@@ -2,6 +2,7 @@
 title: "F7 · FPGA and Zynq UltraScale+ building blocks"
 sidebar_position: 0
 description: "What the parts of an RFSoC are, how to get each one from your code, what it costs, and how to tell from a report that you got it: LUTs, block RAM, DSP slices, clocks, FIFOs, AXI, DMA and DDR."
+image: /img/social/f7.png
 ---
 
 An RFSoC design is built from a small number of parts: LUTs, memories, DSP slices, clocks, FIFOs and the AXI connections between them. This course takes them one at a time. For each part you learn what it is for, how to get one, what it costs, and the quick check that tells you whether you got what you meant.

@@ -2,6 +2,7 @@
 title: "E1 · Quantum control with QICK"
 sidebar_position: 0
 description: "QICK's firmware and Python API, with pulse sequences on a loopback."
+image: /img/social/e1.png
 ---
 
 A superconducting qubit is driven and read with microwave pulses, and an RFSoC can make and receive all of them without a mixer. QICK is the free firmware and Python library that turns the chip into such a controller. This course teaches it to people who know RF and have never met a qubit.

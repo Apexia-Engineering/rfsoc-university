@@ -2,6 +2,7 @@
 title: "120 · Vivado and RTL"
 sidebar_position: 0
 description: "From an empty Vivado project to a working RF data path on the RFSoC 4x2, in VHDL or SystemVerilog: registers, shared memory, clocks, converters, captures, playback and a spectrum analyzer, every step rebuilt by a script."
+image: /img/social/c120.png
 ---
 
 This is the course in which you build the whole thing yourself. You start with an empty Vivado project. At the end, samples from an antenna connector run through your own logic into memory, a waveform from memory runs out of a DAC, and a spectrum analyzer in the logic shows what arrives.

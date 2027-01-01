@@ -2,6 +2,7 @@
 title: "210 · Multichannel coherence and calibration"
 sidebar_position: 0
 description: "Phase, gain and delay alignment across 8 or 16 channels, held over temperature."
+image: /img/social/c210.png
 ---
 
 A ZCU208 has eight RF-ADCs and a ZCU216 has sixteen. To use them as one instrument, for spectrum monitoring with several inputs, for radio astronomy, for MIMO communications or for test equipment, the channels have to agree: in time, in phase and in gain, across the whole band, and still after the board has warmed up. Multi-tile synchronization gets you to within a sample. This course does the rest.

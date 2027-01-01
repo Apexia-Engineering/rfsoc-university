@@ -2,6 +2,7 @@
 title: "E2 · Radio astronomy instruments"
 sidebar_position: 0
 description: "Spectrometers, correlators, beamformers and RFI, on CASPER."
+image: /img/social/e2.png
 ---
 
 Radio astronomy measures noise inside much stronger noise, and it has done so for decades with the same three instruments: the spectrometer, the correlator and the beamformer. They teach anyone who builds wideband receivers, because every shortcut shows up in the result. In this elective you learn what each of them measures and how well, build the important parts yourself, and learn to tell a signal from the sky from one that your own board makes.

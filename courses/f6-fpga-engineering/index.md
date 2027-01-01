@@ -2,6 +2,7 @@
 title: "F6 · FPGA engineering: flow, clocks, timing, CDC and I/O"
 sidebar_position: 0
 description: "The engineering between HDL and a working bitstream, on Vivado and Zynq UltraScale+."
+image: /img/social/f6.png
 ---
 
 Code that simulates is half the job. This course is the other half: turning it into a design that meets timing, talks to real pins, crosses between clocks safely, and works on the board every time it is switched on.

@@ -2,6 +2,7 @@
 title: "F4 · DSP for FPGAs"
 sidebar_position: 0
 description: "Fixed point, filters, multirate, FFTs and super sample rate, bit-true."
+image: /img/social/f4.png
 ---
 
 Signal processing as an FPGA does it: in integers, one clock at a time, with every bit accounted for. You learn how many bits a result needs, what one DSP slice can do, and how filters, oscillators, mixers and FFTs are built from them. Every design has a Python model next to it, and the hardware must match that model to the last bit.

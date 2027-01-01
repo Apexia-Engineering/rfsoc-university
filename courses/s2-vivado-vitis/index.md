@@ -2,6 +2,7 @@
 title: "S2 · Vivado and Vitis: install, licensing, board files"
 sidebar_position: 0
 description: "Install the AMD tools, license them under the 2026.1 tiers, and add RFSoC board files."
+image: /img/social/s2.png
 ---
 
 Get AMD's tools onto your computer, licensed and talking to your board, and learn what healthy looks like at every step. By the end, Vivado and Vitis build from a script, your board shows up on the cable, and a small design blinks on the RFSoC 4x2. You will also be able to look at an installer, a log, a bitstream or a timing summary and say whether to believe it.

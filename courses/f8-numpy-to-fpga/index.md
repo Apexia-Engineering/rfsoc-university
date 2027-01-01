@@ -2,6 +2,7 @@
 title: "F8 · From NumPy to FPGA"
 sidebar_position: 0
 description: "Port Python DSP to hardware, prove it bit for bit, parallelize it, and benchmark it honestly."
+image: /img/social/f8.png
 ---
 
 You have DSP that works in NumPy. This course turns it into hardware that gives the same bits, and teaches you how to know that it does. It starts with a three-point smoother and ends with an FM broadcast receiver in RTL, and it uses one real filter on the way from floating point to four samples per clock.

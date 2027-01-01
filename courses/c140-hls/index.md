@@ -2,6 +2,7 @@
 title: "140 · HLS"
 sidebar_position: 0
 description: "DSP kernels in C++ with Vitis HLS, dropped between RFDC streams."
+image: /img/social/c140.png
 ---
 
 Write signal processing in C++ and turn it into hardware that takes a sample on every clock. You start with a loop of five lines and work out by hand what a synthesis tool will make of it. Then you learn the few things that decide the speed, the size and the correctness of a kernel. The second half builds the blocks of a receiver, from an oscillator to a channelizer, places them between the streams of the RF data converters, and ends with the spectrum analyzer that every Tier 1 flow in this university builds.

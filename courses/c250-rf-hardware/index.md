@@ -2,6 +2,7 @@
 title: "250 · RF hardware around the RFSoC"
 sidebar_position: 0
 description: "Front ends, baluns, clock hardware, custom carriers, thermal design, shielding and test fixtures, for engineers who know digital."
+image: /img/social/c250.png
 ---
 
 An RFSoC puts converters, logic and processors in one chip. Everything around it is still analog: the parts that protect the input, the balun, the clock, the copper, the cooling and the box. This course is for people who are at home in the FPGA and get nervous when the signal leaves it.

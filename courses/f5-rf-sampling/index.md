@@ -2,6 +2,7 @@
 title: "F5 · RF sampling for RFSoC"
 sidebar_position: 0
 description: "Nyquist zones, converter specs, jitter, spurs and frequency planning: what an RF data converter should give you, and how to tell when it does not."
+image: /img/social/f5.png
 ---
 
 An RFSoC digitizes signals at 3, 4 or 6 GHz without a mixer. That works beautifully when somebody has done the thinking first: which Nyquist zone, which filter, how clean a clock, how much gain, where every spur will land. This course teaches that thinking. By the end you can take a band and a data sheet, predict what a Gen 3 RF data converter will give you, and plan a receiver that survives a design review.

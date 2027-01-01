@@ -2,6 +2,7 @@
 title: "110 · PYNQ"
 sidebar_position: 0
 description: "Overlays, DMA and the RF data converters from Python, through to your own overlay."
+image: /img/social/c110.png
 ---
 
 Control an RFSoC from Python, and know what happens underneath. You start with single registers, move on to interrupts, buffers and DMA, open the files an overlay is made of and write drivers for them. Then you set up the RF data converters and their clocks, build a capture path of your own, and finish with the spectrum analyzer that every Tier 1 flow in this university builds.

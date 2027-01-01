@@ -2,6 +2,7 @@
 title: "S7 · ZCU208 and ZCU216 bring-up"
 sidebar_position: 0
 description: "Assemble, power, clock and test a ZCU208 or ZCU216, and know from its levels whether every channel is healthy."
+image: /img/social/s7.png
 ---
 
 Take a ZCU208 or ZCU216 from its box to a board you can trust. By the end, the cards and cables are fitted safely, you have run AMD's evaluation tool and PYNQ, you know which reference your clocks follow, and a smoke test has compared every ADC channel you can reach.

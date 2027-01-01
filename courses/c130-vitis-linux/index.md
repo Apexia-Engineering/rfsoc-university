@@ -2,6 +2,7 @@
 title: "130 · Vitis and embedded Linux"
 sidebar_position: 0
 description: "Bare metal and Linux on the RFSoC, from the RFdc driver to a networked app."
+image: /img/social/c130.png
 ---
 
 Course 120 ended with a bitstream and a hardware export. This course writes the software for it. At the end you have a spectrum analyzer on an RFSoC 4x2 that starts by itself when you switch it on, sets up its own clocks and converters, and sends spectra over the network, with no screen, no notebook and no laptop attached.

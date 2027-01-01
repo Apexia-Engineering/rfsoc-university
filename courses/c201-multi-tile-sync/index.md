@@ -2,6 +2,7 @@
 title: "201 · Multi-tile sync and deterministic latency"
 sidebar_position: 0
 description: "SYSREF, MTS and repeatable latency across tiles and power cycles."
+image: /img/social/c201.png
 ---
 
 Two converter tiles on one RFSoC share a clock and still disagree about time, by a different amount after every power-up. This course shows you why, how multi-tile sync (MTS) fixes it, and how to prove that it is fixed. Little of this is written down in one place, and the first MTS design you run will usually tell you that it succeeded, whether it did or not.

@@ -2,6 +2,7 @@
 title: "S6 · MATLAB, Simulink and Vitis Model Composer setup"
 sidebar_position: 0
 description: "The MathWorks and AMD model-based tools, in versions that work together."
+image: /img/social/s6.png
 ---
 
 Set up the tools that turn a model into hardware: HDL Coder, DSP HDL Toolbox, SoC Blockset and Vitis Model Composer. By the end you know which of them you can have, which versions go together, and you have taken one small filter from a formula to Verilog with every bit accounted for.

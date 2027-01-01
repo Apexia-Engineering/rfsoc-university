@@ -2,6 +2,7 @@
 title: "220 · Multi-board synchronization"
 sidebar_position: 0
 description: "Several boards sampling coherently as one array."
+image: /img/social/c220.png
 ---
 
 One RFSoC board gives you eight or sixteen channels. When you need more, or when your antennas are far apart, you need several boards that behave as one. This course teaches what the boards must share, how to share it over cables, GPS or fibre, and above all how to tell whether it worked.

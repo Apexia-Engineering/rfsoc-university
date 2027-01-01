@@ -2,6 +2,7 @@
 title: "F1 · Verilog and SystemVerilog"
 sidebar_position: 0
 description: "Digital design from zero in Verilog and SystemVerilog, fully simulated."
+image: /img/social/f1.png
 ---
 
 Digital design from zero, in the language most FPGA and chip teams write. You start with one comparator and one register and finish with a serial port that has a FIFO behind it, and at every step you learn to tell a good result from one that only looks good.

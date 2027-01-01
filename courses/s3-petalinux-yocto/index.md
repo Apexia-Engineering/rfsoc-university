@@ -2,6 +2,7 @@
 title: "S3 · PetaLinux and Yocto host setup"
 sidebar_position: 0
 description: "A build host for embedded Linux on the RFSoC, from XSA to booting board."
+image: /img/social/s3.png
 ---
 
 Build your own Linux for an RFSoC: a machine that can do it, the hardware description from Vivado, the boot files, a card, and a board that reaches a login prompt. Along the way you learn to read what the tools and the board tell you, so that when one of them goes wrong you know which, and why.

@@ -2,6 +2,7 @@
 title: "160 · Model-based design"
 sidebar_position: 0
 description: "HDL Coder, SoC Blockset, Vitis Model Composer and Apexia Fabric."
+image: /img/social/c160.png
 ---
 
 Let a model write the hardware, and know enough to check its work. You size fixed-point types so that no input can break them, wrap generated filters in AXI4-Stream, open a real generated design of 165,000 lines, and build the spectrum analyzer of Tier 1 with a signal chain that comes from MATLAB.

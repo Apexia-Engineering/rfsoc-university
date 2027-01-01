@@ -2,6 +2,7 @@
 title: "S5 · CASPER toolflow setup"
 sidebar_position: 0
 description: "The tested CASPER stack for the RFSoC 4x2, in a VM or container."
+image: /img/social/s5.png
 ---
 
 CASPER is how radio astronomers build spectrometers: you draw the signal chain, type one command, and read the registers from Python. It is also the hardest toolchain in this course to install, because five programs from three organisations must agree on their versions. This setup course gets you there in order, and tells you at each step how to know that it worked.

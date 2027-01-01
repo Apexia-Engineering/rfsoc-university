@@ -2,6 +2,7 @@
 title: "F3 · Verification"
 sidebar_position: 0
 description: "Self-checking tests, cocotb, coverage, a first proof, and CI for hardware. Graded by planted bugs."
+image: /img/social/f3.png
 ---
 
 A test that passes tells you one of two things: the design is right, or the test would have passed anyway. This course is about telling them apart.

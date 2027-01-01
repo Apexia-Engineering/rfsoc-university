@@ -2,6 +2,7 @@
 title: "230 · Wideband datapaths"
 sidebar_position: 0
 description: "Super sample rate processing, channelizers and full-band 100GbE streaming."
+image: /img/social/c230.png
 ---
 
 An RF-ADC hands you ten billion bytes per second and never waits. This course is about everything that has to keep up with it. You make filters, oscillators and FFTs work on many samples in every clock, split a wide band into channels for the price of one filter, decide what fits into memory and what fits onto a network cable, and send a full band to a server with proof that nothing is missing.
