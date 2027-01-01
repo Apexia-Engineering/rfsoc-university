@@ -5,6 +5,7 @@ import type {Config} from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
+import registry from './plugins/registry.mjs';
 
 // Placeholders until the repository and domain are decided. Override in CI with
 // SITE_URL, BASE_URL and REPO_URL rather than editing this file.
@@ -68,7 +69,7 @@ const config: Config = {
           exclude: ['**/labs/**', '_template/**', '**/README.md'],
           editUrl: `${REPO_URL}/edit/main/courses/`,
           showLastUpdateTime: false,
-          remarkPlugins: [remarkMath],
+          remarkPlugins: [remarkMath, registry],
           rehypePlugins: [rehypeKatex],
         },
         blog: false,

@@ -4,6 +4,7 @@
 # RFSoC University: top-level tasks.
 #   make doctor     check this machine's free toolchain (S1)
 #   make catalog    validate catalog.yaml and courses/, generate stubs, export site data
+#   make lessons    check every lesson's exercises, limits, links and front matter
 #   make labs       run every lab whose lab.yaml says `ci: sim`
 #   make style      check VHDL style with VSG and lint Verilog with Verilator
 #   make waves      check every timing puzzle against GHDL, Icarus and the site's grader
@@ -13,13 +14,19 @@
 
 PYTHON ?= python3
 
-.PHONY: doctor catalog labs style waves site site-dev reuse
+catalog-registry = $(PYTHON) tools/registry.py export
+
+.PHONY: lessons doctor catalog labs style waves site site-dev reuse
 
 doctor:
 	$(PYTHON) tools/doctor.py
 
 catalog:
 	$(PYTHON) tools/catalog.py all
+	$(catalog-registry)
+
+lessons:
+	node site/scripts/check-lessons.mjs --all
 
 labs:
 	$(PYTHON) tools/run_labs.py --ci sim
