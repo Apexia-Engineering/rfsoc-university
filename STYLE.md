@@ -217,7 +217,7 @@ rfsoc_book:                # where "Software Defined Radio with Zynq UltraScale+
   note: What the book adds to this page.
 ```
 
-Be honest with `weight`. If everything is must-know, nothing is.
+Be honest with `weight`. `core` means that a first job in this field expects it, or that the rest of the course stands on it. Installers, one tool's menus and labs that combine earlier lessons are `useful` or `reference`. About a third of all lessons are `core`; if everything is must-know, nothing is.
 
 Check a course in a few seconds with `node site/scripts/check-lessons.mjs <course-id> --new`.
 
