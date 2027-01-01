@@ -20,7 +20,7 @@ At the end you can:
 
 You can write a state machine and a testbench in VHDL or Verilog, and you want to do it for real on an RFSoC. Perhaps you have used PYNQ overlays and wonder what is inside them. Perhaps your new job has a Vivado project that nobody dares to touch.
 
-Every design comes in VHDL and SystemVerilog, and the page remembers which one you chose. Software runs from PYNQ, with a short bare-metal version where that helps.
+Each block that you write yourself comes in VHDL and in Verilog or SystemVerilog, and the page remembers which one you chose. The small finished blocks around it in modules 14 and 15 are in Verilog only. Software runs from PYNQ, with a short bare-metal version where that helps.
 
 ## How the course works
 

@@ -156,8 +156,10 @@ Three rules go with it.
 
 ```tcl
 # only to the set pins of the chain; the released reset itself stays checked
-set_false_path -to [get_pins -hierarchical -filter {NAME =~ *reset_sync*/chain_reg*/PRE}]
+set_false_path -to [get_pins -hierarchical -filter {NAME =~ *rs_*/chain_reg*/PRE}]
 ```
+
+The pattern looks for the names of the **instances**, `rs_fast` and `rs_ctrl` in the example further down, and not for the name of the module. Get it wrong and the line matches nothing, which is only a warning. So run the `get_pins` part alone and count: four stages in two domains make eight pins.
 
 <Quiz
   id="f6-reset-domains"
@@ -290,11 +292,11 @@ commented               51            3            48                   51
 split                   51            3             0                    3
 ```
 
-From `make styles`: the same pipeline written in three ways and synthesized with Yosys for UltraScale+.
+From `make styles`, without its last column: the same pipeline written in three ways and synthesized with Yosys for UltraScale+.
 
 </GutCheck>
 
-The third version has one process for `valid`, with a reset, and a second one for `data`, without. Its reset net has 3 loads instead of 51. And since the data has neither reset nor enable, synthesis may turn the three stages into shift registers: 3 flip-flops and 16 small LUT shift registers instead of 51 flip-flops.<FieldNote>In VHDL there is a second way: keep one process and write the reset as the last statement, if rst = '1' then valid is set to 0, after the normal assignments. Registers that it does not name are then not touched by the reset at all. Both ways are fine. Choose one for your team.</FieldNote>
+The third version has one process for `valid`, with a reset, and a second one for `data`, without. Its reset net has 3 loads instead of 51. And since the data has no reset, synthesis may turn the three stages into shift registers: 3 flip-flops and 16 small LUT shift registers instead of 51 flip-flops. (The commented version can do that too, because a LUT shift register has an enable. What it has not is a reset.)<FieldNote>In VHDL there is a second way: keep one process and write the reset as the last statement, if rst = '1' then valid is set to 0, after the normal assignments. Registers that it does not name are then not touched by the reset at all. Both ways are fine. Choose one for your team.</FieldNote>
 
 ## Put the whole start together
 
@@ -320,10 +322,12 @@ reset_sync rs_ctrl (.clk(clk_ctrl), .arst(ext_rst | ~locked), .rst(rst_ctrl));
 
 If the input clock fails later, LOCKED falls, and both domains go into reset without needing a clock.
 
+[Module 4](./04-rtl-paradigm.mdx) told you never to drive an asynchronous reset from logic, because a glitch there is a real event. This OR gate is the one exception. The worst that a glitch can do here is to start the reset once more, and the chain still lets go on a clean edge. **Behind** the synchronizer the rule holds again: no logic between the last flip-flop and an asynchronous reset pin.
+
 Three places deserve a second look:
 
 - **Resets from the processor are active low.** In a Zynq UltraScale+ they come as `pl_resetn0`. A forgotten inversion gives a design that runs exactly while it should be in reset. [F7 module 12](../f7-building-blocks/12-ps-pl-interfaces.mdx) has the details, and the AXI rule about the length.
-- **An asynchronous FIFO is one thing with two halves.** Reset both, and wait until `wr_rst_busy` and `rd_rst_busy` of `xpm_fifo_async` are low before the first write. A word written earlier is lost, and the stream is shifted by one from then on.
+- **An asynchronous FIFO is one thing with two halves.** Both halves must be reset together. `xpm_fifo_async` has a single reset input for that. It belongs to the write clock, so drive it from the synchronizer of that domain, and the macro takes care of the read side. Do not write while `wr_rst_busy` is high, and do not read while `rd_rst_busy` is. A word written too early is lost, and the stream is shifted by one from then on.
 - **RF data converters have their own start-up**, which can take far longer than your logic. Do not build your reset on "it should be ready by now". Use its status signal.
 
 <NumericAnswer
@@ -364,7 +368,7 @@ Three places deserve a second look:
 | `rst should be high when the FPGA wakes up` | The chain has no starting value, or starts at 0 | Give it a starting value of all ones |
 | On a board, a hang at some starts, never later | A release without synchronizer, or one synchronizer for two clocks | `report_cdc`, rules CDC-7 and CDC-11 |
 | On a board, it works after a manual reset and not after power-on | The reset ends before the MMCM has locked | Put LOCKED into the reset |
-| On a board, a stream is shifted by one sample after some starts | A FIFO was written during its reset | Wait for both busy signals |
+| On a board, a stream is shifted by one sample after some starts | A FIFO was written during its reset | Wait for `wr_rst_busy` before you write and for `rd_rst_busy` before you read |
 | A DSP block is used without its internal registers | Asynchronous reset in the code of the pipeline | Make it synchronous, or leave it out |
 
 <Ask id="f6-ask-reset" />

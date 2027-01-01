@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: MIT
 """Read the clock meter from PYNQ, and compare it with what PYNQ thinks pl_clk1 is. On the board:
 
-    sudo -E python3 clk_meter.py                 (from a shell where the PYNQ environment is active)
-    sudo -E python3 clk_meter.py 307.2 245.76    set pl_clk1 to these, one after the other
+    python3 clk_meter.py                 (as root, in PYNQ's environment: sudo -i, then cd /home/xilinx)
+    python3 clk_meter.py 307.2 245.76    set pl_clk1 to these, one after the other
 """
 import sys
 import time

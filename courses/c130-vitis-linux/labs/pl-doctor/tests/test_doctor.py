@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Apexia LLC
 # SPDX-License-Identifier: MIT
-"""Ten boards with one thing wrong each. The files look like those of a real kernel: the lines of
+"""Healthy boards, boards with one thing wrong, and one with three. The files look like those of a real kernel: the lines of
 /proc/interrupts and the names under /sys are copied from labs/uio/qemu."""
 from __future__ import annotations
 

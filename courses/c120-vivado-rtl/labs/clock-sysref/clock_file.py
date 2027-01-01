@@ -54,7 +54,7 @@ def lmk04828(regs: list[int], vcxo: float = 160.0) -> Result:
 
 
 def lmx2594(regs: list[int], osc: float = 245.76) -> Result:
-    """8-bit address in bits 23 to 16, data in bits 15 to 0."""
+    """Bit 23 is read or write, 0 in a file. 7-bit address in bits 22 to 16, data in bits 15 to 0."""
     r = {w >> 16: w & 0xFFFF for w in regs}
     pd = osc * (2 if r[9] >> 12 & 1 else 1) * (r[10] >> 7 & 0x1F) / ((r[12] & 0xFFF) * (r[11] >> 4 & 0xFF))
     den = r[38] << 16 | r[39]

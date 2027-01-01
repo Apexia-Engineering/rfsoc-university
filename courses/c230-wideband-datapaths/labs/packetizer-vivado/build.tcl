@@ -7,7 +7,7 @@
 
 set here [file dirname [file normalize [info script]]]
 set pkt  [file join [file dirname $here] packetizer]
-set part [expr {[info exists ::env(PART)] ? $::env(PART) : "xczu48dr-ffvg1517-1-e"}]
+set part [expr {[info exists ::env(PART)] ? $::env(PART) : "xczu48dr-ffvg1517-2-e"}]
 set src  [expr {[info exists ::env(PKT)] ? $::env(PKT) : "solution"}]
 set cmac [expr {[info exists ::env(CMAC)] ? $::env(CMAC) : 1}]
 

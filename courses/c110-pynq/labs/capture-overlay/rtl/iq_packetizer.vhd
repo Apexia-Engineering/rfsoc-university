@@ -51,7 +51,7 @@ begin
   s_axis_tready <= '1';
   m_axis_tkeep  <= (others => '1');
   m_axis_tvalid <= valid;
-  status        <= (filling or valid) & lost & gap & "00000" & std_logic_vector(sent);
+  status        <= (filling or valid) & lost & gap & start_seen & "0000" & std_logic_vector(sent);
 
   packet : process (aclk)
   begin

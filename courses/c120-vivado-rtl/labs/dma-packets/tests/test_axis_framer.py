@@ -21,8 +21,9 @@ import s2mm_model as dma  # noqa: E402
 WIDTH = 32
 
 
-async def packets(dut, beats, stall, count=4, seed=1):
-    """Run `count` transfers of `beats` beats. The stream never stops; the far side stalls."""
+async def packets(dut, beats, stall, count=4, seed=1, pause=0.0):
+    """Run `count` transfers of `beats` beats. `stall`: how often the far side is not ready.
+    `pause`: how often the source has nothing to offer. A beat once offered stays until it is taken."""
     rng = random.Random(seed)
     cocotb.start_soon(Clock(dut.aclk, 4, unit="ns").start())
     dut.aresetn.value, dut.s_axis_tvalid.value, dut.m_axis_tready.value = 0, 0, 0
@@ -30,15 +31,17 @@ async def packets(dut, beats, stall, count=4, seed=1):
     for _ in range(3):
         await FallingEdge(dut.aclk)
     dut.aresetn.value = 1
-    n, done = 0, []
+    n, done, offered = 0, [], False
     d = dma.S2MM(beat_bytes=WIDTH // 8)
     d.run()
     d.start(beats * d.beat_bytes)
     for _ in range(40 * beats * count + 200):
-        dut.s_axis_tvalid.value, dut.s_axis_tdata.value = 1, n
+        offered = offered or rng.random() >= pause
+        dut.s_axis_tvalid.value, dut.s_axis_tdata.value = int(offered), n if offered else 0xBAD
         dut.m_axis_tready.value = int(d.ready and rng.random() > stall)
         await RisingEdge(dut.aclk)
-        if int(dut.s_axis_tready.value):
+        if offered and int(dut.s_axis_tready.value):
+            offered = False
             d.beat(int(dut.m_axis_tdata.value).to_bytes(4, "little"), bool(int(dut.m_axis_tlast.value)))
             n += 1
         await FallingEdge(dut.aclk)
@@ -64,6 +67,12 @@ async def no_stalls(dut):
 @cocotb.test()
 async def with_stalls(dut):
     await packets(dut, 16, 0.4)
+
+
+@cocotb.test()
+async def with_pauses(dut):
+    """Clocks without a beat must not count either, whoever caused them."""
+    await packets(dut, 16, 0.2, pause=0.4)
 
 
 @cocotb.test()

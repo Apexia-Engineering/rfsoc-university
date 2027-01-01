@@ -7,8 +7,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import where  # noqa: E402
 
-BOARD = where.Facts(True, True, (3, 12), where.BOARD_VENV, "4.0.0", "1.26.4", None, "aarch64")
-LAPTOP = where.Facts(False, False, (3, 12), "/home/me/venv", "4.0.0", "1.26.4", "192.168.2.99", "x86_64")
+BOARD = where.Facts(True, True, (3, 12), where.BOARD_VENV, "4.1.0", "1.26.4", None, "aarch64")
+LAPTOP = where.Facts(False, False, (3, 12), "/home/me/venv", "4.1.0", "1.26.4", "192.168.2.99", "x86_64")
 
 
 def test_a_healthy_board_and_a_healthy_remote_client():

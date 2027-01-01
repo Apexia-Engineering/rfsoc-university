@@ -189,7 +189,7 @@ export function Module({c, n, text, showWeight = false}: {c: string; n?: number;
         </span>{' '}
         {text ?? lesson?.title ?? planned}
       </Link>
-      {!(n === undefined ? hasLessons(c) : lesson) && <span className={styles.planned}> planned</span>}
+      {!(n === undefined ? hasLessons(c) : lesson) && <span className={styles.planned}> (planned)</span>}
       {showWeight && <WeightPill weight={lesson?.weight} />}
     </span>
   );

@@ -53,5 +53,11 @@ def test_the_32_bit_sum_is_caught(name):
     assert not bench.is_bit_true(bench.versions()[name]), "a 32-bit sum should fail on the loud parts of the vectors"
 
 
+def test_no_part_of_the_split_sum_can_wrap():
+    for a, b in ((0, 14), (14, 16), (16, 21), (21, 31)):      # the cuts in fir_parts
+        worst = sum(abs(int(h)) for h in bench.H[a:b]) * 2**15
+        assert worst < 2**31, f"taps {a} to {b - 1} can add up to {worst}, which does not fit 32 bits"
+
+
 def test_the_timer_runs():
     assert bench.best_time(bench.numpy_float64, bench.block(256), budget=0.01) > 0

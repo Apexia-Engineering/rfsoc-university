@@ -81,10 +81,16 @@ async def words_after_training(dut):
     got: list[int] = []
 
     async def collect_words() -> None:
+        in_a_row, was = 0, 0
         while True:
             await RisingEdge(dut.rx_clk)
-            if int(dut.valid.value) and int(dut.aligned.value):
-                got.append(int(dut.word.value))
+            now = int(dut.aligned.value)
+            if int(dut.valid.value):
+                in_a_row = in_a_row + 1 if int(dut.word.value) == TRAINING else 0
+                if now:
+                    got.append(int(dut.word.value))
+            assert was or not now or in_a_row >= 8, f"aligned went high after {in_a_row} good words: one match can be luck, wait for eight"
+            was = now
 
     cocotb.start_soon(collect_words())
     for start in range(8):

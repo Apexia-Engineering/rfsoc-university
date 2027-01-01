@@ -36,6 +36,17 @@ def peak_and_spur(f: np.ndarray, d: np.ndarray) -> tuple[float, float, float, fl
     return f[p], d[p], f[s], d[s]
 
 
+def worst_word(lo: float = 70.0125e6) -> tuple[float, float]:
+    """(tone in MHz, its level in the output against a tone at the LO, in dBc) at a worst-case tuning word.
+
+    This LO is halfway between two steps of the sine table, so only one of the cut phase bits is ever
+    in use, and the oscillator's whole phase error sits in one line, half the sample rate from the LO.
+    """
+    f_rf = m.FS / 2 - lo + 427 * FS_OUT / N
+    _, d = run(-1.0, f_rf, lo)
+    return f_rf / 1e6, float(d.max() - (-1.0 - 20 * np.log10(2)))
+
+
 def main() -> None:
     bin_hz = FS_OUT / N                                  # 4.6875 kHz
     lo = 70.123e6
@@ -44,6 +55,9 @@ def main() -> None:
     for level in (-1.0, -20.0, -60.0):
         fp, ap, fs, sp = peak_and_spur(*run(level, lo + off, lo))
         print(f"tone in {level:6.1f} dBFS  out {ap:7.2f} dBFS at {fp:+.4f} MHz  ({ap - level:+.2f} dB)  next line {sp:7.1f} dBFS, {sp - ap:6.1f} dBc, at {fs:+.3f} MHz")
+
+    f_rf, leak = worst_word()
+    print(f"LO 70.0125 MHz, a worst tuning word: a tone at {f_rf:.3f} MHz leaks into the output at {leak:.1f} dBc")
 
     rng = np.random.default_rng(11)
     x = np.rint(rng.normal(0, 0.1 * 2**15, (N + SETTLE) * m.DECIM)).astype(np.int64)

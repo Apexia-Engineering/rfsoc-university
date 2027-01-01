@@ -51,11 +51,15 @@ async def milliseconds_and_inputs(dut):
 
 @cocotb.test()
 async def the_heartbeat(dut):
+    """Off for 500 ms, on for 500 ms. Looked at half a millisecond before and after each change, so
+    that a divider that is one too short shows."""
     await start(dut, ctrl=1 << 16 | 255 << 8 | 0b0010)
-    await ClockCycles(dut.clk, 250 * MS)
-    assert await duty(dut, 10) == [0, 10, 0, 0]
-    await ClockCycles(dut.clk, 500 * MS)
-    assert await duty(dut, 10) == [10, 10, 0, 0], "led(0) should be on after 750 ms"
+    now = 0
+    for half_ms, on in ((999, 0), (1001, 1), (1999, 1), (2001, 0)):
+        await ClockCycles(dut.clk, (half_ms - now) * MS // 2)
+        now = half_ms
+        await FallingEdge(dut.clk)
+        assert int(dut.led.value) == 0b0010 | on, f"led(0) should be {'on' if on else 'off'} after {half_ms / 2} ms"
 
 
 @cocotb.test()

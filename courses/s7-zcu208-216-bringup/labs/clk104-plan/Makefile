@@ -3,7 +3,7 @@
 #
 # S7 module 5: read a CLK104 clock file and switch its 10 MHz reference.
 #   make test       the checks (no board; CI runs it)
-#   make board      program the CLK104 and report every lock (ZCU208 with PYNQ, as root)
+#   make board      program the CLK104 and report every lock (ZCU208 or ZCU216 with PYNQ, as root)
 
 PYTHON ?= python3
 

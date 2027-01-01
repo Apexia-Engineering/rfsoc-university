@@ -255,16 +255,29 @@ PASS    4. Averaging: scatter 5.41 dB with 1 frame, 0.263 dB with 256: 17.2 time
 
 ## On the board
 
-Build the C driver as a library and install what the board needs. It is seven files, and Python's standard library does the rest:
+Three things have to be there before the server can start: the clocks and tiles (module 7), the UIO driver with its `of_id` (module 9), and the server itself. All three have to come back by themselves after a power cut, so none of them may live in your shell history. As root:
 
 ```bash
+# 1. module 7: the start-up programs, and the register files of the PYNQ installation
+install -d /opt/rf-up
+cp ../clock-up/board/bind_spidev.sh ../clock-up/build/clockup rf_up LMK04828_245.76.txt LMX2594_491.52.txt /opt/rf-up/
+
+# 2. module 9: load the UIO driver at every start
+echo 'options uio_pdrv_genirq of_id=generic-uio' > /etc/modprobe.d/uio.conf
+echo uio_pdrv_genirq                             > /etc/modules-load.d/uio.conf
+modprobe uio_pdrv_genirq
+
+# 3. the server: seven files, and Python's standard library does the rest
 make install DESTDIR=/opt/spectrumd
 groupadd --system uio
 cp board/99-spectrum.rules /etc/udev/rules.d/
 cp board/*.service /etc/systemd/system/
+udevadm control --reload && udevadm trigger --subsystem-match=uio
 systemctl daemon-reload
 systemctl enable --now rf-up spectrumd
 ```
+
+`rf_up` is the program you compiled from `board/rf_up.c` in module 7.
 
 <CodeBlock language="ini" title="labs/spectrumd/board/spectrumd.service">{service}</CodeBlock>
 
@@ -281,6 +294,8 @@ python3 server/client.py http://<board>:8080 --accept captures --lab-101-dbfs <l
 ```
 
 Test 2 needs the level that the 101 lab reads for the same tone with the same cable. Test 3 needs two tones: combine the two DACs, or use a generator. Test 5 needs a 50 Ω terminator, and the names of the lines you can explain, such as `--spur 1228.8`.
+
+Do not wait for the simulated floor on the board. [The capstone page](/capstone) works out about −109.5 dBFS per bin for a terminated input, from AMD's data sheet and the mixer's arithmetic. The simulated noise is made 6 dB stronger than that. So a board that reads −103.4 has **not** done better by matching the picture above: it has 6 dB more noise than the arithmetic allows for, and that is worth a look.
 
 <FieldNote>This server has no password and no encryption, and it listens on every network that the board is on. That is fine on a bench and wrong anywhere else. The usual cure is not to write a login yourself. Bind it to localhost and put a proper web server with TLS and accounts in front of it.</FieldNote>
 
@@ -306,9 +321,11 @@ Test 2 needs the level that the 101 lab reads for the same tone with the same ca
 | What you see | Cause | Fix |
 | --- | --- | --- |
 | The page says *no data: no spectrum in 10 s* | No run finishes. `/api/health` has the last error | `Connection timed out` is the interrupt: module 8 |
+| It worked until you switched the board off, and now `spectrumd` ends with *No such device* | There is no `/dev/uio0`: nobody loaded the UIO driver at this start | The two files of step 2. `lsmod \| grep uio` shows whether it is loaded |
 | It works as root and not as a service | The udev rule is not active, or the group does not exist | `ls -l /dev/uio0`, `udevadm trigger` |
 | The first spectrum after a change looks like the old one | The client did not ask for the new settings number | `settings=` in the request |
 | The gap badge turns red and stays | A clock without a sample, once. The bit is sticky | Clear it and watch. If it comes back, compare the sample clock with the converter's output rate |
+| The page says *no overflow*, and the spectrum is full of harmonics | That bit watches the input of the core and not the converter. One real tone that clips the ADC reaches only 0.64 of full scale in I and Q, so the bit stays 0 | Turn the level down by 6 dB. Lines that fall by more than 6 dB were made by the clipping. The converter's own over-range flag would have told you |
 | The page is mirrored: a tone moves the wrong way | I and Q are exchanged in front of the core | Swap them in the block design. Test 2 catches it |
 | `rf-up` has failed, and nothing else started | As it should be | `journalctl -u rf-up`, then module 7 |
 

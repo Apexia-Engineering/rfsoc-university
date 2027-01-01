@@ -33,6 +33,22 @@ if {$wns < 0 || $whs < 0} {
   exit 1
 }
 
+# Module 12 only. The capstone core's window table sits in block RAM. If synthesis did not find its
+# file, the RAM holds zeros, every spectrum reads zero, and nothing above has failed. So look.
+if {$name eq "spectrum"} {
+  set filled 0
+  foreach ram [get_cells -quiet -hierarchical -filter {REF_NAME =~ RAMB* && NAME =~ *spectrum_core*u_window*}] {
+    foreach p [list_property $ram INIT_*] {
+      if {[regexp {^INIT_[0-9A-F]{2}$} $p] && [regexp {h0*[1-9A-Fa-f]} [get_property $p $ram]]} { incr filled }
+    }
+  }
+  puts "$name: $filled rows of the window table are not zero"
+  if {!$filled} {
+    puts "$name: FAIL, the window table is empty or was not found. Look for hann4096.mem in the synthesis log"
+    exit 1
+  }
+}
+
 # Both files from the same build, under the same name.
 file copy -force ./base/base.runs/impl_1/base_wrapper.bit $name.bit
 file copy -force ./base/base.gen/sources_1/bd/base/hw_handoff/base.hwh $name.hwh

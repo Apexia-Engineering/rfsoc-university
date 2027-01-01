@@ -30,7 +30,7 @@ project: $(WORK)/base/.$(NAME)
 
 $(WORK)/base/.$(NAME):
 	@test -f $(RFSOC_PYNQ)/boards/RFSoC4x2/base/base.tcl || { echo "RFSOC_PYNQ=$(RFSOC_PYNQ) is not a clone of RFSoC-PYNQ"; exit 1; }
-	rm -rf $(BUILD) && mkdir -p $(WORK) $(BUILD)/boards/ip
+	rm -rf $(BUILD)/boards && mkdir -p $(WORK) $(BUILD)/boards/ip
 	cp -r $(RFSOC_PYNQ)/boards/RFSoC4x2/base/. $(WORK)/
 	cp -r $(RFSOC_PYNQ)/boards/ip/. $(BUILD)/boards/ip/
 	$(MAKE) -C $(WORK) board_files block_design

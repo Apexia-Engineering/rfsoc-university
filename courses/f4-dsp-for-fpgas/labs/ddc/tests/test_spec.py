@@ -43,3 +43,9 @@ def test_level_and_spurs() -> None:
     _, level, _, spur = report.peak_and_spur(*report.run(-1.0, lo + 427 * report.FS_OUT / report.N, lo))
     assert abs(level - (-1.0 - 6.02)) < 0.1
     assert spur - level < -70
+
+
+def test_worst_tuning_word_is_the_documented_exception() -> None:
+    """12 phase bits give -6.02 x 12 + 3.92 = -68.3 dBc when only one of the cut bits is in use."""
+    _, leak = report.worst_word()
+    assert abs(leak - (-20 * np.log10(2) * 12 + 20 * np.log10(np.pi / 2))) < 0.2

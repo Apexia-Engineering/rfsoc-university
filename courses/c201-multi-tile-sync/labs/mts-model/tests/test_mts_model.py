@@ -80,9 +80,20 @@ def test_skipping_the_scan_costs_one_sample():
     assert r.aligned.mean() < 0.4 and np.abs(r.skew).max() <= 2
 
 
-def test_illegal_sysref_never_settles():
+def test_a_sysref_off_the_sample_clock_leaves_no_window():
+    """816.33 sample clocks: every edge meets the sample clock elsewhere, and the scan shows it."""
     r = mm.power_ups(replace(OPEN, sysref=4.9), boots=400)
     assert r.aligned.mean() < 0.05
+    assert set(r.status.tolist()) == {128} and set(r.codes.values()) == {-1}
+
+
+def test_a_sysref_off_the_word_fails_in_silence():
+    """8 MHz is exactly 500 sample clocks, so the scan is clean. But 500 is not a multiple of 8."""
+    bad, good = mm.power_ups(replace(OPEN, sysref=8), boots=400), mm.power_ups(OPEN, boots=400)
+    assert not bad.status.any() and bad.codes == good.codes
+    assert (bad.latency == bad.latency[:, :1]).all()  # the driver sees equal latencies
+    assert 0.05 < bad.aligned.mean() < 0.25  # one in eight by chance
+    assert {0, 4} <= set(np.abs(bad.skew).ravel().tolist()) <= {0, 4, 8, 12}
 
 
 def test_windows_follow_the_driver_rule():

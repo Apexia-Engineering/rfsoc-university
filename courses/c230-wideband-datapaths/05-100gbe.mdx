@@ -80,7 +80,7 @@ It is a hard block, and AMD charges nothing for the core that wraps it, but Viva
 
 AMD's guide for the CMAC asks that all four lanes come from the same quad. The cage on the ZCU208 and ZCU216 splits them two and two, so it breaks that rule. It can be done all the same: CASPER's 100GbE block wraps AMD's core, gives it one clock PLL block in each of the two quads, and places the lanes by hand. It drives the four SFP28 ports as one 100 Gb/s link, and the CASPER tutorial ships a ready bitstream for the ZCU208. If you want to stay within AMD's rules, use an FMC+ card, or send four separate 25 Gb/s streams.<FieldNote>Four times 25 Gb/s Ethernet is not one link of 100. Each packet goes over one of the four, so you decide which, and the receiver sorts them out. For a channelizer that is often the better design anyway: a quarter of the channels on each link.</FieldNote>
 
-One setting is easy to miss and fatal to a first link. **RS-<Term>FEC</Term>** is an error-correcting code on the link. Short copper cables and multimode optics (CR4 and SR4) need it. Long-range optics (LR4) do not use it. Both ends must agree, and if they do not, the link stays down and nothing tells you why. CASPER's block switches it on. The CMAC in PYNQ's base overlay for the 4x2 has it off.
+One setting is easy to miss and fatal to a first link. **RS-<Term>FEC</Term>** is an error-correcting code on the link. Short copper cables and multimode optics (CR4 and SR4) need it. Long-range optics (LR4) do not use it. Both ends must agree, and if they do not, the link stays down and nothing tells you why. CASPER's settings for these three boards switch it on. The CMAC in PYNQ's base overlay for the 4x2 has it off.
 
 ## A packet that can testify
 
@@ -180,7 +180,7 @@ In a real design the packetizer's buffer also crosses from the converter's clock
   call="believe"
   callWhy={{
     wrong: "Compare bus and line before you blame the MAC: 165 Gb/s of bus for 100 Gb/s of line.",
-    check: "Two lines of arithmetic: 129 beats × 64 bytes = 8256 bytes in 213 clocks of 3.103 ns is 99.9 Gb/s. It is running at full speed.",
+    check: "Two lines of arithmetic: 129 beats × 64 bytes = 8256 bytes in 213.5 clocks of 3.103 ns is 99.7 Gb/s. The missing 0.3 is preamble, checksum and gap. It is running at full speed.",
   }}
   reasons={[
     {text: "The CMAC is being held back by pause frames from the switch", why: "Pauses come in long stretches. This is a steady fraction, and the result is full line rate."},
@@ -196,8 +196,8 @@ In a real design the packetizer's buffer also crosses from the converter's clock
 CMAC transmit side, one packet of 129 beats, repeated without a break
 
 beats per packet              129
-clocks from first to first    213  (3.103 ns each)
-TREADY high                    61 %
+clocks from first to first    213.5 on average (3.103 ns each)
+TREADY high                    60 %
 TVALID low inside a packet      0 clocks
 tx_unfout                       0
 ```
@@ -240,7 +240,7 @@ flowchart LR
 <NumericAnswer
   id="c230-ring"
   title="How long does a ring last?"
-  prompt="A NIC's ring is set to its largest size, 8192 entries, one packet each. Packets arrive at 1.2 million per second. For how many milliseconds can the processor look away?"
+  prompt="A NIC's ring is set to its largest size, 8192 entries, one packet each. Packets arrive at 1.2 million per second. For how many milliseconds can the processor core that empties it look away?"
   answer={6.83}
   tolerance={0.05}
   unit="ms"
@@ -248,7 +248,7 @@ flowchart LR
     {value: 0.85, why: "That is a ring of 1024."},
     {value: 6827, why: "That is microseconds."},
   ]}
-  explain="8192 / 1.2×10⁶ = 6.83 ms. An ordinary Linux process can easily be kept waiting for longer than that, which is why capture programs get a processor core to themselves."
+  explain="8192 / 1.2×10⁶ = 6.83 ms. It is the kernel that empties the ring, and it can be held up that long by other work on the same core. Your program has the same problem one step later, with the socket buffer. That is why both get processor cores to themselves."
 />
 
 **One core is not enough, or is it?** A NIC shares packets among cores by a hash of their addresses and ports. That is called <Term>RSS</Term>. All packets with the same addresses and ports get the same hash, so they land on one core. One stream from one FPGA is therefore one core's problem, no matter how many cores the server has. Give the packets several destination ports in turn, say 60000 to 60007 by the lowest three bits of the sequence number, and the load spreads over up to eight. Check that your NIC includes ports in its hash for UDP; `ethtool -n eth0 rx-flow-hash udp4` shows it.
@@ -268,9 +268,9 @@ For a sense of scale, a well-known experiment by Cloudflare in 2015 got about 35
 <GutCheck
   id="c230-gut-ledger"
   title="Whose fault is it?"
-  call="check"
+  call="believe"
   callWhy={{
-    believe: "The sums agree, so you can trust the counters. But 0.9 % loss is not a result to live with: the next step is to fix the place they point to.",
+    check: "You can finish the check on the page: 120,000,000 − 1,080,000 = 118,920,000, and the sequence numbers miss exactly what the kernel dropped. Nothing is left to check, only something to fix.",
     wrong: "The ledger is fine: 1,080,000 lost in the program equals the kernel's drops. Nothing contradicts anything.",
   }}
   reasons={[
@@ -280,7 +280,7 @@ For a sense of scale, a well-known experiment by Cloudflare in 2015 got about 35
     {text: "The NIC's ring is too small", why: "Then the NIC would report drops. It reports none."},
   ]}
   reason={2}
-  tell="Go along the row until the numbers change. Sent, received by the NIC and passed to the kernel are all the same, so the FPGA, the cable and the ring are innocent. The first place where packets disappear is the socket buffer. So: a bigger buffer, a core of its own, less work in the receive loop. And run it again, because a loss of exactly zero is the goal here."
+  tell="A loss can be a good measurement. The ledger adds up, so I believe it and use it: go down the rows until the numbers change. Sent, received by the NIC and passed to the kernel are all the same, so the FPGA, the cable and the ring are innocent. The first place where packets disappear is the socket buffer. So: a bigger buffer, a core of its own, less work in the receive loop. And run it again, because a loss of exactly zero is the goal here."
 >
 
 ```text

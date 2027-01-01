@@ -203,7 +203,9 @@ scatter 0.617 dB, the radiometer equation says 0.136 dB
 
 ## Where the noise went
 
-[Module 4](./04-dsp-library.mdx) showed how small noise dies inside an FFT. The accumulator behind it can do the same, and it is worth working out by hand once, because it happens in real instruments.
+[Module 4](./04-dsp-library.mdx) showed how small noise dies inside an FFT. The accumulator behind it can do the same, and it is worth working out by hand once.
+
+Be clear about what this section is. The widths come from CASPER's model file, so they are facts. The noise comes from a data sheet, and its path through the mixer from AMD's equations. What follows from them is a **prediction** about CASPER's published complex design. Nobody has confirmed it on a board for this course. At the end is the measurement that would.
 
 **How big is a step?** The accumulator is a 64-bit number with 34 bits after the binary point, so its last bit is worth $2^{-34}$. Each addition cuts off whatever is smaller. Is that small? A tone at 0 dBFS leaves the filter bank and the FFT with an amplitude of 0.502, so its power is 0.252. One step is $2^{-34} / 0.252$ of that, which is **−96.4 dBFS** in every spectrum. (Module 4 gives −102.4 for the same step. That is its size at the FFT's output. The filter bank halves every tone on the way there, and that is the 6 dB.)
 
@@ -215,21 +217,51 @@ $$
 \bar{n} = \sum_{k=1}^{\infty} P(\text{power} \ge k) = \sum_{k=1}^{\infty} e^{-k/m} = \frac{1}{e^{1/m} - 1}
 $$
 
-For $m$ = 0.33 that is 0.051. Of the noise, 15% gets through. The floor reads 8 dB low.
+For $m$ = 0.33 that is 0.051. Of the noise, 15% gets through. The floor should read 8 dB low.
+
+How much is lost depends steeply on how noisy the converter really is. The −154 is a typical value, and AMD gives it for 5 GSPS. At 3932.16 the same noise is packed into a narrower zone, which adds about 1 dB, and a board adds some of its own:
+
+| Noise in front of the filter bank (dBFS/Hz) | True floor (dBFS) | Steps per spectrum | The screen shows (dBFS) | Lost |
+| --- | --- | --- | --- | --- |
+| −154 | −101.2 | 0.33 | −109.3 | 8.1 dB |
+| −152 | −99.2 | 0.52 | −104.0 | 4.8 dB |
+| −150 | −97.2 | 0.83 | −100.0 | 2.9 dB |
+| −145 | −92.2 | 2.6 | −93.0 | 0.9 dB |
+| −140 | −87.2 | 8.3 | −87.4 | 0.3 dB |
+
+Computed with the formula above. Read the last two columns together: a converter that is 2 dB noisier loses 3 dB less. So "the published design reads 8 dB low" is too strong a sentence. "It reads several decibels low with nothing connected, and is right once an amplifier lifts the noise by 15 dB" is what the arithmetic supports.
 
 <Plot data={two} alt="Two spectra of the same samples from 0 to 1966 MHz. Both show a tone at 800 MHz and small lines at multiples of 491.52 MHz. With every bit kept the floor is flat at about minus 99 dBFS. With 34 fraction bits it lies about 4.5 dB lower and is visibly rougher." caption="Simulated: the same samples through the same filter bank and FFT, added up in two ways. The noise is −151.8 dBFS/Hz here, 2 dB above the typical figure. That is the level which fits CASPER's own plot best." />
 
-Is this only a model's worry? CASPER's tutorial page shows a screenshot of the complex design, taken on a real board with a tone at 800 MHz. Its vertical axis is 10 log₁₀ of the accumulated number. We read the floor as 47 dB, by eye. If it was taken with the script's default of 262,144 spectra, that is
+Is this only a model's worry? CASPER's tutorial page shows a screenshot of each design, taken on a real board with a tone at 800 MHz. Their vertical axis is 10 log₁₀ of the accumulated number. We read them off:
+
+| Screenshot | Tone | Floor | Tone above floor |
+| --- | --- | --- | --- |
+| Complex, 960 kHz channels | 116 dB | 47 dB | 69 dB |
+| Real, 480 kHz channels | 116.5 dB | 58 dB | 58.5 dB |
+
+First look at it without any assumption about the number of spectra. The tones agree, so it was probably the same generator and the same accumulation length. Now the floors. A channel twice as wide collects twice the noise, so the complex design should stand 3 dB *closer* to its floor than the real one. It stands 10 dB further away. So at least one of these two floors was not made by the converter.
+
+Which one? That takes an assumption: the script's default of 262,144 spectra. Then the complex floor is
 
 $$
 \frac{10^{4.7}}{262144} = 0.19
 $$
 
-of one step per spectrum. So on that board, too, the accumulator cut off most of the noise: by the formula above, the true floor was 4.5 dB higher. We have not measured this ourselves. If you have a board, you can: see below.
+of one step per spectrum. By the formula, 0.19 is what is left of 0.55, so the accumulator cut off two thirds of the noise, and the true floor was 4.5 dB higher. That fits a noise of −151.8 dBFS/Hz, which is believable for this converter on a board. The next section deals with the other floor.
 
-Does it matter? For a tone 70 dB above the floor, no. For a floor that you want to *measure*, yes, because it is no longer proportional to anything. Turn the input noise up by 1 dB and this floor rises by about 3.<FieldNote>Coarse steps are not evil in themselves. Correlators have been built with 2-bit samples for decades and lose little. They can, because somebody sets the gain so that the noise is always about one step high or more. The rule is the same at every rounding in the chain: keep the noise above the step, or you are no longer measuring it.</FieldNote>
+**The measurement that settles it** needs one terminated input and no new build. The snapshots hold the samples *before* any of this arithmetic. So let Python make the spectrum from a snapshot, and compare its floor with the one in the BRAMs, as in [module 5](./05-snapshots-bram-ethernet.mdx):
 
-**The cure** is one number. Give the accumulator 46 bits after the point, and nothing is cut off, because the power itself has no more than that. The 18 bits that remain in front hold half a million spectra at full scale.
+```bash
+cd courses/c150-casper/labs/decode
+python3 compare.py --board 192.168.2.140 --adc 3      # 50 ohms on ADC_A
+```
+
+If we are right, the floor in the row `q1 to q8` is 3 to 8 dB *below* the one in the row `Python`. If the two agree within half a decibel, we are wrong, and we would like to hear about it as soon as possible.
+
+Does it matter? For a tone 70 dB above the floor, no. For a floor that you want to *measure*, yes, because it is no longer proportional to anything. Turn the input noise up by 1 dB and this floor rises by 2 or 3.<FieldNote>Coarse steps are not evil in themselves. Correlators have been built with 2-bit samples for decades and lose little. They can, because somebody sets the gain so that the noise is always about one step high or more. The rule is the same at every rounding in the chain: keep the noise above the step, or you are no longer measuring it.</FieldNote>
+
+**The cure** is one number. Give the accumulator 46 bits after the point, and nothing is cut off, because the power itself has no more than that. The 18 bits that remain in front hold at least half a million spectra, even at full scale.
 
 ```bash
 python3 spectrometer.py --acc-frac 46
@@ -269,7 +301,7 @@ python3 spectrometer.py --design real
 floor -92.8 dBFS per channel, 2.25 of the accumulator's last bit per spectrum
 ```
 
-The converter alone would give −104.2 dBFS in a 480 kHz channel. So this floor is made by arithmetic, 11 dB above the real one. Again CASPER's screenshot agrees, with the same assumption: 58 dB from 262,144 spectra is 2.4 steps.
+The converter alone would give −104.2 dBFS in a 480 kHz channel. So this floor is made by arithmetic, 11 dB above the real one. CASPER's screenshot fits that too, with the same assumption: 58 dB from 262,144 spectra is 2.4 steps. So both floors in the table above would be made by arithmetic, one pushed down and one pushed up.
 
 How would you notice on a bench, without a model? **Change what the input does and see if the floor follows.** Take the terminator off, put the antenna on, turn up the attenuator. A floor that never moves was not made by anything outside. If you have an amplifier in front that lifts the noise by 20 dB, neither design has a problem. That is how they are normally used.
 
@@ -277,12 +309,12 @@ How would you notice on a bench, without a model? **Change what the input does a
 | --- | --- | --- |
 | The floor is | too low | too high |
 | Scatter | several times 4.34/√N, however long you add | stops falling: part of the floor is a fixed pattern |
-| When the input noise rises 1 dB, the floor | rises 3 dB | hardly moves |
+| When the input noise rises 1 dB, the floor | rises 2 to 3 dB | hardly moves |
 | Cure | more fraction bits in the accumulator | more data bits in the FFT, and rounding to even |
 
 ## Lines that never leave
 
-The model reported four lines that nobody sent: 0, 491.52, 983.04 and 1474.56 MHz. They are multiples of $f_s/8$. A fast ADC is built from slower ones that take turns, and each has its own tiny offset. The pattern repeats every eight samples, and that makes these lines. [101 module 8](../c101-first-light/08-measuring.mdx) has the full story. In CASPER's screenshot you can see lines close to all three.
+The model reported four lines that nobody sent: 0, 491.52, 983.04 and 1474.56 MHz. They are multiples of $f_s/8$. A fast ADC is built from slower ones that take turns, and each has its own tiny offset. The pattern repeats every eight samples, and that makes these lines. [101 module 8](../c101-first-light/08-measuring.mdx) has the full story. In CASPER's screenshot of the complex design you can see lines close to the last three, and the spectrum rises at 0.
 
 One of them deserves a warning. In the complex design, 983.04 MHz is $f_s/4$, and it is also the NCO frequency. So it lands in channel 0, the middle of the band. **The centre channel of an I/Q spectrometer is always suspect.** Here it holds the converter's offset line.
 
@@ -378,7 +410,7 @@ To turn dBFS into dBm at the connector, calibrate with a generator as in [101 mo
 - [ ] `make test` passes in `labs/spectrometer`.
 - [ ] You can explain each line of the model's report, and why `--acc-frac 46` changes two of them.
 - [ ] `--tone 800.64` gives back the 6 dB. Say why before you run it.
-- [ ] On a board: the median of a terminated accumulation, divided by `acc_len`, and what it tells you.
+- [ ] On a board: the median of a terminated accumulation, divided by `acc_len`, and the two floors of `compare.py`. Write down what you expect first.
 
 ## If it does not work
 
@@ -409,5 +441,5 @@ To turn dBFS into dBm at the connector, calibrate with a generator as in [101 mo
 
 <Sources
   from={{}}
-  note={<>CASPER, <a href="https://casper-toolflow.readthedocs.io/projects/tutorials/en/latest/tutorials/rfsoc/tut_spec.html">Example spectrometer</a> (the two screenshots, the default accumulation length), and the models <code>rfsoc4x2_tut_spec_cx.slx</code> and <code>rfsoc4x2_tut_spec.slx</code> with their script and .fpg files in <a href="https://github.com/casper-astro/tutorials_devel">tutorials_devel</a> at commit d14b793, from which every width, rounding mode and register name was read. CASPER's <a href="https://github.com/casper-astro/mlib_devel">mlib_devel</a>, branch m2021a at 0b8150e: <code>pfb_coeff_gen_calc.m</code>, <code>pfb_fir_init.m</code>, <code>fft_init.m</code>, <code>butterfly_direct_init.m</code>, <code>twiddle_general_init.m</code>. AMD DS926 (RF-ADC noise density, offset spurs). R. H. Dicke, "The measurement of thermal radiation at microwave frequencies", Rev. Sci. Instrum. 17, 1946 (the radiometer equation). The loss in the accumulator is our own calculation. It has not been checked with CASPER or on a board of ours.</>}
+  note={<>CASPER, <a href="https://casper-toolflow.readthedocs.io/projects/tutorials/en/latest/tutorials/rfsoc/tut_spec.html">Example spectrometer</a> (the two screenshots, the default accumulation length), and the models <code>rfsoc4x2_tut_spec_cx.slx</code> and <code>rfsoc4x2_tut_spec.slx</code> with their script and .fpg files in <a href="https://github.com/casper-astro/tutorials_devel">tutorials_devel</a> at commit d14b793, from which every width, rounding mode and register name was read. CASPER's <a href="https://github.com/casper-astro/mlib_devel">mlib_devel</a>, branch m2021a at 0b8150e: <code>pfb_coeff_gen_calc.m</code>, <code>pfb_fir_init.m</code>, <code>fft_init.m</code>, <code>butterfly_direct_init.m</code>, <code>twiddle_general_init.m</code>. AMD DS926 (RF-ADC noise density, offset spurs). R. H. Dicke, "The measurement of thermal radiation at microwave frequencies", Rev. Sci. Instrum. 17, 1946 (the radiometer equation). The loss in the accumulator is our own calculation, and a prediction until somebody measures it. It has not been checked with CASPER or on a board of ours.</>}
 />

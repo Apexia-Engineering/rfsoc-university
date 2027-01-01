@@ -14,14 +14,15 @@ CAUGHT_BY = {
     "dead-input": {"alive"},
     "stuck-q": {"alive", "I and Q"},
     "q-is-i": {"I and Q"},
-    "bytes-swapped": {"wrapping"},
-    "unsigned": {"wrapping", "continuity", "lanes"},   # one cause, three symptoms
+    "bytes-swapped": {"wrapping", "clipping"},         # the level is one no ADC can give
+    "unsigned": {"wrapping", "clipping", "continuity", "lanes"},   # one cause, four symptoms
     "shifted-right": {"alignment"},
     "lanes-reversed": {"lanes"},
     "lane-late": {"lanes"},
     "gap": {"continuity"},
     "held": {"repeats", "lanes"},
     "clipped": {"clipping", "wrapping"},
+    "adc-clipped": {"clipping"},                       # no code comes near the rails: only the level tells
 }
 
 
@@ -42,7 +43,14 @@ def test_good_captures_pass():
     for seed in range(12):
         for offset in (71.2, -100.3, 13.7):
             assert not failing(h.good(seed=seed, offset_mhz=offset)), (seed, offset)
-    assert not failing(h.good(amp=0.9))
+    assert not failing(h.good(amp=0.49))
+
+
+def test_a_level_no_real_tone_can_have():
+    """An ADC at full scale is 0.5 in I/Q. Above that the ADC has clipped, although I and Q look free."""
+    assert failing(h.good(amp=0.56)) == {"clipping"}
+    codes = h.FAULTS["adc-clipped"][1](h.good())
+    assert abs(codes).max() < 0.64 * 32768, "a clipped ADC stays far away from the rails in I/Q"
 
 
 def test_noise_alone_is_not_condemned():

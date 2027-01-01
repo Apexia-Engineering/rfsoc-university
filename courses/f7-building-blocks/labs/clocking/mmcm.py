@@ -9,8 +9,8 @@
     f_vco = f_in * M / D        f_out = f_vco / O
 
 The limits are those of the Zynq UltraScale+ RFSoC's MMCME4 (DS926, VCCINT 0.85 V) and the allowed
-M, D and O of the primitive (UG974). Only CLKOUT0 has a fractional O; the others divide by whole
-numbers.
+M, D and O of the primitive (UG572). Only CLKOUT0 has a fractional O, and only from 2 upwards; the
+others divide by whole numbers.
 """
 from __future__ import annotations
 
@@ -34,6 +34,8 @@ def problems(f_in: Fraction, m: Fraction, d: int, o: Fraction, grade: int = 2) -
         bad.append("M must be 2 to 128, D 1 to 106, O 1 to 128")
     if m * 8 % 1 or o * 8 % 1:
         bad.append("M and O move in steps of 1/8")
+    if 1 < o < 2:
+        bad.append("between 1 and 2 there is no O: fractions start at 2")
     if not PFD_MIN <= pfd <= PFD_MAX[grade]:
         bad.append(f"phase detector at {float(pfd):.3f} MHz is outside {PFD_MIN} to {PFD_MAX[grade]} MHz")
     if not VCO[0] <= vco <= VCO[1]:
@@ -63,7 +65,7 @@ def solve(f_in: Fraction, f_out: Fraction, grade: int = 2, whole_o: bool = False
                 continue
             step = 1 if whole_o else 8
             o = Fraction(round(vco / f_out * step), step)
-            if not 1 <= o <= 128 or vco / o > OUT_MAX[grade]:
+            if not 1 <= o <= 128 or 1 < o < 2 or vco / o > OUT_MAX[grade]:
                 continue
             found.append((abs(vco / o / f_out - 1) * 1_000_000, d, m, o, vco))
     found.sort(key=lambda s: (s[0], s[1], -s[4]))

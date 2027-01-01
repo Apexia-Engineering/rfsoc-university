@@ -35,7 +35,7 @@ The base design is a good place to start, because the hard parts already work: p
 
 $$2457.6 \times 10^6 \times 4\ \text{bytes} = 9.83\ \text{GB/s}$$
 
-and the 128-bit memory port behind it moves at most 16 bytes at 310 MHz, or 4.96 GB/s. At that rate a capture can only be a short burst, and module 4 ends with an experiment that shows how short. For a long record, or for processing in the fabric, take less bandwidth. Decimate by 16 in the tile and you get 307.2 MSPS, one complex sample per 307.2 MHz fabric clock:
+and the 128-bit memory port behind it moves at most 16 bytes at 310 MHz, or 4.96 GB/s. At that rate a capture can only be a short burst, and [module 4](./04-buffers-and-dma.mdx#which-rates-are-possible) works out how short. For a long record, or for processing in the fabric, take less bandwidth. Decimate by 16 in the tile and you get 307.2 MSPS, one complex sample per 307.2 MHz fabric clock:
 
 - 1.23 GB/s, a quarter of the port. It can run for as long as you have memory.
 - One sample per clock, so your RTL stays simple. Nothing has to handle eight samples side by side.
@@ -75,7 +75,7 @@ The block that stands between them is called a <Term>packetizer</Term>. Ours tak
 2. Four samples go into one 128-bit <Term>beat</Term>, the oldest in the lowest bits, because that is the order in which memory is read back.
 3. TLAST rides on the last beat and stays there until the DMA takes that beat.
 4. **The packet always ends.** If the FIFO is full and a beat has to be thrown away, the packetizer raises a `lost` flag and runs on until the promised number of beats has gone out. A spoiled packet that ends is a message. One that does not is a hang.
-5. It says what happened: `busy`, `lost`, `gap` and a count of beats.
+5. It says what happened: `busy`, `lost`, `gap`, a count of beats, and the start bit as it last saw it.
 
 The third promise is the one that gets forgotten. Draw it before you read the code:
 
@@ -109,6 +109,8 @@ Here is the whole block. Both versions pass the same seven cocotb tests.
 Two details deserve a second look.
 
 **Start is a change, not a level.** The start bit comes from a register on the 100 MHz bus clock and is used on the 307.2 MHz converter clock. A one-clock pulse could fall between two edges of the other clock, or a level could still be high when the packet ends and start another one. A bit that changes its value asks for exactly one packet, and two flip-flops bring it across safely. The length needs no synchronizer, because the driver writes it first and changes the start bit in a second write. By then the length has been still for many clocks.
+
+To change a bit, the driver must know its value now. It cannot ask the GPIO block: an AXI GPIO returns 0 for every bit that is an output, whatever it drives. So the packetizer puts the start bit it last saw into bit 28 of the status word, and the driver writes the opposite. A copy in a Python variable would also work, until somebody restarts the kernel.
 
 **Lost samples are counted per beat, not per sample.** A beat is kept whole or dropped whole, so a hole is always a multiple of four samples and the order inside the remaining beats stays right.
 
@@ -218,6 +220,41 @@ The order inside `capture` matters. The DMA must be waiting before the first bea
 - `the packetizer sent everything, but no TLAST reached the DMA`
 
 After a failure the DMA needs a soft reset. `stop()` is not enough, because it waits for the transfer that will never finish.
+
+<GutCheck
+  id="c110-gut-old-packet"
+  title="The capture follows the generator, slowly"
+  call="wrong"
+  callWhy={{
+    believe: "No call failed, and that is the trap. The last capture was asked for with the generator at +80 MHz, and it shows +50 MHz, where the generator was three captures earlier.",
+    check: "The table is enough. The distance grows: 0, 0, 10, 10, 20, 20, 30, 30 MHz. Something in the path keeps old samples and hands them out in order.",
+  }}
+  reasons={[
+    "The delay grows by one capture every second time, so old packets are piling up in the FIFO: two start for every one that is read",
+    {text: "The generator settles slowly", why: "A slow generator is late by a fixed time. Here the delay grows with each capture."},
+    {text: "The frequency axis has the wrong scale", why: "A wrong scale is wrong by the same percentage everywhere. The first two readings are right."},
+    {text: "The cache was not invalidated", why: "A stale cache gives blocks of 16 samples from an old record between new ones. Each of these records is one clean tone."},
+  ]}
+  reason={0}
+  tell="Ask whether the delay is constant or grows. One that grows is a queue, and the only queue in this path is the FIFO. Then count: 15 packets were started for 8 captures. This driver read the start bit back from the AXI GPIO, got 0 as always, and from the second capture on wrote 0 and then 1. That is two changes, so two packets. Long captures hide the fault, because the second change arrives while the packetizer is busy and is ignored. So test a new driver with short captures and a signal that moves."
+>
+
+A first version of the driver takes 1024 samples at a time. Before each capture, the generator moves up by 10 MHz. No error is raised. From the lab's model of the packetizer, the FIFO and the DMA (`make queue`):
+
+```text
+capture   generator at   strongest line at
+      1      +10.0 MHz            +9.9 MHz
+      2      +20.0 MHz           +20.1 MHz
+      3      +30.0 MHz           +20.1 MHz
+      4      +40.0 MHz           +30.0 MHz
+      5      +50.0 MHz           +30.0 MHz
+      6      +60.0 MHz           +39.9 MHz
+      7      +70.0 MHz           +39.9 MHz
+      8      +80.0 MHz           +50.1 MHz
+packets started: 15, still in the FIFO: 7
+```
+
+</GutCheck>
 
 <Parsons
   id="c110-capture-order"
@@ -363,6 +400,7 @@ To prove that the new path loses nothing, a colleague records 16,000,000 samples
 - [ ] You changed `left == 24'd1` to `left == 24'd2` in the packetizer, saw the tests fail, and changed it back.
 - [ ] `make project` builds the block design in Vivado, and `capture` stands where `channel_21` was.
 - [ ] On the board: a loopback tone at 1300 MHz lands at 1300 MHz, and `phase_breaks` finds nothing in a million samples.
+- [ ] On the board: move the tone before each of ten captures of 1024 samples. Every capture shows the new frequency at once.
 
 ## If it does not work
 
@@ -374,6 +412,7 @@ To prove that the new path loses nothing, a colleague records 16,000,000 samples
 | The first register access hangs the board | The converter clock was not running | `init_rf_clks()` first. `open_overlay` does it |
 | `wait()` never returns | TLAST never came | Use the driver's time limit, and read the status word |
 | `DMA channel not idle` | The last transfer was interrupted | Soft reset, then `recvchannel.start()`. `recover()` does both |
+| A capture shows what was there some captures ago | Packets are waiting in the FIFO: more were started than read | `recover()` empties it. Then find out who starts the second packet |
 | Right samples, wrong spectrum | Order, sign or plotting | The table above, with a tone away from the centre |
 
 ## What to remember
@@ -387,5 +426,5 @@ To prove that the new path loses nothing, a colleague records 16,000,000 samples
 
 <Sources
   from={{}}
-  note={<>AMD's base design for the RFSoC 4x2 in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>: <code>base.tcl</code>, <code>build_bitstream.tcl</code> and the constraints, for every block and net name. AMD PG269 (stream interfaces, decimation), PG021 (AXI DMA direct mode: TLAST, length register, error bits), PG144 (AXI GPIO), UG994 (module references). PYNQ's <code>lib/dma.py</code> for what <code>wait</code>, <code>stop</code> and <code>transfer</code> do. The sample order results come from the algebra above and the lab's model.</>}
+  note={<>AMD's base design for the RFSoC 4x2 in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>: <code>base.tcl</code>, <code>build_bitstream.tcl</code> and the constraints, for every block and net name. AMD PG269 (stream interfaces, decimation), PG021 (AXI DMA direct mode: TLAST, length register, error bits), PG144 (AXI GPIO: output bits read as 0), UG994 (module references). PYNQ's <code>lib/dma.py</code> for what <code>wait</code>, <code>stop</code> and <code>transfer</code> do. The sample order results come from the algebra above and the lab's model.</>}
 />

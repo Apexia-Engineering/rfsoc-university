@@ -10,6 +10,8 @@ from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge
 
 BUSY, LOST, GAP, SENT = 1 << 31, 1 << 30, 1 << 29, (1 << 24) - 1
+START = 1 << 31                                     # in the control word
+SEEN = 1 << 28                                      # in the status word: the start bit, as the block saw it
 
 
 class Bench:
@@ -69,10 +71,10 @@ class Bench:
 
     async def ask(self, beats):
         """The driver's two writes: the length, then the start bit."""
-        self.control = (self.control & BUSY) | beats
+        self.control = (self.control & START) | beats
         self.dut.control.value = self.control
         await self.clocks(3)
-        self.control ^= BUSY
+        self.control ^= START
         self.dut.control.value = self.control
 
     async def finish(self, count, limit=4000):
@@ -95,7 +97,8 @@ async def one_packet_is_exact(dut):
         got = b.packets[k]
         assert b.beats[k] == beats, f"asked for {beats} beats, TLAST came after {b.beats[k]}"
         assert got == list(range(got[0], got[0] + 4 * beats)), "samples missing or out of order"
-        assert status == beats, f"status 0x{status:08X}"
+        assert status & ~SEEN == beats, f"status 0x{status:08X}"
+        assert bool(status & SEEN) == bool(b.control & START), "software cannot tell which way to change start"
 
 
 @cocotb.test()
@@ -195,5 +198,9 @@ async def reset_clears_everything(dut):
     await b.clocks(4)
     dut.aresetn.value = 1
     await b.clocks(60)
-    assert int(dut.status.value) == 0 and not b.beats
+    assert int(dut.status.value) == SEEN and not b.beats, "start is still high, and only that may show"
     b.packets = [[]]
+    await b.ask(3)
+    await b.finish(1)
+    got = b.packets[0]
+    assert got == list(range(got[0], got[0] + 12)), "the first packet after a reset is not clean"

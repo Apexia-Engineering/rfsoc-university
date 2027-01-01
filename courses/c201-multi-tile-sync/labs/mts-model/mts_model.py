@@ -8,7 +8,8 @@
     python3 mts_model.py --mts --target 104      and with the latency pinned
     python3 mts_model.py --mts --arrival 1660    PL SYSREF arriving where the flip-flop cannot decide
     python3 mts_model.py --mts --boots 500       only the statistics
-    python3 mts_model.py --mts --sysref 4.9      a SYSREF that breaks the rules
+    python3 mts_model.py --mts --sysref 8        a SYSREF that breaks the rules, in silence
+    python3 mts_model.py --mts --sysref 4.9 --show-scan     and one that the scan notices
 
 WHAT IS REAL AND WHAT IS INVENTED. The structure is real: dividers that start anywhere, a FIFO
 between two clocks, SYSREF captured once on each side, a count and a position, a delay in whole
@@ -76,7 +77,7 @@ class Board:
 
     # ASSUMED: when the analog SYSREF reaches each tile's sampler, ps
     sysref_skew: tuple = (0.0, 18.0, 31.0, 47.0)
-    tap_ps: float = 6.0  # ASSUMED: one step of the SYSREF delay line. AMD gives no figure.
+    tap_ps: float = 6.0  # ASSUMED: one step of the SYSREF delay line. AMD's log in XAPP1349 implies about 5.4.
     sampler_ps: float = 20.0  # ASSUMED: half the width of the early and late samplers
     sysref_jitter: float = 1.0  # rms, the most DS926 allows
     fifo_base: int = 10  # ASSUMED: words, the shortest gap the FIFO starts with
@@ -96,9 +97,12 @@ def scan_flags(plan: Plan, board: Board, tile: int, rng, edges: int = 10) -> np.
 
     Three samplers look at SYSREF a little before, at, and a little after each sample clock edge. If
     the early one disagrees with the middle one, bit 0 is set; if the late one does, bit 1. Ten SYSREF
-    edges are watched per code, so jitter can set both."""
+    edges are watched per code, so jitter can set both. So can a SYSREF that is not a whole number of
+    sample clocks long: each of its edges then meets the sample clock at another place."""
     code = np.arange(NUM_DTC)[:, None]
-    t = board.sysref_skew[tile] + code * board.tap_ps + rng.normal(0, board.sysref_jitter, (NUM_DTC, edges))
+    edge = code * edges + np.arange(edges)
+    t = board.sysref_skew[tile] + code * board.tap_ps + np.round(edge * plan.period % 1, 9) * plan.t1
+    t = t + rng.normal(0, board.sysref_jitter, (NUM_DTC, edges))
     x = (t + plan.t1 / 2) % plan.t1 - plan.t1 / 2  # distance from the nearest sample clock edge
     early = (x > -board.sampler_ps) & (x <= 0)
     late = (x > 0) & (x <= board.sampler_ps)
@@ -117,18 +121,22 @@ def windows(flags) -> list[int]:
 
 
 def pick_codes(flags: dict[int, np.ndarray], ref: int) -> dict[int, int]:
-    """Reference tile: nearest to 64. Every other tile: the code that keeps all codes closest together."""
-    found = windows(flags[ref])
-    if not found:
-        return {ref: -1}
-    out = {ref: min(found, key=lambda c: abs(REF_TARGET - c))}
+    """Reference tile: nearest to 64. Every other tile: the code that keeps all codes closest together.
+
+    -1 means that the tile has no window, and the driver then adds 128 to its return code."""
+    out = {ref: min(windows(flags[ref]), key=lambda c: abs(REF_TARGET - c), default=-1)}
     for t in sorted(flags):
         if t == ref:
             continue
-        lo, hi = min(out.values()), max(out.values())
+        good = [c for c in out.values() if c != -1]
+        lo, hi = min(good, default=NUM_DTC), max(good, default=0)
         best, best_range = -1, NUM_DTC
         for c in windows(flags[t]):
-            r = max(hi, c) - min(lo, c)
+            r = hi - lo
+            if c < lo:
+                r = hi - c
+            if c > hi:
+                r = c - lo
             if r <= best_range:
                 best, best_range = c, r
         out[t] = best
@@ -155,7 +163,7 @@ class Result:
     offset: np.ndarray  # boots x tiles, delay added, in samples after decimation
     count: np.ndarray
     loc: np.ndarray
-    status: np.ndarray  # boots, the driver's return code: 0, or 16 (delay over), 32 (target low) added up
+    status: np.ndarray  # boots, the driver's return code: 16 (delay over), 32 (target low), 128 (no window) added up
     codes: dict = field(default_factory=dict)
     flags: dict = field(default_factory=dict)
 
@@ -177,7 +185,8 @@ def power_ups(plan: Plan, board: Board | None = None, boots: int = 12, mts: bool
 
     flags = {i: scan_flags(plan, board, i, rng) for i in range(tiles)}
     codes = pick_codes(flags, ref) if scan else {i: 0 for i in range(tiles)}
-    dly = np.array([board.sysref_skew[i] + max(codes.get(i, 0), 0) * board.tap_ps for i in range(tiles)])
+    # Without a window the driver programs nothing, so the delay stays where the scan ended, at 127.
+    dly = np.array([board.sysref_skew[i] + (c if (c := codes[i]) >= 0 else NUM_DTC - 1) * board.tap_ps for i in range(tiles)])
 
     def analog(edge):
         """Sample clock edge that catches SYSREF number `edge` in every tile."""
@@ -195,17 +204,21 @@ def power_ups(plan: Plan, board: Board | None = None, boots: int = 12, mts: bool
         rest = np.zeros((boots, tiles), int)
         return Result(plan, -(first - first[:, :1]) / plan.decim, -first[:, 0], rest, rest, rest, rest, rest[:, 0])
 
-    # Clock divider reset: a SYSREF edge restarts every tile's word.
-    e0 = rng.integers(0, 4096, (boots, 1)) * np.ones((1, tiles), int)
+    # Clock divider reset: a SYSREF edge restarts each tile's word. The driver does one tile after the
+    # other, so each tile uses a different edge. With a legal SYSREF every edge gives the same answer.
+    later = np.cumsum(np.random.default_rng([seed, 201]).integers(1, 64, (2, boots, tiles)), axis=2)
+    e0 = rng.integers(0, 4096, (boots, 1)) + later[0]
     b = analog(e0) % w
-    # The driver reads the tiles one after another, so each marker belongs to a different SYSREF edge.
-    e = rng.integers(0, 4096, (boots, 1)) + np.arange(tiles) * 7
+    # ASSUMED: each tile's marker belongs to a different SYSREF edge too, because the driver reads the
+    # tiles one after another. AMD does not say whether the ADCs' markers are all frozen at one edge.
+    e = rng.integers(0, 4096, (boots, 1)) + later[1]
     a = analog(e)
     word, lane = np.divmod(a - b, w)
     count = (word + g - digital(e)).astype(int)
     loc = lane // plan.decim
     lat = count * w + loc * plan.decim
     lat, offset, status = correct(lat, plan, target)
+    status = status + (128 if -1 in codes.values() else 0)
     # Where the samples really are, judged at one later SYSREF edge common to all.
     late = np.ones((boots, tiles), int) * 9001
     truth = analog(late) - b + g * w + offset * plan.decim
@@ -292,7 +305,7 @@ def statistics(r: Result) -> None:
     print("  total latency, T1: " + "  ".join(f"{k}: {v}" for k, v in sorted(c.items())[:8]) + ("  ..." if len(c) > 8 else ""))
     bad = Counter(int(v) for v in r.status if v)
     for k, v in sorted(bad.items()):
-        names = [n for bit, n in ((16, "DELAY_OVER"), (32, "TARGET_LOW")) if k & bit]
+        names = [n for bit, n in ((16, "DELAY_OVER"), (32, "TARGET_LOW"), (128, "DTC_INVALID")) if k & bit]
         print(f"  driver status {k} ({' + '.join(names)}) on {v} power-ups")
 
 

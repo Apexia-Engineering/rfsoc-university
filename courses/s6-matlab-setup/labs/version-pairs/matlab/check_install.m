@@ -8,24 +8,25 @@
 
 fprintf('MATLAB R%s on %s\n\n', version('-release'), computer);
 
-% Product name as `ver` prints it, and the name the license manager uses.
+% Product name as `ver` prints it, then the names the license manager may use for it. Lists on
+% MathWorks' forum differ, so each spelling is tried. A name that does not exist just tests as 0.
 products = {
-    'MATLAB Coder',            'MATLAB_Coder'
-    'Fixed-Point Designer',    'Fixed_Point_Toolbox'
-    'Signal Processing Toolbox', 'Signal_Toolbox'
-    'DSP System Toolbox',      'Signal_Blocks'
-    'Simulink',                'SIMULINK'
-    'HDL Coder',               'Simulink_HDL_Coder'
-    'DSP HDL Toolbox',         'DSP_HDL_Toolbox'
-    'SoC Blockset',            'SoC_Blockset'
+    'MATLAB Coder',              {'MATLAB_Coder'}
+    'Fixed-Point Designer',      {'Fixed_Point_Toolbox', 'Fixed_Point_Designer'}
+    'Signal Processing Toolbox', {'Signal_Toolbox', 'Signal_Processing_Toolbox'}
+    'DSP System Toolbox',        {'Signal_Blocks', 'DSP_System_Toolbox'}
+    'Simulink',                  {'SIMULINK'}
+    'HDL Coder',                 {'Simulink_HDL_Coder', 'HDL_Coder'}
+    'DSP HDL Toolbox',           {'DSP_HDL_Toolbox'}
+    'SoC Blockset',              {'SoC_Blockset'}
     };
 
 installed = ver;
-names = string({installed.Name});
+names = {installed.Name};
 fprintf('%-28s%-12s%-12s\n', 'Product', 'installed', 'licensed');
 for k = 1:size(products, 1)
-    isHere = any(startsWith(names, products{k, 1}));
-    hasKey = license('test', products{k, 2}) == 1;   % a license exists; it may still be in use
+    isHere = any(strcmp(names, products{k, 1}));
+    hasKey = any(cellfun(@(f) license('test', f) == 1, products{k, 2}));   % it may still be in use
     fprintf('%-28s%-12s%-12s\n', products{k, 1}, yesno(isHere), yesno(hasKey));
 end
 

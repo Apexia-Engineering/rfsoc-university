@@ -20,6 +20,8 @@ extern int eager;   // 1, the worst case: a dropped line is fetched again at onc
 
 void memory_reset(void);
 void program_used(UINTPTR address, u32 bytes);   // quiet days only: these lines are in the cache from now on
+void program_wrote(UINTPTR address, u32 bytes);  // dirty, even if the same value was written again: the model
+                                                 // finds other writes by itself, because the bytes differ
 void dma_to_ddr(UINTPTR address, const u8 *data, u32 bytes);    // the DMA writes memory
 void dma_from_ddr(UINTPTR address, u8 *data, u32 bytes);        // the DMA reads memory
 #endif

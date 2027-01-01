@@ -219,6 +219,7 @@ def run_board(save: str | None = None, gain: float = 0.5) -> tuple[list[Channel]
     base.init_rf_clks()
     tx, rx = base.radio.transmitter.channel, base.radio.receiver.channel
     fc = abs(rx[0].adc_block.MixerSettings["Freq"]) * 1e6
+    st.check_band(fc)                                     # the ZCU216's base overlay runs at other rates
     names = [f"ADC {d['Tile']} ch {2 * d['Block']}" for d in base.radio.receiver.get_channel_description().values()]
     dacs = [f"DAC {d['Tile']}" for d in base.radio.transmitter.get_channel_description().values()]
     best: dict[str, Channel] = {}

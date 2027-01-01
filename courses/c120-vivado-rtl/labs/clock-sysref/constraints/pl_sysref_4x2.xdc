@@ -11,6 +11,12 @@ set_property PACKAGE_PIN AP18 [get_ports pl_sysref_p]
 set_property PACKAGE_PIN AR18 [get_ports pl_sysref_n]
 set_property IOSTANDARD LVDS [get_ports {pl_clk_p pl_clk_n pl_sysref_p pl_sysref_n}]
 
+# Both pairs reach the chip through capacitors, with 100 ohms across each pair on the board and
+# nothing that sets the DC level (Real Digital's schematic). So the input buffer has to supply that
+# level, and the equalizer must then be on (UG571). Same as for the board's 100 MHz clock in S2.
+set_property DQS_BIAS     TRUE      [get_ports {pl_clk_p pl_sysref_p}]
+set_property EQUALIZATION EQ_LEVEL0 [get_ports {pl_clk_p pl_sysref_p}]
+
 # 122.88 MHz with the register file of the base overlay. Another file, another period.
 create_clock -period 8.138 -name pl_clk [get_ports pl_clk_p]
 

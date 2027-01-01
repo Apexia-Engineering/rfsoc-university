@@ -188,6 +188,17 @@ def run(capture, n_tx: int, source: str, n: int = N, gain: float = GAIN,
 
 # ---------------------------------------------------------------- sample sources
 
+def check_band(fc: float) -> None:
+    """Stop if the overlay does not capture the band this script is written for.
+
+    The ZCU216's base overlay runs at half these rates: its captures are centred on
+    614.4 MHz at 1228.8 MSPS, so every frequency printed here would be wrong.
+    """
+    if abs(fc - FC) > 1e3:
+        raise SystemExit(f"this overlay captures around {fc / 1e6:g} MHz, and this script is written for "
+                         f"{FC / 1e6:g} MHz (RFSoC 4x2 and ZCU208). For a ZCU216, see S7 module 4.")
+
+
 def run_board(n: int = N, gain: float = GAIN, pairs_min: int = PAIRS_MIN) -> Result:
     """Measure the real board. Needs the PYNQ image (classic, not PYNQ.remote) and root."""
     from pynq.overlays.base import BaseOverlay
@@ -197,6 +208,7 @@ def run_board(n: int = N, gain: float = GAIN, pairs_min: int = PAIRS_MIN) -> Res
     tx_ch = base.radio.transmitter.channel
     rx_ch = base.radio.receiver.channel
     fc = abs(rx_ch[0].adc_block.MixerSettings["Freq"]) * 1e6   # 1228.8 MHz in the base overlay
+    check_band(fc)
 
     def capture(tx: int, freq_hz: float, g: float, count: int) -> list[np.ndarray]:
         for ch in tx_ch:

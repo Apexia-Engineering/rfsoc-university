@@ -55,6 +55,12 @@ def test_solver():
     assert all(mmcm.problems(F(300), s[2], s[1], s[3]) == [] for s in mmcm.solve(F(300), F(310))[:200])
 
 
+def test_no_fraction_between_1_and_2():
+    """UG572: O is a whole number, or a multiple of 1/8 from 2 upwards."""
+    assert any("between 1 and 2" in p for p in mmcm.problems(F(100), F(9), 1, F("1.5")))   # 900 / 1.5 = 600 MHz
+    assert all(not 1 < s[3] < 2 for s in mmcm.solve(F("122.88"), F("737.28")))
+
+
 def test_limits_are_caught():
     assert any("VCO" in p for p in mmcm.problems(F(100), F(5), 1, F(5)))        # 500 MHz VCO
     assert any("phase detector" in p for p in mmcm.problems(F(100), F(128), 12, F(2)))

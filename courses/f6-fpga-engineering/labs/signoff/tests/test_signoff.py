@@ -24,6 +24,7 @@ def test_clean_build_is_not_stopped():
 @pytest.mark.parametrize(("name", "words"), [
     ("hold", "no clock is slow enough"), ("setup", "in the lab only"), ("no-clock", "WNS does not cover them"),
     ("slow-clock", "timed for a slower clock"), ("crossing", "critical clock crossings"), ("pulse-width", "pulse width"),
+    ("bus-skew", "bus skew limit missed"),
 ])
 def test_each_trouble_is_stopped(name, words):
     assert any(level == "STOP" and words in why for level, why in verdict(name)), verdict(name)

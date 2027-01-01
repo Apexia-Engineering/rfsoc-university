@@ -61,8 +61,15 @@ def aligned(c: np.ndarray) -> Finding:
 
 
 def clipped(c: np.ndarray) -> Finding:
+    """Two different things. Codes at the rails are arithmetic that saturated behind the mixer. An ADC that
+    clips never gets there: one real tone has half its amplitude in I/Q, so a full ADC is -6.0 dBFS here, and
+    a tone clipped to a square wave is -3.9. So the level has to tell. A small overload of several tones at
+    once can stay below the line: for that, watch the converter's own over_range flag."""
     hits = int(np.sum((c >= 32764) | (c <= -32765)))
-    return Finding("clipping", hits == 0, f"{hits} codes at the rails")
+    level = 10 * np.log10(max(np.mean(np.sum((c / FULL) ** 2, axis=1)), 1e-12))
+    hot = level > -5.9
+    return Finding("clipping", hits == 0 and not hot, f"{hits} codes at the rails, {level:.1f} dBFS in all"
+                   + (": an ADC that does not clip gives one real tone -6.0 at most" if hot else ""))
 
 
 def offset(c: np.ndarray) -> Finding:
@@ -156,8 +163,11 @@ def good(n: int = 4096, seed: int = 4, offset_mhz: float = 71.2, amp: float = 0.
     """Simulated: 1300 MHz at gain 0.25 or so, 307.2 MSPS, -69 dBFS of noise. (n, 2) codes."""
     rng = np.random.default_rng(seed)
     s = np.sqrt(10 ** -6.9 / 2)
-    x = amp * np.exp(2j * np.pi * (offset_mhz / 307.2 * np.arange(n) + 0.1))
-    return to_codes(x + s * (rng.standard_normal(n) + 1j * rng.standard_normal(n)))
+    return to_codes(good_tone(n, offset_mhz, amp) + s * (rng.standard_normal(n) + 1j * rng.standard_normal(n)))
+
+
+def good_tone(n: int = 4096, offset_mhz: float = 71.2, amp: float = 0.25) -> np.ndarray:
+    return amp * np.exp(2j * np.pi * (offset_mhz / 307.2 * np.arange(n) + 0.1))
 
 
 def swap16(c: np.ndarray) -> np.ndarray:
@@ -173,6 +183,17 @@ def _shift_lane(c: np.ndarray) -> np.ndarray:
     return out
 
 
+def _clipped_adc(c: np.ndarray, drive_db: float = 3.0) -> np.ndarray:
+    """The same tone, 3 dB too strong for the ADC. Clip the real samples at 4915.2 MSPS, then mix and decimate."""
+    n, rate, nco = len(c), 4915.2, 1228.8
+    k = round((1300.0 - nco) / (rate / 16) * n)         # a whole number of cycles
+    t = np.arange(16 * n)
+    x = np.clip(10 ** (drive_db / 20) * np.cos(2 * np.pi * (n * 4 + k) * t / (16 * n)), -1, 1)
+    z = np.fft.fft(x)[n * 4 - n // 2:n * 4 + n // 2]    # 307.2 MHz around the NCO, which is rate / 4
+    z = np.fft.ifft(np.fft.ifftshift(z)) / 16
+    return to_codes(z) + (c - to_codes(good_tone(len(c))))
+
+
 FAULTS = {
     "none": ("nothing is wrong", lambda c: c),
     "dead-input": ("the stream is not connected, so it reads a constant", lambda c: np.full_like(c, -4)),
@@ -185,7 +206,8 @@ FAULTS = {
     "lane-late": ("one lane of 4 is a clock late: a register on one path and not on the others", _shift_lane),
     "gap": ("20 samples are missing", lambda c: np.concatenate([c[:2000], c[2020:]])),
     "held": ("every sample is taken twice: a valid bit is ignored", lambda c: np.repeat(c[:len(c) // 2], 2, axis=0)),
-    "clipped": ("the signal is 3.5 dB larger than full scale", lambda c: np.clip(c * 6, -32768, 32764)),
+    "clipped": ("a gain behind the mixer makes the signal 3.5 dB larger than full scale", lambda c: np.clip(c * 6, -32768, 32764)),
+    "adc-clipped": ("the input is 3 dB too strong, and the ADC clips it in front of the mixer", _clipped_adc),
 }
 
 

@@ -320,7 +320,15 @@ Real transfers stay below the ceiling. AMD's guide measures 99.8 % of it for sen
   explain="131,072 bytes arrive. 4960 MB/s × 13.33 µs = 66,133 are already on their way to memory. The other 64,939 bytes, half the capture, have to fit in the FIFOs along the path, or beats are lost."
 />
 
-Does the base overlay have that much room? Its documentation does not say, so this is a question for your board, not for this page. The experiment is at the end of this module.
+Does the base overlay have that much room? Its documentation does not say, but its block design does. I and Q have a DMA each, and each DMA has 32,768 bytes of its own FIFO. In front of three of the four channels stands a second FIFO, 8,192 bytes each for I and Q. That gives three cases:
+
+| Capture | Room | By our count |
+| --- | --- | --- |
+| up to 16,384 samples, any channel | 65,536 bytes, the size of the whole capture | nothing can be lost |
+| 32,768 samples on ADC_A, ADC_C or ADC_D | 81,920 bytes | fits while the port runs at 86 % of its rate or better |
+| 32,768 samples on **ADC_B** | 65,536 bytes | about 2,000 samples of I or of Q are lost, even at full rate |
+
+The 64,939 bytes above look as if they just fit into ADC_B's 65,536. They do not. I and Q use the port by turns, in whole blocks of 4096 bytes, so near the end one of the two is a block behind, and it cannot borrow the other's room. [101 module 6](../c101-first-light/06-first-capture.mdx#did-every-sample-arrive) shows what such a hole does to a spectrum. All of this comes from AMD's source and a small model of it, not from a board. The experiment at the end of this module puts it to the test.
 
 ### The price of one call
 
@@ -396,8 +404,9 @@ from pynq.overlays.base import BaseOverlay
 
 base = BaseOverlay('base.bit')
 base.init_rf_clks()
-tx = base.radio.transmitter.channel[1]          # DAC_A
-rx = base.radio.receiver.channel[3]             # ADC_A
+out, into = 1, 3                                # DAC_A to ADC_A. Later 0, 2: DAC_B to ADC_B
+tx = base.radio.transmitter.channel[out]
+rx = base.radio.receiver.channel[into]
 
 tx.dac_block.MixerSettings['Freq'] = 1000
 tx.control.gain = 0.5
@@ -415,7 +424,9 @@ for n in (2048, 4096, 8192, 16384, 32768):
 tx.control.enable = False
 ```
 
-Each DMA moves 16-bit values, so it should report $2n$ bytes. The DAC and the ADC share one reference clock, so the phase should be flat to within its noise. If a long capture reports fewer bytes or shows jumps, you have found the longest capture that you can trust on this overlay, and every FFT longer than that deserves a second look. [Tell us what you find](https://github.com/Apexia-Engineering/rfsoc-university/issues/new): we have not run this on a board yet.
+Each DMA moves 16-bit values, so it should report $2n$ bytes. The DAC and the ADC share one reference clock, so the phase should be flat to within its noise. If a long capture reports fewer bytes or shows jumps, you have found the longest capture that you can trust on this channel, and every FFT longer than that deserves a second look.
+
+Then move the cable to DAC_B and ADC_B, set `out, into = 0, 2` and run it again. Save your work first. We expect 16,384 samples to be clean and 32,768 to lose some, and the lost ones may include the beat with TLAST. Then `transfer()` never returns. Restart the kernel and load the overlay again. [Tell us what you find](https://github.com/Apexia-Engineering/rfsoc-university/issues/new): we have not run this on a board yet.
 
 Then measure your own $T_0$. Time `rx.transfer(n)` for the same lengths, fit a straight line of time against bytes, and read the intercept.
 
@@ -423,7 +434,7 @@ Then measure your own $T_0$. Time `rx.transfer(n)` for the same lengths, fit a s
 
 - [ ] `make test` passes in `labs/dma` with your own receiver.
 - [ ] You can say what DMASR reads in each of the four outcomes, and what you would do next.
-- [ ] On the board, you know the longest capture with a flat phase and a full byte count.
+- [ ] On the board, you know the longest capture with a flat phase and a full byte count, on ADC_A and on ADC_B.
 
 ## If it does not work
 
@@ -449,5 +460,5 @@ Then measure your own $T_0$. Time `rx.transfer(n)` for the same lengths, fit a s
 
 <Sources
   from={{}}
-  note={<>AMD PG021 (AXI DMA: registers, direct register mode, default parameters, measured throughput), DS926 (maximum AXI interface clock), UG1085 (PS-PL interfaces, coherency of HP ports). PYNQ 4.0.0 source: <code>lib/dma.py</code>, <code>buffer.py</code>, <code>pl_server/xrt_device.py</code>; <a href="https://github.com/Xilinx/XRT">XRT</a>'s <code>zocl</code> driver (uncached mapping without the cacheable flag). The base overlay's block design, packet generator VHDL, radio driver and device tree in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (DMA settings, 310 MHz port clock, 512 MB pool). The DMA messages were reproduced by running PYNQ's DMA driver on the lab's fake hardware.</>}
+  note={<>AMD PG021 (AXI DMA: registers, direct register mode, default parameters, measured throughput), DS926 (maximum AXI interface clock), UG1085 (PS-PL interfaces, coherency of HP ports). PYNQ 4.1.0 source: <code>lib/dma.py</code>, <code>buffer.py</code>, <code>pl_server/xrt_device.py</code>; <a href="https://github.com/Xilinx/XRT">XRT</a>'s <code>zocl</code> driver (uncached mapping without the cacheable flag). The base overlay's block design, packet generator VHDL, radio driver and device tree in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (DMA settings, FIFOs on the way to memory, 310 MHz port clock, 512 MB pool). AMD's AXI DMA source, as shipped with Vivado (depth of its own FIFO), and PG059 (the 512-deep FIFO of the AXI Interconnect). The DMA messages were reproduced by running PYNQ's DMA driver on the lab's fake hardware.</>}
 />

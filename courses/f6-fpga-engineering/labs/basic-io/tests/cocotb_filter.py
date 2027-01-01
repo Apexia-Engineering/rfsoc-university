@@ -76,3 +76,20 @@ async def short_spikes_are_ignored(dut):
     dut.pin.value = 1
     await Timer(9 * TICK * 10, unit="ns")
     assert int(dut.q.value) == 1
+
+
+@cocotb.test()
+async def the_pin_goes_through_two_flip_flops_first(dut):
+    """Random levels cannot show a missing synchronizer. Its delay can: a change one clock before a look comes too late for it."""
+    await start(dut)
+    while not int(dut.tick.value):
+        await FallingEdge(dut.clk)
+    for _ in range(TICK - 1):
+        await FallingEdge(dut.clk)
+    dut.pin.value = 1                             # the next rising edge is the last one before a look
+    for _ in range(7 * TICK + 2):
+        await FallingEdge(dut.clk)
+    assert int(dut.q.value) == 0, "the filter saw the pin one clock after it changed: where are the two synchronizer flip-flops?"
+    for _ in range(2 * TICK):
+        await FallingEdge(dut.clk)
+    assert int(dut.q.value) == 1

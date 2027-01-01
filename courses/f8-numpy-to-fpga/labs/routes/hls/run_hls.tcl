@@ -10,7 +10,7 @@ open_component -reset build_smooth3 -flow_target vivado
 add_files ../solution/smooth3.cpp -cflags "-I."
 add_files -tb tb_smooth3.cpp -cflags "-I."
 set_top smooth3
-set_part {xczu48dr-ffvg1517-1-e}
+set_part {xczu48dr-ffvg1517-2-e}
 create_clock -period "300MHz"
 csim_design
 csynth_design

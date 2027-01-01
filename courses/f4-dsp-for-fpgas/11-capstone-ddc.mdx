@@ -31,6 +31,7 @@ By the end of this module you have a <Term>DDC</Term>: a block that takes a real
 | Tuning | 0 to 153.6 MHz, steps under 1 Hz | 307.2 MHz / 2³² is 0.07 Hz |
 | Output | complex, 16 bits, 19.2 MSPS | decimation by 16 |
 | Passband | ±7.68 MHz within ±0.1 dB | the middle 80 % of the output |
+| Oscillator spurs | at least 70 dB down, with one exception of 68 dB | 12 phase bits, see below |
 | Everything that could fold into the passband | at least 70 dB down | a design choice: it sets the cost of every stage |
 | Multipliers | as few as the clock allows | |
 
@@ -50,6 +51,8 @@ flowchart LR
 ### The NCO: 12 bits of phase
 
 The <Term>phase accumulator</Term> of the <Term>NCO</Term> has 32 bits, for fine tuning. The sine table cannot have 2³² entries, so only the top bits of the phase reach it. This <Term>phase truncation</Term> makes small errors that repeat, and errors that repeat are <Term>spurs</Term>. The strongest is about **6 dB down for every phase bit you keep**. For 70 dB that means 12 bits: 72 dB.
+
+Now the exception, which [module 5](./05-nco-cordic.mdx) warned about. When only the first of the cut bits is in use, the spur is 3.9 dB higher: −68.3 dBc. Here those are the LO frequencies halfway between two table steps of 75 kHz, such as 70.0125 MHz. The spur then sits half the sample rate away from the LO, so it only hurts if something strong is there. `report.py`, further down, puts a tone at 85.589 MHz, whose other half at −85.589 MHz lies just there, and finds it in the output at −68.3 dBc. A thirteenth bit would cure it and double the table. We keep 12 bits and write the exception into the specification, where the customer can see it. An exception you know and have written down is a design choice. The same exception found by the customer is a bug.
 
 Twelve bits is 4096 steps per turn. A sine wave is the same quarter repeated four times, so the table holds only 1024 values of 18 bits. Sine and cosine read it at the same time through two ports. The whole table fits in one 18 Kb block RAM.
 
@@ -123,9 +126,9 @@ Predict before you measure. There are three numbers to know by heart.
 
 **The level.** A real tone is two halves, and the filter keeps one ([module 7](./07-complex-mixers.mdx)). So the output reads **6.02 dB below** the input. A tone at −1 dBFS comes out at −7.02 dBFS. Some designs, and some data sheets, add a gain of 2 to hide this. That is allowed, but then it must be written down.
 
-**The noise.** White noise is spread over the whole input, and the filter passes only a slice. The output noise is down by the ratio of the two widths. The filter's noise bandwidth is 17.64 MHz, a little more than the 15.36 MHz passband because of the slopes, and the complex stream it cuts from is 307.2 MHz wide: $10\log_{10}(307.2 / 17.64) = 12.4$ dB less noise power.
+**The noise.** White noise is spread over the whole input, and the filter passes only a slice. The output noise is down by the ratio of the two widths. The filter's noise bandwidth is 17.5 MHz, a little more than the 15.36 MHz passband because of the slopes, and the complex stream it cuts from is 307.2 MHz wide: $10\log_{10}(307.2 / 17.5) = 12.4$ dB less noise power.
 
-**The SNR.** Here is the one people get wrong. Decimating by 16 should gain 12 dB, they say, because $10\log_{10} 16 = 12$. But the tone lost half its power too: one of its two arrows is gone, 3.01 dB. So the improvement is $12.4 - 3.0 = 9.4$ dB. There is a cleaner way to see it. A real 307.2 MSPS signal only has 153.6 MHz of spectrum. You kept 17.64 of it: $10\log_{10}(153.6/17.64) = 9.4$ dB.
+**The SNR.** Here is the one people get wrong. Decimating by 16 should gain 12 dB, they say, because $10\log_{10} 16 = 12$. But the tone lost half its power too: one of its two arrows is gone, 3.01 dB. So the improvement is $12.4 - 3.0 = 9.4$ dB. There is a cleaner way to see it. A real 307.2 MSPS signal only has 153.6 MHz of spectrum. You kept 17.5 of it: $10\log_{10}(153.6/17.5) = 9.4$ dB.
 
 <NumericAnswer
   id="f4-ddc-snr-out"
@@ -140,7 +143,7 @@ Predict before you measure. There are three numbers to know by heart.
     {value: 42.6, why: "Filtering removes noise, so SNR rises."},
     {value: 58.4, why: "You took off 6 dB. In power the tone loses 3.01 dB: half of it. The 6.02 dB is the level of one line against the amplitude of the cosine."},
   ]}
-  explain="The noise drops 12.4 dB, the tone's power 3.0 dB. 52 + 9.4 = 61.4 dB. Or directly: 153.6 MHz of noise becomes 17.64 MHz."
+  explain="The noise drops 12.4 dB, the tone's power 3.0 dB. 52 + 9.4 = 61.4 dB. Or directly: 153.6 MHz of noise becomes 17.5 MHz."
 />
 
 <Limits id="f4-ddc-tone-level" />
@@ -159,6 +162,7 @@ output 19.2 MSPS, 4096 samples, bins 4.6875 kHz, LO 70.123 MHz
 tone in   -1.0 dBFS  out   -7.01 dBFS at +2.0016 MHz  (-6.01 dB)  next line   -79.8 dBFS,  -72.8 dBc, at -6.192 MHz
 tone in  -20.0 dBFS  out  -26.01 dBFS at +2.0016 MHz  (-6.01 dB)  next line   -98.8 dBFS,  -72.8 dBc, at -6.192 MHz
 tone in  -60.0 dBFS  out  -66.04 dBFS at +2.0016 MHz  (-6.04 dB)  next line  -111.2 dBFS,  -45.2 dBc, at -9.342 MHz
+LO 70.0125 MHz, a worst tuning word: a tone at 85.589 MHz leaks into the output at -68.3 dBc
 white noise in -20.00 dB, out -32.41 dB: 12.41 dB less
 a real tone loses 3.01 dB of power, so SNR improves by 9.40 dB
 passband -0.081 to +0.080 dB
@@ -270,12 +274,12 @@ got [7423, -12454], the model says [7424, -12454]
     check: "You can already say what it is. The angle is the same in every row, and you know the LO frequency.",
   }}
   reasons={[
-    "Every output is turned by the same 83°, which is how far a 70 MHz LO turns in one sample: the data and the LO are one clock apart",
+    "Every output is turned by the same 83°, which is how far the 71 MHz tone turns in one sample: the data and the LO are one clock apart",
     {text: "The output is rounded differently", why: "Rounding changes the last bit. These numbers differ completely."},
     {text: "I and Q are swapped", why: "A swap mirrors the spectrum. It does not turn every sample by the same angle."},
   ]}
   reason={0}
-  tell="Divide the two outputs as complex numbers before you do anything else. A ratio with magnitude 1 and a constant angle is a delay between the signal and the oscillator. One sample at 307.2 MSPS is 360° × 70/307.2 = 82.0° of the LO, plus 1.2° for the tone itself, 1 MHz off. So one register is missing on the data path, beside the NCO. On one channel nobody would notice. With two channels that must be compared in phase, it is a fault you could chase for a week."
+  tell="Divide the two outputs as complex numbers before you do anything else. A ratio with magnitude 1 and a constant angle is a delay between the signal and the oscillator. One sample at 307.2 MSPS is 360° × 71/307.2 = 83.2° of the tone, so the data reaches the mixer one clock early: a register is missing beside the NCO. The last degree even names the path. Had the LO been the one a clock out of step, the angle would be that of the LO, 360° × 70/307.2 = 82.0°. On one channel nobody would notice. With two channels that must be compared in phase, it is a fault you could chase for a week."
 >
 
 You send the 71 MHz tone through the hardware and through the model. The two spectra lie exactly on top of each other. Sample by sample:
@@ -304,7 +308,7 @@ output   model I, Q        hardware I, Q     |ratio|   angle of the ratio
     {text: "A CIC cannot be tested at full scale because its integrators overflow", why: "They overflow by design, and the answer is still right if the registers are wide enough. Full scale is exactly the test to run."},
   ]}
   reason={0}
-  tell="The worst input for a CIC is the dullest one: a constant at full scale, because every running sum pulls the same way. This design has registers of 35 bits where 36 are needed. On white noise it is perfect. On full-scale DC it gives −43,485 where the answer is 87,587. The difference is 131,072, which is 2¹⁷: a wrapped number. Whenever a difference is an exact power of two, count the bits."
+  tell="The worst input for a CIC is the dullest one: a constant at full scale, because every running sum pulls the same way. This design has registers of 35 bits where 36 are needed. On white noise it is perfect. On full-scale DC it gives −43,485 on the way up, where the answer is 87,587, and then settles at −1 instead of 131,071. Both are off by 131,072, which is 2¹⁷: a wrapped number. Whenever a difference is an exact power of two, count the bits."
 >
 
 A CIC decimator is checked against the model with full-range random input:
@@ -331,7 +335,7 @@ The budget in module 9 said four multipliers, and the table was sized to fit one
         "None of them: several parts were sized for 70 dB, so several must change",
       ],
       answer: 2,
-      explain: "The table, the CIC and the FIR were all sized for 70 dB. To get 80 you need about 14 phase bits, one more CIC stage, and a longer FIR. The FIR then no longer fits into one multiplier per rail. That is what '10 dB more' costs, and why the number belongs in the first conversation with the customer.",
+      explain: "The table, the CIC and the FIR were all sized for 70 dB. To get 80 you need 14 phase bits (−84 dBc, and −80.4 at the worst tuning words), one more CIC stage, and a longer FIR. The FIR then no longer fits into one multiplier per rail. That is what '10 dB more' costs, and why the number belongs in the first conversation with the customer.",
     },
     {
       prompt: "Reset is held for 2 clocks and not for 32. What goes wrong?",

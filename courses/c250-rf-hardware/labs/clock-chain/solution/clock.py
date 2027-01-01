@@ -3,8 +3,8 @@
 """Phase noise through a clock chain. Needs NumPy.
 
     python3 solution/clock.py                   the 491.52 MHz tile reference, piece by piece
-    python3 solution/clock.py --pfd 245.76      the same with a faster phase detector
-    python3 solution/clock.py --loops            the same with other loop bandwidths
+    python3 solution/clock.py --pfd 122.88 --icp 3      the same with other register settings
+    python3 solution/clock.py --loops            jitter against loop bandwidth, two ways to change it
     python3 solution/clock.py --limits          one clock, four honest jitter numbers
 """
 import math
@@ -53,18 +53,39 @@ def look_up(part, offset, f_to):
     return float(np.interp(math.log10(offset), np.log10(x), y)) + scale_db(part["f"], f_to)
 
 
-def loop_gains(offset, bandwidth, margin_deg):
-    """|H| for what the loop follows, and |1 - H| for the VCO it corrects, both in dB. Second-order loop."""
+def kvco(f_vco):
+    """Gain of the LMX2594's VCO in Hz per volt. It is a different core, with a different gain, in each range."""
+    lo, hi, k_lo, k_hi = next(r for r in parts.LMX_KVCO if r[0] <= f_vco <= r[1])
+    return k_lo + (k_hi - k_lo) * (f_vco - lo) / (hi - lo)
+
+
+def open_loop(offset, f_pd, f_vco, icp):
+    """Once around the loop: charge pump, filter, VCO (which integrates), divide by N."""
+    p, s = parts.LMX_LOOP, 2j * math.pi * offset
+    z = 1 / (s * p["C1"] + 1 / (p["R2"] + 1 / (s * p["C2"])) + 1 / (p["R3"] + 1 / (s * p["C3"])))
+    return icp * z / (1 + s * p["C3"] * p["R3"]) * kvco(f_vco) / s / (f_vco / f_pd)
+
+
+def loop_point(f_pd, f_vco=7864.32e6, icp=parts.LMX_ICP):
+    """(bandwidth in Hz, phase margin in degrees): where the loop gain falls to 1, and how far from oscillating."""
+    f = np.geomspace(1e3, 1e7, 40001)
+    g = open_loop(f, f_pd, f_vco, icp)
+    k = int(np.argmin(np.abs(np.log(np.abs(g)))))
+    return float(f[k]), float(180 + np.rad2deg(np.angle(g[k])))
+
+
+def designed_loop(offset, bandwidth, margin_deg=69):
+    """The same for a filter that somebody designed for this bandwidth and margin. Second-order loop."""
     b = math.tan(math.radians(45 + margin_deg / 2))
     g = lambda f: (1 + 1j * f * b / bandwidth) / ((1j * f) ** 2 * (1 + 1j * f / (b * bandwidth)))
-    k = 1 / abs(g(bandwidth))
-    h = k * g(offset) / (1 + k * g(offset))
-    return 20 * math.log10(abs(h)), 20 * math.log10(abs(1 - h))
+    return g(offset) / abs(g(bandwidth))
 
 
-def budget(offset, f_pd=24.576e6, f_vco=7864.32e6, f_out=491.52e6, bandwidth=parts.LMX_LOOP["bandwidth"]):
-    """The four contributions at the LMX2594's output, dBc/Hz."""
-    follow, correct = loop_gains(offset, bandwidth, parts.LMX_LOOP["margin_deg"])
+def budget(offset, f_pd=24.576e6, f_vco=7864.32e6, f_out=491.52e6, icp=parts.LMX_ICP, bandwidth=None):
+    """The four contributions at the LMX2594's output, dBc/Hz. With a bandwidth, a new filter is designed for it."""
+    g = designed_loop(offset, bandwidth) if bandwidth else open_loop(offset, f_pd, f_vco, icp)
+    follow = 20 * math.log10(abs(g / (1 + g)))           # what the loop takes from the reference and the PLL
+    correct = 20 * math.log10(abs(1 / (1 + g)))          # what it leaves of the VCO
     down = scale_db(f_vco, f_out)
     return {
         "reference": look_up(parts.LMK, offset, f_out) + follow,
@@ -74,29 +95,38 @@ def budget(offset, f_pd=24.576e6, f_vco=7864.32e6, f_out=491.52e6, bandwidth=par
     }
 
 
-def report(f_pd):
-    grid = np.geomspace(1e3, 2e7, 241)
-    rows = [budget(o, f_pd) for o in grid]
-    print(f"LMX2594 at 491.52 MHz, phase detector at {f_pd / 1e6:g} MHz (model, data sheet typicals), dBc/Hz")
+GRID = np.geomspace(1e3, 2e7, 241)
+
+
+def total_fs(**kw):
+    return rms_jitter_fs(GRID, [power_sum(*budget(o, **kw).values()) for o in GRID], 491.52e6, 12e3, 2e7)
+
+
+def report(f_pd, icp):
+    rows = [budget(o, f_pd, icp=icp) for o in GRID]
+    bw, margin = loop_point(f_pd, icp=icp)
+    print("LMX2594 at 491.52 MHz (model, data sheet typicals), dBc/Hz")
+    print(f"phase detector {f_pd / 1e6:g} MHz, charge pump {icp * 1e3:g} mA: loop bandwidth {bw / 1e3:.1f} kHz, phase margin {margin:.0f} degrees")
     print("   offset " + "".join(f"{k:>11s}" for k in rows[0]) + "      total")
     for o in (1e3, 1e4, 3e4, 1e5, 1e6, 1e7):
-        b = budget(o, f_pd)
+        b = budget(o, f_pd, icp=icp)
         print(f"{o / 1e3:6.0f} kHz " + "".join(f"{v:11.1f}" for v in b.values()) + f"{power_sum(*b.values()):11.1f}")
-    total = 0.0
     for k in rows[0]:
-        j = rms_jitter_fs(grid, [r[k] for r in rows], 491.52e6, 12e3, 2e7)
-        total += j * j
-        print(f"  {k:10s} {j:6.1f} fs")
-    print(f"  {'together':10s} {math.sqrt(total):6.1f} fs   12 kHz to 20 MHz")
+        print(f"  {k:10s} {rms_jitter_fs(GRID, [r[k] for r in rows], 491.52e6, 12e3, 2e7):6.1f} fs")
+    print(f"  {'together':10s} {total_fs(f_pd=f_pd, icp=icp):6.1f} fs   12 kHz to 20 MHz")
 
 
 def loops():
-    print("jitter at 491.52 MHz, 12 kHz to 20 MHz, in fs (model)")
+    print("jitter at 491.52 MHz, 12 kHz to 20 MHz (model)")
+    print("the CLK104's filter, other register settings")
+    print("  phase detector  charge pump  loop bandwidth  phase margin     jitter")
+    for pd, icp in ((24.576e6, 3e-3), (24.576e6, 15e-3), (122.88e6, 3e-3), (245.76e6, 3e-3), (245.76e6, 15e-3)):
+        bw, margin = loop_point(pd, icp=icp)
+        print(f"{pd / 1e6:12.3f} MHz{icp * 1e3:10.0f} mA{bw / 1e3:12.1f} kHz{margin:10.0f} deg{total_fs(f_pd=pd, icp=icp):8.1f} fs")
+    print("a new filter for each bandwidth, with 69 degrees of margin")
     print(f"{'loop bandwidth':>16s}{'24.576 MHz PFD':>17s}{'245.76 MHz PFD':>17s}")
-    grid = np.geomspace(1e3, 2e7, 241)
-    for bw in (32.7e3, 100e3, 200e3, 400e3, 1e6):
-        js = [rms_jitter_fs(grid, [power_sum(*budget(o, pd, bandwidth=bw).values()) for o in grid], 491.52e6, 12e3, 2e7) for pd in (24.576e6, 245.76e6)]
-        print(f"{bw / 1e3:12.1f} kHz" + "".join(f"{j:17.1f}" for j in js))
+    for bw in (23.1e3, 100e3, 200e3, 400e3, 1e6):
+        print(f"{bw / 1e3:12.1f} kHz" + "".join(f"{total_fs(f_pd=pd, bandwidth=bw):14.1f} fs" for pd in (24.576e6, 245.76e6)))
 
 
 def limits():
@@ -113,4 +143,5 @@ if __name__ == "__main__":
     elif a[:1] == ["--loops"]:
         loops()
     else:
-        report(float(a[1]) * 1e6 if a[:1] == ["--pfd"] else 24.576e6)
+        opt = dict(zip(a[::2], a[1::2]))
+        report(float(opt.get("--pfd", 24.576)) * 1e6, float(opt.get("--icp", 3)) * 1e-3)

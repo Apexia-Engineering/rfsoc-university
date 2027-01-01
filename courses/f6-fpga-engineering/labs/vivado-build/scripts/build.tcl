@@ -79,9 +79,13 @@ report_drc            -file drc.txt
 set setup [wns]
 set hold  [get_property SLACK [get_timing_paths -hold -max_paths 1 -nworst 1]]
 set crit  [get_msg_config -count -severity {CRITICAL WARNING}]
+# This sentence also covers pulse width, which is in neither of the two slacks (module 16).
+set met   [string match "*All user specified timing constraints are met.*" \
+  [report_timing_summary -no_detailed_paths -return_string]]
 puts "\n$top on $part: WNS $setup ns, WHS $hold ns, $crit critical warnings"
 if {$setup eq "none"} { stop timing "no path has a requirement" }
 if {$setup < 0}       { stop timing "setup fails, see timing.txt" }
 if {$hold < 0}        { stop timing "hold fails, see timing.txt" }
+if {!$met}            { stop timing "setup and hold pass and the constraints are still not met: read the pulse width table in timing.txt" }
 if {$crit > 0}        { stop messages "read every critical warning in vivado.log" }
 puts "GOOD: every stage passed"

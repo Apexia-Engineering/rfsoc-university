@@ -157,8 +157,13 @@ The join between your RTL and the core is simulated too. `tests/chain.v` wires t
 
 ```bash
 cd courses/c110-pynq/labs/spectrum-analyzer-vivado
+make core                                # the core's sources and tables, no Vivado needed
 make test RFSOC_PYNQ=~/RFSoC-PYNQ        # spectrum.bit and spectrum.hwh in build/
 ```
+
+`make test` runs `make core` by itself. That step is about the core's window and its FFT factors, which are tables in block RAM. The core can work them out with `$cos` while it is being synthesized. The simulators on this site do that without trouble, but AMD's synthesis guide contradicts itself on whether Vivado can. So the golden model writes the tables to `.mem` files, and a switch at the top of two source files makes the core read those. A test checks that the prepared core holds the same numbers, bit for bit.
+
+After the build, `bitstream.tcl` opens the window's table in the finished design and stops if every row is zero.<FieldNote>A table that was not filled is the quietest fault in this design. Timing is met, the ID is right, every run finishes, and every bin reads zero, because every sample was multiplied by zero. Synthesis mentions it in one line among thousands. Whenever a design reads a file, check that the contents arrived.</FieldNote>
 
 <details>
 <summary>The script: <code>labs/spectrum-analyzer-vivado/spectrum.tcl</code></summary>
@@ -202,7 +207,19 @@ make board LAB101=-15.1                  # your number, not this one
 
 The spectra and the numbers go to `build/capture`, so somebody else can judge them again later, on another computer, with `capstone/model/acceptance.py`.
 
-Test 5 deserves patience. A real converter has spurs. The program lists every line that stands more than 3 dB above the floor and fails until you have named it. Name it honestly: find out what it is, then add its frequency to `known_spurs`. The one at 1228.8 MHz is on the list already. Each ADC here is eight slower ones that take turns, and small differences in their offsets leave lines at multiples of fs/8, which is 614.4 MHz. 1228.8 is the only multiple inside this band, as long as the NCO stays where it is ([F5 module 5](../f5-rf-sampling/05-spurs.mdx)).
+What floor should you expect in test 5? Not the −103.4 dBFS of the simulation: that noise was made up. AMD's data sheet leads to about −109.5 dBFS per bin, and the [capstone page](/capstone#left-and-right-limits) does the sum.
+
+<Limits id="c110-analyzer-floor" />
+
+Test 5 also deserves patience. A real converter has spurs. The program lists every line that stands more than 3 dB above the floor and fails until you have named it. Name it honestly: find out what it is, then add its frequency to `known_spurs`. The one at 1228.8 MHz is on the list already. Each ADC here is eight slower ones that take turns, and small differences in their offsets leave lines at multiples of fs/8, which is 614.4 MHz. 1228.8 is the only multiple inside this band, as long as the NCO stays where it is ([F5 module 5](../f5-rf-sampling/05-spurs.mdx)).
+
+Test 6 has a blind spot. The gap bit sees a clock on which the converter's stream brought no sample. Between the converter and your fabric sits a small FIFO of the converter's own, and when its two clocks do not match, it can repeat or drop samples. AMD gives that FIFO a flag of its own, and does not say that the gap bit would see it too. So read the flag before and after the 60 seconds, and expect 0:
+
+```python
+an.adc.BlockStatus['IsFIFOFlagsAsserted']
+```
+
+If it is not 0 before the run, it may be left over from the start of the tile. Load the overlay again and compare.
 
 <Parsons
   id="c110-accept-order"
@@ -360,7 +377,7 @@ A run of 1024 averages takes 13.67 ms: 13.65 ms of samples, and 13.7 µs to push
         {text: "Yes, because clipping would set the overflow bit", why: "The bit watches I and Q, after the mixer and the filter. When a single tone clips the ADC, they still reach only about two thirds of their range."},
       ],
       answer: 0,
-      explain: "The overflow bit guards the core's own input. The ADC's clipping happens earlier, and the thresholds of module 7 watch for it. Add attenuation with the DSA until the reading follows dB for dB.",
+      explain: "The overflow bit guards the core's own input. The ADC's clipping happens earlier, and the thresholds and the `over_range` output of module 7 watch for it. Add attenuation with the DSA until the reading follows dB for dB.",
     },
   ]}
 />
@@ -383,6 +400,7 @@ A run of 1024 averages takes 13.67 ms: 13.65 ms of samples, and 13.7 µs to push
 | The board hangs on the first read | The converter clock is off | `init_rf_clks()` first. Use `open_overlay` |
 | `no result after 5.0 s ... FRAMES 0` | No samples reach the core | The ADC tile: module 7's `health.py` |
 | `no result ... FRAMES` at some number | Samples stopped in the middle of a run | The same, and look for a tile that restarted |
+| The ID is right, every run finishes, and every power is 0 | The window's table is empty, or the samples are zero | Capture the same input with the DMA. If it has a signal, the table is empty: look for `hann4096.mem` in the synthesis log |
 | STATUS bit 3 is set after the first run | A gap from before the tile was stable | `reset()` once after start-up, then run again |
 | Test 2 is off by 1 to 1.5 dB | Between two bins | Move the tone by 37.5 kHz and compare |
 | Test 5 lists lines you do not know | Real spurs, or the transmitters are still on | Name them one at a time, with [F5](../f5-rf-sampling) |
@@ -398,5 +416,5 @@ A run of 1024 averages takes 13.67 ms: 13.65 ms of samples, and 13.7 µs to push
 
 <Sources
   from={{}}
-  note={<>The shared capstone in this repository: <code>capstone/README.md</code> (register map, formats, run times), the golden model and the acceptance tests. AMD's RFSoC 4x2 base design in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>, which the overlay starts from. AMD PG269 for the converter's stream and mixer. F. J. Harris, "On the use of windows for harmonic analysis with the discrete Fourier transform", Proc. IEEE, 1978, for the Hann window's noise bandwidth and scalloping loss. All printed results come from the model, not from a board.</>}
+  note={<>The shared capstone in this repository: <code>capstone/README.md</code> (register map, formats, run times), the golden model and the acceptance tests. AMD's RFSoC 4x2 base design in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>, which the overlay starts from. AMD PG269 for the converter's stream, mixer and interface FIFO, and DS926 for its noise. AMD UG901 for what synthesis accepts in an <code>initial</code> block. F. J. Harris, "On the use of windows for harmonic analysis with the discrete Fourier transform", Proc. IEEE, 1978, for the Hann window's noise bandwidth and scalloping loss. All printed results come from the model, not from a board.</>}
 />

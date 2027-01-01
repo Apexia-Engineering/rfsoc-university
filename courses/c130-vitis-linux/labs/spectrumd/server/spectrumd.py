@@ -43,6 +43,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"               # keeps the connection open between two spectra
     timeout = 30                                # a client that goes silent does not keep a thread for ever
     publisher: Publisher                        # set by serve()
+    ident = 0                                   # the ID register, read once before the measuring thread starts
 
     def _send(self, code: int, kind: str, body: bytes) -> None:
         self.send_response(code)
@@ -65,6 +66,15 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("send a JSON object")
         return data
 
+    def _unknown(self, text: str) -> None:
+        """404 for a request with a body. Read the body all the same: what stays in the connection would be
+        taken for the start of the next request."""
+        try:
+            self._body()
+        except ValueError:
+            pass
+        self._json(404, error=text)
+
     def do_GET(self) -> None:
         url = urlsplit(self.path)
         p, inst = self.publisher, self.publisher.instrument
@@ -72,7 +82,7 @@ class Handler(BaseHTTPRequestHandler):
             name, kind = PAGES[url.path]
             self._send(200, kind, (LAB / "web" / name).read_bytes())
         elif url.path == "/api/info":
-            self._json(200, name="spectrumd", protocol=protocol.VERSION, id=f"0x{inst.identity():08X}", nfft=protocol.NFFT,
+            self._json(200, name="spectrumd", protocol=protocol.VERSION, id=f"0x{self.ident:08X}", nfft=protocol.NFFT,
                        fs_mhz=inst.fs_hz / 1e6, nco_mhz=inst.nco_hz / 1e6, avg_log2=p.avg_log2, simulated=inst.simulated)
         elif url.path == "/api/health":
             b = p.newest
@@ -112,13 +122,13 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/input":
             self._change(lambda b: {"settings": p.change(tones=b["tones"])})
         else:
-            self._json(404, error="no such setting")
+            self._unknown("no such setting")
 
     def do_POST(self) -> None:
         if urlsplit(self.path).path == "/api/reset":
             self._change(lambda b: {"runs": self.publisher.reset()})
         else:
-            self._json(404, error="no such action")
+            self._unknown("no such action")
 
     def log_message(self, format, *args) -> None:
         if os.environ.get("SPECTRUMD_LOG"):
@@ -136,7 +146,7 @@ class Server(ThreadingHTTPServer):
 def serve(inst, host: str = "127.0.0.1", port: int = 0, avg_log2: int = 4) -> tuple[Server, Publisher]:
     """Start measuring and serving. Port 0 picks a free one: server.server_address[1]."""
     p = Publisher(inst, avg_log2)
-    server = Server((host, port), type("H", (Handler,), {"publisher": p}))
+    server = Server((host, port), type("H", (Handler,), {"publisher": p, "ident": inst.identity()}))
     p.start()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, p

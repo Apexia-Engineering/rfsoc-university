@@ -68,7 +68,7 @@ def report(a: argparse.Namespace) -> str:
     t = settling_ns(a.fclk, a.stages, a.route)
     lg = log10_mtbf_s(t, a.fclk, a.fdata, a.tau / 1000, a.tw / 1000, a.count)
     out = [
-        f"clock {a.fclk:g} MHz ({1000 / a.fclk:.3f} ns), data changes {a.fdata:g} million times a second, {a.stages} flip-flop{"s" if a.stages > 1 else ""}, {a.route:g} ns of wire",
+        f"clock {a.fclk:g} MHz ({1000 / a.fclk:.3f} ns), data changes {a.fdata:g} million times a second, {a.stages} flip-flop{'s' if a.stages > 1 else ''}, {a.route:g} ns of wire",
         f"settling time {t:.3f} ns = {t / (a.tau / 1000):.1f} time constants of {a.tau:g} ps",
         f"MTBF {words(lg)}" + (f" for all {a.count} synchronizers together" if a.count > 1 else ""),
     ]

@@ -112,20 +112,28 @@ async def pulses(dut):
 
 @cocotb.test()
 async def words(dut):
-    """Random words through the request and acknowledge crossing, in order, none changed."""
+    """Random words through the request and acknowledge crossing, in order, none changed.
+
+    Each word must also have stood still for two dst_clk periods when it is taken: that
+    is what the synchronizer on the request buys, and no wrong word would show its absence.
+    """
     rng = random.Random(10)
+    src_ps, dst_ps = (SLOW_PS, FAST_PS) if os.environ.get("TOWARDS", "fast") == "fast" else (FAST_PS, SLOW_PS)
     dut.src_valid.value = 0
     dut.src_data.value = 0
-    cocotb.start_soon(Clock(dut.src_clk, SLOW_PS, unit="ps").start())
+    cocotb.start_soon(Clock(dut.src_clk, src_ps, unit="ps").start())
     await Timer(1_111, unit="ps")
-    cocotb.start_soon(Clock(dut.dst_clk, FAST_PS, unit="ps").start())
-    sent, got = [], []
+    cocotb.start_soon(Clock(dut.dst_clk, dst_ps, unit="ps").start())
+    sent, got, left = [], [], []
 
     async def listen() -> None:
         while True:
             await FallingEdge(dut.dst_clk)
             if int(dut.dst_valid.value):
                 got.append(int(dut.dst_data.value))
+                assert len(got) <= len(left), "a word arrived that nobody sent"
+                still = get_sim_time("ps") - left[len(got) - 1]
+                assert still > 2 * dst_ps, f"word {len(got) - 1} was taken {still} ps after it was put down: too early to trust it"
 
     cocotb.start_soon(listen())
     dut.src_valid.value = 1
@@ -137,10 +145,12 @@ async def words(dut):
         while not int(dut.src_ready.value):     # ready now means the next edge takes the word
             await FallingEdge(dut.src_clk)
         sent.append(word)
+        left.append(get_sim_time("ps") + src_ps / 2)
         await FallingEdge(dut.src_clk)
     per_word = (get_sim_time("ps") - start) / len(sent) / 1000
     dut.src_valid.value = 0
     await Timer(10 * SLOW_PS, unit="ps")
     wrong = sum(a != b for a, b in zip(sent, got)) + abs(len(sent) - len(got))
-    say(f"{'word_cross':12} window {WINDOW_PS:3d} ps: {wrong} of {len(sent)} words wrong, {per_word:.1f} ns per word")
+    if src_ps == SLOW_PS:                       # the direction the lesson prints
+        say(f"{'word_cross':12} window {WINDOW_PS:3d} ps: {wrong} of {len(sent)} words wrong, {per_word:.1f} ns per word")
     assert sent == got

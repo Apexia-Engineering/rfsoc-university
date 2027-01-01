@@ -151,7 +151,7 @@ In the recipe, each frame moves on by $M$ samples, so each channel comes out at 
 
 Take a tone 0.6 of a channel above the centre of channel 3. In channel 4 it is 0.4 below the centre, 1.7 dB down. In channel 3 it is attenuated by 15 dB, but a channel that is one channel wide cannot represent +0.6, so it appears at −0.4. Both channels now show a tone at the same place, and one of them is an <Term>aliasing</Term> ghost.
 
-The cure is to move on by $M/2$ samples instead. Each channel then comes out at twice the rate, the ghost lands where it really is, at +0.6, and you cut it off with a small filter or simply ignore everything beyond ±0.5. This is a **2× <Term>oversampled</Term>** channelizer. It costs twice the filter work and twice the output rate.
+The cure is to move on by $M/2$ samples instead. Each channel then comes out at twice the rate, the ghost lands where it really is, at +0.6, and you cut it off with a small filter or simply ignore everything beyond ±0.5. This is a **2× <Term>oversampled</Term>** channelizer. It costs twice the filter and FFT work, and twice the output rate.
 
 One detail bites everybody. When a frame starts at $nM/2$, the exponential no longer vanishes: odd frames carry an extra $(-1)^k$. Turning channel $k$ by half a turn is the same as rotating the FFT's input by $M/2$ places, so the hardware swaps the two halves of $v$ on every odd frame. That is the `np.roll` in the code above.
 
@@ -197,9 +197,9 @@ One detail bites everybody. When a frame starts at $nM/2$, the exponential no lo
   explain="The channels are 2457.6 / 64 = 38.4 MHz apart, and each comes out at twice that, 76.8 MSPS. In total the bank produces 64 × 76.8 = 4915.2 MSPS, twice what went in. Check that the next block can take it."
 />
 
-Can the channels be put back together? Yes, with a second filter bank that runs the recipe backwards: inverse FFT, then the polyphase filter. For the result to equal the input, the two filters together must add up to a constant at every frequency, which calls for a prototype that is 3 dB down at the edge instead of 6, and the channels should be oversampled so that no ghost has folded in. With an oversampled bank this gets as close to perfect as you like. With a critically sampled one, a plain windowed sinc leaves notches at every channel edge.
+Can the channels be put back together? Yes, with a second filter bank that runs the recipe backwards: inverse FFT, then the polyphase filter. For the result to equal the input, the two filters together must add up to a constant at every frequency, which calls for a prototype that is 3 dB down at the edge instead of 6 when both banks use the same one, and the channels should be oversampled so that no ghost has folded in. With an oversampled bank this gets as close to perfect as you like. With a critically sampled one, a plain windowed sinc leaves notches at every channel edge.
 
-If your input is real, straight from an ADC without its mixer, half of the channels are redundant: channel $M-k$ is the complex conjugate of channel $k$. A 16-channel bank on a real 4915.2 MSPS stream gives 8 useful channels, 307.2 MHz apart.
+If your input is real, straight from an ADC without its mixer, half of the channels are redundant: channel $M-k$ is the complex conjugate of channel $k$. A 16-channel bank on a real 4915.2 MSPS stream has its channels 307.2 MHz apart, and you keep numbers 0 to 8. Seven of them are whole. Channels 0 and 8 sit on the two ends of the band and hold half a channel each.
 
 ## Judge the output
 
@@ -297,7 +297,7 @@ Last, a waterfall of 16 channels with three steady signals.
 
 ## Bits
 
-The branch filters hardly change the level, since each branch's taps add up to about 1. The FFT does: a tone that lines up with one channel grows by $M$, which is 4 bits for 16 channels. Divide by 2 after each of the four stages, and a full-scale tone comes out at full scale. Noise behaves differently. It is spread over all channels, so in each one it is $10\log_{10} M$ lower, 12 dB here. If the input's noise was only a few counts, it may be less than one count in the channels, so **keep more bits inside** than outside. The lab uses 18 bits inside for 16-bit ends.
+The branch filters hardly change the level, since each branch's taps add up to about 1. The FFT does: a tone that lines up with one channel grows by $M$, which is 4 bits for 16 channels. Divide by 2 after each of the four stages, and a full-scale tone comes out at full scale. Noise behaves differently. It is spread over all channels, so in each one it is $10\log_{10} M$ lower, 12 dB here. If the input's noise was only a few counts, it may be less than one count in the channels, so **keep extra bits at the bottom**, below the input's smallest step. The lab does not: its words are 18 bits wide inside, but both extra bits are headroom at the top, so that a branch can go a little over full scale. You will see the price of that below.
 
 What if a stage does not divide? This is the lab's model with the scaling left out, and a tone raised 1 dB at a time:
 
@@ -332,7 +332,7 @@ The isolation run moves a tone through the whole band in steps of a sixteenth of
 16 channels, 8 taps a branch: the worst leak is -84.3 dB, with the tone at channel 7.44
 ```
 
-That is 4 dB worse than the filter's own −88.6 dB. The difference is the rounding of 16-bit coefficients and samples. `make test` proves that the RTL gives the same integers as the model, so the number holds for the hardware too.
+That is 4 dB worse than the filter's own −88.6 dB. The coefficients are not to blame: rounded to 16 bits and computed exactly, they give −91 dB. What is left is the rounding of the data. At this level a leak is only one or two counts of a 16-bit sample, and the lab rounds to whole counts after the filter and after every FFT stage. Two more bits at the bottom would give you the filter's own figure back. `make test` proves that the RTL gives the same integers as the model, so the number holds for the hardware too.
 
 At 307.2 MHz this block takes 4915.2 million complex samples per second and gives 16 channels of 307.2 MHz each. The RF-ADC on a ZCU208 gives you 8 complex samples per clock at that frequency, so in a real design two words make one, and the channelizer is busy every second clock. You can leave it idle half the time, or share each multiplier between two branches and halve the 256.
 
@@ -348,7 +348,7 @@ At 307.2 MHz this block takes 4915.2 million complex samples per second and give
 | --- | --- | --- |
 | A tone in channel 3 comes out in lane 12 | 12 is 3 with its four bits reversed: the FFT's output order was not undone | Use `where(k)` for the lane |
 | Every branch value differs from the model | The prototype's taps are read in the wrong order | Tap $r$ of branch $m$ is `coef[r*M + m]` |
-| Isolation is about 13 dB | The filter does nothing: one tap per branch is left, or all coefficients are equal | Check that `mem/coefs.mem` was read |
+| Isolation is about 13 dB | The filter does nothing: only one tap per branch is in use | Count the taps that reach the adder. Eight equal taps are a different fault, and give about 32 dB |
 | Even channels are right and odd ones are off by half the channel rate, in a 2× oversampled bank | The swap on odd frames is missing | Rotate the FFT input by $M/2$ on every other frame |
 
 <Ask id="c230-ask-pfb" />

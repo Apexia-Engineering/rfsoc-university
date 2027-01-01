@@ -41,6 +41,7 @@ def test_your_pulse_crossing(monkeypatch, window):
     go(monkeypatch, "pulse_cross", "pulses", window)
 
 
-@pytest.mark.parametrize("window", [0, 100])
-def test_request_and_acknowledge(monkeypatch, window):
-    go(monkeypatch, "word_cross", "words", window)
+@pytest.mark.parametrize(("window", "towards"), [(0, "fast"), (100, "fast"), (100, "slow")])
+def test_request_and_acknowledge(monkeypatch, window, towards):
+    """Towards the slow clock the sender must really wait for the acknowledge, or words are overwritten."""
+    go(monkeypatch, "word_cross", "words", window, TOWARDS=towards)

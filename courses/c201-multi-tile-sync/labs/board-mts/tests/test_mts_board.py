@@ -5,6 +5,8 @@ import ctypes
 import json
 import subprocess
 import sys
+import types
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -37,12 +39,51 @@ def test_a_capture_slip_moves_one_channel_and_not_its_tile():
     assert round(got["12"]["ps"] / 250) == -8 and round(got["10"]["ps"] / 250) == 0
 
 
-def test_inverted_inputs_of_the_4x2_are_named():
+def test_inverted_inputs_of_the_4x2_are_named(capsys):
     b = mb.SimBoard("RFSoC4x2")
     b.sync(-1, "error")
     got = mb.measure(b, mb.on_grid(mb.TONES[4000.0], 4000.0, b.n))["channels"]
     assert abs(got["b"]["intercept"]) < 1
     assert all(abs(abs(got[c]["intercept"]) - 180) < 1 for c in "cd")
+    mb.show("after sync", {"reference": "a", "peaks": [-12, -9], "channels": got}, 4000.0)
+    lines = capsys.readouterr().out.splitlines()
+    assert [ln.split()[0] for ln in lines if ln.endswith("inverted")] == ["c", "d"]
+
+
+def test_sync_calls_on_a_board(monkeypatch):
+    """PynqBoard.sync against a stand-in for PYNQ's library: a fresh Init before each sync, DAC tiles first."""
+    calls = []
+
+    def new(_):
+        t1 = types.SimpleNamespace(DTC_Code=[0] * 4, Num_Windows=[3] * 4, Max_Overlap=[0] * 4)
+        return types.SimpleNamespace(Latency=[96] * 4, Offset=[0] * 4, DTC_Set_T1=t1)
+
+    lib = types.SimpleNamespace(
+        XRFdc_MultiConverter_Init=lambda cfg, pll, t1, ref: calls.append(("init", id(cfg), pll, t1, ref)),
+        XRFdc_MultiConverter_Sync=lambda rf, ty, cfg: calls.append(("sync", id(cfg), ty, cfg.Tiles, cfg.Target_Latency)) or 0,
+        XRFdc_MTS_Sysref_Config=lambda rf, dac, adc, on: calls.append(("sysref", id(dac), id(adc), on)))
+    fake = types.ModuleType("xrfdc")
+    fake.__file__, fake.ADC_TILE, fake.DAC_TILE, fake.MTS_SYSREF_DISABLE = "/nowhere/xrfdc/__init__.py", 0, 1, 0
+    fake._lib, fake._ffi = lib, types.SimpleNamespace(new=new, NULL=None)
+    wurlitzer = types.ModuleType("wurlitzer")
+
+    @contextmanager
+    def pipes():
+        yield types.SimpleNamespace(read=lambda: "log\n"), None
+
+    wurlitzer.pipes = pipes
+    monkeypatch.setitem(sys.modules, "xrfdc", fake)
+    monkeypatch.setitem(sys.modules, "wurlitzer", wurlitzer)
+    monkeypatch.setattr(mb, "set_log_level", lambda library, level: None)
+    board = mb.PynqBoard.__new__(mb.PynqBoard)
+    board.b, board.ol = mb.BOARDS["RFSoC4x2"], types.SimpleNamespace(rfdc=types.SimpleNamespace(_instance=None))
+    result, text = board.sync(104, "info")
+    (i1, dac, *_, r1), (s1, dac2, ty1, mask1, goal1), (i2, adc, *_, r2), (s2, adc2, ty2, mask2, goal2), last = calls
+    assert (i1, s1, i2, s2) == ("init", "sync", "init", "sync") and dac == dac2 and adc == adc2
+    assert (ty1, ty2) == (1, 0) and (goal1, goal2) == (-1, 104) and (r1, r2) == (2, 2)
+    assert mask1 == mask2 == 0b0101  # the 4x2 has converters in tiles 0 and 2 only
+    assert last == ("sysref", dac, adc, 0)
+    assert list(result) == ["DAC", "ADC"] and result["ADC"]["latency"] == [96] * 4 and text == "log\nlog\n"
 
 
 def test_tones_close_on_themselves_and_stay_in_range():

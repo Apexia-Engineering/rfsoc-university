@@ -26,6 +26,7 @@ static int wait_tiles(XRFdc *rf, unsigned timeout_ms)
 {
 	XRFdc_IPStatus st;
 
+	memset(&st, 0, sizeof st);	/* the driver does not write the entries of tiles that are not there */
 	for (unsigned t = 0;; t += 10) {
 		unsigned late = 0;
 

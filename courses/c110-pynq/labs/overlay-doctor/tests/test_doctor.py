@@ -87,6 +87,51 @@ def test_which_bitstream_is_in_the_chip():
     assert "nothing" in doctor.in_chip("aa", None)[0]
 
 
+@pytest.fixture
+def fake_pynq(monkeypatch, pair):
+    """PYNQ's names with nothing behind them but this record: what the doctor asked for, and its answers."""
+    rec = types.SimpleNamespace(empty_chip=False, recorded=True, touched=[], hash="aa",
+                                regs={0x30: 1, 0x34: 0x1002, 0x58: 4096})
+    loaded = doctor.handoff.ip_dict(doctor.ElementTree.parse(pair.with_suffix(".hwh")).getroot())
+
+    def boot_check():                                       # PYNQ: no bitstream in the chip, so the record is stale
+        rec.recorded = rec.recorded and not rec.empty_chip
+
+    def mmio(base, length):
+        rec.touched.append(base)
+        return types.SimpleNamespace(read=rec.regs.__getitem__)
+    state = types.ModuleType("pynq.pl_server.global_state")
+    state.bitstream_hash = lambda path: "aa"
+    state.global_state_file_exists = lambda: rec.recorded
+    state.initial_global_state_file_boot_check = boot_check
+    state.load_global_state = lambda: types.SimpleNamespace(bitfile_name="/x/other.bit", bitfile_hash=rec.hash)
+    pynq = types.ModuleType("pynq")
+    pynq.MMIO, pynq.Overlay = mmio, lambda path, download: types.SimpleNamespace(ip_dict=loaded)
+    for name, module in (("pynq", pynq), ("pynq.pl_server", types.ModuleType("pynq.pl_server")),
+                         ("pynq.pl_server.global_state", state)):
+        monkeypatch.setitem(sys.modules, name, module)
+    return rec
+
+
+def test_the_board_report(pair, fake_pynq, capsys):
+    assert doctor.main([str(pair), "--board"]) == 0
+    assert capsys.readouterr().out.count("ok ") == 4 and fake_pynq.touched == [0xA0000000]
+    fake_pynq.regs.update({0x34: 0x0, 0x58: 65536})
+    assert doctor.main([str(pair), "--board"]) == 1
+    assert "capture/axi_dma: waiting for data" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("change,words", [
+    ({"empty_chip": True}, "PYNQ has loaded nothing since power-on"),       # the record is from before the power cycle
+    ({"hash": "bb"}, "the last bitstream loaded was /x/other.bit"),
+])
+def test_no_register_is_touched_when_the_chip_holds_something_else(pair, fake_pynq, change, words):
+    vars(fake_pynq).update(change)
+    found = doctor.board(pair)
+    assert words in found["this bitstream is the one in the chip"][0]
+    assert fake_pynq.touched == [] and "no DMA is stuck" not in found
+
+
 def test_a_short_packet_is_not_called_finished():
     assert "finished early: 4096 of 65536" in doctor.dma_state(0x1002, 1, length=4096, asked=65536)
 

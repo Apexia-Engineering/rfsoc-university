@@ -37,6 +37,29 @@ def test_divides_the_converters_but_not_the_fabric():
     assert len(bad) == 1 and "250 MHz PL clock" in bad[0]
 
 
+def test_divides_the_sample_rate_but_not_a_sixteenth_of_it():
+    """8 MHz at 4000 MSPS is 500 whole sample clocks, and still illegal: the trap of module 2."""
+    bad = sp.check("8", "4000", pl=("500",), vco="3000")
+    assert len(bad) == 2 and "31.2500" in bad[0] and "62.5000" in bad[1]
+
+
+def test_both_converters_count():
+    """9.6 MHz fits the 4915.2 MSPS DAC and not the 3932.16 MSPS ADC, whichever way round they are."""
+    assert sp.check("9.6", "4915.2") == []
+    assert len(sp.check("9.6", "3932.16", "4915.2")) == len(sp.check("9.6", "4915.2", "3932.16")) == 1
+
+
+def test_the_ends_of_the_range():
+    """DS926 allows 0.4 MHz itself. PG269 does not allow 10."""
+    assert sp.check("0.4", "4000", pl=("500",)) == []
+    assert "minimum" in sp.check("0.2", "4000", pl=("500",))[0]
+
+
+def test_the_clock_chip_needs_a_whole_divider():
+    bad = sp.check("7.68", "4915.2", vco="3000")
+    assert len(bad) == 1 and "390.6250" in bad[0]
+
+
 def test_near_miss_is_a_miss():
     """7.68 typed as 7.7 is 0.26 % off, and fails exactly as hard as 10 MHz does."""
     assert sp.check("7.7", "4915.2", pl=("307.2",))

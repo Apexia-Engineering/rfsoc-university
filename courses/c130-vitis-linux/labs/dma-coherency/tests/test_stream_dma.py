@@ -70,6 +70,14 @@ def test_the_signatures_on_the_a53(case, first, second):
         assert (f"Word 0 is {word}" in line) if word else (" 0 of 256" in line), line
 
 
+@pytest.mark.parametrize("case", ["none", "before", "after"])
+def test_marking_the_buffer_before_every_block_shows_the_mark_every_time(case):
+    """Then every mistake is seen in every round, and the word no longer says which one it is."""
+    lines = c130lab.run(show.program("a53"), "mistake", case, "again").stdout.splitlines()
+    assert len(lines) == 2 and all("Word 0 is 0xDEADBEEF" in line for line in lines), lines
+    assert c130lab.run(show.program("a53"), "mistake", "both", "again").returncode == 0
+
+
 def test_after_alone_looks_right_on_the_r5():
     assert c130lab.run(show.program("r5"), "mistake", "after").returncode == 0
 

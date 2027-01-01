@@ -3,17 +3,21 @@
 #
 # 110 module 12: put the capstone core beside the capture path of module 9.
 #
-# Run it after capture.tcl, in the same folder:
-#     vivado -mode batch -source /path/to/spectrum.tcl
+# `make project` runs it after capture.tcl, in the same folder. It needs build/core, which
+# `make core` fills with the capstone's sources and the tables for its ROMs.
 #
 #   rfdc m22/m23 -> iq_join -+-> iq_packetizer -> FIFO -> DMA      module 9, unchanged
 #                            +-> spectrum_core -> AXI4-Lite        this file
 
 set here [file dirname [file normalize [info script]]]
-set cap  [file normalize $here/../../../../capstone]
+set core [file normalize $here/build/core]
+if {![file exists $core/hann4096.mem]} {
+  puts "spectrum: FAIL, $core has no tables. Run `make core` first"
+  exit 1
+}
 
 open_project ./base/base.xpr
-add_files -norecurse [concat [glob $cap/rtl/*.sv] [list $cap/rtl/spectrum_core.v]]
+add_files -norecurse [glob $core/*.sv $core/*.v $core/*.mem]
 update_compile_order -fileset sources_1
 open_bd_design [get_files base.bd]
 

@@ -4,10 +4,10 @@
   unit: "% of one multiply per clock"
   zones:
     - {upto: 30, verdict: normal, says: "Fits with room for everything else the processor does. Write it in C and stop here."}
-    - {upto: 67, verdict: check, says: "Only hand-tuned code gets here, using the two-at-a-time multiply and keeping the loads paired. Time a real loop before you promise it."}
-    - {verdict: wrong, says: "It cannot keep up. Two loads and one dual multiply make 3 clocks for 2 taps, so 67 % is the hard ceiling. Use fewer taps, decimate first, or move to an FPGA."}
+    - {upto: 100, verdict: check, says: "Only hand-tuned code gets here: two multiplies per instruction, and above about 67 % also every load shared between several outputs, as Arm's own library does. Time a real loop before you promise it."}
+    - {verdict: wrong, says: "It cannot keep up. Even the best known loop makes about one multiply per clock on this class of processor. Use fewer taps, decimate first, or move to an FPGA."}
   basis: arithmetic
-  why: "One SMLAD does two 16-bit multiply-accumulates in one clock, but its two samples and two taps need at least one clock per paired load. That is 2 taps in 3 clocks, or 0.67 per clock. The 30 % line is a margin for loop overhead, interrupts and the rest of the program."
+  why: "One SMLAD does two 16-bit multiply-accumulates in one clock, but its samples and taps have to be loaded. One output at a time needs 3 clocks for 2 taps, or 0.67 per clock. Arm's library computes four outputs together and uses each load several times: 15 instructions for 16 multiply-accumulates, so 1.07 per clock before loop overhead. The 30 % line is a margin for that overhead, interrupts and the rest of the program."
   lesson: f8-numpy-to-fpga/what-changes
 
 - id: f8-vectors-saturated
@@ -33,7 +33,7 @@
     - {upto: 6.5, verdict: normal, says: "The output width sets the noise. One more bit halves the step, and 20 log10(2) is 6.02 dB."}
     - {verdict: wrong, says: "Width alone cannot give more than 6.02 dB. Something else changed too: an overflow went away, the rounding mode is different, or the two runs had different inputs."}
   basis: arithmetic
-  why: "Halving the step halves the rms rounding error, which is 6.02 dB. It can be less if another noise source is larger. It can never be more."
+  why: "Halving the step halves the rms rounding error, which is 6.02 dB. It can be less if another noise source is larger. It can never be more. This is about the output. Rounded taps are a few fixed errors and not an average, so one more bit there can bring 13 dB or nothing at all."
   lesson: f8-numpy-to-fpga/fixed-point
 
 - id: f8-error-rms-lsb
@@ -103,21 +103,21 @@
 
 - id: f8-assumed-clock
   quantity: Fabric clock assumed in a throughput estimate
-  context: Pipelined DSP logic in an RFSoC of the slowest speed grade (-1, as on the RFSoC 4x2)
+  context: Pipelined DSP logic in a Gen 3 RFSoC of speed grade -2, the grade in the RFSoC 4x2's board files
   unit: MHz
   zones:
     - {upto: 100, verdict: check, says: "Easy to meet, and it may cost you several times the multipliers. See whether a faster clock would let you fold."}
     - {upto: 400, verdict: normal, says: "A usual range for DSP with a register after every step. Still a guess until a timing report says so."}
-    - {upto: 645, verdict: check, says: "Only for small blocks placed with care, every DSP register in use. Ask to see the timing report."}
+    - {upto: 775, verdict: check, says: "Only for small blocks placed with care, every DSP register in use. Ask to see the timing report. A chip marked -1 stops at 645 MHz."}
     - {verdict: wrong, says: "Above what the data sheet allows for a DSP slice in this speed grade, before any wires are counted."}
   basis: datasheet
-  why: "DS926 gives the DSP slice 645 MHz in the -1 speed grade with all its registers used. The line at 400 MHz is a rule of thumb: routing between slices takes its share of the clock."
+  why: "DS926 gives the DSP slice 775 MHz in speed grade -2 with all its registers used, and 645 MHz in -1. The line at 400 MHz is a rule of thumb: routing between slices takes its share of the clock."
   source: "AMD DS926, DSP48 Slice Switching Characteristics"
   lesson: f8-numpy-to-fpga/parallelize
 
 - id: f8-macs-per-clock
   quantity: Multiply-accumulates per processor clock implied by a benchmark
-  context: "FIR on one core of a desktop or server processor: rate times taps, divided by the clock"
+  context: "FIR with 16-bit samples on one core of a desktop or server processor: rate times taps, divided by the clock"
   unit: multiply-accumulates per clock
   zones:
     - {upto: 0.05, verdict: check, says: "Interpreted code, or blocks so short that you timed the function call. Fine to report, and no baseline to compare hardware with."}
@@ -126,7 +126,7 @@
     - {upto: 64, verdict: check, says: "Possible only with hand-tuned code for the widest vector units. Check the data type and the number of cores."}
     - {verdict: wrong, says: "More than any core can issue. The compiler removed the work, the timer was read wrongly, or several cores were counted as one."}
   basis: arithmetic
-  why: "A 512-bit vector holds 32 values of 16 bits, and a large core can start two such multiply-adds per clock, so 64 is the ceiling. The versions in this lab reach 0.006 (Python), 0.6 (NumPy and C at -O2), 1.5 and 3.3 (vectorized C)."
+  why: "A 512-bit vector holds 32 values of 16 bits, and a large core can start two such multiply-adds per clock, so 64 is the ceiling. The versions in this lab reach 0.006 (Python), 0.6 (NumPy and C at -O2), 1.5 (C with the compiler's vector flags) and 3.7 (the same flags and a sum cut into 32-bit parts)."
   lesson: f8-numpy-to-fpga/benchmark
 
 - id: f8-speed-up
@@ -134,12 +134,12 @@
   context: A FIR of a few dozen taps with one to eight samples per clock, against optimized C on one core
   unit: times faster
   zones:
-    - {upto: 1, verdict: check, says: "The processor wins on rate. Go ahead only if you need the latency, or if the samples are on the chip already."}
+    - {upto: 1, verdict: check, says: "A draw, or the processor wins on rate. Go ahead only if you need the latency, or if the samples are on the chip already."}
     - {upto: 30, verdict: normal, says: "What the arithmetic gives for a design of this size against one well-used core."}
     - {upto: 200, verdict: check, says: "Possible with many lanes or several filters side by side. Otherwise ask which compiler flags the software used."}
     - {verdict: wrong, says: "The baseline is not optimized C. Expect an interpreted loop, a debug build, or a software time that includes reading a file."}
   basis: rule-of-thumb
-  why: "One core measured 124 MSPS on 31 taps. One lane at 300 MHz is 2.4 times that, four lanes 10 times and eight lanes 19 times. Much larger ratios come from a slower baseline, not from faster hardware."
+  why: "One server core measured 310 MSPS on 31 taps with C that somebody had thought about, and 126 MSPS when only the compiler flags were good. At 300 MHz one lane draws with the first, four lanes are 4 times faster and eight lanes 8 times. Against the second it is 2.4, 10 and 19. A small processor is slower, which is why the range goes to 30. Much larger ratios come from a slower baseline, not from faster hardware."
   lesson: f8-numpy-to-fpga/benchmark
 
 - id: f8-hls-interval
@@ -148,7 +148,7 @@
   unit: clocks
   zones:
     - {upto: 0.5, verdict: wrong, says: "Less than one clock per pass is not possible for one sample per pass. You are reading the unrolled loop, or the latency divided by something."}
-    - {upto: 1.5, verdict: normal, says: "A new sample on every clock. The rate is the clock rate."}
+    - {upto: 1.5, verdict: normal, says: "A new sample on every clock while the loop runs. If the loop is short and called again and again, look at the interval of the function too: the clocks between two calls count as well."}
     - {upto: 8.5, verdict: check, says: "The rate is the clock divided by this number. Something makes each pass wait: a value carried around the loop, or a memory with too few ports. The warning in the log names it."}
     - {verdict: wrong, says: "The loop runs like software, one pass after another. The pragma did not take effect, or an inner loop was not unrolled."}
   basis: arithmetic

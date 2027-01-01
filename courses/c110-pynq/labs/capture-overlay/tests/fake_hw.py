@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: MIT
 """A model of the hardware behind the driver: the packetizer's two words and an AXI DMA S2MM channel.
 
+The control word sits behind an AXI GPIO with All Outputs set, and PG144 says that such bits always
+read as zero. So reading it back tells a driver nothing, and the packetizer shows the start bit it
+saw in bit 28 of its status.
+
 The DMA follows PG021's description of the direct register mode: a transfer ends at TLAST or not at
 all, S2MM_LENGTH then reads the bytes that arrived, and a packet longer than the buffer sets
 DMAIntErr and halts the channel. RecvChannel does what PYNQ's _SDMAChannel does, in the same order.
@@ -14,27 +18,45 @@ BEAT = 16                                       # bytes
 
 
 class Packetizer:
-    """`fault`: early, late, never, silent, stalls, dead, lost, gap. None is a working packetizer."""
+    """`fault`: early, late, never, silent, stalls, dead, lost, gap. None is a working packetizer.
+
+    A packet is over before the driver's next register write, as it is for every capture of less than
+    a few thousand samples. Samples are numbered by time: each register write costs GAP of them."""
+
+    GAP = 3072                                  # 10 us at 307.2 MSPS
 
     def __init__(self, fault=None):
-        self.fault, self.control, self.status = fault, 0, 0
+        self.fault, self.control, self.packets = fault, 0, 0
+        self._status = 0
         self.dma = None
         self.next = 0                           # a running sample number, so a hole is visible
+        self.starts: list[int] = []             # the first sample number of every packet
         self.pending: list[tuple[np.ndarray, bool]] = []
         self.writes: list[int] = []
 
+    @property
+    def status(self):
+        seen = 0 if self.fault == "dead" else self.control >> 31
+        return self._status | seen << 28
+
+    @status.setter
+    def status(self, value):
+        self._status = value & ~(1 << 28)
+
     def read(self, offset):
-        return {0x0: self.control, 0x8: self.status}[offset]
+        return {0x0: 0, 0x8: self.status}[offset]
 
     def write(self, offset, value):
         assert offset == 0x0
         self.writes.append(value)
+        self.next += self.GAP
         start = (value ^ self.control) >> 31
         self.control = value
-        if start and not self.status >> 31:
+        if start and not self.status >> 31 and value & 0xFFFFFF:
             self._packet(value & 0xFFFFFF)
 
     def _packet(self, beats):
+        self.packets += 1
         if self.fault == "dead":                # no clock: the start is never seen
             return
         if self.fault == "silent":
@@ -44,12 +66,16 @@ class Packetizer:
             self.status = 1 << 31 | beats // 2
             return
         count = {"early": beats // 2, "late": beats + 8}.get(self.fault, beats)
+        self.starts.append(self.next)
         n = np.arange(self.next, self.next + 4 * count)
         self.next += 4 * count
         self.status = count | {"lost": 1 << 30, "gap": 1 << 29}.get(self.fault, 0)
-        data = np.stack([n & 0x7FFF, -(n & 0x7FFF)], axis=1).astype(np.int16)
-        self.pending.append((data, self.fault != "never"))
+        self.pending.append((self.samples(n), self.fault != "never"))
         self.dma.stream()
+
+    def samples(self, n):
+        """I counts up and Q counts down, so a sample says when it was taken."""
+        return np.stack([n & 0x7FFF, -(n & 0x7FFF)], axis=1).astype(np.int16)
 
 
 class Dma:

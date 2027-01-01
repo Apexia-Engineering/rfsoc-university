@@ -46,18 +46,19 @@ def judge(matlab: str, vivado: str, board: str = "RFSoC4x2") -> list[Verdict]:
         raise ValueError(f"{vivado}: a Vivado release looks like 2026.1")
     out = [Verdict("Generate HDL, then build it in Vivado yourself", "yes",
                    "HDL Coder writes plain VHDL or Verilog. Vivado never meets MATLAB, so any release will do.")]
+    drives = "HDL Coder drives Vivado: IP core, project, bitstream"
 
     tested = HDL.get(matlab)
     if tested is None:
-        out.append(Verdict("HDL Coder drives Vivado", "check", f"{matlab} is not in our table. Open the source page."))
+        out.append(Verdict(drives, "check", f"{matlab} is not in our table. Open the source page."))
     elif tested == vivado:
-        out.append(Verdict("HDL Coder drives Vivado", "yes", f"{matlab} was tested with Vivado {tested}."))
+        out.append(Verdict(drives, "yes", f"{matlab} was tested with Vivado {tested}."))
     elif vivado_key(vivado) > vivado_key(tested):
-        out.append(Verdict("HDL Coder drives Vivado", "no",
+        out.append(Verdict(drives, "no",
                            f"{matlab} was tested up to Vivado {tested}. It can be told to allow {vivado}, "
                            "and MathWorks advises against it."))
     else:
-        out.append(Verdict("HDL Coder drives Vivado", "check",
+        out.append(Verdict(drives, "check",
                            f"{matlab} was tested with Vivado {tested}. Older ones usually work for plain synthesis; "
                            "reference designs want the exact version."))
 
@@ -77,8 +78,8 @@ def judge(matlab: str, vivado: str, board: str = "RFSoC4x2") -> list[Verdict]:
                                                     if call != "yes" else "The pair suits it too.")))
     else:
         out.append(Verdict(f"SoC Blockset builds for the {board}", "no",
-                           f"Its RFSoC boards are {', '.join(SOC_BOARDS)}. Generate an IP core for the generic "
-                           "platform and place it in your own Vivado design."))
+                           f"Its RFSoC boards are {', '.join(SOC_BOARDS)}. Generate the HDL, or a board-independent "
+                           "IP core, and place it in your own Vivado design."))
     return out
 
 

@@ -33,7 +33,8 @@ int main(void) {
         ticker_start(&ticker, rates[i]);
         u32 loops = loops_in(100), ticks = ticker.ticks;
         ticker_stop(&ticker);
-        u32 lost = (u32)((u64)(alone - loops) * 10000 / alone);              // hundredths of a percent
+        u32 lost = loops < alone ? (u32)((u64)(alone - loops) * 10000 / alone) : 0;   // hundredths of a percent.
+                                                 // On a real chip a slow rate can look faster than none: noise
         u32 each = ticks ? (u32)((u64)lost * 10000 / ticks) : 0;             // ns: 0.01 % of 100 ms is 10000 ns
         xil_printf("%d Hz: %d ticks in 100 ms, %d.%02d %% of the processor gone, %d ns each\n",
                    (int)rates[i], (int)ticks, (int)(lost / 100), (int)(lost % 100), (int)each);

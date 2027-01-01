@@ -46,6 +46,12 @@ def test_planner_limits():
     assert mmcm.check(500, 3, 1, 3, "-2") == [] and any("phase detector" in b for b in mmcm.check(500, 3, 1, 3, "-1"))
 
 
+def test_output_stops_at_the_clock_buffer():
+    """DS926: 775 MHz in the -2 grade, 667 MHz in the -1 grade."""
+    assert any("output" in b for b in mmcm.check(200, 8, 1, 2, "-2"))                          # 800 MHz
+    assert mmcm.check(200, 7, 1, 2, "-2") == [] and any("output" in b for b in mmcm.check(200, 7, 1, 2, "-1"))      # 700 MHz
+
+
 def test_uncertainty_matches_ug949():
     assert mmcm.uncertainty(0.115, 0.120) == pytest.approx(0.188, abs=0.0006)
     assert mmcm.uncertainty(0.115, 0.0) == pytest.approx(0.068, abs=0.0006)

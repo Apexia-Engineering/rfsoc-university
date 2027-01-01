@@ -5,12 +5,13 @@
 #   make test      the RTL in Icarus and GHDL, the driver against a model of the DMA, the order checks
 #   make rtl       only the RTL tests
 #   make orders    what each sample-order fault does to a tone
+#   make queue     a driver that reads the start bit back from the AXI GPIO, and what it gets
 #   make cost      LUTs and flip-flops of the packetizer, from Yosys (pip install yowasp-yosys)
 
 PYTHON ?= python3
 YOSYS  ?= yowasp-yosys
 
-.PHONY: test rtl orders cost clean
+.PHONY: test rtl orders queue cost clean
 
 test:
 	$(PYTHON) -m pytest -q tests
@@ -20,6 +21,9 @@ rtl:
 
 orders:
 	$(PYTHON) -m rfsocu_capture.samples
+
+queue:
+	$(PYTHON) old_packets.py
 
 cost:
 	mkdir -p build

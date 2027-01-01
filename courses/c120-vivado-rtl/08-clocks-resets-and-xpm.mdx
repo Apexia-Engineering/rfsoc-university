@@ -19,7 +19,7 @@ import treeV from '!!raw-loader!./labs/reset-tree/rtl/reset_tree.v';
 import treeVhd from '!!raw-loader!./labs/reset-tree/rtl/reset_tree.vhd';
 import releasePuzzle from './exercises/rst-release.wave.json';
 
-By the end of this module you can name every clock of a converter design and the crystal behind it, set up a Clocking Wizard and check its real output, build one reset for each clock, and pick the XPM macro that fits a crossing.
+By the end of this module you can name every clock of a converter design and the chip it starts from, set up a Clocking Wizard and check its real output, build one reset for each clock, and pick the XPM macro that fits a crossing.
 
 **You need:** modules 5 to 7, and [F7 module 6](../f7-building-blocks/06-clocking-resources.mdx), where you worked out MMCM settings by hand. The lab runs without Vivado.
 
@@ -29,13 +29,15 @@ Before you add a clock, list the ones you have. Here is the base overlay of the 
 
 | Clock | MHz | Made by | Starts from | What runs on it |
 | --- | --- | --- | --- | --- |
-| `pl_clk0` | 100 | The processor's PLL | The PS crystal | Registers |
-| `pl_clk1` | 300 | The processor's PLL | The PS crystal | Input of the Clocking Wizard |
-| `clk_wiz_0` | 310 | An MMCM, from `pl_clk1` | The PS crystal | DMA engines and the memory port |
-| `clk_adc0`, `clk_adc2` | 307.2 | ADC tiles 224 and 226 | The board's RF clock chips | Received samples |
-| `clk_dac0`, `clk_dac2` | 307.2 | DAC tiles 228 and 230 | The board's RF clock chips | Transmitted samples |
+| `pl_clk0` | 100 | The processor's PLL | The 33.33 MHz reference of the PS | Registers |
+| `pl_clk1` | 300 | The processor's PLL | The same | Input of the Clocking Wizard |
+| `clk_wiz_0` | 310 | An MMCM, from `pl_clk1` | The same | DMA engines and the memory port |
+| `clk_adc0`, `clk_adc2` | 307.2 | ADC tiles 224 and 226 | The 10 MHz reference of the RF clock chips | Received samples |
+| `clk_dac0`, `clk_dac2` | 307.2 | DAC tiles 228 and 230 | The same | Transmitted samples |
 
 The fourth column is the one to learn from. There are two families, and they meet only inside a FIFO or a <Term>synchronizer</Term>. Within the second family, the four tile clocks have exactly the same frequency and an unknown phase to each other, so they also need a crossing, or the synchronization that [course 201](../c201-multi-tile-sync) is about.
+
+**Do two families mean two crystals?** That depends on the board, so look it up. On the RFSoC 4x2, one chip makes both references: a Si5395 with a 48 MHz crystal sends 33.33 MHz to the processor and 10 MHz to the LMK04828. PYNQ's clock file selects that 10 MHz. So on this board, as it is delivered, the two families do not wander apart the way two crystals do. Do not build on it. Somebody loads a clock file that listens to the CLK IN connector instead, to lock the board to an external reference, and from that day on there are two sources. On a ZCU208 there are two from the start: the processor has its own, and the RF clocks come from an oscillator on the CLK104 module.
 
 The tile clocks have one more property: they do not exist at power-up. They start when software has set up the clock chips and the tile has come up.
 
@@ -74,29 +76,29 @@ Three decimals hide more than you think. 307.200 MHz can be 307.1996 MHz, and th
     {value: 1.33, why: "The FIFO starts empty here, not half full."},
     {value: 2670, why: "The difference is 3,069 beats a second. 8,192 / 3,069 is a few seconds."},
   ]}
-  explain="307,200,000 − 307,196,931 = 3,069 beats too many each second, and 8,192 / 3,069 = 2.67 s. Two and a half seconds of good data, and then a loss every so often, for ever. 307.196931 MHz is what you get from a PS clock of 99.999001 MHz, 10 ppm low."
+  explain="307,200,000 − 307,196,931 = 3,069 beats too many each second, and 8,192 / 3,069 = 2.67 s. More than two and a half seconds of good data, and then a loss every so often, for ever. 307.196931 MHz is what you get from a PS clock of 99.999001 MHz, 10 ppm low. A PS reference of 33.333 MHz in place of 33.33333 is enough for that, and no crystal has to be bad."
 />
 
-### The right number from the wrong crystal
+### The right number from the wrong source
 
 Suppose the arithmetic works out perfectly. 100 MHz × 48 / 5 / 3.125 is exactly 307.2 MHz, and every limit is met:
 
 <GutCheck
   id="c120-gut-exactly-307"
   title="Exactly 307.200000 MHz"
-  ask="The RF Data Converter wants 307.2 MHz on m0_axis_aclk. A colleague makes it from pl_clk0 with a Clocking Wizard, and shows you that the error is zero. Would you connect it?"
+  ask="On a ZCU208, the RF Data Converter wants 307.2 MHz on m0_axis_aclk. A colleague makes it from pl_clk0 with a Clocking Wizard, and shows you that the error is zero. Would you connect it?"
   call="wrong"
   callWhy={{
-    believe: "The ratio is exact. But what is it a ratio of? Follow pl_clk0 back to its crystal, then follow the sample clock back to its own.",
-    check: "What would you measure? Two crystals never agree, so you already know that the two clocks drift apart. The only open question is how fast.",
+    believe: "The ratio is exact. But what is it a ratio of? Follow pl_clk0 back to its source, then follow the sample clock back to its own.",
+    check: "What would you measure? Two oscillators never agree, so you already know that the two clocks drift apart. The only open question is how fast.",
   }}
   reasons={[
-    "It is locked to the processor's crystal and the samples are locked to the RF clock chips, so the two drift apart, however exact the ratio is",
+    "It is locked to the processor's reference and the samples are locked to the RF clock chips, so the two drift apart, however exact the ratio is",
     {text: "An MMCM output has too much jitter for the interface", why: "The interface is ordinary logic behind a FIFO. Jitter of this size does not hurt it."},
     {text: "The VCO is too slow at 960 MHz", why: "960 MHz is inside 800 to 1600. The settings are legal."},
   ]}
   reason={0}
-  tell="I do not ask for the number first, I ask for the crystal. Two crystals of 25 ppm each can be 50 ppm apart, and at 307.2 MHz that is 15,360 clocks every second. The converter's gearbox FIFO is made for clocks that are locked to each other, and it reports an overflow when they are not. The tile's own clk_adc0 is right by birth."
+  tell="I do not ask for the number first, I ask where it comes from. Two oscillators of 25 ppm each can be 50 ppm apart, and at 307.2 MHz that is 15,360 clocks every second. The converter's gearbox FIFO is made for clocks that are locked to each other, and it reports an overflow when they are not. And on an RFSoC 4x2, where both start from one crystal? Then I ask whether the ratio is really exact. Its PS reference is called 33.33333 MHz and not a third of 100, so pl_clk0 is 99.99999 MHz and the copy is 31 clocks a second too slow. The tile's own clk_adc0 is right by birth."
 >
 
 | Setting | Value |
@@ -233,7 +235,7 @@ Simulated with the solution of the lab below.
 <CodeBlock language="vhdl" title="labs/reset-tree/rtl/reset_bridge.vhd">{bridgeVhd}</CodeBlock>
 
 </TabItem>
-<TabItem value="v" label="Verilog">
+<TabItem value="sv" label="Verilog">
 
 <CodeBlock language="verilog" title="labs/reset-tree/rtl/reset_bridge.v">{bridgeV}</CodeBlock>
 
@@ -248,7 +250,7 @@ Simulated with the solution of the lab below.
 <CodeBlock language="vhdl" title="labs/reset-tree/rtl/reset_tree.vhd (the starter)">{treeVhd}</CodeBlock>
 
 </TabItem>
-<TabItem value="v" label="Verilog">
+<TabItem value="sv" label="Verilog">
 
 <CodeBlock language="verilog" title="labs/reset-tree/rtl/reset_tree.v (the starter)">{treeV}</CodeBlock>
 
@@ -256,7 +258,7 @@ Simulated with the solution of the lab below.
 </Tabs>
 
 ```bash
-cd courses/c120-vivado-rtl/labs/reset-tree
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/reset-tree
 make test HDL=vhdl       # or HDL=v
 ```
 
@@ -305,7 +307,7 @@ rf_bridge : xpm_cdc_async_rst
 ```
 
 </TabItem>
-<TabItem value="v" label="Verilog">
+<TabItem value="sv" label="Verilog">
 
 ```verilog
 xpm_cdc_async_rst #(
@@ -373,7 +375,7 @@ These follow AMD's libraries guide and have not been run here, because the model
 ## Check your work
 
 - [ ] `make test` passes in `labs/reset-tree` for the language you use.
-- [ ] You can list the clocks of your design, each with the crystal it starts from.
+- [ ] You can list the clocks of your design, each with the reference it starts from.
 - [ ] The number of reset bridges in your design equals the number of its clocks.
 - [ ] You can name the macro for a level, a pulse, a word, a reset and a stream.
 
@@ -389,7 +391,7 @@ These follow AMD's libraries guide and have not been run here, because the model
 
 ## What to remember
 
-- For every clock, know the crystal. The same number from two crystals is two clocks.
+- For every clock, know the source. The same number from two sources is two clocks.
 - The Clocking Wizard gives the nearest frequency it can. Read the actual one.
 - `locked` belongs to the clock. Everything on that clock waits for it.
 - One reset bridge for each clock. Starts at once, ends on an edge.
@@ -397,5 +399,5 @@ These follow AMD's libraries guide and have not been run here, because the model
 
 <Sources
   from={{}}
-  note={<>AMD PG065, <i>Clocking Wizard</i> (actual frequency, precedence, reset, locked). AMD PG164, <i>Processor System Reset Module</i> (pins, 16-clock sequence, dcm_locked). AMD UG974, <i>UltraScale Architecture Libraries Guide</i> (XPM macros). AMD PG247, <i>SmartConnect</i> (resets must overlap). AMD PG269 (the stream clock must be frequency-locked to the sample clock). AMD DS926 (MMCM limits for both speed grades). Clocks and reset blocks of the base overlay: <code>base.tcl</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>.</>}
+  note={<>AMD PG065, <i>Clocking Wizard</i> (actual frequency, precedence, reset, locked). AMD PG164, <i>Processor System Reset Module</i> (pins, 16-clock sequence, dcm_locked). AMD UG974, <i>UltraScale Architecture Libraries Guide</i> (XPM macros). AMD PG247, <i>SmartConnect</i> (resets must overlap). AMD PG269 (the stream clock must be frequency-locked to the sample clock). AMD DS926 (MMCM limits for both speed grades). Real Digital RFSoC 4x2 Reference Manual Rev A6 (the Si5395 and what it feeds), and the LMK04828 file in RFSoC-PYNQ, whose register 0x147 selects that input. Clocks and reset blocks of the base overlay: <code>base.tcl</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>.</>}
 />

@@ -42,7 +42,7 @@ set_property CONTROL.TRIGGER_POSITION 16 $ila
 set_property TRIGGER_COMPARE_VALUE eq1'bR $busy
 run_hw_ila $ila
 # --loaded matters: loading the design again would wipe the armed ILA.
-say "armed. Now start the worker: sudo -E python3 bram_share.py --loaded"
+say "armed. Now start the worker: python3 bram_share.py --loaded (on the board, as root)"
 if {[catch {wait_on_hw_ila -timeout [setting WAIT_MIN 2] $ila} why]} { fail "no trigger: $why" }
 # The manual does not say whether a timeout is an error, so ask. All unfinished states have "trigger" in the name.
 set state [get_property STATUS.CORE_STATUS $ila]

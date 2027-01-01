@@ -130,7 +130,9 @@ def healthy(plan: mm.Plan, seed: int = 5, board: mm.Board | None = None, ty: int
         c.set_flags(ty, t, r.flags[t])
         c.set_marker(ty, t, r.count[0, t], r.loc[0, t])
     rng = np.random.default_rng(seed)
-    vco = mm.Plan("vco", 2 * plan.fs if 8500 <= 2 * plan.fs else 4 * plan.fs, 1, 1, plan.sysref)
+    # The tile PLL's oscillator: the lowest whole multiple of the sample rate that fits its range on Gen 3
+    # (PG269: 8.5 to 13.2 GHz for the ADC tiles, output divider 2, 3, 4, 6, 8 and on). 12 GHz for 4000 MSPS.
+    vco = mm.Plan("vco", next(m * plan.fs for m in (2, 3, 4, 6, 8) if 8500 <= m * plan.fs <= 13200), 1, 1, plan.sysref)
     narrow = mm.Board(sampler_ps=12.0)  # ASSUMED, like the rest of mm.Board
     c.set_flags(ty, ref, mm.scan_flags(vco, narrow, ref, rng), pll=True)
     c.s.scan_pll[ty][ref] = 1
@@ -159,6 +161,10 @@ def noisy_sysref(c):
     c.set_flags(ADC, 1, f)
 
 
+def converter_0_off(c):
+    c.s.block0[ADC][2] = 0
+
+
 def tile_stopped(c):
     c.s.tile_state[ADC][3] = 6
 
@@ -184,6 +190,7 @@ FAULTS = {
     "no-pl-sysref": (no_pl_sysref, -1),
     "no-analog-sysref": (no_analog_sysref, -1),
     "noisy-sysref": (noisy_sysref, -1),
+    "converter-0-off": (converter_0_off, -1),
     "tile-stopped": (tile_stopped, -1),
     "not-built-for-mts": (not_built_for_mts, -1),
     "pl-sysref-flickers": (flickering_pl_sysref, -1),

@@ -74,7 +74,7 @@ Written from CASPER's models and scripts. Nobody has built it for this course ye
 4. **`pfb_fir`:** size 12, 4 taps, Hamming, 2¹ inputs, 16 bits in, 24 out, 18-bit coefficients, **bin width scaling 1.2**.
 5. **`fft`:** size 12, 2¹ inputs, 24 bits, rounding to even. `shift` gets 4095, twelve ones. Its output `of` goes to a sticky register.
 6. **Two `power` blocks**, 24 bits. **Two `simple_bram_vacc`**: length 2048, 64 bits, **46 fraction bits**.
-7. **`acc_cntrl`** with 11 channel bits. **`sync_gen`** for 4096 points, 2 inputs, 4 taps.
+7. **`acc_cntrl`** with 11 channel bits. **`sync_gen`** for 4096 points, 2 inputs, 4 taps, and **`reorder_vec` set to `[2 2 11]`**. See below: this is the field that people forget.
 8. **Registers** as below, and two shared BRAMs, 64 bits wide with 11 address bits.
 9. **`hold`.** A register block that takes the value of `hold` each time an accumulation ends. Its output, inverted, gates the write enable of the BRAMs and the count of `acc_cnt`.
 
@@ -85,10 +85,24 @@ Written from CASPER's models and scripts. Nobody has built it for this course ye
 | `hold` | write | 1 keeps the last finished result in the BRAMs |
 | `cnt_rst` | write | Clears counters and sticky bits |
 | `sync_cnt`, `acc_cnt` | read | Syncs and finished accumulations since the reset |
-| `sticky` | read | Bit 0: an FFT stage overflowed. Bit 1: an input sample was at full scale |
+| `sticky` | read | Bit 0: an FFT stage overflowed. Bit 1: an input sample was at full scale. That is not the same as a clipped ADC: see below |
 | `q1`, `q2` | read | Even and odd channels. 64-bit sums, high word first |
 
 You choose names. CASPER chooses the addresses. That is another difference from the common register map, and a harmless one: in this flow nobody ever types an address.
+
+### What bit 1 of `sticky` cannot see
+
+The mixer halves a real tone. So even an ADC that clips hard gives I and Q of no more than about 0.64 of full scale, and bit 1 stays 0. It catches mistakes behind the converter, and nothing else. For the converter itself, read the flag `ADC_OVR_RANGE_MASK` from `get_intr_status()`, or stop at −6 dBFS: no real tone below clipping reads higher than that.
+
+### The sync period does not come along
+
+If you start from CASPER's spectrometer and change the sizes, `sync_gen` keeps its old `reorder_vec`, `[2 2 8]`. Work it out again with the rule of [module 4](./04-dsp-library.mdx). With $N$ = 4096 and $P$ = 2, the last reordering works on $b = \log_2(4096/2) = 11$ address bits and rotates them by $p = 1$ place. So its order is 11:
+
+$$
+4\ \text{taps} \times \mathrm{LCM}(2, 11) \times \frac{4096}{2} = 4 \times 22 \times 2048 = 180{,}224\ \text{clocks}
+$$
+
+The $2^{30}$ clocks of the tutorial design are not a multiple of that, because no power of two can be divided by 11. Nothing would walk, since $2^{30}$ *is* a whole number of frames. But at each sync one spectrum would come out with its channels shuffled, and 256 averages hide that well. With `reorder_vec` at `[2 2 11]`, `scale` at 4096 and `sim_acc_len` at 1, `sync_gen` arrives at 738,197,504 clocks: one sync every 4.8 s.
 
 <Quiz
   id="c150-why-hold"
@@ -170,11 +184,13 @@ PASS    6. No gaps: 17578 runs in 60.0 s, STATUS 0010: no gap seen
 6 of 6 passed
 ```
 
+**Do not expect −105.1 dBFS on a board.** The simulated noise is that of the 101 labs, about 6 dB stronger than the converter's own. AMD's −154 dBFS/Hz becomes −160 in the I/Q samples ([module 7](./07-spectrometer.mdx)). A channel of 75 kHz with a noise bandwidth of 1.00 collects 48.8 dB of that, so a terminated input should read about **−111 dBFS** per channel. The Hann window of the other flows is half as wide again and should read 1.8 dB more. The judge asks only for a flat floor, so this is yours to check.
+
 This is the real judge, `capstone/model/acceptance.py`, and it does not know that CASPER is involved. The class `CasperSpectrum` in the lab translates: it has the same methods as the driver of the other flows, it builds a STATUS word out of CASPER's pieces, and it turns sums into the common number format. So the judge, the plots and the dashboards of the other courses work on your design too.
 
 <GutCheck
   id="c150-gut-sixty-six"
-  title="Six times better than asked"
+  title="Far better than asked"
   ask="Test 3 wants a dip of 10 dB between two tones 300 kHz apart. The other flows get 22.8 dB with their Hann window. This one gets 66.5. Believe it?"
   call="believe"
   callWhy={{
@@ -184,13 +200,13 @@ This is the real judge, `capstone/model/acceptance.py`, and it does not know tha
   reasons={[
     "The dip shows how steep the channels are, and steep channels are what a filter bank is for",
     {text: "The filter bank has more channels between the tones", why: "Both have the same 75 kHz channels, four of them from one tone to the other."},
-    {text: "The accumulator hides the signal between the tones", why: "It keeps every bit here. And the floor in the plot is where it should be, 105 dB down."},
+    {text: "The accumulator hides the signal between the tones", why: "It keeps every bit here. The valley in the plot is more than 30 dB above the floor, so nothing was cut off."},
   ]}
   reason={0}
-  tell="Two channels from its centre, a Hann window is still on its skirt. This filter bank is down by more than 70 dB. So the number is good for a reason you can name, and it stops being good where it should: at the noise floor. A surprising result with a mechanism is a discovery. Without one it is a bug."
+  tell="Name the mechanism, then ask for its limit. From one and a third channels away, this filter bank is 55 dB down or more, where a Hann window is still on its skirt at 11 to 20. So a valley of about 50 dB is what it owes you. The rest is luck: in the valley the leaks of two tones add or cancel, depending on their phases. Twenty-four runs of this model with other phases gave 51 to 71 dB, and 18 to 23 dB with the Hann window. So write down 'better than 50 dB', and not 66.5."
 >
 
-<Plot data={tones} alt="Two tones at 1299.85 and 1300.15 MHz. With the Hann window they are two wide humps and the valley between them is about 23 dB deep. With the filter bank they are two narrow spikes, and the valley between them reaches about minus 85 dBFS, 66 dB below the peaks" caption="Simulated: the same samples through this design's filter bank and through the golden model's Hann window, 64 spectra each." />
+<Plot data={tones} alt="Two tones at 1299.85 and 1300.15 MHz, both near minus 18.6 dBFS. With the Hann window they are two wide humps and the valley between them is 18 dB deep. With the filter bank they are two narrow spikes, and the valley between them is at minus 69 dBFS, 51 dB below the peaks. Further out both curves fall to about minus 100." caption="Simulated: the same samples through this design's filter bank and through the golden model's Hann window, 64 spectra each. The phases of the two tones are different from those in the test above. They happen to be a bad case: the valley is 51 dB deep here." />
 
 </GutCheck>
 
@@ -206,7 +222,7 @@ Now break it. `--list-faults` names seven mistakes, and each fails the test that
 | `short-accumulator` | 4, 5 | The published format with 34 fraction bits. The noise of a 75 kHz channel is so small that *nothing* is left of it |
 | `fifo` | 6 | The converter's FIFO ran over |
 
-Look at `short-accumulator` once more. In module 7 that format cost 8 dB of the floor. Here, with channels 13 times narrower, the floor reads exactly zero. A width that was nearly enough for one design is useless for the next.<FieldNote>When you copy a block with its settings from one design to another, recompute every width that depends on the channel spacing. Narrower channels hold less noise each, and nothing in the drawing turns red.</FieldNote>
+Look at `short-accumulator` once more. In module 7's model that format cost 8 dB of the floor. Here, with channels 13 times narrower, the floor reads exactly zero. A width that was nearly enough for one design is useless for the next.<FieldNote>When you copy a block with its settings from one design to another, recompute every width that depends on the channel spacing. Narrower channels hold less noise each, and nothing in the drawing turns red.</FieldNote>
 
 ## Test 6, or how to prove that nothing is missing
 
@@ -219,7 +235,9 @@ flags = rfdc.get_intr_status(2, 1, rfdc.ADC_TILE)
 flags['IXR_FIFOUSRDAT_OF_MASK'], flags['IXR_FIFOUSRDAT_UF_MASK']       # overflow, underflow
 ```
 
-`CasperSpectrum` turns either of them into bit 3 of STATUS. The second witness is the count. This design never stops between accumulations, so in 60 seconds it must finish as many as fit:
+`CasperSpectrum` turns either of them into bit 3 of STATUS. Two cautions. These flags stay up once they are up, and `casperfpga` has no call to clear them. They may well be up from the moment when the clocks started. Then the run proves nothing, so `soak()` refuses to start and says why. And we have not seen on a board that they work as we read it. That is one more reason to make this test fail once on purpose.
+
+The second witness is the count. This design never stops between accumulations, so in 60 seconds it must finish as many as fit:
 
 <NumericAnswer
   id="c150-soak-count"
@@ -294,7 +312,7 @@ Then write down what the tests do not ask. How long did the build take? How much
 | Test 2: 24 dB too strong | The sum was not divided by `acc_len` | It was 256 when you read it, or the script thinks it was 1 |
 | Test 4: the scatter does not improve | You read the same accumulation twice | Look at `hold`. It must go back to 0 |
 | Tests 4 and 5: `the floor reads zero` | Too few fraction bits in the accumulator | 46, not 34 |
-| Nothing for seven seconds after loading | The first sync pulse: 2³⁰ clocks at 153.6 MHz | Wait |
+| Nothing for up to five seconds after a reset | The sync pulse: 738,197,504 clocks at 153.6 MHz are 4.8 s. If it takes seven, `sync_gen` still has the 2³⁰ of the tutorial design | Wait. Then check `reorder_vec` |
 
 <details>
 <summary>The lab: <code>labs/capstone-casper/casper_spectrum.py</code></summary>

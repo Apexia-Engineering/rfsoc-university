@@ -24,6 +24,7 @@ EXT = {"vhdl": ".vhd", "v": ".v"}
 
 def languages() -> list[str]:
     want = os.environ.get("RFLAB_HDL", "both")
+    want = {"sv": "v"}.get(want, want)          # modules 1 to 5 call it sv, and both words work here
     if want in ("", "both"):
         return ["v", "vhdl"]
     if want not in EXT:

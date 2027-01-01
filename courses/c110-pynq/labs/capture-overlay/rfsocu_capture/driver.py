@@ -16,10 +16,13 @@ SAMPLES_PER_BEAT = 4                # the packetizer puts four {Q, I} pairs in a
 BYTES_PER_SAMPLE = 4
 DMA_MAX_BYTES = (1 << 26) - 1       # c_sg_length_width is 26 in capture.tcl
 
+FIFO_BEATS = 2048                   # axis_data_fifo in capture.tcl
+
 # AXI GPIO data registers (PG144): channel 1 drives `control`, channel 2 reads `status`.
+# `control` is write only for us: an AXI GPIO returns 0 for its output bits, whatever they drive.
 CONTROL, STATUS = 0x0, 0x8
 START = 1 << 31
-BUSY, LOST, GAP, SENT = 1 << 31, 1 << 30, 1 << 29, (1 << 24) - 1
+BUSY, LOST, GAP, START_SEEN, SENT = 1 << 31, 1 << 30, 1 << 29, 1 << 28, (1 << 24) - 1
 
 # AXI DMA, S2MM channel (PG021)
 DMACR, DMASR = 0x30, 0x34
@@ -38,6 +41,7 @@ class Capture:
     def __init__(self, gpio, dma, allocate, clock=time.monotonic):
         self.gpio, self.dma, self._allocate, self._clock = gpio, dma, allocate, clock
         self.last: dict = {}
+        self._unfinished = False                            # did the last capture end in an error?
 
     # ------------------------------------------------------------------ one capture
     def capture(self, n: int = 1 << 16, timeout: float | None = None, allow_gaps: bool = False) -> np.ndarray:
@@ -52,8 +56,9 @@ class Capture:
                              f"{DMA_MAX_BYTES // 16 * SAMPLES_PER_BEAT}")
         if timeout is None:
             timeout = 0.5 + 2 * n / FS
-        if self.gpio.read(STATUS) & BUSY:
+        if self._unfinished or self.gpio.read(STATUS) & BUSY:
             self.recover()                                  # the rest of an abandoned packet
+        self._unfinished = True
         buf = self._allocate((n, 2), np.int16)
         # Order matters. The DMA must be waiting before the first beat can arrive.
         self.dma.recvchannel.transfer(buf)
@@ -65,6 +70,7 @@ class Capture:
         if got != n * BYTES_PER_SAMPLE:
             raise CaptureError(f"TLAST came early: {got} bytes of {n * BYTES_PER_SAMPLE}. The packetizer's "
                                "length and the DMA's length disagree, or an old packet was still in the FIFO")
+        self._unfinished = False                            # TLAST came where it should, so nothing is left over
         if not allow_gaps and status & (LOST | GAP):
             what = "the DMA side was too slow and beats were lost" if status & LOST else \
                 "a clock inside the packet had no sample"
@@ -76,8 +82,11 @@ class Capture:
 
     def _start(self, beats: int) -> None:
         """Two writes: the length, then a change of the start bit. The packetizer samples the
-        length when it sees the change, two clocks later, by which time it has been still for long."""
-        now = self.gpio.read(CONTROL) & START
+        length when it sees the change, two clocks later, by which time it has been still for long.
+
+        Which way to change it? Reading CONTROL back would always say 0. The status word has the
+        start bit as the packetizer saw it, which is right even after the kernel was restarted."""
+        now = START if self.gpio.read(STATUS) & START_SEEN else 0
         self.gpio.write(CONTROL, now | beats)
         self.gpio.write(CONTROL, (now ^ START) | beats)
 
@@ -122,16 +131,22 @@ class Capture:
         """Get back to a clean start after an interrupted capture. Resets the DMA, then takes the rest
         of the old packet out of the FIFO, so that it does not become the start of the next capture."""
         self._reset_dma()
-        left = self.gpio.read(CONTROL) & SENT
-        scratch = self._allocate((max(left, 1) * SAMPLES_PER_BEAT, 2), np.int16)
+        # A busy packetizer may still owe us a packet of any length. An idle one left at most a full FIFO,
+        # and that arrives in microseconds.
+        busy = self.gpio.read(STATUS) & BUSY
+        beats, limit = (DMA_MAX_BYTES // 16, timeout) if busy else (FIFO_BEATS + 64, 0.01)
+        scratch = self._allocate((beats * SAMPLES_PER_BEAT, 2), np.int16)
         self.dma.recvchannel.transfer(scratch)
-        end = self._clock() + timeout
-        while not self.dma.recvchannel.idle and self._clock() < end:
+        end = self._clock() + limit
+        while not self.dma.recvchannel.idle and not self.dma.recvchannel.error and self._clock() < end:
             pass
         self._reset_dma()
+        if hasattr(scratch, "freebuffer"):
+            scratch.freebuffer()
         if self.gpio.read(STATUS) & BUSY:
             raise CaptureError("the packetizer is still busy: no samples are arriving, so the old packet "
                                "cannot finish. Check the ADC tile, then load the overlay again")
+        self._unfinished = False
 
 
 def open_overlay(bitfile: str = "capture.bit", nco_mhz: float = 1228.8):

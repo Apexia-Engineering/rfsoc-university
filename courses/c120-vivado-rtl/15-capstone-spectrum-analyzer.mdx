@@ -72,6 +72,10 @@ The core is given, in `capstone/` at the top of the repository, with its own mod
 
 **What goes to `overflow_in`?** A zero. The input exists for designs with something in front of the core that can lose a sample. Here there is one register. Connecting the capture path's overflow flag would be a mistake, because that FIFO is on another branch, and a loss there does not touch the spectrum.
 
+**Who watches for clipping?** Nobody in our logic, and that is worth knowing. Bit 2 of the core's `STATUS` looks for samples at the end of the 16-bit range. But one real tone fills only half of that range in I and Q, and a tone that clips the ADC as hard as it can gets to 0.64 of it. So the bit stays 0 while the ADC clips. The converter has a flag of its own, `over_range`. It is a pin of the IP, and AMD's C driver returns it from `XRFdc_GetIntrStatus`. PYNQ's Python class does not offer that call. So from Python, use the level: **one real tone cannot read above −6.0 dBFS in this instrument unless the ADC clips.**
+
+<Limits id="c120-one-tone-level" />
+
 <details>
 <summary><code>iq_select.v</code> and <code>rf_ctrl.v</code></summary>
 
@@ -103,6 +107,8 @@ STATUS 0010 after 118933 clocks, PEAK_BIN 949
 ```
 
 Five of six. The sixth asks for 60 seconds without a gap. That is 18 billion clocks, and no simulator will do it for you. It says MISSING, and it should. A test that cannot run must not say PASS.
+
+One number here will look different on the board. The floor of −103.4 dBFS belongs to the noise that the simulation makes up, and that is about 6 dB more than the converter's data sheet predicts. Expect about **−109.5 dBFS per bin** with a terminator on ADC_A. [Module 16](./16-debug-and-gotchas.mdx) does the sum.
 
 <GutCheck
   id="c120-gut-quarter-decibel"
@@ -252,6 +258,8 @@ It asks for the loopback cable, plays and measures, asks for the terminator, mea
 | 5. Floor | The same data. Name the spurs that you can explain in `known_spurs_mhz` |
 | 6. No gaps | Runs of 256 averages, one after the other, for 60 seconds. Then bit 3 of `STATUS` must be 0 |
 
+Test 6 has a limit. Bit 3 sees the clocks on which the converter's TVALID was low. If the FIFO inside the converter slips because its two clocks do not match, AMD's guide promises an interrupt, and it does not say that TVALID drops. `XRFdc_GetIntrStatus` shows that interrupt too, and [course 130](../c130-vitis-linux) uses this driver.
+
 <Quiz
   id="c120-soak"
   title="What test 6 proves"
@@ -261,7 +269,7 @@ It asks for the loopback cable, plays and measures, asks for the terminator, mea
       choices: [
         {text: "That the analyzer saw every sample for 60 seconds", why: "Between two runs the core is blind while software reads the result. Those samples were never looked at."},
         "That inside each run, a sample arrived on every clock",
-        {text: "That the ADC did not clip", why: "That is bit 2, input overflow. Read it as well."},
+        {text: "That the ADC did not clip", why: "No bit of the core can show that, not even bit 2. A tone that clips the ADC reaches only 0.64 of full scale in I and Q. Read the converter's own over_range flag."},
       ],
       answer: 1,
       explain: "The gap bit watches the clocks of a run. For a spectrum that is what counts, because every frame is 4096 samples in a row. Never to miss a short pulse is a different requirement: real-time analyzers take overlapping frames and have no pause between runs.",
@@ -336,7 +344,8 @@ Write a test first for each of them. The core's test bench touches only its port
 | Test 2: level 6 dB low | One of I and Q is missing, or the mixer's scale differs from the base overlay's | `health.py` from [module 16](./16-debug-and-gotchas.mdx) on a capture |
 | Test 4: 256 averages change little | The frames are not independent | Is the input a constant, or a buffer that repeats? |
 | Test 5: a line at exactly 1228.8 MHz | An offset in the ADC's data | Name it as a known spur, and check that it is weak |
-| Bit 2 of `STATUS` is set | The ADC clipped at least once since the last reset | Lower the level, then reset and look again |
+| Bit 2 of `STATUS` is set | A sample at the end of the 16-bit range. One clipped tone cannot do that, so suspect the path: a wrong shift, swapped bytes, a bus that is not connected | `health.py` on a capture. Then reset the core and look again |
+| One tone reads above −6.0 dBFS | The ADC clips, although bit 2 is 0 | Lower the level, and watch the converter's `over_range` flag |
 
 ## What to remember
 

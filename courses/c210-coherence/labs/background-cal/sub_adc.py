@@ -15,7 +15,7 @@ For an input tone, the output holds the tone times
 
 at the frequencies f + m fs/8. G[0] is the channel's own gain and phase. The rest are spurs.
 
-    python3 sub_adc.py gap | warm | special
+    python3 sub_adc.py gap | bursts | warm | special
 """
 from __future__ import annotations
 
@@ -137,6 +137,22 @@ def gap_demo():
             print(f"  {label:30s}{ph:14.3f} deg{sp:11.1f} dBc")
 
 
+def bursts_demo():
+    print("bursts of 8 ms with gaps of 20 ms, calibration never frozen, phase in degrees (model)")
+    times = (0.5, 1, 2, 4, 8)
+    print(f"{'':7s}{'0 ms':>8s}" + "".join(f"{f'{t:g} ms':>10s}" for t in times))
+    adc = SubAdc()
+    run(adc, [(8, True, False)])
+    zero = adc.channel_phase()
+    for burst in range(1, 5):
+        run(adc, [(20, False, False)])
+        row = [adc.channel_phase() - zero]
+        t, ph, _ = run(adc, [(8, True, False)])
+        row += [ph[np.argmin(np.abs(t - v))] - zero for v in times]
+        row = [round(v, 2) + 0.0 for v in row]                       # + 0.0 turns -0.00 into +0.00
+        print(f"burst {burst}{row[0]:+8.2f}" + "".join(f"{v:+10.2f}" for v in row[1:]))
+
+
 def warm_demo():
     print("calibrated at the start, then frozen; 1500 MHz at 4915.2 MSPS (model)")
     adc = SubAdc()
@@ -162,7 +178,7 @@ def special_demo():
 
 
 if __name__ == "__main__":
-    demos = {"gap": gap_demo, "warm": warm_demo, "special": special_demo}
+    demos = {"gap": gap_demo, "bursts": bursts_demo, "warm": warm_demo, "special": special_demo}
     if len(sys.argv) != 2 or sys.argv[1] not in demos:
         raise SystemExit(__doc__)
     demos[sys.argv[1]]()

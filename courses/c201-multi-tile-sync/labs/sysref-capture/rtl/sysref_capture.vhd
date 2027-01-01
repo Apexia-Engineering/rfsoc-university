@@ -9,7 +9,7 @@ library ieee;
 
 entity sysref_capture is
   generic (
-    FAB_STAGES : positive := 2
+    FAB_STAGES : positive := 2 -- 2 or more
   );
   port (
     pl_clk      : in    std_logic;
@@ -26,7 +26,7 @@ architecture rtl of sysref_capture is
   signal pipe     : std_logic_vector(FAB_STAGES - 1 downto 0) := (others => '0');
   signal last     : std_logic                                 := '0';
 
-  -- One flip-flop, in the input pad, so its setup and hold times never move between builds.
+  -- One flip-flop, in the input pad, so the path of the data is the same in every build.
   attribute iob : string;
   attribute iob of captured : signal is "TRUE";
 

@@ -139,7 +139,7 @@ def levels(channel: float, scaling: bool = True, frames: int = 256, dbfs: float 
 
 
 def isolation(step: float = 1 / 16, scaling: bool = True) -> tuple[float, float, np.ndarray, np.ndarray]:
-    """Sweep a tone over the band. Returns the worst level, relative to the tone, two or more channels away,
+    """Sweep a tone over the band. Returns the worst level, relative to the tone, 1.5 channels away or more,
     its position, and the whole sweep as (position, worst leak)."""
     at = np.arange(0, M, step)
     worst = np.empty(len(at))

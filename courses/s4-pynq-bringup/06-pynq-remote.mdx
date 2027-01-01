@@ -7,7 +7,7 @@ tools: [pynq]
 board_check: pending
 image: /img/social/s4.png
 weight: reference
-matters: "Part 1, editing on the board from your own laptop, is worth setting up today. Part 2 is a beta feature to read about now and come back to in course 110."
+matters: "Part 1, editing on the board from your own laptop, is worth setting up today. Part 2 needs a board image that you build yourself, so read about it now and come back to it in course 110."
 engineer_review: pending
 ---
 
@@ -23,7 +23,7 @@ There are two ways to work from a laptop, and they are different things:
 | Where your Python runs | on the board | on your laptop |
 | What runs on the board | the full PYNQ image from module 2 (Ubuntu, JupyterLab, about 7 GB) | a small server and the PYNQ.cpp library (about 238 MB for the 4x2) |
 | Image | the one you already have | none published: you build it |
-| Status | works today | beta in PYNQ 4.0.0 |
+| Status | works today | works, with the limits listed in part 2 |
 
 ## Part 1: your editor, the classic image
 
@@ -62,7 +62,9 @@ Notebooks still run best in JupyterLab in your browser, against the board's own 
 
 PYNQ.remote moves the Python API to your laptop. Your laptop's `pynq` package sends every overlay download, register read and write, memory allocation and DMA transfer to the board over <Term>gRPC</Term>, and a small server on the board carries them out with PYNQ.cpp, a C++ version of the PYNQ API. Your notebooks run on the laptop with the laptop's CPU, memory and Python packages, and the board image shrinks to the essentials.
 
-As of PYNQ 4.0.0 the project calls it **beta**. It supports overlay download, <Term>MMIO</Term>, <Term>DMA</Term>, `allocate`, PS GPIO, multiple boards and, on RFSoC remote images, control of the RF clocks and data converters. Interrupts are not supported yet.<FieldNote>Before you build on a beta, find its status page and read the list of what does not work. One line there can save you a week.</FieldNote> The RFSoC-PYNQ boards are on its list of validated platforms.
+It supports overlay download, <Term>MMIO</Term>, <Term>DMA</Term>, `allocate`, PS GPIO, several boards from one Python process and, on RFSoC remote images, control of the RF clocks and data converters. PYNQ 4.1.0 adds interrupts from the programmable logic, waiting for a DMA transfer without blocking, and AXI IIC. These new parts need a board image built from 4.1.0 too. Two limits matter on an RFSoC: the standard images set up only the first interrupt line from the logic to the processor, and the data converter's own interrupts are not supported.
+
+In 4.0.0 the project called PYNQ.remote a **beta** and kept a status page. The 4.1.0 documentation has neither.<FieldNote>A label can disappear while some of the gaps behind it stay. Before you build on a young feature, search its documentation for the words "not supported" and "remain unsupported". One line there can save you a week.</FieldNote>
 
 ### The board side: you build the image
 
@@ -71,16 +73,18 @@ No PYNQ.remote images are published. You build one with the PYNQ build container
 ```bash
 git clone --recursive https://github.com/Xilinx/RFSoC-PYNQ.git
 cd RFSoC-PYNQ
-make pynqremote BOARD=RFSoC4x2        # writes RFSoC4x2-4.0.0-remote.img
+make pynqremote BOARD=RFSoC4x2 VERSION=4.1.0    # writes RFSoC4x2-4.1.0-remote.img
 ```
+
+Look at the `VERSION` line near the top of the Makefile first. In the 4.1.0 release it still says 4.0.0, while the PYNQ source it builds with names its output 4.1.0, so without `VERSION=4.1.0` the last step looks for a file that is not there. If the line has been corrected since, leave the option out.
 
 That needs Docker and **Vivado and Vitis 2025.2** on the build machine. The build runs Vivado on the XCZU48DR to export the board's processor configuration, so it also needs a Vivado license that covers that device; [S2](../s2-vivado-vitis) covers licensing. Boot the result like any image. It answers on 192.168.2.99 and on DHCP, and the first serial login, as `amd-edf`, asks you to set a password.
 
 ### The laptop side: install and connect
 
-This part needs no board. The Linux steps below were tested as written with Python 3.12 and 3.13.
+This part needs no board. The Linux steps below were tested with Python 3.12 and 3.13.
 
-Use **Python 3.10, 3.11 or 3.12**. `pynq` 4.0.0 pins `numpy<2.0` and `grpcio==1.64.0`, and neither has prebuilt packages for Python 3.13, so on 3.13 pip starts compiling NumPy 1.26 from source and does not get far. On Python 3.12 the install takes well under a minute.
+Use **Python 3.10, 3.11 or 3.12**. `pynq` 4.1.0 pins `numpy<2.0` and, on a laptop, `grpcio==1.64.0`, and neither has prebuilt packages for Python 3.13, so on 3.13 pip starts compiling NumPy 1.26 from source and does not get far. On Python 3.12 the install took about a minute here.
 
 <Limits id="s4-client-python" />
 
@@ -90,7 +94,7 @@ Use **Python 3.10, 3.11 or 3.12**. `pynq` 4.0.0 pins `numpy<2.0` and `grpcio==1.
 ```bash
 python3.12 -m venv ~/pynq-remote
 source ~/pynq-remote/bin/activate
-PYNQ_REMOTE=1 pip install pynq
+pip install pynq
 ```
 
 </TabItem>
@@ -99,13 +103,13 @@ PYNQ_REMOTE=1 pip install pynq
 ```powershell
 py -3.12 -m venv $HOME\pynq-remote
 & $HOME\pynq-remote\Scripts\Activate.ps1
-$env:PYNQ_REMOTE="1"; pip install pynq
+pip install pynq
 ```
 
 </TabItem>
 </Tabs>
 
-`PYNQ_REMOTE=1` at install time picks the client: gRPC instead of the board's native libraries. A second variable, `PYNQ_REMOTE_DEVICES`, says which board to talk to, and it must be set **before** `import pynq`:
+On a computer that is not a PYNQ board, pip installs the client: gRPC instead of the board's native libraries. (Up to 4.0.0 you had to ask for it with `PYNQ_REMOTE=1`, and older guides still do.) The variable `PYNQ_REMOTE_DEVICES` says which board to talk to, and it must be set **before** `import pynq`:
 
 ```python
 import os
@@ -132,7 +136,7 @@ overlay = Overlay('base.bit')        # the .bit and .hwh files live on your lapt
 
 ```text
 $ python3 -c "import pynq; print(pynq.__version__)"
-4.0.0
+4.1.0
 ```
 
 </GutCheck>
@@ -156,7 +160,7 @@ The package also installs a host-side self-test. `pynq remote-selftest --ip 192.
     "overlay = Overlay('base.bit')",
   ]}
   distractors={[
-    {text: "os.environ['PYNQ_REMOTE'] = '1'", why: "PYNQ_REMOTE matters when pip installs the package. At run time, PYNQ_REMOTE_DEVICES is the one that counts."},
+    {text: "os.environ['PYNQ_REMOTE'] = '1'", why: "PYNQ_REMOTE was a switch for pip, up to release 4.0.0. 4.1.0 does not read it. At run time, PYNQ_REMOTE_DEVICES is the one that counts."},
   ]}
 />
 
@@ -166,21 +170,21 @@ The client opens an **unencrypted, unauthenticated** gRPC channel to port 7967 o
 
 ### Should you use it yet?
 
-For this course, not yet. The S4 smoke test imports the base overlay's own Python package, which lives on the classic image; `PYNQ_REMOTE=1 pip install pynq` installs no board overlays on your laptop. Come back to PYNQ.remote in [110 PYNQ](../c110-pynq), where you build your own overlays and can carry their files to the laptop.
+For this course, not yet. The S4 smoke test imports the base overlay's own Python package, which lives on the classic image; `pip install pynq` puts no board overlays on your laptop. Come back to PYNQ.remote in [110 PYNQ](../c110-pynq), where you build your own overlays and can carry their files to the laptop.
 
 <Quiz
   id="s4-remote-facts"
   title="PYNQ.remote facts"
   questions={[
     {
-      prompt: "Your laptop has Python 3.13. `PYNQ_REMOTE=1 pip install pynq` sits compiling NumPy for minutes. What is the fix?",
+      prompt: "Your laptop has Python 3.13. `pip install pynq` sits compiling NumPy for minutes. What is the fix?",
       choices: [
         "Make the virtual environment with Python 3.12 (or 3.10 or 3.11) and install again",
-        {text: "Install NumPy 2 first", why: "pynq 4.0.0 requires NumPy older than 2.0, so pip would replace it with 1.26 anyway."},
-        {text: "Leave out PYNQ_REMOTE=1", why: "Then pip tries to install the board-side package, which builds native code for the board, not the client."},
+        {text: "Install NumPy 2 first", why: "pynq 4.1.0 requires NumPy older than 2.0, so pip would replace it with 1.26 anyway."},
+        {text: "Put PYNQ_REMOTE=1 in front of the command", why: "That switch chose the laptop client in releases up to 4.0.0. It never changed which Python versions have ready-made packages, and 4.1.0 ignores it."},
       ],
       answer: 0,
-      explain: "pynq 4.0.0 pins numpy<2.0 and grpcio 1.64.0. Both have ready-made packages for Python 3.12 and older, and none for 3.13.",
+      explain: "pynq 4.1.0 pins numpy<2.0 and grpcio 1.64.0. Both have ready-made packages for Python 3.12 and older, and none for 3.13.",
     },
     {
       prompt: "Why must PYNQ.remote stay on a network you control?",
@@ -198,7 +202,7 @@ For this course, not yet. The S4 smoke test imports the base overlay's own Pytho
 ## Check your work
 
 - [ ] VS Code (or your editor) has the board's `/home/xilinx/jupyter_notebooks` open over SSH.
-- [ ] On your laptop, `python -c "import pynq; print(pynq.__version__)"` prints `4.0.0` inside the PYNQ.remote environment.
+- [ ] On your laptop, `python -c "import pynq; print(pynq.__version__)"` prints `4.1.0` inside the PYNQ.remote environment.
 
 <Ask id="s4-ask-where-to-run" />
 
@@ -213,5 +217,5 @@ For this course, not yet. The S4 smoke test imports the base overlay's own Pytho
 
 <Sources
   from={{}}
-  note={<>PYNQ documentation: <a href="https://pynq.readthedocs.io/en/latest/pynq_remote.html">PYNQ.remote</a>, its quick start, image build guide, status page and environment variables. The <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> Makefile (remote image target) and the pynq 4.0.0 client code (gRPC port 7967, insecure channel). The laptop install and the connection error were reproduced with pynq 4.0.0 on Python 3.12 and 3.13.</>}
+  note={<>PYNQ documentation: <a href="https://pynq.readthedocs.io/en/latest/pynq_remote.html">PYNQ.remote</a>, its quick start, image build guide, remote device page (interrupts and their limits) and environment variables, the 4.1.0 change log, and the 4.0.0 status page. The <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> Makefile (remote image target and its version line) and the pynq 4.1.0 client code (gRPC port 7967, insecure channel). The laptop install and the connection error were reproduced with pynq 4.1.0, the install on Python 3.12 and 3.13 and the error on 3.12.</>}
 />

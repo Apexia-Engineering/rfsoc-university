@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """201 module 3: AMD's driver on simulated registers, against our reading of it and AMD's own numbers."""
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -66,7 +67,8 @@ def test_latencies_either_side_of_a_sysref_edge():
 
 
 @pytest.mark.parametrize("fault,status", [
-    ("no-pl-sysref", 2 | 4096), ("no-analog-sysref", 4), ("noisy-sysref", 128), ("tile-stopped", 64),
+    ("no-pl-sysref", 2 | 4096), ("no-analog-sysref", 4), ("noisy-sysref", 128), ("converter-0-off", 1),
+    ("tile-stopped", 64),
     ("not-built-for-mts", 512), ("pl-sysref-flickers", 8), ("tiles-far-apart", 16), ("target-too-low", 32),
     ("target-too-high", 16)])
 def test_every_fault_has_its_own_code(fault, status):
@@ -83,6 +85,43 @@ def test_two_messages_that_hide_the_number_you_need():
     _, _, cfg, text = md.run("target-too-low", mm.PLANS["open"], -1, "error")
     assert "target latency of 96 < minimum possible 96" in text
     assert len(set(cfg.Latency)) == 1  # aligned anyway, just not at the target
+
+
+@pytest.mark.parametrize("sysref,status,period", [(8, 0, 496), (4.9, 128, 816)])
+def test_an_illegal_sysref(sysref, status, period):
+    """8 MHz divides the sample rate but not the word: a clean scan, equal latencies and a return code of 0.
+
+    The one clue is the measured period. It should be 4000 / 8 = 500 and can only be 62 or 63 whole words."""
+    plan = replace(mm.PLANS["open"], sysref=sysref)
+    c = md.healthy(plan)
+    got, cfg, text = c.sync(ref=2)
+    assert got == status
+    assert f"SysRef period in terms of ADC T1s = {period}" in text
+    assert len(set(cfg.Latency)) == 1
+    skew = mm.power_ups(plan, boots=1, seed=5, ref=2).skew[0]
+    assert np.ptp(skew) >= 3, "the tiles are not aligned, whatever the driver says"
+
+
+@pytest.mark.parametrize("zeros,found", [(5, 2), (4, 1)])
+def test_a_window_needs_five_clean_codes(zeros, found):
+    """Codes 0 to 9 are bad, then `zeros` good ones, a bad one, and good ones to the end."""
+    c = md.healthy(mm.PLANS["open"])
+    c.set_flags(md.ADC, 1, [1] * 10 + [0] * zeros + [3] + [0] * (117 - zeros))
+    _, cfg, _ = c.sync(ref=2)
+    assert cfg.DTC_Set_T1.Num_Windows[1] == found
+
+
+def test_return_codes_are_sums_of_bits():
+    assert md.explain(4098) == "TIMEOUT + SYSREF_FREQ_NDONE"
+    assert md.explain(36) == "MARKER_RUN + TARGET_LOW" and md.explain(1) == "NOT_SUPPORTED" and md.explain(0) == "OK"
+
+
+def test_the_pll_scan_shows_the_oscillator():
+    """Its islands are one oscillator period apart: 12 GHz is 83.3 ps, or 13.9 codes of 6 ps."""
+    c = md.healthy(mm.PLANS["open"])
+    f = np.array(c.s.flags[md.ADC][1][2][:])
+    starts = np.flatnonzero((f[1:] > 0) & (f[:-1] == 0)) + 1
+    assert np.diff(starts).mean() == pytest.approx(1e6 / 12000 / 6, abs=0.3)
 
 
 def test_dac_group():

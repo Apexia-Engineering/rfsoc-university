@@ -119,3 +119,21 @@ def test_a_missing_reference_is_reported_and_not_fatal(lib):
     result, report, board = start(lib, NO_10MHZ)
     assert result == OK and report.on_reference == 0
     assert board.lmk[0x16E] == 0x13
+
+
+@pytest.mark.parametrize("chips, bound, code", [
+    (("lmk04828", "lmx2594", "lmx2594"), None, 0), (("lmk04828", "lmx2594", "lmx2594"), 0, 0), (("lmk04828", "lmx2594"), None, 1)])
+def test_the_script_that_makes_the_device_files(tmp_path, chips, bound, code):
+    """On a made-up /sys. Without it there is no /dev/spidev1.0 after a cold start, and clockup has nothing to open."""
+    devices, driver = tmp_path / "bus/spi/devices", tmp_path / "bus/spi/drivers/spidev"
+    driver.mkdir(parents=True)
+    for n, name in enumerate((*chips, "dh2228fv")):
+        (devices / f"spi1.{n}/of_node").mkdir(parents=True)
+        (devices / f"spi1.{n}/of_node/compatible").write_bytes(f"ti,{name}".encode() + b"\0")
+        (devices / f"spi1.{n}/driver_override").write_text("(null)\n")
+    if bound is not None:
+        (devices / f"spi1.{bound}/driver").symlink_to(driver)
+    run = subprocess.run(["sh", "board/bind_spidev.sh", str(tmp_path)], cwd=LAB, capture_output=True, text=True)
+    assert run.returncode == code, run.stderr
+    given = [(devices / f"spi1.{n}/driver_override").read_text().strip() == "spidev" for n in range(len(chips) + 1)]
+    assert given == [n != bound for n in range(len(chips))] + [False], "the clock chips, and no other device"

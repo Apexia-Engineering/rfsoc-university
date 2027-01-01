@@ -237,11 +237,11 @@ def report(shift: int, tone_dbfs: float = -12.0, noise_dbfs: float = -50.0, bits
 
 def show_schedules() -> None:
     print("18-bit FFT, 2048 points. Tone -12 dBFS in channel 300, noise -50 dBFS in all (ideal floor -83.1)")
-    print("shift schedule       tone     floor   largest other   first overflow")
+    print("shift schedule     tone     floor   largest other   first overflow")
     for sched in (0b00000000000, 0b10101010101, 0b11111111111):
         r = report(sched)
         first = f"stage {r['first']}" if r["first"] else "none"
-        print(f"{sched:#015b}  {r['tone']:7.1f}  {r['floor']:7.1f}  {r['worst']:7.1f}         {first}")
+        print(f"{sched:#013b}  {r['tone']:7.1f}  {r['floor']:7.1f}  {r['worst']:7.1f}         {first}")
 
 
 def show_levels() -> None:

@@ -26,7 +26,7 @@ By the end of this module you can switch on <Term>MTS</Term> in the IP, read the
 
 MTS has to be built in. In the RF Data Converter's settings, tick **Multi Tile Sync** on the Advanced tab for each tile of the group, and keep to these rules from PG269:
 
-- Tile 0 of each type is in the group, with its converter 0 switched on, even if you do not use it.
+- Tile 0 of each type is in the group, even if you do not use it. Every tile of the group has its converter 0 switched on. PG269 asks that of tile 0, and the driver checks it in all of them.
 - All tiles of a group run at the same sample rate, with the same decimation or interpolation, the same number of samples per clock and the same stream clock.
 - You supply a PL clock and a PL SYSREF. The stream clocks are made from that PL clock, not from the tiles' clock outputs.
 - SYSREF is handed from tile to tile inside the chip. A tile in that chain that you do not use must be powered down only as far as state 6, or it breaks the chain for the tiles behind it.
@@ -59,7 +59,7 @@ The decisions, arithmetic and messages below come from AMD's `xrfdc_mts.c`, comp
 ```text
 metal: info:      
 DTC Scan PLL
-metal: info:      ADC2: 00001322000000112200000011322000000112200000011322000000112200*0#011320000001132200000011220000001132200000011220000001132200000
+metal: info:      ADC2: 000000011320000000000112200000000001122000000000011220000*000011#220000000001132200000000011322000000000113220000000001132200000
 metal: info:      
 DTC Scan T1
 metal: info:      ADC2: 000000000000000000000000000000000011122220000000000000000*000000#000000000011132220000000000000000000000000000000000011122220000
@@ -82,17 +82,17 @@ ADC3: Latency   96   Offset   0   T1 code  54   windows 4   longest run of 3s 1
 
 ## Read the scan
 
-Each row of 128 digits is one tile's <Term>delay scan</Term>. In front of the sampler that catches SYSREF sits a <Term>delay tap chain</Term> with 128 settings. The driver tries each one, watches ten SYSREF edges, and writes down two flags:
+Each row of 128 digits is one tile's <Term>delay scan</Term>. In front of the sampler that catches SYSREF sits a <Term>delay tap chain</Term> with 128 settings. The driver tries each one, watches at least ten SYSREF edges, and writes down two flags. AMD says that zeros are safe and that the other digits are the SYSREF edge. The driver's source calls the flags early and late, and the rest is our reading of it:
 
 - **0**: nothing near. SYSREF was steady around the sample clock edge. Safe.
 - **1** or **2**: SYSREF changed just on one side of the clock edge, or just on the other.
-- **3**: both happened within ten edges. SYSREF moved about from one edge to the next, so a run of 3s shows its jitter.
+- **3**: both happened while the driver watched. SYSREF moved about from one edge to the next, so a run of 3s shows its jitter.
 
 `*` is the code the driver chose and `#` the one it aimed for. Islands of `1`, `2` and `3` are the SYSREF edge, and the runs of `0` between them are safe windows. The islands repeat because delaying SYSREF by one whole sample clock brings you to the next clock edge.
 
 The choice is simple. A run of fewer than five zeros is ignored. In the reference tile the driver takes the middle of the window nearest to code 64. In every other tile it takes the window that keeps all chosen codes as close together as possible. The code of the reference tile is the target for the others, which is why `#` moves.
 
-There is a **PLL** scan only for ADC2, because only that tile's PLL makes a clock. Its islands are closer together, because that scan is against a faster clock.
+There is a **PLL** scan only for ADC2, because only that tile's PLL makes a clock. Its islands are closer together, because that scan is against a faster clock: the PLL's own oscillator, at 12 GHz for this sample rate.
 
 <NumericAnswer
   id="c201-ps-per-code"
@@ -108,6 +108,8 @@ There is a **PLL** scan only for ADC2, because only that tile's PLL makes a cloc
   ]}
   explain="From 34 to 117 is 83 codes for two sample clocks, so the islands are 41.5 codes apart, and that is one T1 of 250 ps: 250 / 41.5 = 6.02 ps. The model uses 6. AMD does not publish the real figure, but your own scan shows it the same way."
 />
+
+Now try it on real silicon. AMD's application note XAPP1349 prints part of a log from a ZU48DR at 2949.12 MSPS, where one T1 is 339 ps. In tile 2 an island begins at code 32 and ends at 38, and the star stands at 66. The star is the middle of its window, so the next island must begin near 94. That makes 62 codes for 339 ps, or about 5.5 ps per code.<FieldNote>The PLL scan in the same log agrees. Its islands are 15 to 16 codes apart. With the oscillator at four times the sample rate, which is the only legal multiple that fits both scans, one period is 84.8 ps, and that gives 5.4 ps per code. Two measurements in one log that nobody meant to publish as a data sheet: always squeeze the numbers you already have.</FieldNote> It is one chip on one day, and delay chains move with temperature and voltage. Read your own.
 
 The distance between islands is also the key to the most dangerous picture in this module. All tiles should choose the *same* window. Tiles that choose windows one island apart catch SYSREF one sample clock apart, and everything after that is built on it.
 
@@ -242,7 +244,7 @@ PG269 adds that an ADC target should be a measured value plus a whole number of 
   explain="The target must be at least 176 and at most 160 + 31 = 191. Whole words give 176 or 184. 184 leaves room for a start one word deeper than any you have seen."
 />
 
-If the FIFOs can start more than about three words apart, the window closes and no target works every time. That is a reason to record latencies over many starts before you choose.
+If the FIFOs can start further apart than that, the window closes and no target works every time. At 8 samples per word, 31 steps are not quite four words. That is a reason to record latencies over many starts before you choose.
 
 ```bash
 cd ../mts-model
@@ -298,19 +300,23 @@ Latency ADC Tile 1:  12
 
 ## Return codes
 
-The code is a sum of bits, so 4098 is 4096 + 2. `python3 mts_driver.py --faults` causes each of these. The messages are AMD's:
+The code is a sum of bits, so 4098 is 4096 + 2. `python3 mts_driver.py --faults` causes each of these but the last. The messages are AMD's:
 
 | Code | Name | First message | Usual cause |
 | --- | --- | --- | --- |
+| 1 | NOT_SUPPORTED | `ADC2 block0 is not enabled, check IP configuration` | converter 0 of that tile is switched off in the IP |
 | 2 | TIMEOUT | `PL SysRef Timeout - PL SysRef not active: 1000` | `user_sysref_adc` or `user_sysref_dac` never rises |
 | 4 | MARKER_RUN | `Analog SysRef timeout, SysRef not detected on ADC tile 0` | no analog SYSREF at the chip |
 | 8 | MARKER_MISM | `SysRef capture mismatch on ADC tile 1, PL SysRef may not have been captured synchronously` | PL SYSREF caught on one clock, then on the next ([module 2](./02-sysref-and-pl-sysref.mdx)) |
 | 16 | DELAY_OVER | `Alignment correction delay 31 required exceeds maximum (31) for ADC Tile 0` | target too high, or FIFOs too far apart |
 | 32 | TARGET_LOW | `Error : ADC alignment target latency of 96 < minimum possible 96` | target too low. Aligned anyway |
 | 64 | IP_NOT_READY | `ADC tile 3 in Multi-Tile group not started` | a tile without a clock, or still starting |
-| 128 | DTC_INVALID | `No DTC window found for ADC Tile 1 in XRFdc_MTS_Dtc_Calc` | a SYSREF so noisy that no safe window is left. Releases before late 2026 print only `Unable to capture analog SysRef safely on ADC tile 1` |
+| 128 | DTC_INVALID | `No DTC window found for ADC Tile 1 in XRFdc_MTS_Dtc_Calc` | a SYSREF so noisy, or so wrong in frequency ([module 2](./02-sysref-and-pl-sysref.mdx#what-a-wrong-frequency-looks-like)), that no safe window is left |
 | 512 | NOT_ENABLED | `ADC tile 2 is not enabled for MTS, check IP configuration` | the tick box in the IP |
 | 4096 | SYSREF_FREQ_NDONE | `Error : ADC SysRef frequency counter not yet done` | comes with 2 |
+| 8192 | BAD_REF_TILE | `Bad reference tile selection` | from the Init call: a reference tile above 3 |
+
+The lab compiles AMD's current driver. PYNQ 4.1.0 builds an older one with the same algorithm and the same codes. For code 128 it prints only `Unable to capture analog SysRef safely on ADC tile 1`.
 
 Two of these messages hide the number you need. In DELAY_OVER the driver clips the delay before it prints it, so it always says 31. In TARGET_LOW it raises the target first, so both numbers are always equal. At debug level you can see the truth: `Target 160, Tile 2, delta 80`.
 
@@ -348,7 +354,7 @@ print(cfg['Latency'], cfg['Offset'], cfg['DTC_Set_T1']['DTC_Code'])
 
 Three habits, all from reading the source:
 
-- **Call `MultiConverter_Init` before every sync.** It clears the old codes. You have seen what happens without it.
+- **Call `MultiConverter_Init` before every sync.** It clears the old codes. You have seen one thing that happens without it. Here is a worse one: in the older driver that PYNQ builds, a tile that finds no safe window keeps its old code, and the call returns 0.
 - **Expect an exception, not a code.** The Python call raises `RuntimeError` for any code but 0, with the error lines in its text. You then get no results back, not even for the harmless TARGET_LOW.
 - **Silence is not the log.** PYNQ builds the driver to print warnings and errors only, and drops the output when all is well. The script in [module 6](./06-open-mts-example.mdx) turns the full log on.
 
@@ -381,7 +387,7 @@ The test starts the tiles 100 times, reads your counts, computes the delays as t
 It promises that SYSREF arrived on both sides, that each tile found a window, that the FIFOs inside each tile agree, and that no delay ran out. It does not promise that:
 
 - all tiles chose the same window (compare the codes),
-- SYSREF has a legal frequency (the driver cannot know),
+- SYSREF has a legal frequency (a wrong one can give a perfect scan, as module 2 showed),
 - the NCOs are aligned ([module 5](./05-dac-multi-tile-sync.mdx)),
 - your cables, baluns and your own logic behind the FIFO add no skew ([module 4](./04-measuring-alignment.mdx)),
 - it will come out the same after the next restart.

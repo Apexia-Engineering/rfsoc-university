@@ -50,8 +50,8 @@ flowchart LR
 
 Five facts about this picture matter later:
 
-- **One PLL makes every sample clock.** Tile 2 multiplies 500 MHz up to the sample rate and passes the result to its neighbours. Four separate PLLs would each add their own slow wander. The same goes for the DACs, with their own tile 2.
-- **SYSREF is 5 MHz and never stops.** It is the 3000 MHz oscillator divided by 600. The PL clock is the same oscillator divided by 6, so the two cannot drift apart.
+- **One PLL makes every sample clock.** Tile 2 multiplies 500 MHz up to the sample rate and passes the result to its neighbours. Four separate PLLs would each add their own slow wander. The same goes for the DACs, with their own tile 2. So there are two PLLs in all, and what feeds them matters [further down](#the-half-that-mts-cannot-fix).
+- **SYSREF is 5 MHz and never stops.** It is the 3000 MHz oscillator divided by 600. The PL clock is the same oscillator divided by 6, so the two cannot drift apart. In the clock file you find it in registers `0x13A` and `0x13B` (`0x0258` is 600), with `0x139` at 3 for a continuous SYSREF.
 - **PL SYSREF is captured once** and then feeds both `user_sysref_adc` and `user_sysref_dac`. You met the consequence in [module 5](./05-dac-multi-tile-sync.mdx#what-a-loopback-cannot-see).
 - **One waveform memory feeds every DAC.** The streams are equal by construction.
 - **One trigger starts every capture memory.** The captures are comparable with each other. They are not tied to SYSREF, because the trigger is a register that Python writes.
@@ -63,6 +63,8 @@ Five facts about this picture matter later:
 | One sample | 250 ps | 250 ps | 500 ps |
 | One fabric word | 2 ns | 2 ns | 2 ns |
 | ADC tiles and channels | 2 and 4 | 4 and 8 | 4 and 16 |
+| 500 MHz reference of the ADC group | LMX2594 | LMK04828 | LMK04828 |
+| 500 MHz reference of the DAC group | another LMX2594 | LMX2594, through the clock cable | LMK04828 |
 | Captured per channel | 8192 samples | 8192 samples | 4096 samples |
 
 Check its SYSREF before you trust it, with the tool from module 2:
@@ -113,9 +115,9 @@ The ZCU208 has only one pair of each, so you cannot choose wrongly, whatever the
 3. P to P and N to N. Both leads of a pair go to the same ADC.
 4. DAC 228 channel 0 to ADC 224 channel 0, channel 2 to channel 2. The same from 229 to 225.
 
-That covers two of the four ADC tiles. For the other two, power off and move the cables to **JHC3** and **JHC7**. With four Carlisle cables you can do all eight channels at once.
+That covers two of the four ADC tiles. For the other two, power off and move the cables to **JHC3** and **JHC7**. With four Carlisle cables, and 16 blocks and adapters, you can do all eight channels at once.
 
-On an **RFSoC 4x2**, connect DAC_A to ADC_A and DAC_B to ADC_D with two equal SMA cables. That puts one channel in ADC tile 226 and one in tile 224. ADC_C and ADC_D are wired with P and N swapped on that board, so their signals come out upside down.
+On an **RFSoC 4x2**, connect DAC_A to ADC_A and DAC_B to ADC_D with two equal SMA cables. That puts one channel in ADC tile 226 and one in tile 224. ADC_C and ADC_D are wired with P and N swapped on that board, so their signals come out upside down. AMD's older notebook corrects only ADC_D, because it never looks at ADC_C.
 
 :::warning[Loopback only]
 Never connect a DAC output of this design to an antenna. It plays a repeating pattern across more than 1 GHz of spectrum.
@@ -231,6 +233,31 @@ You can make that fault yourself with `--slip 12`. It is a real hazard of this k
       ],
       answer: 0,
       explain: "Then sample 0 of the pattern leaves at a known moment and sample 0 of the capture arrives at a known moment, and the shift between them is the loop's latency. Remember module 5: the loop, not each half.",
+    },
+  ]}
+/>
+
+### The half that MTS cannot fix
+
+MTS lines up everything that SYSREF can reach: tile dividers, FIFOs, mixers. It cannot reach the clock chips, and one of them starts at random too.
+
+On the ZCU208 the ADC group's 500 MHz comes straight from the LMK04828, which also makes SYSREF. The DAC group's 500 MHz comes from an LMX2594. That chip runs its oscillator at 8000 MHz here and divides it by 16, and its divider can start at any of 16 places, 125 ps apart. TI built a phase sync into the part for this. The design's clock file leaves it off: bit 14 of register R0 is 0. So each time the clock chips are programmed, the DACs' sample clock may sit at another place against SYSREF, by a fraction of a sample.
+
+Nothing inside a group shows it. All DAC tiles share that clock, and all ADC tiles share the other. The delay from a DAC to an ADC shows it, and so does anything you time against the outside world. On the RFSoC 4x2 each group hangs on its own LMX2594, so both can move. On the ZCU216 both references come from the LMK04828, and this source of trouble is absent. We worked this out from the clock files and TI's data sheets. It has not been measured.
+
+<Quiz
+  id="c201-half-sample-loop"
+  title="A fraction of a sample, and it moves"
+  questions={[
+    {
+      prompt: "You changed the design so that SYSREF starts the waveform and the capture, and now you can measure the delay from a DAC to an ADC on your ZCU208. 50 repeats of the sync agree to 1 ps. After each of 20 overlay loads the delay is a little different, by up to a fraction of a sample, and then stays put. The skews between the ADC channels never change. Who moved?",
+      choices: [
+        {text: "A cable or a connector", why: "It would not wait for an overlay load, and it would not sit still between two of them."},
+        {text: "The FIFOs: set a target latency", why: "FIFOs and word boundaries move in whole samples. A target latency cannot make or remove a fraction of one."},
+        "The DAC group's reference clock: loading the overlay programs the LMX2594 again, and its divider starts at another place",
+      ],
+      answer: 2,
+      explain: "Repeating the sync does not touch the clock chips. Loading the overlay does. Two questions from module 1 settle it: it changes at one kind of restart, and it is not a whole number of samples, so it is a clock phase. Use one reference for both groups, switch on the synthesizer's phase sync, or measure the loop after every load and correct it.",
     },
   ]}
 />
@@ -367,6 +394,7 @@ Copy the clock tree, the SYSREF capture and the order of the calls. Everything e
 | `AttributeError` on `MultiConverter_Init` | The image is older than 4.1.0 and its `xrfdc` has no MTS calls | Use a newer image |
 | `RuntimeError` from the sync call, with `PL SysRef Timeout` | The clock chip is not running this design's file, or the CLK104 is not seated | Look at the CLK104's lock LED and load the overlay again |
 | A tile is not started | No reference clock | On the DAC side the cable, on the ADC side the clock chip's file |
+| The DAC-to-ADC delay moves by a fraction of a sample when you load the overlay | The LMX2594 starts at a new phase each time | See [the half that MTS cannot fix](#the-half-that-mts-cannot-fix) |
 | The latency list shows zeros for tiles 1 and 3 | The default mask `0b0101` | Pass both masks as `0b1111` |
 | A channel is missing from our table | Less than a tenth of the strongest channel's level: no cable, or only one lead of the pair | Check both leads and both DC blocks |
 | One channel is 180 degrees at 0 Hz | P and N swapped | Swap the leads. On the 4x2's ADC_C and ADC_D it is the board |
@@ -384,10 +412,10 @@ Copy the clock tree, the SYSREF capture and the order of the calls. Everything e
 - Compare two channels of one tile first. If they disagree, the fault is in the logic, not in MTS.
 - After sync, whole samples must be zero. The picoseconds that are left are cables.
 - Everything that makes a clock comes before the sync. Nothing that touches a clock comes after.
-- This design proves relative alignment. Absolute latency needs a start that is timed by SYSREF.
+- This design proves relative alignment. Absolute latency needs a start that is timed by SYSREF, and reference clocks that start at the same phase every time.
 - A tiny timing failure on the SYSREF path is not a tiny problem.
 
 <Sources
   from={{}}
-  note={<>The University of Strathclyde's <a href="https://github.com/strath-sdr/rfsoc_mts">rfsoc_mts</a> (BSD 3-Clause): block designs, constraints, build scripts, <code>overlay.py</code>, <code>mts.py</code>, <code>hierarchies.py</code>, clock files and notebooks, in the version merged for PYNQ 4.1. AMD's archived <a href="https://github.com/Xilinx/RFSoC-MTS">RFSoC-MTS</a>. AMD <a href="https://docs.amd.com/v/u/en-US/ug1410-zcu208-eval-bd">UG1410</a> (clock connectors), <a href="https://docs.amd.com/r/en-US/ug1437-clk104">UG1437</a> and AMD's wiki page on the <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/769228974/XM650+XM655+and+CLK104+Add-On+Cards+Hardware+Description">add-on cards</a> (which tiles the CLK104 feeds), <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter/PLL-Parameters">PG269</a> v2.6 (PLL parameters). Clock frequencies were decoded from the clock files with TI's <a href="https://www.ti.com/lit/ds/symlink/lmk04828.pdf">LMK04828 data sheet</a>. We have read this design, not run it.</>}
+  note={<>The University of Strathclyde's <a href="https://github.com/strath-sdr/rfsoc_mts">rfsoc_mts</a> (BSD 3-Clause): block designs, constraints, build scripts, <code>overlay.py</code>, <code>mts.py</code>, <code>hierarchies.py</code>, clock files and notebooks, in the version merged for PYNQ 4.1. AMD's archived <a href="https://github.com/Xilinx/RFSoC-MTS">RFSoC-MTS</a>. AMD <a href="https://docs.amd.com/v/u/en-US/ug1410-zcu208-eval-bd">UG1410</a> (clock connectors), <a href="https://docs.amd.com/r/en-US/ug1437-clk104">UG1437</a> and AMD's wiki page on the <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/769228974/XM650+XM655+and+CLK104+Add-On+Cards+Hardware+Description">add-on cards</a> (which tiles the CLK104 feeds), <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter/PLL-Parameters">PG269</a> v2.6 (PLL parameters). Clock frequencies were decoded from the clock files with TI's data sheets for the <a href="https://www.ti.com/lit/ds/symlink/lmk04828.pdf">LMK04828</a> and the <a href="https://www.ti.com/lit/ds/symlink/lmx2594.pdf">LMX2594</a> (phase synchronization, channel divider). Real Digital's RFSoC 4x2 schematic (input polarity, clock tree). We have read this design, not run it.</>}
 />

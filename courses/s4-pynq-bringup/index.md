@@ -5,7 +5,7 @@ description: "Flash, network and run the RFSoC 4x2 with PYNQ, safely."
 image: /img/social/s4.png
 ---
 
-Flash, network and run the RFSoC 4x2 (or the ZCU208) with PYNQ, safely. By the end, your board runs PYNQ 4.0.0, you reach it from your laptop, you have a tested backup, and a smoke test has proved its RF-DACs and RF-ADCs work end to end.
+Flash, network and run the RFSoC 4x2 (or the ZCU208) with PYNQ, safely. By the end, your board runs PYNQ 4.1.0, you reach it from your laptop, you have a tested backup, and a smoke test has proved its RF-DACs and RF-ADCs work end to end.
 
 <CourseMeta id="s4-pynq-bringup" />
 
@@ -20,5 +20,5 @@ Take them in order. Module 1 comes first for a reason: the RF ports go straight 
 **No board yet?** Modules 1, 6 and 7 still teach something useful, and two labs run without one: the backup drill (module 7) and the smoke test's analysis on simulated captures (module 8).
 
 :::note[Status]
-**In review.** Every module is written against the PYNQ 4.0.0 image sources and AMD's and Real Digital's documentation, and the two labs run in CI. The steps that need a board **have not yet been run on one**: those pages say *Board run pending* at the top. If you run them, [tell us what happened](https://github.com/Apexia-Engineering/rfsoc-university/issues/new), whether it worked or not.
+**In review.** Every module is written against the PYNQ 4.1.0 image sources and AMD's and Real Digital's documentation, and the two labs run in CI. The steps that need a board **have not yet been run on one**: those pages say *Board run pending* at the top. If you run them, [tell us what happened](https://github.com/Apexia-Engineering/rfsoc-university/issues/new), whether it worked or not.
 :::

@@ -61,7 +61,8 @@ def test_swap_separates_the_tree_from_the_channels(r):
     t = tree.Tree(8)
     x, f = rx.comb([2000.0], 4096, level_dbfs=-12)
     _, p_true = compare.truth(r)
-    for turn in np.linspace(0, 6, 7):                   # the source's phase between the two is unknown
+    # the source's phase between the two captures is unknown; at pi the steps wrap from +180 to -180
+    for turn in (*np.linspace(0, 6, 7), np.pi):
         first = rx.tones(r.capture(x, extra=t.extra(4096)), f)[:, 0]
         second = rx.tones(r.capture(x * np.exp(1j * turn), extra=t.extra(4096, shift=1)), f)[:, 0]
         chan, found = c.split_tree(first, second)

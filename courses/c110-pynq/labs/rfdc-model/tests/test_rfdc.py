@@ -116,6 +116,19 @@ def test_report(rf):
     assert rf.IPStatus["ADCTileStatus"][0]["TileState"] != 15
 
 
+def test_dac_words_count_i_and_q(rf):
+    """The driver counts 16-bit words, and a DAC takes I and Q on one stream: 16 words, 8 samples."""
+    dac = [x for _, x in health.report(rf) if "DAC tile" in x and "stream clock" in x]
+    assert rf.dac_tiles[0].blocks[0].FabWrVldWords == 16
+    assert len(dac) == 2 and all("needs a 307.2 MHz stream clock" in x for x in dac)
+
+
+def test_status_has_the_drivers_order(rf):
+    """XRFdc_TileStatus in the C driver: what a printed IPStatus looks like."""
+    want = ["IsEnabled", "TileState", "BlockStatusMask", "PowerUpState", "PLLState"]
+    assert list(rf.IPStatus["ADCTileStatus"][0]) == want
+
+
 def test_stages():
     assert [health.stage(k) for k in (0, 6, 12, 14, 15)] == [health.STAGES[i][1] for i in (0, 2, 3, 4, 5)]
     assert np.all([health.cal_mode_for(f, 4915.2) == m for f, m in ((1000, 2), (1966, 2), (1967, 1), (2900, 1), (3000, 2))])

@@ -165,6 +165,16 @@ def test_board_run_reports_the_settings_and_turns_every_dac_off(fake_board):
     assert not any(ch.control.enable for ch in fake_board.last.tx)
 
 
+def test_an_overlay_with_another_band_is_refused_before_any_dac_starts(fake_board, monkeypatch):
+    # The ZCU216's base overlay mixes by -614.4 MHz. A healthy board must not be told that it failed.
+    monkeypatch.setattr(FakeChannel, "adc_block", property(lambda ch: type("Adc", (), {
+        "MixerSettings": {"Freq": -614.4}})(), lambda ch, v: None), raising=False)
+    monkeypatch.setattr(FakeChannel, "transfer", lambda ch, n: pytest.fail("captured in the wrong band"))
+    with pytest.raises(SystemExit, match="614.4 MHz"):
+        st.run_board()
+    assert not any(ch.control.enable for ch in fake_board.last.tx)
+
+
 def test_settings_that_cannot_be_read_do_not_spoil_the_result(fake_board, monkeypatch):
     monkeypatch.setattr(FakeChannel, "adc_block", property(lambda ch: type("Adc", (), {
         "MixerSettings": {"Freq": -1228.8}})(), lambda ch, v: None), raising=False)

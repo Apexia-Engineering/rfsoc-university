@@ -13,7 +13,8 @@ LAB = Path(__file__).resolve().parent
 sys.path.insert(0, str(LAB.parent / "standalone"))
 import c130lab  # noqa: E402
 
-CASES = [f"mistake {k}" for k in ("none", "before", "after", "both")] + ["mistake none quiet", "shared 0", "shared 16"]
+CASES = [f"mistake {k}" for k in ("none", "before", "after", "both")] + [
+    "mistake none quiet", "mistake none again", "mistake before again", "mistake after again", "shared 0", "shared 16"]
 
 
 def program(core: str = "a53", src: str = "solution") -> Path:

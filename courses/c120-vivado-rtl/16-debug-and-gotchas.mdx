@@ -62,7 +62,7 @@ python3 health.py --demo none
 ```text
 ok   alive       3131 different I codes, 3108 different Q codes
 ok   alignment   largest code 8211, 0 low bits always 0
-ok   clipping    0 codes at the rails
+ok   clipping    0 codes at the rails, -12.0 dBFS in all
 ok   offset      mean I +0.0000, Q +0.0001 of full scale
 ok   wrapping    0 steps larger than 1.5 x full scale
 ok   repeats     0.0 % of samples equal the one before, longest run 1
@@ -71,29 +71,59 @@ ok   lanes       strongest line at the tone + m x fs/8: -84 dBc
 ok   continuity  phase runs on evenly
 ```
 
-It knows eleven ways to break a capture, and you should look at each of them once. Before you run one, predict which lines will change:
+It knows twelve ways to break a capture, and you should look at each of them once. Before you run one, predict which lines will change:
 
 ```bash
 python3 health.py --list
 python3 health.py --demo lane-late
 ```
 
-Use it on real data as well. Save the samples with `numpy.save` and pass the file name. A tone in the capture helps, because four of the checks need one and say so when it is missing.
+Use it on real data as well. Save the samples with `numpy.save` and pass the file name. A tone in the capture helps, because three of the checks need one and say so when it is missing.
+
+One of the twelve deserves a longer look, because nearly everybody gets it wrong the first time:
+
+<GutCheck
+  id="c120-gut-no-codes-at-the-rails"
+  title="Plenty of room left"
+  ask="Somebody turns up the generator until the capture looks strong. The largest code is 18,975 of 32,767, no code is at the rails, and the spectrum shows one clean line. So the ADC is not clipping, he says, and there are 4.7 dB of room left. Is he right?"
+  call="wrong"
+  callWhy={{
+    believe: "Where in the chain does the ADC clip, and where in the chain were these samples taken?",
+    check: "The number you need is on the screen. What is the strongest reading that one real tone can give in I/Q samples?",
+  }}
+  reasons={[
+    "A real tone that fills the ADC reads −6.0 dBFS in I/Q. This one reads −4.8, so the ADC clipped it before the mixer",
+    {text: "The harmonics are missing, so nothing is clipped", why: "They exist at the ADC. Those of 1300 MHz fall outside the 307 MHz that the decimation filter keeps, so you cannot see them."},
+    {text: "18,975 is above half of the range, and half is the limit for every signal", why: "Nearly. Half is the limit for one tone that is not clipped. The level of the tone is the safer number, because noise adds to the largest code."},
+  ]}
+  reason={0}
+  tell="The rails I look for are not the rails of this data. The mixer halves a real tone, so the ceiling is −6.0 dBFS, and a tone clipped to a square wave still only reaches −3.9. In between, everything looks healthy: one clean line, no code near the end. I turn the generator down by 3 dB. If the reading falls by less than 3, it was clipping."
+>
+
+```text
+LOOK clipping    0 codes at the rails, -4.8 dBFS in all: an ADC that does not clip gives one real tone -6.0 at most
+```
+
+Simulated: `python3 health.py --demo adc-clipped`, a 1300 MHz tone 3 dB too strong for the ADC, clipped at 4915.2 MSPS, then mixed and decimated.
+
+</GutCheck>
+
+The level catches one strong tone. Several tones at once can clip the ADC and still read less than −6 dBFS, so for real signals watch the converter's own `over_range` flag.
 
 <Limits id="c120-different-codes" />
 
 <NumericAnswer
   id="c120-noise-codes"
   title="How many codes can noise have?"
-  prompt="A terminated input gives noise with a standard deviation of 8 codes. In a few thousand samples, noise reaches about ±3.5 standard deviations. About how many different I codes do you expect to see?"
-  answer={57}
-  tolerance={8}
+  prompt="By AMD's data sheet, a terminated input of this receiver should give noise with a standard deviation of about 4 codes. In a few thousand samples, noise reaches about ±3.5 standard deviations. About how many different I codes do you expect to see?"
+  answer={29}
+  tolerance={4}
   traps={[
-    {value: 16, why: "That counts one standard deviation on each side. Noise goes further out than that, now and then."},
-    {value: 28, why: "That counts one side only."},
+    {value: 8, why: "That counts one standard deviation on each side. Noise goes further out than that, now and then."},
+    {value: 14, why: "That counts one side only."},
     {value: 65536, why: "That is how many codes exist. The noise uses only the ones near zero."},
   ]}
-  explain="From −28 to +28 is 57 codes. So a terminated input shows some fifty codes, and a dead one shows one or two. That is the quickest test there is, and it needs no FFT."
+  explain="From −14 to +14 is 29 codes. So a terminated input shows some thirty codes, and a dead one shows one or two. That is the quickest test there is, and it needs no FFT. Where the 4 comes from: −154 dBFS in each hertz is −160 in I/Q samples, and over 307.2 MHz that makes −75 dBFS."
 />
 
 ## By symptom
@@ -107,7 +137,7 @@ Use it on real data as well. Save the samples with `numpy.save` and pass the fil
 | Every register reads 0xFFFFFFFF or 0 | Wrong address, or the block is held in reset | Read an ID. Does a write to `SCRATCH` come back? |
 | A register returns another block's ID | `.bit` and `.hwh` from different builds | Compare the build id with git |
 | The DMA never ends | No TLAST, or no data | `DMASR` and `CAP_STATUS`, then an ILA on the stream |
-| The tile's state stops short of the end | No reference, no PLL lock, or a DC level on the input | The state number says which (module 10) |
+| The tile's state stops short of the end | No reference, no PLL lock, or a DC level on the input | The state number says which (module 9) |
 | The ILA does not show up in the Hardware Manager | Its clock is not running | The debug hub needs a clock as well. Use one from the PS |
 
 ### The samples are wrong
@@ -118,6 +148,7 @@ Use it on real data as well. Save the samples with `numpy.save` and pass the fil
 | Every code is a multiple of 4 | Nothing. 14 bits at the top of 16, without decimation | Divide by 4 and go on |
 | All codes are below 64 | A weak signal, or a shift to the right that should not be there | Turn the level up 20 dB. Do the codes follow? |
 | Jumps from one end of the range to the other | A wrap, or a lost sign bit | Plot 50 samples. A sine with its halves swapped is a lost sign |
+| One tone reads above −6 dBFS, and no code is at the rails | The ADC clips, in front of the mixer | Turn the level down 3 dB. Does the reading fall by 3? |
 | Values that make no sense, and the length is right | The bytes are swapped | Print four words in hex beside what you expect |
 | Every sample comes twice | TVALID is ignored somewhere | The stream runs at half the clock: who takes it on every clock? |
 | A tone looks right, and a phase step sits somewhere in the record | Lost samples | Module 11 |
@@ -168,12 +199,12 @@ Use it on real data as well. Save the samples with `numpy.save` and pass the fil
     check: "You can finish the check in your head: take the converter's noise density, and add 10 log10 of the resolution bandwidth.",
   }}
   reasons={[
-    "−127 dBFS per bin is more than 15 dB below the noise that the ADC makes by itself, so this is not the ADC's noise",
+    "−127 dBFS per bin is more than 15 dB below the noise that the ADC makes by itself, even in I/Q samples, so this is not the ADC's noise",
     {text: "0.425 dB of scatter is too much for 256 averages", why: "It is a little high, and the ratio of 15.8 is what it should be. The level is the clue."},
     {text: "The terminator lowers the noise", why: "It removes signals from outside. The ADC's own noise stays."},
   ]}
   reason={0}
-  tell="I carry one sum with me: this ADC makes about −154 dBFS in each hertz, and a bin of 112.5 kHz is 50.5 dB wider than a hertz. That gives −103.5 dBFS for each bin, and 6 dB less if the reading is for complex samples of a real signal. At −127 something has been thrown away. Here it was a shift by 8 bits too many. The samples were only 0 and −1, and a coin toss is flat and averages perfectly well. Too good is a fault."
+  tell="I carry one sum with me: this ADC makes about −154 dBFS in each hertz, and a bin of 112.5 kHz is 50.5 dB wider than a hertz. That gives −103.5 dBFS for each bin in the ADC's real samples. This analyzer sees I and Q of a real signal, and those read 6 dB lower: −109.5. At −127 something has been thrown away. Here it was a shift by 8 bits too many. The samples were only 0 and −1, and a coin toss is flat and averages perfectly well. Too good is a fault."
 >
 
 ```text
@@ -190,17 +221,20 @@ Produced with the capstone's golden model and acceptance tests, from simulated n
 <NumericAnswer
   id="c120-floor-sum"
   title="The sum to carry with you"
-  prompt="The samples you look at have a noise density of −154 dBFS/Hz. What floor do you expect in a bin with a resolution bandwidth of 112.5 kHz, in dBFS?"
+  prompt="You take real samples straight from the ADC, with a noise density of −154 dBFS/Hz. What floor do you expect in a bin with a resolution bandwidth of 112.5 kHz, in dBFS?"
   answer={-103.5}
   tolerance={0.1}
   unit="dBFS"
   traps={[
     {value: -204.5, why: "You subtracted the bandwidth. A wider filter collects more noise, so the floor goes up."},
     {value: -52.98, why: "That uses 20 log10. Noise power grows with the bandwidth, so it is 10 log10."},
+    {value: -109.5, why: "That is the floor in I/Q samples behind the mixer, 6 dB lower. The question is about real samples."},
     {value: -105.2, why: "That uses the bin spacing of 75 kHz. The Hann window makes each bin 1.5 times as wide for noise."},
   ]}
-  explain="10 log10(112,500) = 50.5 dB, and −154 + 50.5 = −103.5 dBFS."
+  explain="10 log10(112,500) = 50.5 dB, and −154 + 50.5 = −103.5 dBFS. In the I/Q samples of our analyzer the same noise reads −109.5."
 />
+
+Where do the 6 dB go? A real tone is two halves, one at +f and one at −f. The mixer moves both, and the decimation filter keeps one, so a tone that fills the ADC reads −6.02 dBFS in I/Q. The noise density falls by the same 6.02 dB. Half of that is because the noise is now spread over both signs of frequency, and half because a full-scale complex tone has twice the power of a full-scale real one. Tone and floor move together, so the distance between them does not change. This is arithmetic from AMD's documents, and nobody has measured it with this design yet. It is a good first experiment for your board.
 
 <GutCheck
   id="c120-gut-lane-late"
@@ -291,8 +325,8 @@ And one warning. An ILA uses block RAM and wires, so the placement changes. If a
 ## Check your work
 
 - [ ] `make check` passes in `labs/health`.
-- [ ] You ran all eleven faults, and for at least eight of them you predicted which checks would fail.
-- [ ] You can do the floor sum in your head: −154 plus 50.5.
+- [ ] You ran all twelve faults, and for at least eight of them you predicted which checks would fail.
+- [ ] You can do the floor sum in your head: −154 plus 50.5, and 6 less for I/Q samples.
 - [ ] You know for your own design where you can cut the chain, and which register or capture shows each place.
 
 ## What to remember

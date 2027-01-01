@@ -72,7 +72,7 @@ The function returns all even bins first, then all odd ones, and inside each hal
   traps={[
     {value: 3, why: "Only a few bins keep their place, such as 0 and 1023. Write 3 with ten bits and reverse them."},
     {value: 192, why: "That reverses 8 bits. 1024 points need 10."},
-    {value: 384, why: "Check the bits again: 3 is 0000000011, and reversed that is 1100000000."},
+    {value: 384, why: "That reverses 9 bits. 1024 points need 10: 3 is 0000000011, and reversed that is 1100000000."},
   ]}
   explain="3 is 0000000011 in ten bits. Backwards it is 1100000000, which is 512 + 256 = 768."
 />
@@ -167,7 +167,7 @@ Dividing by two at every stage looks safe, and for the sums it is. Two corners r
     {text: "There is no window", why: "Both tones sit exactly on a bin, so there is no leakage to suppress. And the other spectrum has no window either."},
   ]}
   reason={0}
-  tell="Lower the input by 12 dB. Rounding noise stays, clipping gets better bit by bit, and overflow disappears at once. Then look at the overflow flag, which every FFT core has and hardly anybody connects."
+  tell="Lower the input a few dB at a time. Rounding noise stays, clipping gets better bit by bit, and overflow disappears from one step to the next. Then look at the overflow flag, which FFT cores offer and hardly anybody connects."
 >
 
 Two tones go in: bin 100 at −6 dBFS and bin 333 at −41 dBFS, with a little noise. This is the output of the same FFT with two scaling settings. Judge the one without scaling in the first two stages.
@@ -268,7 +268,7 @@ the tone at -90 dBFS reads
 24 bits, rounds to even       -83.6   -86.9   -89.2   -89.6
 ```
 
-The input is a strong tone, a weak one at −90 dBFS and noise of about 10 effective bits, in 16-bit words. Every row is the same FFT with a different treatment of the last bits. Two of them lie, in opposite ways:
+The input is a strong tone, a weak one at −90 dBFS and noise of about 10 effective bits, in 16-bit words. Every row is the same FFT with a different treatment of the last bits. (At 256 points even the good rows read the weak tone as −83.6. That is no fault: the noise in its bin is at −84.5, stronger than the tone.) Two rows lie, in opposite ways:
 
 - **Truncating**, the floor stops falling. A small negative value shifted right becomes −1 and stays −1 for ever. Longer FFTs buy nothing.
 - **Rounding to even**, the floor falls too fast, and at 16384 points it is gone. So is the weak tone. Small values became exactly zero.
@@ -277,7 +277,7 @@ The input is a strong tone, a weak one at −90 dBFS and noise of about 10 effec
 
 The second is the dangerous one, because it looks wonderful. **A floor that is lower than you computed is not good news. It means the FFT has thrown your small signals away.**
 
-The cure is width. The noise shrinks by $\sqrt N$, which is $\tfrac12 \log_2 N$ bits, so that many extra bits inside are always enough: 6 for 4096 points. The course's [spectrum analyzer](/capstone) carries 24 bits through its FFT although its input has 16: seven more below the point, and one above it for samples whose I and Q are both large.
+The cure is width. The noise shrinks by $\sqrt N$, which is $\tfrac12 \log_2 N$ bits. That many extra bits inside, 6 for 4096 points, keep the noise as many steps tall at the output as it was at the input. That is enough if the input noise is a step or more, which a real converter's is. If it is only the rounding of the input word itself, add one or two. The course's [spectrum analyzer](/capstone) carries 24 bits through its FFT although its input has 16: seven more below the point, and one above it for samples whose I and Q are both large.
 
 <Limits id="f4-fft-floor-error" />
 
@@ -325,11 +325,14 @@ Sooner or later there is a line at 0 Hz, and everybody blames the ADC. Work thro
 | Cause | How you recognize it | Quick test |
 | --- | --- | --- |
 | Truncation somewhere in the logic | The level is about half a step of one of your word widths | Convert the level to steps (module 1). Add a rounding constant and look again |
-| Truncation inside an FFT core | The level is a few steps of the FFT's own output word, and it is not in the samples that went in | Switch the core to convergent rounding and look again |
+| Truncation inside an FFT core | The level is a few steps of the FFT's own output word, and it is not in the samples that went in | Switch the core to convergent rounding, or give it more bits, and look again |
 | Offset of the ADC | Present before any digital processing | Look at the mean of the raw samples |
+| Offset spread inside an interleaved ADC | The NCO is at a multiple of $f_s/8$, for example $f_s/4$ | Move the NCO by a few MHz: the line leaves the centre |
 | A real signal at the centre of the band | Moves when you move the NCO | Shift the NCO by a few bins. A digital offset after the mixer stays at 0 Hz, a signal moves |
 
-On an RFSoC the third row has a twist. The ADC samples the band directly, and its offset is at 0 Hz *of the input*. After the mixer that is at minus the NCO frequency, usually far from the centre of your spectrum. So a line at the centre of a complex capture is almost never the ADC's offset. It was made after the mixer.
+On an RFSoC the third row has a twist. The ADC samples the band directly, and its offset is at 0 Hz *of the input*. After the mixer that is at minus the NCO frequency, usually far from the centre of your spectrum. So the plain offset is not what you see at the centre of a complex capture.
+
+The next row is the trap. Each RF-ADC in a dual tile is eight slower converters that take turns, each with an offset of its own, and the differences make lines at multiples of $f_s/8$ ([F5, module 5](../f5-rf-sampling/05-spurs.mdx)). One of them is at $f_s/4$. Put the NCO there, as the base overlay in [course 101](../c101-first-light) does with 1228.8 MHz at 4915.2 MSPS, and that line lands exactly in the centre. Move the NCO before you decide: what was made after the mixer stays at 0 Hz, and what the converter made moves away.
 
 ## Lab: the butterfly
 
@@ -428,11 +431,11 @@ The **default**, which the core uses if you never configure it, divides by exact
       prompt: "You write the configuration in the same clock as the first data sample, and the first frame sometimes uses the old scaling. What is the rule?",
       choices: [
         {text: "Write the configuration twice", why: "That changes nothing about when the first write is taken."},
-        "The configuration must be accepted at least one clock before the first data beat, or the frame may start with the settings from before",
+        "The configuration must be accepted before the first data beat, with some clocks to spare, or the frame may start with the settings from before",
         {text: "The core needs a reset between configurations", why: "No reset is needed. Between frames of a running stream you can send a new one each time `event_frame_started` goes high."},
       ],
       answer: 1,
-      explain: "PG109 asks for the write to complete at least one clock before the first data. The simplest way is to configure the core before you let the stream start.",
+      explain: "PG109 asks for the write to complete at least one clock before the first data, and says four clocks in its feature summary. Do not count: configure the core before you let the stream start.",
     },
   ]}
 />
@@ -441,7 +444,7 @@ The **default**, which the core uses if you never configure it, divides by exact
 
 - **Order.** The default output is bit-reversed. Natural order is a setting, and costs memory for another frame. Turn on `XK_INDEX` and the core sends the bin number with every bin, which ends all discussion.
 - **Latency.** It depends on the settings. The core's dialog in Vivado has a tab that shows it in clocks and microseconds. PG109 counts it from the first sample in to the *last* bin out, so take off N − 1 clocks before you compare it with the limits above.
-- **Rounding.** The default is truncation. You have seen what that does to a floor. Convergent rounding is a setting. Use it, and give the core enough bits.
+- **Rounding.** The default is truncation. You have seen what that does to a floor. Convergent rounding is a setting. Use it, and give the core enough bits. It covers the butterflies only: PG109 says that the outputs of the complex multipliers keep a simpler rounding, which can leave a small offset.
 - **OVFLO.** Turn it on and connect it to something that somebody looks at: a sticky status bit will do.
 - **TLAST.** The core counts samples by itself and uses TLAST only to check you. `event_tlast_missing` and `event_tlast_unexpected` say that you and the core disagree about where a frame starts. Then every spectrum is a mixture of two frames.
 
@@ -515,9 +518,9 @@ Frame 2 is quiet, so it fits, and it is 36 dB *better* than before. Less scaling
 
 - Floor per bin = −SNR − 10 log10(bins) + window. Compute it first, then look.
 - Too low is as wrong as too high. A floor below the computed one means small values were rounded to zero.
-- Scaling by 1/N shrinks the noise by √N. Carry ½ log2 N extra bits inside.
+- Scaling by 1/N shrinks the noise by √N. Carry at least ½ log2 N extra bits inside.
 - Bit-reversed output makes a slowly moving tone jump. Sweep to see it.
-- Overflow takes power from the tone and scatters it as new lines. Lower the input by 12 dB: if the lines vanish at once, that was it.
+- Overflow takes power from the tone and scatters it as new lines. Lower the input a few dB at a time: if the lines vanish from one step to the next, that was it.
 - In the AMD core, the schedule has one number per pair of stages, the first pair lowest, and overflow wraps.
 
 <Sources

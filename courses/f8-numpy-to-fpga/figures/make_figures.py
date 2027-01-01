@@ -153,7 +153,7 @@ def lanes_apart() -> None:
 def benchmark() -> None:
     data = json.loads((HERE / "bench-measured.json").read_text(encoding="utf-8"))["msps"]
     sizes = [int(k) for k in data]
-    names = ["C, 64-bit sum, -O3 native", "np.convolve, float64", "Python loop"]
+    names = ["C, sum in parts, -O3 native", "C, 64-bit sum, -O3 native", "np.convolve, float64", "Python loop"]
     series = [{"name": "FPGA, 4 per clock (computed)", "x": sizes, "y": [1200] * len(sizes), "dash": True}, {"name": "FPGA, 1 per clock (computed)", "x": sizes, "y": [300] * len(sizes), "dash": True}]
     series += [{"name": n.replace("-O3 native", "-O3"), "x": sizes, "y": r([data[str(s)][n] for s in sizes], 2)} for n in names]
     save("bench-rates", {
@@ -164,11 +164,11 @@ def benchmark() -> None:
     speed = f8lab.load(LABS / "benchmark" / "solution" / "speedup.py", "f8_speedup")
     n = np.unique(np.round(np.logspace(2, 6, 60)).astype(int))
     save("break-even", {
-        "settings": "PROCESSOR 124 MSPS · FILTER AND LINK 300 MSPS · COMPUTED",
+        "settings": "PROCESSOR 310 MSPS · FILTER AND LINK 1200 MSPS · COMPUTED",
         "x": {"label": "Samples per block", "min": 100, "max": 1e6, "log": True}, "y": {"label": "Time per block (µs)", "min": 0.5, "max": 20000, "log": True},
-        "series": [{"name": "processor", "x": n.tolist(), "y": r(n / 124e6 * 1e6)},
-                   {"name": "FPGA, 10 µs to set up", "x": n.tolist(), "y": r([1e6 * speed.offload_time(int(k), speed.fpga_block_time(int(k), 300e6, 1, 8), 600e6, 10e-6) for k in n])},
-                   {"name": "FPGA, 200 µs to set up", "x": n.tolist(), "y": r([1e6 * speed.offload_time(int(k), speed.fpga_block_time(int(k), 300e6, 1, 8), 600e6, 200e-6) for k in n])}],
+        "series": [{"name": "processor", "x": n.tolist(), "y": r(n / 310e6 * 1e6)},
+                   {"name": "FPGA, 10 µs to set up", "x": n.tolist(), "y": r([1e6 * speed.offload_time(int(k), speed.fpga_block_time(int(k), 300e6, 4, 8), 2.4e9, 10e-6) for k in n])},
+                   {"name": "FPGA, 200 µs to set up", "x": n.tolist(), "y": r([1e6 * speed.offload_time(int(k), speed.fpga_block_time(int(k), 300e6, 4, 8), 2.4e9, 200e-6) for k in n])}],
     })
 
 

@@ -29,7 +29,7 @@ const TAUGHT: Record<string, Taught[]> = {
   'Verilog or SystemVerilog': [{c: 'f1-verilog'}],
   VHDL: [{c: 'f2-vhdl'}],
   'Simulation or verification': [{c: 'f3-verification'}],
-  UVM: ['Not taught. ', {c: 'f3-verification', n: 1}],
+  UVM: ['Not taught. The structure behind it is:', {c: 'f3-verification', n: 1}],
   'Timing closure or timing analysis': [
     {c: 'f6-fpga-engineering', n: 8},
     {c: 'f6-fpga-engineering', n: 11},

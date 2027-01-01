@@ -75,7 +75,7 @@ def judge_tiles(status: dict) -> list[str]:
 
 def main(argv: list[str] | None = None, root: str = IIO) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--tiles", action="store_true", help="also check the converter tiles (PYNQ on the ZCU208, as root)")
+    ap.add_argument("--tiles", action="store_true", help="also check the converter tiles (PYNQ on the ZCU208 or ZCU216, as root)")
     ap.add_argument("--watch", type=float, metavar="SECONDS", help="keep reading the temperatures")
     ap.add_argument("--room", type=float, default=20.0, help="room temperature in Celsius (default 20)")
     a = ap.parse_args(argv)

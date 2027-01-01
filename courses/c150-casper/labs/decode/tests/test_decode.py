@@ -75,3 +75,22 @@ def test_the_memories_and_a_snapshot_agree():
     a = describe(from_memories(fpga))
     b = describe(from_samples(decode.iq(*snapshots(board, fpga, together=True)))[0])
     assert a[0] == b[0] and abs(a[1] - b[1]) < 0.1 and abs(a[2] - b[2]) < 0.1
+
+
+def test_what_a_terminated_input_should_show():
+    """Module 7's prediction. The converter's noise, through Python and through an accumulator with 34
+    fraction bits: Python reads the noise that is there, and the accumulator about 8 dB less."""
+    import sys
+    from dataclasses import replace
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "spectrometer"))
+    import spectrometer as sp
+    from compare import N, describe, from_samples
+    x = sp.simulate(sp.COMPLEX, 259 * N, nsd=-154.0, offset_spurs_dbfs=None)
+    power, _ = sp.spectra(sp.COMPLEX, x)
+    python = describe(from_samples(x[:64 * N] / 2**15)[0])[2]
+    gain = sp.channel_gain(sp.COMPLEX) ** 2 * len(power)
+    floor = {bits: describe(sp.accumulate(replace(sp.COMPLEX, acc_frac=bits), power) / gain / 2.0**bits)[2]
+             for bits in (34, 46)}
+    assert python == pytest.approx(-101.2, abs=0.3) and floor[46] == pytest.approx(python, abs=0.3)
+    assert 6.5 < python - floor[34] < 9.5

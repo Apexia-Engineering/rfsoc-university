@@ -13,6 +13,8 @@
 //   31      busy
 //   30      lost: the DMA side was too slow and at least one beat was thrown away
 //   29      gap: a clock inside the packet carried no sample
+//   28      start, as this block last saw it. An AXI GPIO reads 0 for its own output bits,
+//           so this is the only place where software can find out which way to change bit 31
 //   23:0    beats handed over so far
 //
 // The packet always ends. If beats are lost it runs on until the requested number has
@@ -59,7 +61,7 @@ module iq_packetizer (
 
   assign s_axis_tready = 1'b1;
   assign m_axis_tkeep  = 16'hFFFF;
-  assign status        = {filling | m_axis_tvalid, lost, gap, 5'd0, sent};
+  assign status        = {filling | m_axis_tvalid, lost, gap, start_seen, 4'd0, sent};
 
   always @(posedge aclk) begin
     start_sync <= {start_sync[0], control[31]};

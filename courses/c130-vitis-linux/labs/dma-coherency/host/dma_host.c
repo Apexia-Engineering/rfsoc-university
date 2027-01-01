@@ -6,8 +6,10 @@
 //   dma_host send                  two blocks in a row out of the same buffer
 //   dma_host neighbour OFFSET      a buffer that starts OFFSET bytes into a line, with a busy neighbour
 //   dma_host trouble none|decode   the stream never delivers, or the address is not in the DMA's map
-//   dma_host mistake KIND [quiet]  KIND is none, before, after or both: which cache calls are made.
+//   dma_host mistake KIND [quiet|again]  KIND is none, before, after or both: which cache calls are made.
+//                                  The program marks the buffer once, before the first block.
 //                                  quiet: nobody wrote to the buffer, and nothing is fetched early
+//                                  again: the program marks the buffer before every block
 //   dma_host shared OFFSET         both cache calls, but the buffer shares its first and last line
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,9 +59,13 @@ int main(int argc, char **argv) {
     int bad = 0;
 
     if (!strcmp(what, "receive") || !strcmp(what, "mistake")) {
-        eager = argc < 4;
-        for (u32 i = 0; eager && i < BYTES / 4; i++) buffer[i] = 0xDEADBEEF;   // the program marks the buffer first
+        int again = argc > 3 && !strcmp(argv[3], "again");
+        eager = argc < 4 || again;
         for (u32 block = 1; block <= 2; block++) {
+            if (eager && (block == 1 || again)) {
+                for (u32 i = 0; i < BYTES / 4; i++) buffer[i] = 0xDEADBEEF;
+                program_wrote((UINTPTR)buffer, BYTES);
+            }
             arrive(block << 16);
             if (!strcmp(what, "receive")) {
                 DmaStatus s = dma_receive(&dma, buffer, BYTES, 1000);

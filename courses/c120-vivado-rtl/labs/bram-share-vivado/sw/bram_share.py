@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: MIT
 """Use the module 3 design from PYNQ. On the board:
 
-    sudo -E python3 bram_share.py            (from a shell where the PYNQ environment is active)
-    sudo -E python3 bram_share.py --loaded   the same without loading the design again, which would
-                                             disarm an ILA that waits for this run (module 4)
+    python3 bram_share.py            (as root, in PYNQ's environment: sudo -i, then cd /home/xilinx)
+    python3 bram_share.py --loaded   the same without loading the design again, which would
+                                     disarm an ILA that waits for this run (module 4)
 """
 import sys
 import time

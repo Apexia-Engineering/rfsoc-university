@@ -34,10 +34,12 @@ def rig(fault=None):
 def test_samples_arrive_in_order_and_scaled():
     gpio, dma, cap = rig()
     raw = cap.capture_raw(4096)
-    assert raw.shape == (4096, 2) and np.array_equal(raw[:, 0], np.arange(4096))
+    first = int(raw[0, 0])
+    assert raw.shape == (4096, 2) and np.array_equal(raw[:, 0], first + np.arange(4096))
     x = cap.capture(4096)
     assert x.dtype == np.complex64
-    assert np.allclose(x.real, np.arange(4096, 8192) / 32768) and np.allclose(x.imag, -x.real)
+    first = round(float(x[0].real) * 32768)
+    assert np.allclose(x.real, (first + np.arange(4096)) / 32768) and np.allclose(x.imag, -x.real)
     assert dma.recvchannel.invalidated == 2, "the cache must be invalidated on every capture"
 
 
@@ -48,6 +50,37 @@ def test_length_is_written_before_the_start_bit_changes():
     a, b, c, d = gpio.writes
     assert [w & 0xFFFFFF for w in gpio.writes] == [16, 16, 32, 32]
     assert (a >> 31, b >> 31, c >> 31, d >> 31) == (0, 1, 1, 0)
+
+
+def test_each_capture_asks_for_one_packet_and_gets_that_one():
+    """Short captures, one after another: each record must have been taken after it was asked for.
+
+    The trap is the start bit. An AXI GPIO reads back 0 for its outputs, so a driver that reads the
+    control word to find the next value of `start` is right once, and asks for two packets after that."""
+    gpio, _, cap = rig()
+    for k in range(1, 9):
+        raw = cap.capture_raw(1024)
+        assert gpio.packets == k, f"capture {k} started {gpio.packets - k + 1} packets"
+        assert raw[0, 0] == gpio.starts[-1] & 0x7FFF, f"capture {k} returned an older packet"
+        assert not gpio.pending, "a packet was left in the FIFO for the next capture to find"
+
+
+def test_the_demonstration_on_the_page_shows_the_fault(capsys, monkeypatch):
+    """`make queue` prints what module 9 shows: 15 packets for 8 captures, and the fixed driver's 8."""
+    import old_packets
+    for args, says in (([], "packets started: 15, still in the FIFO: 7"), (["--fixed"], "packets started: 8, still in the FIFO: 0")):
+        monkeypatch.setattr(sys, "argv", ["old_packets.py", *args])
+        old_packets.main()
+        assert says in capsys.readouterr().out
+
+
+def test_a_new_driver_object_knows_the_start_bit():
+    """After a kernel restart the hardware still holds start = 1, and the new object must see that."""
+    gpio, dma, cap = rig()
+    cap.capture_raw(64)
+    again = Capture(gpio, dma, lambda shape, dtype: np.zeros(shape, dtype), clock=Clock())
+    again.capture_raw(64)
+    assert gpio.packets == 2 and not gpio.pending
 
 
 @pytest.mark.parametrize(("fault", "says"), [
@@ -95,7 +128,7 @@ def test_an_abandoned_packet_does_not_reach_the_next_capture():
         return drained(offset)
     gpio.read = read
     raw = cap.capture_raw(1024)
-    assert raw[0, 0] == 1024, "the capture starts with samples of the old packet"
+    assert raw[0, 0] == gpio.starts[-1] & 0x7FFF, "the capture starts with samples of the old packet"
 
 
 @pytest.mark.parametrize("n", [0, 2, 1022, 1 << 24])

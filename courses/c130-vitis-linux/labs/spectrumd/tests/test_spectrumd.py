@@ -39,6 +39,7 @@ class Fake:
         self.go: threading.Semaphore | None = None      # if set, each run waits for a release()
 
     def identity(self):
+        self.clash |= self.inside > 0
         return 0x53504543
 
     def run(self, k):
@@ -198,6 +199,32 @@ def test_bad_requests_get_an_answer_and_not_a_crash(server):
         assert status == 400 and json.loads(answer)["error"], body
     assert code("GET", "/api/spectrum?after=abc")[0] == 400
     assert code("PUT", "/api/settings", '{"avg_log2": 3}')[0] == 200
+
+
+def test_a_request_that_is_refused_leaves_nothing_behind(server):
+    """The body of a request to a wrong address, left unread, would be taken for the start of the next request."""
+    h = http.client.HTTPConnection("127.0.0.1", server, timeout=20)
+    for method in ("PUT", "POST"):
+        h.request(method, "/api/nope", '{"avg_log2": 3}')
+        r = h.getresponse()
+        assert r.status == 404 and r.read()
+        h.request("GET", "/api/info")
+        r = h.getresponse()
+        assert r.status == 200 and json.loads(r.read())["nfft"] == 4096
+
+
+def test_no_request_touches_the_instrument():
+    """Only the measuring thread may. A question about the ID gets the one that was read at the start."""
+    inst = Fake(run_ms=30)
+    s, p = spectrumd.serve(inst)
+    c = client.Client(f"http://127.0.0.1:{s.server_address[1]}")
+    for _ in range(20):
+        assert c.ask("GET", "/api/info")["id"] == "0x53504543"
+        c.ask("GET", "/api/health")
+    s.shutdown()
+    s.server_close()
+    p.stop()
+    assert not inst.clash, "a request read a register while the measuring thread used the core"
 
 
 def test_a_client_that_hangs_up_does_not_matter(server):

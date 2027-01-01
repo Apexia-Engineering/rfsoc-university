@@ -96,7 +96,7 @@ Remember one row, the one for your clock. At 307.2 MHz: **five levels is comfort
   explain="Each 6-input LUT checks 6 bits, so one level reduces 64 bits to 11 partial results. A second level reduces 11 to 2, and a third combines those. In general n levels can look at 6^n bits: 6, 36, 216. Carry chains can do it with fewer, which is why tools often use them for wide compares."
 />
 
-That answer contains the trick for estimating any logic: **how many input bits does this one output bit depend on?** Up to 6 is one level, up to 36 is two, up to 216 is three. Adders are the exception. They have a dedicated carry chain that is far faster than LUTs, so an addition costs about one level plus a very small amount for each extra bit.
+That answer contains the trick for estimating any logic: **how many input bits does this one output bit depend on?** Up to 6 is one level, up to 36 is two, up to 216 is three. Those are the best cases, for functions that split neatly, such as this compare. For ordinary logic, AMD's guide tells you to count on about 20 inputs in two levels, not 36. Adders are the exception in the other direction. They have a dedicated carry chain that is far faster than LUTs, so an addition costs about one level plus a very small amount for each extra bit.
 
 ## Pipelining: more registers, same work
 
@@ -161,9 +161,9 @@ Some logic feeds its own result back in:
 always_ff @(posedge clk) acc <= acc + x;     // an accumulator
 ```
 
-The next addition needs the result of this one. Put a register in the middle of the adder and the result is not ready in time, so the accumulator adds to an old value and computes something else. **A feedback loop has to finish in one clock.** Retiming tools cannot help, because moving registers around a loop never changes how many are in it.
+The next addition needs the result of this one. Put a register in the middle of the adder and the result is not ready in time, so the accumulator adds to an old value and computes something else. **A feedback loop has to finish in one clock.** Retiming tools cannot help, because moving registers around a loop never changes how many are in it.<FieldNote>A wide accumulator has one honest way out, and fast oscillators use it: cut the carry chain. The lower half keeps its own loop, its carry goes through a register, and the upper half runs one clock later. Each half is a shorter loop that still finishes in one clock. You delay the upper half of the input and the lower half of the result by a clock, so that the halves line up again. Nothing like that exists when the loop contains a multiplier or a decision.</FieldNote>
 
-So loops set the speed limit of a design: counters, accumulators, state machines, and anything of the form "the next value depends on this value". Keep them small. The usual ways out are to make the loop simpler, such as a shorter counter or a decision made one clock earlier; or to let several independent streams take turns in the same loop, so that each has more than one clock to finish.
+So loops set the speed limit of a design: accumulators, recursive filters, state machines, and anything of the form "the next value depends on this value". Keep them small. The usual ways out are to make the loop simpler, such as a shorter counter or a decision made one clock earlier; or to let several independent streams take turns in the same loop, so that each has more than one clock to finish.
 
 <Quiz
   id="f6-pipeline-which"
@@ -173,7 +173,7 @@ So loops set the speed limit of a design: counters, accumulators, state machines
       prompt: "Which of these can be split with a register without changing the results, apart from their delay?",
       choices: [
         "A 16-tap filter that computes each output from the last 16 inputs",
-        {text: "`count <= count + step` with a 48-bit count", why: "The next count needs this count. That is a loop."},
+        {text: "A smoothing filter, `y <= x + (a * y)`, rounded to 16 bits", why: "The next y needs this y, multiplied and rounded. That is a loop, and a register inside it makes another filter."},
         "A multiply followed by a rounding step",
         {text: "A state machine whose next state depends on a 200-input condition on the current state", why: "The path through the condition back to the state register is a loop. You can pipeline the inputs of the condition, but not the loop itself."},
       ],
@@ -230,7 +230,7 @@ Your job: build a **tree**. Add the inputs in pairs and register the four sums. 
   traps={[
     {value: 251, why: "You left out the four valid bits."},
     {value: 149, why: "That is the starter: 128 for the inputs, 19 for the result, 2 valid bits. Add the two middle layers."},
-    {value: 247, why: "You gave every sum 16 or 17 bits. Each layer grows by one bit, because adding two numbers of n bits can need n + 1."},
+    {value: 244, why: "You kept every sum at 16 bits. Each layer grows by one bit, because adding two numbers of n bits can need n + 1."},
   ]}
   explain="128 + 4 × 17 + 2 × 18 + 19 + 4 = 128 + 68 + 36 + 19 + 4 = 255. The starter had 149."
 />
@@ -287,7 +287,7 @@ That last column needs a comment before you put it in a presentation:
     {text: "Such a small block cannot be fast", why: "Small blocks are the fast ones. That is why this number is so high."},
   ]}
   reason={1}
-  tell="Know the ceiling of your chip by heart. In the -2 grade, which is on the RFSoC 4x2, global clock buffers and DSP slices stop at 775 MHz and block RAM at 738 MHz, with all their registers on. In the -1 grade, the buffers stop at 667 MHz, and block RAM and DSP slices at 645 MHz. Any Fmax above that describes the logic, not the design."
+  tell="Know the ceiling of your chip by heart. In the -2 grade, which is on the RFSoC 4x2, global clock buffers stop at 775 MHz, and so do DSP slices with all their registers on. Block RAM stops at 738 MHz, or at 637 MHz in read-first mode, and UltraRAM at 600 MHz. In the -1 grade, the buffers stop at 667 MHz, and block RAM and DSP slices at 645 MHz. Any Fmax above that describes the logic, not the design."
 >
 
 ```text
@@ -324,12 +324,12 @@ There is a limit on the other side. AMD's guide warns that a design with far mor
 
 - Registers with a little logic between them, all on one clock. That is RTL.
 - A level costs 0.25 to 0.5 ns with its wire. At 307.2 MHz, five is comfortable and eight is risky.
-- Count the input bits of one output bit: 6 per level, 36 in two, 216 in three. Adders use carry chains and do better.
+- Count the input bits of one output bit: 6 in one level, at most 36 in two and 216 in three. Expect about 20 in two. Adders use carry chains and do better.
 - Pipelining adds latency and keeps throughput. Delay the valid bit by the same number of clocks.
 - Right numbers in the wrong rows mean a delay mistake, not a math mistake.
 - Feedback loops must finish in one clock, so keep them small.
 
 <Sources
   from={{}}
-  note={<>AMD UG949, <i>UltraFast Design Methodology Guide</i> (500 ps as one or two logic levels, register slices at hierarchy boundaries, pipelining advice, the LUT to register ratio); DS926 (clock buffer, block RAM and DSP maximum frequencies); UG574, <i>CLB User Guide</i> (eight LUTs and sixteen registers in a CLB).</>}
+  note={<>AMD UG949, <i>UltraFast Design Methodology Guide</i> (500 ps as one or two logic levels, about 20 inputs in two levels, register slices at hierarchy boundaries, pipelining advice, the LUT to register ratio); DS926 (clock buffer, block RAM, UltraRAM and DSP maximum frequencies); UG574, <i>CLB User Guide</i> (eight LUTs and sixteen registers in a CLB).</>}
 />

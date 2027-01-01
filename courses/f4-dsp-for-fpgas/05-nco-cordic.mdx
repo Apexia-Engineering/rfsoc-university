@@ -108,7 +108,9 @@ $$
 \text{largest spur} \approx -6.02\,P\ \text{dBc typically}, \qquad -6.02\,P + 3.92\ \text{dBc at worst}
 $$
 
-The reason for the first number: the error is at most one step of $2\pi/2^P$, so half the step means half the error, and that is 6 dB. The worst case comes when exactly one bit is cut. Then the error just alternates between two values, and all its power lands in a few lines.
+Where the first number comes from: the phase error is a sawtooth as high as one table step, $2\pi/2^P$ radians. The first harmonic of a sawtooth is its height divided by $\pi$, here $2 \cdot 2^{-P}$. A phase that wobbles by a small angle $\beta$ makes a line on each side of the tone with $\beta/2$ of its amplitude, and that is $2^{-P}$: 6.02 dB for each bit.
+
+The worst case comes when only the first of the cut bits is ever in use. Then the error just alternates between two values, and all its power lands in one line, half the clock rate away from the tone. That line is $\pi/2$ times larger, which is the 3.92 dB.
 
 ```bash
 python3 nco.py
@@ -126,6 +128,8 @@ phase bits   -6.02 P   typical word   worst word   (largest spur, dBc; 18-bit ou
 10 phase bits, 16-bit output: worst spur -60.2 dBc, with phase dither -90.4 dBc
 ```
 
+The worst words are not exotic. They are the frequencies halfway between two steps of the table. With 12 phase bits at 307.2 MHz a table step is 75 kHz, so 12.5 MHz is not one, and 12.5625 and 70.0125 MHz are. On a channel raster of 12.5 kHz it is every sixth channel.
+
 <Limits id="f4-nco-spur-10bit" />
 
 <NumericAnswer
@@ -139,14 +143,14 @@ phase bits   -6.02 P   typical word   worst word   (largest spur, dBc; 18-bit ou
     {value: 15, why: "15 bits give −90.3 dBc at a typical tuning word, but −86.4 dBc at the worst one. The requirement says any."},
     {value: 32, why: "The accumulator has 32 bits for resolution. Only the bits that reach the table decide the spurs."},
   ]}
-  explain="6.02 P − 3.92 ≥ 90 gives P ≥ 15.6, so 16 bits. A full table would hold 65,536 samples. A quarter of a sine is enough: 16,384 entries of 15 bits, which is 8 block RAMs of 16K × 2."
+  explain="6.02 P − 3.92 ≥ 90 gives P ≥ 15.6, so 16 bits. A full table would hold 65,536 samples. A quarter of a sine is enough: 16,384 entries of 15 bits, which is 240 Kb, or 7 to 8 block RAMs of 36 Kb."
 />
 
-There is a cheaper way. Add a little random noise to the phase before the cut, less than one table step. Now the error no longer repeats, and the same power spreads over the whole spectrum. That is <Term>dither</Term>. The spurs disappear into a slightly higher floor:
+There is a cheaper way. Add a little random noise to the phase before the cut, less than one table step. Now the error no longer repeats, and its power spreads over the whole spectrum. That is <Term>dither</Term>. The spurs disappear into a floor. It is not free: the added noise doubles the error power, so the total rises by 3 dB, from −55 to −52 dBc here. (The −90.4 dBc in the last line of the output is the highest *noise* bin of a 65,536-point FFT, not a spur. With fewer points it reads higher.)
 
 <Plot data={spurs} alt="Spectrum of an NCO with 10 phase bits. Without dither there are spurs at minus 61 dBc spread over the band. With phase dither the spurs are gone and the floor is flat near minus 86 dB." caption="10 phase bits, 16-bit output. Without dither: spurs near −61 dBc in this plot. With dither: a flat floor. Simulated." />
 
-Whether that is a good trade depends on what follows. A receiver looking for weak narrow signals would rather have a flat floor than a false signal. A third way uses the bits that were cut off to correct the table's output with a small multiplication. AMD's DDS Compiler offers all three under "noise shaping": none, phase dithering and Taylor series correction.
+Whether that is a good trade depends on what follows. A receiver looking for weak narrow signals would rather have a flat floor than a false signal. One that needs 60 dB of SNR over the whole band needs more phase bits. A third way uses the bits that were cut off to correct the table's output with a small multiplication. AMD's DDS Compiler offers all three under "noise shaping": none, phase dithering and Taylor series correction.
 
 ### What the output width does
 
@@ -306,7 +310,7 @@ stages     gain   last angle   error
     16  1.64676    0.0017 deg   -93.8 dB
 ```
 
-Each stage halves the remaining angle, so each one is worth 6 dB. That is the same exchange rate as a phase bit in a table, and the reason is the same.
+The last column is the RMS error over random angles, relative to the length of the vector. Each stage halves the remaining angle, so each one is worth 6 dB. That is the same exchange rate as a phase bit in a table, and the reason is the same.
 
 <Limits id="f4-cordic-gain" />
 
@@ -342,7 +346,7 @@ The angles add up to 99.88°, so the stages can reach only that far to each side
   tell="99.88 is a number worth recognizing. When a CORDIC saturates there, it turned the same way in every stage and ran out. Test angles all around the circle, not only the first quadrant: a demo that sweeps 0 to 90 degrees never shows this."
 >
 
-A CORDIC rotator is tested with the vector (19898, 0). The table shows the angle asked for and the angle it reached (simulated):
+A CORDIC rotator is tested with the vector (19898, 0). The table shows the angle asked for and the angle it reached (simulated; the 360.00 in the first row is 0 reached from just below):
 
 ```text
 asked    reached    length
@@ -388,7 +392,7 @@ make test HDL=vhdl
 | One more bit of accuracy | Twice the table | One more stage |
 | Good when | You have slices and memory to spare, which an RFSoC usually does | Slices are short, or you need angle and magnitude of a vector |
 
-Run backwards, turning a vector until $y$ is zero, a CORDIC gives you the angle and the length of any complex number. That is how phase and amplitude are usually measured in an FPGA.
+Run backwards, turning a vector until $y$ is zero, a CORDIC gives you the angle of any complex number, and its length times the same 1.6468. That is how phase and amplitude are usually measured in an FPGA.
 
 On an RFSoC there is a third choice, and you should try it first: the converter tiles have their own NCO and mixer, running at the full sample rate. Use yours for what comes after.
 

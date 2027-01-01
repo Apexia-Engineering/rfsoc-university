@@ -45,8 +45,8 @@ async def bins_in_order(dut):
         clock += 1
         if int(dut.out_valid.value):
             f, t = divmod(len(out), M)
+            assert int(dut.out_first.value) == (t == 0), f"frame {f}, clock {t}: out_first is {int(dut.out_first.value)}"
             if t == 0:
-                assert int(dut.out_first.value), f"frame {f}: out_first is low on its first word"
                 assert clock - ended[f] == 3, f"frame {f} started {clock - ended[f]} clocks after its last word, expected 3"
             assert dut.q.value.is_resolvable, (f"frame {f}, clock {t}: the output is X: some addresses were never written, "
                                                "so others were written more than once")
@@ -62,6 +62,13 @@ async def bins_in_order(dut):
 def test_corner_turn(lanes: int, m: int) -> None:
     c230lab.run(__file__, ["corner_turn"], "corner_turn", "test_wideband", parameters={"L": lanes, "M": m},
                 tag=f"corner-{lanes}-{m}", extra_env={"C230_L": str(lanes), "C230_M": str(m)})
+
+
+@pytest.mark.parametrize("duty,spectra,percent", [(1.0, 12000, 0.913), (0.05, 600, 4.082)])
+def test_scatter_follows_the_radiometer_equation(duty: float, spectra: int, percent: float) -> None:
+    s, scatter, k = ssr_fft.spectrometer(0.020, duty)
+    assert k == spectra and 100 * scatter == pytest.approx(percent, abs=0.001)
+    assert np.delete(s, 1000).std() == pytest.approx(scatter, rel=0.05)     # what the data does, not the formula
 
 
 @pytest.mark.parametrize("n,lanes", [(32, 4), (1024, 8), (4096, 16)])

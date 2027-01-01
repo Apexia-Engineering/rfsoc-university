@@ -117,6 +117,19 @@ async def mac_stalls(dut):
     assert lost > 0, "this stall is longer than the buffer; some packets had to go"
 
 
+@cocotb.test()
+async def valid_does_not_wait_for_ready(dut):
+    """AXI4-Stream: a source may not hold TVALID back until it sees TREADY, or two polite blocks wait for ever."""
+    await start(dut)                            # leaves m_tready low
+    for n in range(BEATS):
+        dut.s_tvalid.value, dut.s_tdata.value = 1, beat(n)
+        await FallingEdge(dut.clk)
+    dut.s_tvalid.value = 0
+    for _ in range(8):
+        await FallingEdge(dut.clk)
+    assert int(dut.m_tvalid.value), "a whole packet is waiting, TREADY is low, and TVALID is low too"
+
+
 @pytest.mark.parametrize("beats", [4, 128])
 def test_packetizer(beats: int) -> None:
     c230lab.run(__file__, ["packetizer"], "packetizer", "test_packetizer", parameters={"BEATS": beats},

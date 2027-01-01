@@ -68,6 +68,29 @@ def test_status_word():
     assert not spec.status() & regs.STATUS_GAP
 
 
+def test_a_flag_that_is_up_already_makes_the_soak_useless():
+    """A test that cannot fail must not pass."""
+    board, rfdc = cs.SimBoard(), cs.SimRfdc()
+    spec = cs.CasperSpectrum(board, rfdc)
+    runs, _, status = spec.soak(0.01, avg_log2=0)
+    assert not status & regs.STATUS_GAP
+    rfdc.over = True
+    with pytest.raises(RuntimeError, match="before the run"):
+        spec.soak(0.01, avg_log2=0)
+
+
+def test_the_sync_period_suits_this_fft():
+    """Two inputs at a time give the last reordering an order of 11, and no power of two is a multiple of 11."""
+    sys.path.insert(0, str(Path(cs.__file__).resolve().parents[1] / "casper-dsp"))
+    from casper_dsp import min_sync_period, reorder_orders
+    d = cs.DESIGN
+    size, inputs = d.nfft.bit_length() - 1, d.lanes.bit_length() - 1
+    assert reorder_orders(size, inputs) == [2, 2, 11]
+    need = min_sync_period(size, inputs, d.taps)
+    assert need == 180_224 and cs.SYNC_CLOCKS % need == 0 and 2**30 % need != 0
+    assert cs.SYNC_CLOCKS == 738_197_504 < 2**31            # the constant in sync_gen is a signed 32-bit number
+
+
 def test_wrong_design_is_refused():
     board = cs.SimBoard()
     board.reg["spec_id"] = 0

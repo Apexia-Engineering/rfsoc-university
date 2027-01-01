@@ -78,6 +78,8 @@ echo spidev > spi1.0/driver_override
 echo spi1.0 > /sys/bus/spi/drivers/spidev/bind
 ```
 
+This lasts until the next start and no longer. So it belongs into your start-up program, in front of everything else. `board/bind_spidev.sh` in the lab does it for all three chips, and complains if it does not find three.
+
 Both chips take 24-bit words, and the fields differ:
 
 | | Read bit | Address | Data | Order of a file |
@@ -233,7 +235,7 @@ sudo ./build/clockup /dev/spidev1 LMK04828_245.76.txt LMX2594_491.52.txt
 
 The converter's tiles began their start-up sequence when the bitstream was loaded, and at that moment the synthesizers were silent. PG269 is clear about it: start the IP only when all external clocks run and are stable. You have two ways to keep to that. Load the bitstream after the clocks, or restart the tiles from software once the clocks are up. On a board that loads its bitstream from BOOT.BIN, only the second is possible, because Linux, and with it your program, comes later.
 
-`XRFdc_StartUp(&rf, XRFDC_ADC_TILE, -1)` restarts every ADC tile, keeps its settings, and waits up to a second for it. If it returns an error, `XRFdc_GetIPStatus` tells you in which state each tile stopped, and [module 6](./06-rfdc-driver-libmetal.mdx) has the table that says what each state is waiting for. After a clock problem it is nearly always 6 to 10, and the question is which of the two synthesizers feeds that tile. On the 4x2 there is one for both ADC tiles and one for both DAC tiles.
+`XRFdc_StartUp(&rf, XRFDC_ADC_TILE, -1)` restarts every ADC tile, one after the other, keeps its settings, and waits up to a second for each. At the first tile that does not come up it gives up and returns an error, and the tiles behind it have **not been restarted**: they still show their state from before. So repair the first one that failed, and do not believe a 15 on a later one. `XRFdc_GetIPStatus` tells you in which state each tile stopped, and [module 6](./06-rfdc-driver-libmetal.mdx) has the table that says what each state is waiting for. After a clock problem it is nearly always 6 to 10, and the question is which of the two synthesizers feeds that tile. On the 4x2 there is one for both ADC tiles and one for both DAC tiles.
 
 An ADC tile of this generation calibrates itself on the way, in states 11 to 13, and PG269 gives about 63 ms for that. It is a lower limit you can use:
 
@@ -327,17 +329,18 @@ An example, written for this page.
 
 ## One owner, at boot
 
-Put both programs into one systemd service that runs once, and let everything else depend on it. `labs/spectrumd/board/rf-up.service` is such a service:
+Put both programs, and the script that makes the device files, into one systemd service that runs once, and let everything else depend on it. `labs/spectrumd/board/rf-up.service` is such a service:
 
 ```ini
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+ExecStartPre=/bin/sh /opt/rf-up/bind_spidev.sh
 ExecStart=/opt/rf-up/clockup /dev/spidev1 /opt/rf-up/LMK04828_245.76.txt /opt/rf-up/LMX2594_491.52.txt
 ExecStart=/opt/rf-up/rf_up
 ```
 
-If `clockup` fails, systemd does not run the next line, the unit is marked failed, and no service that requires it starts. `systemctl status rf-up` then shows the sentence your program printed. [Module 12](./12-capstone.mdx) builds on it.
+If one line fails, systemd does not run the next, the unit is marked failed, and no service that requires it starts. `systemctl status rf-up` then shows the sentence your program printed. [Module 12](./12-capstone.mdx) builds on it.
 
 <Ask id="c130-ask-clock-bringup" />
 
@@ -353,7 +356,7 @@ If `clockup` fails, systemd does not run the next line, the unit is marked faile
 
 | What you see | Cause | Fix |
 | --- | --- | --- |
-| `/dev/spidev1.0: No such file or directory` | No driver is bound to the SPI device, or the bus has another number | Bind it as above. Look in `/sys/bus/spi/devices` |
+| `/dev/spidev1.0: No such file or directory` | No driver is bound to the SPI device, or the bus has another number. If it worked before the last restart: the binding is gone with every start | `bind_spidev.sh` in front of `clockup`. Look in `/sys/bus/spi/devices` |
 | `nothing answers as an LMK04828` | Wrong chip select, the chip held in reset, or no power | Check the order of the chip selects. On the 4x2 the LMK's reset is MIO 7 |
 | The LMK locks, a synthesizer does not | It was calibrated before its input was stable, or the file is for another input frequency | Keep the order and the 10 ms. Decode the file (110 module 8) |
 | A tile stops in state 6 | No clock arrives at that tile | Which synthesizer feeds it? One for the ADC tiles, one for the DAC tiles |

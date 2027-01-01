@@ -14,6 +14,7 @@
 #
 # Settings, from the environment:
 #   SRC    solution (default) or rtl: whose axis_capture and dac_player to build
+#   HDL    v (default) or vhdl: in which language. Everything else in the design is Verilog
 #   PART   default xczu48dr-ffvg1517-2-e, the part in Real Digital's board file
 #   STOP   design: stop when the block design is finished, to look at it
 #   JOBS   how many runs at once (default 4)
@@ -30,6 +31,7 @@ set lab  [file normalize $here/..]
 set labs [file normalize $lab/..]
 set core [file normalize $labs/../../../capstone/rtl]
 set src  [setting SRC solution]
+set ext  [expr {[setting HDL v] eq "vhdl" ? "vhd" : "v"}]
 set part [setting PART xczu48dr-ffvg1517-2-e]
 
 # ------------------------------------------------------------------ 1. project and sources
@@ -39,7 +41,7 @@ add_files -norecurse {*}[concat \
   [glob $core/*.sv] $core/spectrum_core.v \
   $labs/build-info/hdl/axil_slave.v $labs/build-info/hdl/clock_meter.v $labs/build-info/hdl/build_info.v \
   $labs/capstone/hdl/iq_select.v $labs/capstone/hdl/rf_ctrl.v \
-  $labs/capture/$src/axis_capture.v $labs/dac-player/$src/dac_player.v $labs/dac-player/rtl/waveform_ram.v \
+  $labs/capture/$src/axis_capture.$ext $labs/dac-player/$src/dac_player.$ext $labs/dac-player/rtl/waveform_ram.v \
   $lab/usr_access.v]
 add_files -fileset constrs_1 -norecurse $lab/constraints/rf.xdc
 update_compile_order -fileset sources_1
@@ -48,6 +50,7 @@ update_compile_order -fileset sources_1
 if {[catch {exec git -C $lab rev-parse --short=8 HEAD} hash]} { set hash 00000000 }
 set dirty 1
 catch { set dirty [expr {[exec git -C $lab status --porcelain --untracked-files=no] ne ""}] }
+say "axis_capture and dac_player from $src/, .$ext"
 say "commit $hash, [expr {$dirty ? "with uncommitted changes" : "clean"}]"
 
 # --------------------------------------------------------------------------- 2. the blocks

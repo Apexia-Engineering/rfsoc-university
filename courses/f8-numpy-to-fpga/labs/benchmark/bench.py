@@ -78,7 +78,8 @@ def build_c(flags: list[str], name: str) -> ctypes.CDLL:
     out = LAB / "build"
     out.mkdir(exist_ok=True)
     lib = out / f"{name}.so"
-    subprocess.run([compiler(), *flags, "-std=c11", "-Wall", "-Wextra", "-fPIC", "-shared", str(LAB / "fir.c"), "-o", str(lib)], check=True)
+    extra = os.environ.get("CFLAGS", "").split()          # make bench CFLAGS=-mprefer-vector-width=512
+    subprocess.run([compiler(), *flags, *extra, "-std=c11", "-Wall", "-Wextra", "-fPIC", "-shared", str(LAB / "fir.c"), "-o", str(lib)], check=True)
     return ctypes.CDLL(str(lib))
 
 
@@ -115,6 +116,7 @@ def versions() -> dict:
         except subprocess.CalledProcessError:            # some compilers do not know "native"
             fast = build_c(["-O3"], "o3")
         v["C, 64-bit sum, -O3 native"] = c_version(fast, "fir_i64")
+        v["C, sum in parts, -O3 native"] = c_version(fast, "fir_parts")
         v["C, 32-bit sum, -O3 native"] = c_version(fast, "fir_i32")
     return v
 

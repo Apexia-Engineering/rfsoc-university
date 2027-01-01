@@ -127,8 +127,15 @@ class Block:
 
     @property
     def FabRdVldWords(self):
-        """Samples per fabric clock on each stream: fixed by the bitstream's wiring."""
+        """16-bit words that leave an ADC's stream in one fabric clock: fixed by the bitstream's wiring.
+        I and Q have a stream each on this device's ADCs, so this is also complex samples."""
         return self._words
+
+    @property
+    def FabWrVldWords(self):
+        """16-bit words that enter a DAC's stream in one fabric clock. I and Q share that stream, so with
+        I/Q data it is twice the number of complex samples."""
+        return self._words * (2 if self._stored["MixerMode"] == MIXER_MODE_C2R else 1)
 
     # ---- the rest
     @property
@@ -259,8 +266,9 @@ class Rfdc:
     def IPStatus(self):
         def one(t):
             on = [b for b in t.blocks if b]
-            return {"IsEnabled": int(bool(on)), "BlockStatusMask": sum(1 << b.index for b in on),
+            return {"IsEnabled": int(bool(on)),
                     "TileState": 0 if not on else STATE_DONE if t.up else STATE_CLOCK,
+                    "BlockStatusMask": sum(1 << b.index for b in on),
                     "PowerUpState": int(bool(on) and t.up),
                     "PLLState": int(bool(on) and t.source == CLK_SRC_PLL and t._pll()[0])}
         return {"ADCTileStatus": [one(t) for t in self.adc_tiles],

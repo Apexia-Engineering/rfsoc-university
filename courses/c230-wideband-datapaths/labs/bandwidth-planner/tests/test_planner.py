@@ -4,6 +4,7 @@
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -24,6 +25,13 @@ def test_memory_rates():
     assert z["raw_each"] == pytest.approx(85.33, abs=0.01)
     assert z["practical_each"] == pytest.approx(75.95, abs=0.01)
     assert z["practical_each"] < p.sample_rate_gbps(4915.2, 16, False, 1) < z["raw_each"]
+
+
+def test_how_long_a_recording_lasts():
+    text = "\n".join(p.report(p.BOARDS["rfsoc4x2"], 4915.2, 16, False, 1, 8192))
+    assert "holds 437 ms" in text               # 4 GiB at 9.83 GB/s
+    assert "UltraRAM 300 us" in text            # 80 blocks of 4096 x 72 bits
+    assert "holds 874 ms" in "\n".join(p.report(p.BOARDS["zcu208"], 4915.2, 16, False, 1, 8192))
 
 
 def test_ethernet_slots():
@@ -51,6 +59,10 @@ def test_fifo_rides_through_a_refresh():
     _, level = fifo.fill_levels(78.6432, 153.6)
     # While the memory refreshes, the FIFO takes everything that arrives: 350 ns of 9.83 bytes/ns.
     assert 3400 < level.max() < 4200
+    # Between refreshes only the periodic reads stop the memory: 60 ns of 9.83 bytes/ns.
+    t, _ = fifo.fill_levels(78.6432, 153.6)
+    quiet = (t > 2000) & (t < 7000)
+    assert level[quiet].max() == pytest.approx(60 * 9.8304, rel=0.05)
     _, over = fifo.fill_levels(150.0, 153.6)
     assert over[-1] > 5 * level.max()           # the average does not fit, so it never stops growing
 
@@ -64,3 +76,10 @@ def test_capture_check():
     stuck = c.demo("good").copy()
     stuck[5::8] = 0
     assert c.stuck_lanes(stuck) == [5]
+    clipped = c.demo("good").copy()
+    clipped[100:200] = 32764                    # the largest 14-bit value, in the top bits of 16
+    assert "0.15% of samples are at full scale" in c.check(clipped)
+    assert "nothing at full scale" in c.check(c.demo("good"))
+    # A 16-bit counter cannot see a hole of 65536 samples. The lesson says so.
+    n = np.arange(3 << 16)
+    assert c.counter_holes(np.delete(n, slice(70000, 70000 + 65536)).astype(np.uint16).astype(np.int16)) == []

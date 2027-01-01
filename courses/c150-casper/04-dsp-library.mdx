@@ -78,7 +78,7 @@ $$
 0.046 + 0.550 + 0.551 + 0.046 = 1.193
 $$
 
-More than 1, so a full-scale input *could* overflow. The script rounds up to the next power of two and divides by it. So **`pfb_fir` halves your signal**. A tone keeps 0.502 of its amplitude, which is −6.0 dB. That holds for every usual choice from 2 to 8 taps. It also suits the FFT behind it: CASPER's documents ask for an input of no more than 0.5 of <Term>full scale</Term>.
+More than 1, so a full-scale input *could* overflow. The script rounds up to the next power of two and divides by it. So **`pfb_fir` halves your signal**. A tone keeps 0.502 of its amplitude, which is −6.0 dB. With 3 to 8 taps it is always within 0.2 dB of that, as long as the block's *bin width scaling* stays at 1. Work it out again when you change something: 2 taps take 7.5 dB, and a scaling of 1.2, which [module 9](./09-capstone.mdx) uses, takes 7.6. Halving also suits the FFT behind it: CASPER's documents ask for an input of no more than 0.5 of <Term>full scale</Term>.
 
 Write the 6 dB into your calibration, and do not go looking for a fault.
 
@@ -190,7 +190,7 @@ So how large should the noise be? Count in steps of the last bit, LSB. Halving a
 
 <Limits id="c150-fft-lsb" />
 
-Now you can judge CASPER's published choice. With noise at the level of AMD's data sheet, −154 dBFS/Hz, a 1966 MHz wide band holds −61 dBFS. Through the filter and 11 halvings that leaves about 52 LSB in a 24-bit FFT, and only 0.8 in an 18-bit one. With 24 bits, halving everywhere is safe *and* costs nothing. With 18 bits it is not. That is what the extra six bits buy.
+Now you can judge CASPER's published choice. [Module 6](./06-rfdc-block.mdx) works out the converter's own noise: about 10 counts of a 16-bit word in I, and the same in Q. In a 24-bit word that is 256 times as many, 2,600 LSB. The filter bank leaves 0.45 of it, and 11 halvings take it down by another √2048 = 45. What is left is 26 LSB in a 24-bit FFT, and only 0.4 in an 18-bit one. With 24 bits, halving everywhere is safe *and* costs nothing. With 18 bits it is not. That is what the extra six bits buy.
 
 ### Where to put the ones
 
@@ -308,7 +308,7 @@ For the published design without $A$: 4 × 8 × 256 = **8192 clocks**, 33 µs. I
   explain="N/P = 128 = 2^7, so b = 7 and p = 3: the order is 7. LCM(2, 7) = 14. 4 × 14 × 128 = 7168 clocks. Now look at it again: 7168 = 7 × 1024. No power of two is a multiple of 7, so the old 2^30 is wrong for this smaller FFT."
 />
 
-That is the trap in this rule. You halve the FFT, leave `sync_gen` alone, and a period that was right becomes wrong. `sync_gen` computes its period from the numbers that *you* type into it, and the orders are one of them, `reorder_vec`. CASPER's own real-sampled design has an order of 9 (512 words in a frame, four outputs), and its period is 150,994,944 clocks, and not a power of two. It also means that a one-pulse-per-second signal fits the complex design, because 245,760,000 is exactly 30,000 × 8192, and does not fit the real one, where 36,864 clocks are needed.
+That is the trap in this rule. You halve the FFT, leave `sync_gen` alone, and a period that was right becomes wrong. `sync_gen` computes its period from the numbers that *you* type into it, and the orders are one of them, `reorder_vec`. CASPER's own real-sampled design has an order of 9 (512 words in a frame, four outputs), and its period is 150,994,944 clocks, and not a power of two. It also means that a one-pulse-per-second signal fits the complex design, because 245,760,000 is exactly 30,000 × 8192, and does not fit the real one, where 36,864 clocks are needed. That only works if the board's clocks are locked to the source of the pulse. Two free crystals drift apart by thousands of clocks in a second.
 
 And what do you see when it is wrong?
 
@@ -358,7 +358,7 @@ If you are unsure about the period, there is a safe choice that the memo allows 
 - **`n_bits`** limits the sum. Past that it wraps, and the strongest channels look weakest. Average a full-scale power of 1 over $A$ spectra, and you need $\log_2 A$ bits in front of the binary point.
 - **`bin_pt`** is the number of bits behind it. What is smaller than $2^{-\text{bin\_pt}}$ is cut off *before* it is added, in every single spectrum. Averaging does not bring it back.
 
-With the published 64 bits and a `bin_pt` of 34, the last bit is worth $10\log_{10} 2^{-34} = -102.4$ dBFS at the FFT's output, or −96.4 if you count from the input of the filter bank, which took 6 dB. Is that low enough? For a quiet input it is not, and [module 7](./07-spectrometer.mdx) shows what happens then.
+With the published 64 bits and a `bin_pt` of 34, the last bit is worth $10\log_{10} 2^{-34} = -102.4$ dBFS at the FFT's output, or −96.4 if you count from the input of the filter bank, which took 6 dB. Is that low enough? For a quiet input probably not. [Module 7](./07-spectrometer.mdx) works out what should happen then, and how to test it.
 
 <Ask id="c150-ask-first-bits" />
 
@@ -376,10 +376,10 @@ make test
 
 ```text
 18-bit FFT, 2048 points. Tone -12 dBFS in channel 300, noise -50 dBFS in all (ideal floor -83.1)
-shift schedule       tone     floor   largest other   first overflow
-0b0000000000000    -68.1    -83.1    -65.1         stage 2
-0b0010101010101    -37.6    -83.1    -32.2         stage 4
-0b0011111111111    -12.0    -83.1    -81.4         none
+shift schedule     tone     floor   largest other   first overflow
+0b00000000000    -68.1    -83.1    -65.1         stage 2
+0b10101010101    -37.6    -83.1    -32.2         stage 4
+0b11111111111    -12.0    -83.1    -81.4         none
 ```
 
 The schedule that was right for the quiet signal in the figure is wrong for this one. A schedule is never right by itself. It is right for a signal.
@@ -417,7 +417,7 @@ The schedule that was right for the quiet signal in the figure is wrong for this
 - Too few ones: false lines over a perfect floor. Too many: zeros. The first is a cliff and the second a slope.
 - Test with a strong tone at two levels. 10 dB in must be 10 dB out.
 - The sync period is a multiple of taps × LCM of the orders × N/P. Work it out again when you change the FFT.
-- `pfb_fir` takes 6 dB. That is not a fault.
+- `pfb_fir` takes 6 dB at its usual settings. That is not a fault.
 
 <Sources
   from={{}}

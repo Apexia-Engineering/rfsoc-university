@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 
+MIXER_MODE_C2R = 2                              # xrfdc.MIXER_MODE_C2R
 STAGES = [(2, "waiting for its power supplies"), (5, "adjusting its supplies"),
           (10, "waiting for a clock: no reference, or its PLL is not locked"),
           (13, "calibrating the ADC (about 63 ms in Gen 3)"),
@@ -54,7 +55,11 @@ def report(rfdc, fabric_mhz: float = 307.2, signal_mhz: float | None = None) -> 
                 b, where = tile.blocks[j], f"{name} block {j}"
                 factor = b.DecimationFactor if kind == "ADC" else b.InterpolationFactor
                 msps = b.BlockStatus["SamplingFreq"] * 1000 / factor
-                need = msps / (b.FabRdVldWords if kind == "ADC" else getattr(b, "FabWrVldWords", 8))
+                # The driver counts 16-bit words. An ADC here has one stream for I and one for Q, and a DAC
+                # takes both on one stream, so with I/Q data two of its words make one sample.
+                iq_dac = kind == "DAC" and b.MixerSettings["MixerMode"] == MIXER_MODE_C2R
+                words = b.FabRdVldWords if kind == "ADC" else b.FabWrVldWords
+                need = msps / (words / 2 if iq_dac else words)
                 fits = abs(need - fabric_mhz) < 1e-3
                 out.append(("ok" if fits else "BAD", f"{where}: {msps:.1f} MSPS complex after x{factor}, needs a {need:.1f} MHz stream clock"
                             + ("" if fits else f", but the fabric runs at {fabric_mhz} MHz")))

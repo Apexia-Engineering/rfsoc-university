@@ -108,7 +108,9 @@ def in_chip(bit_hash: str, state) -> list[str]:
 
 def board(bit_path: Path) -> dict[str, list[str]]:
     from pynq import MMIO, Overlay
-    from pynq.pl_server.global_state import bitstream_hash, global_state_file_exists, load_global_state
+    from pynq.pl_server.global_state import (bitstream_hash, global_state_file_exists,
+                                             initial_global_state_file_boot_check, load_global_state)
+    initial_global_state_file_boot_check()      # PYNQ's record outlives a power cycle. This removes it if the chip is empty
     state = load_global_state() if global_state_file_exists() else None
     found = {"this bitstream is the one in the chip": in_chip(bitstream_hash(str(bit_path)), state)}
     ol = Overlay(str(bit_path), download=False)

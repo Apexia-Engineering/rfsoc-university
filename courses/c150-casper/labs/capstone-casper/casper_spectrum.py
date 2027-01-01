@@ -34,6 +34,11 @@ import spectrum_model as model  # noqa: E402
 DESIGN = sp.Design("capstone", 4915.2, 16, True, 4096, 2, 153.6, data_bits=24, pfb_coeff_bits=18,
                    bin_width=1.2, acc_frac=46, nco=1228.8)
 
+# What sync_gen must be set to: 4096 points, 2 inputs, 4 taps, reorder_vec [2 2 11], scale 4096, acc_len 1.
+# The 11 is the order of the FFT's last reordering (module 4). The 2^30 clocks of CASPER's tutorial design
+# are not a multiple of 11, so they would be wrong here.
+SYNC_CLOCKS = 4096 * 4 * 4096 * 22 // 2                 # 738,197,504: one sync every 4.8 s at 153.6 MHz
+
 # Names in the Simulink model: what the register holds.
 REGISTERS = {
     "spec_id": "read: the constant 0x53504543",
@@ -111,8 +116,14 @@ class CasperSpectrum:
         return word
 
     def soak(self, seconds: float = 60.0, avg_log2: int = 8) -> tuple[int, float, int]:
-        """This design never stops. So let it run, and compare what it did with the clock."""
+        """This design never stops. So let it run, and compare what it did with the clock.
+
+        The FIFO flags stay up once they are up. A flag that is up before the run cannot show a gap
+        during the run, so then there is no test, and this says so instead of passing."""
         self.start(avg_log2)
+        if self._old_fifo:
+            raise RuntimeError(f"{', '.join(sorted(self._old_fifo))} was set before the run, so this run could not "
+                               "show a gap. Load the design again with the clocks running, and look at the flags first")
         self.wait()
         self.fpga.write_int("hold", 0)
         first, begin = self.fpga.read_uint("acc_cnt"), time.monotonic()

@@ -5,6 +5,7 @@
 
     python3 design_fir.py             the spec, checked at several coefficient word lengths
     python3 design_fir.py --freeze    write vectors/: coefficients, stimulus, expected output, manifest
+    python3 design_fir.py --evidence  the numbers in the lesson's gut checks: one rounding, and a test that proves little
 
 Spec: 307.2 MSPS, pass 0 to 61.44 MHz within +-0.05 dB, stop from 76.8 MHz by at least 70 dB.
 """
@@ -103,10 +104,31 @@ def build() -> dict[str, str]:
     return {**files, "manifest.json": json.dumps(manifest, indent=2) + "\n"}
 
 
+def evidence() -> None:
+    h = quantize(design(), COEF_W, COEF_FRAC)
+    half, top = 1 << (SHIFT - 1), 2 ** (Y_W - 1)
+    x = np.rint(0.9 * top * np.cos(2 * np.pi * 40.0 / FS * np.arange(20000))).astype(np.int64)
+    exact = np.convolve(x, h)[1200 : len(x)]
+    err = ((exact + half) >> SHIFT) - exact / 2.0**SHIFT
+    print(f"40 MHz tone, samples {len(err)}   error rms {np.sqrt(np.mean(err**2)):.3f}   "
+          f"mean {round(float(err.mean()), 3) + 0.0:.3f}   largest {np.abs(err).max():.3f}")
+    for size in (top // 10, top):
+        x = np.random.default_rng(1).integers(-size, size + (size < top), 10000)
+        y = (np.convolve(x, h)[: len(x)] + half) >> SHIFT
+        wrapped = (y + top) % (2 * top) - top                  # a model that forgets to saturate
+        bad = int(np.sum(wrapped != np.clip(y, -top, top - 1)))
+        print(f"{len(x)} random samples, largest input {np.abs(x).max()}, largest sum {np.abs(y).max()}: {bad} mismatches")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--freeze", action="store_true")
-    if ap.parse_args().freeze:
+    ap.add_argument("--evidence", action="store_true")
+    args = ap.parse_args()
+    if args.evidence:
+        evidence()
+        return
+    if args.freeze:
         VECTORS.mkdir(exist_ok=True)
         for name, text in build().items():
             (VECTORS / name).write_text(text)

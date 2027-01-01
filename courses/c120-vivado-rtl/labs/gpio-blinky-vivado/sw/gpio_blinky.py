@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 """Drive the module 2 design from PYNQ. On the board:
 
-    sudo -E python3 gpio_blinky.py         (from a shell where the PYNQ environment is active)
+    python3 gpio_blinky.py         (as root, in PYNQ's environment: sudo -i, then cd /home/xilinx)
 """
 import time
 

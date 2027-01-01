@@ -5,7 +5,7 @@
 // pl_clk and fab_clk must be related: fab_clk comes from an MMCM fed by pl_clk.
 
 module sysref_capture #(
-    parameter int FAB_STAGES = 2
+    parameter int FAB_STAGES = 2  // 2 or more
 ) (
     input  logic pl_clk,
     input  logic fab_clk,
@@ -14,7 +14,7 @@ module sysref_capture #(
     output logic sysref_rise
 );
 
-    // One flip-flop, in the input pad, so its setup and hold times never move between builds.
+    // One flip-flop, in the input pad, so the path of the data is the same in every build.
     (* IOB = "TRUE" *) logic captured = 1'b0;
     logic [FAB_STAGES-1:0] pipe = '0;
     logic last = 1'b0;

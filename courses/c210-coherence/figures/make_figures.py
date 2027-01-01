@@ -80,7 +80,7 @@ def runs():
     rng = np.random.default_rng(9)
     n = np.arange(1, 31)
     base = 41.0
-    slips = rng.choice([0, 0, 0, 1, -1], len(n))
+    slips = rng.choice([0, 0, 1, 1, 2], len(n))           # channel 4 is armed after channel 0: same edge, one later, two later
     loose = [rx.wrap(base + nco_words.slip_deg(2000.0, s / 7.68) + rng.normal(0, 0.1)) for s in slips]
     tight = base + rng.normal(0, 0.1, len(n))
     return {"settings": "NCO 2000 MHZ · SYSREF 7.68 MHZ · 30 RESTARTS",

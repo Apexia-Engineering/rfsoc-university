@@ -65,3 +65,5 @@ def test_load_times():
     assert bits / 25e6 == pytest.approx(11.02, abs=0.01)
     assert bits / (32 * 200e6) * 1000 == pytest.approx(43.0, abs=0.1)
     assert bits // 8 == 34_437_356
+    printed = bitinfo.times(bits)
+    assert "18.4 s" in printed and "11.0 s" in printed and "43.0 ms" in printed

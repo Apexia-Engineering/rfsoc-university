@@ -53,7 +53,10 @@ def judge(f: dict[str, str], board: str = "") -> list[tuple[str, str]]:
         elif wns > 0.6 * got and got < 10:
             out.append(("LOOK", f"WNS is {100 * wns / got:.0f} % of the period: read exceptions.rpt, real logic is rarely that quick"))
         if f.get("constraints_met") == "0" and wns >= 0 and whs >= 0:
-            out.append(("STOP", "setup and hold pass, yet the report says constraints are not met: look at pulse width and bus skew"))
+            out.append(("STOP", "setup and hold pass, yet the report says constraints are not met: look at pulse width"))
+    if count("bus_skew_violations"):            # report_timing_summary never mentions these
+        n = count("bus_skew_violations")
+        out.append(("STOP", f"{n} bus skew limit{'s' if n > 1 else ''} missed, and the timing summary does not show it: see bus_skew.rpt"))
     if count("cdc_critical"):
         out.append(("STOP", f"{count('cdc_critical')} critical clock crossings in cdc.rpt"))
     if count("methodology_critical"):

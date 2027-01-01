@@ -43,6 +43,8 @@ async def matches_the_sum_of_magnitudes(dut):
             await FallingEdge(dut.aclk)
             if int(dut.out_valid.value):
                 got.append(int(dut.out_trig.value))
+            elif k > 20:                            # a capture block starts on out_trig alone
+                assert int(dut.out_trig.value) == 0, f"level {level}: a trigger from a clock whose data was not valid"
         dut.in_valid.value = 0
         for _ in range(20):
             await FallingEdge(dut.aclk)

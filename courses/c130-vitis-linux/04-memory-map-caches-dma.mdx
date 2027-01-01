@@ -120,7 +120,7 @@ There are exactly two operations to bring them together, and each is for one dir
 
 ### What each mistake looks like
 
-The lab has a model of the cache, the DDR and the DMA, and it runs AMD's real DMA driver on top. The test receives two blocks. Before each, the program fills the buffer with `0xDEADBEEF`, and the PL sends a counter: the first block starts at `0x00010000` and the second at `0x00020000`.
+The lab has a model of the cache, the DDR and the DMA, and it runs AMD's real DMA driver on top. The test receives two blocks into the same buffer. Before the first one, and only then, the program fills the buffer with `0xDEADBEEF`. The PL sends a counter: the first block starts at `0x00010000` and the second at `0x00020000`.
 
 ```bash
 cd courses/c130-vitis-linux/labs/dma-coherency
@@ -138,6 +138,19 @@ python3 show.py
 Simulated: this model is strict and lets every cache effect that may happen, happen. A real chip shows the same patterns, but not every time.
 
 Learn the patterns, because each has its own fingerprint. `0xDEADBEEF` is what the **program** wrote, so you look at the cache's copy. Data that is one block behind means that the copy is from the last time you read. And the last row is the trap: a program that only reads gets the first block right, because there was no copy yet.
+
+Now fill the buffer before **every** block, as a test should. Then the two ways to be wrong look the same:
+
+```bash
+python3 show.py a53 mistake after again
+```
+
+```text
+block 1     256 of 256 words wrong, from word 0 to 255. Word 0 is 0xDEADBEEF, should be 0x00010000
+block 2     256 of 256 words wrong, from word 0 to 255. Word 0 is 0xDEADBEEF, should be 0x00020000
+```
+
+It is the same for `none` and for `before`. Your pattern is the newest thing in the cache, so it is what you read, or it is what gets written over the samples. So a pattern in **every** round proves that a call is missing, and a pattern in the **first** round only tells you which one. Use the first to find out whether you have a problem, and the second to find out where.
 
 <GutCheck
   id="c130-gut-one-behind"
@@ -265,7 +278,7 @@ So a program with a small data set fails, and the same program with large data w
 
 Is there a quick way to be certain? Yes, and it takes ten seconds. Stop the program and read the buffer twice with the debugger, once with the A53 selected and once with the `PSU` target. AMD documents that the first shows what the core sees, with its caches, and the second shows physical memory. If the two differ, you have found it.
 
-<FieldNote>Do not test a DMA with zeros, and do not test it once. Fill the buffer with 0xDEADBEEF before each transfer, send a counter from the PL, start it at a different value every time, and run twenty rounds. Each kind of mistake then has its own face. With a sine wave they all look like a sine wave.</FieldNote>
+<FieldNote>Do not test a DMA with zeros, and do not test it once. Fill the buffer with 0xDEADBEEF before each transfer, send a counter from the PL, start it at a different value every time, and run twenty rounds. Then your own pattern means a missing cache call, whole lines of an older counter mean a copy that was fetched too early, and a jump inside a line means lost samples, which no cache call will repair. With a sine wave they all look like a sine wave.</FieldNote>
 
 ### Lab: stream_dma.c
 
@@ -284,7 +297,7 @@ cd ../dma-loop-vivado && make test            # Vivado: the loopback design
 cd ../vitis-apps && make dma && make run PROGRAM=dma BIT=../dma-loop-vivado/build/dma_loop_wrapper.bit
 ```
 
-Write down what the real chip does with "before only" and "none". Nobody can tell you the exact counts in advance, and that is the lesson: these mistakes are possible at every transfer and certain at none.
+Before you look, say what you expect. This program writes a pattern into the buffer before every round, and its 16 KB fit many times over into the 1 MB cache. So "none" and "after" should be wrong in every round, or very nearly: the pattern is still in the cache when it does its damage. "Before" is the one that nobody can predict, because it depends on what the processor happens to fetch ahead. If it comes out with 0 of 20, you have not proved that it is right. You have a bug that waits for another day.
 
 <Ask id="c130-ask-dma-stale" />
 
@@ -312,7 +325,7 @@ It prints the ranges, and a line such as `r5.elf and big.elf both use 0x100000 t
 ## Check your work
 
 - [ ] `make test` passes in `labs/dma-coherency` and in `labs/addr-check`.
-- [ ] You can name the missing call from the first wrong word: the program's own pattern, or the last block.
+- [ ] You can name the missing call from the first wrong word, when the buffer was filled once at the start: the program's own pattern, or the last block.
 - [ ] You can say how many words are damaged when a buffer starts 48 bytes into a line, at each end. (4 and 12.)
 - [ ] With a board: `stream_dma: 20 rounds, no wrong word`.
 

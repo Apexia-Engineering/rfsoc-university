@@ -55,6 +55,19 @@ def test_nco_phase_moves_the_intercept_not_the_slope():
     assert slope.intercept_deg == pytest.approx(65, abs=0.02)
 
 
+def test_how_close_the_closest_tones_must_be():
+    """64 samples at 4915.2 MSPS are 13.02 ns, so 38.4 MHz is the widest gap that still tells +64 from -64."""
+    limit = 64 * skew.sample_ps(4915.2)
+    for gap, good in ((38.3, True), (38.5, False)):
+        f = [200.0, 200.0 + gap, 900.0]
+        late = skew.wrap(-skew.degrees(-0.97 * limit, np.array(f)))
+        if good:
+            assert skew.phase_slope(f, late, limit).skew_ps == pytest.approx(-0.97 * limit, abs=1e-3)
+        else:
+            with pytest.raises(ValueError, match="ambiguous"):
+                skew.phase_slope(f, late, limit)
+
+
 def test_refuses_to_guess_when_tones_are_too_far_apart():
     with pytest.raises(ValueError, match="ambiguous"):
         s.phase_slope([200, 700, 1200], [0, 0, 0], 64 * T1)

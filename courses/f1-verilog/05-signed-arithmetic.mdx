@@ -46,7 +46,7 @@ A number in the code can carry its size, its base and its sign:
 | `8'sd100` | 8 bits, **signed**. Note the `s` |
 | `-8'sd8` | Minus 8, signed |
 | `100` | 32 bits, **signed** |
-| `'0`, `'1` | All zeros, all ones, as wide as needed |
+| `'0`, `'1` | All zeros, all ones, as wide as needed, and **unsigned** |
 
 Keep an eye on the second column. Much of this module is about what the missing `s` in the first row does.
 
@@ -109,6 +109,10 @@ Icarus and Verilator agree on every line, because these are the rules of the lan
 
 An arithmetic expression is signed only if **every** operand in it is signed. One unsigned operand, anywhere, and the whole expression is calculated as unsigned. That includes the parts that were signed a moment ago.
 
+"Anywhere" includes both results of a `?:`. So `y16 = valid ? a : 8'd0;` gives 248 for an `a` of −8, because the `8'd0` that is *not* chosen is unsigned. Write `8'sd0`, or `'sd0`.
+
+Two things do not count as operands here. One is the amount of a shift: `a >>> n` keeps its sign when `n` is unsigned. The other is the **left-hand side**. `y16` is declared signed in line 6, and it does not help. The destination decides how wide the sum is done, never whether it is signed.
+
 - **Line 3** adds zero, and the result changes from −4 to 124. `8'd0` is unsigned, so `a` is read as 248 and `>>>` shifts in zeros. Adding nothing broke it.
 - **Line 6** multiplies by an unsigned 3. So −8 is read as 248, and 248 × 3 = 744.
 - **The comparisons**: `a < u` asks "is 248 less than 3?". `a < 1` works, because a plain `1` is signed. `a < 8'd1` does not.
@@ -131,6 +135,8 @@ Before anything is calculated, the tool looks for the widest thing in the expres
 - **Line 8** is right by luck. The plain `2` is 32 bits wide, so everything is done in 32 bits.
 
 Lines 8 and 9 look the same to a reader, and differ by 128.
+
+A **comparison** has no left-hand side to rescue it. Take two unsigned 8-bit numbers, `p` = 200 and `q` = 100. `p + q > 8'd250` is *false*, because everything in it is 8 bits wide and 300 has become 44. `p + q > 250` is true, because a plain `250` is 32 bits wide. The same thing happens inside `{ }`: `{p + q}` is 44, even if you assign it to 9 bits. Alarms, limits and "is there room in the buffer" checks are where this one hides.
 
 The safe habit is to give every intermediate result a name and a width:
 
@@ -269,7 +275,7 @@ Notice the `s` in every literal. Leave one out and rule 1 turns the whole compar
 
 The product of a 16-bit sample and a Q2.14 gain has 14 bits after the point, and you keep none of them. What you do with them matters more than it seems.
 
-**Cutting them off** always moves the result down, towards minus infinity, by anything from 0 to just under 1 output step. On average that is half a step. **Rounding** adds half a step first and then cuts. The error is now between −½ and +½, and it averages to zero.
+**Cutting them off** always moves the result down, towards minus infinity, by anything from 0 to just under 1 output step. On average that is half a step. **Rounding** adds half a step first and then cuts. The error is now between −½ and +½, and for an ordinary gain it averages to zero.
 
 $$
 y = \left\lfloor \frac{x g + 2^{13}}{2^{14}} \right\rfloor
@@ -305,6 +311,8 @@ rounded    mean +0.002   smallest -0.500   largest +0.500   (output steps)
 
 Half a step sounds like nothing. But it is the *same* half step in every sample, so it is a constant offset, and a constant is a line at 0 Hz in the spectrum.
 
+<FieldNote>Rounding has a small bias of its own. A result that lies exactly half-way between two steps always goes up here. With random gains that is rare: about one product in two thousand. With a gain of exactly 0.5 it is every odd sample, and the average error becomes +0.25 steps. If that matters, send half of the ties up and half down, by rounding them to the nearest even number. That is what NumPy's own `np.round` does, so do not use it as the model for a block that rounds ties up. [F4](../f4-dsp-for-fpgas) compares the two.</FieldNote>
+
 <NumericAnswer
   id="f1-trunc-dc"
   title="How big is the line?"
@@ -338,7 +346,7 @@ Two habits make a model like this useful. It works in `int64`, so nothing in it 
 - **`integer`** is the older name for a 32-bit signed number whose bits may also be X.
 - **`reg signed [15:0]`** and **`wire signed [15:0]`** are `logic signed [15:0]`.
 
-Look at the ports first when you connect an older block. A module that treats its data as signed inside may have ports with no `signed` on them. That is harmless as long as the widths match. When they do not, the port fills with zeros and not with the sign.
+Look at the ports first when you connect an older block. A module that treats its data as signed inside may have ports with no `signed` on them. That is harmless as long as the widths match. When they do not, the side that *drives* the connection decides what fills the gap. Your signed 8-bit signal on a wider unsigned input still arrives with its sign, because your signal is the driver. But an unsigned 8-bit output of the old block, on your signed 16-bit wire, is filled with zeros, and −8 comes out as 248. Check the outputs first.
 
 ## Lab: an average and a gain
 

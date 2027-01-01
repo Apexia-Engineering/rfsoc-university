@@ -57,7 +57,7 @@ LMX2594_491.52.txt: 245.76 MHz in -> phase detector 24.576 -> N 320 -> VCO 7864.
 
 Check the second line by hand once. 24.576 × 320 = 7864.32, and 7864.32 / 16 = 491.52. Then ask the two questions a data sheet answers: does the <Term>VCO</Term> reach that frequency (7.5 to 15 GHz, yes), and may it run that fast with this divider (up to 11.5 GHz when dividing by 8 or more, yes)?
 
-The files are part of the PYNQ installation on the board, in the folder `xrfclk` of its Python environment. On the board, `make board` decodes the ones it finds there. On a laptop, they are in the RFSoC-PYNQ repository under `boards/RFSoC4x2/packages/tics`.
+The files are part of the PYNQ installation on the board, in the folder `xrfclk` of its Python environment. On the board, `make board` decodes all the files it knows there. Expect `PROBLEM` lines: PYNQ also installs four LMX2594 files for older boards such as the ZCU111. They are made for a 122.88 MHz input, and your board has 245.76. On a laptop, they are in the RFSoC-PYNQ repository under `boards/RFSoC4x2/packages/tics`.
 
 ### A file that does not make its name
 
@@ -136,7 +136,25 @@ R36 is N: `0x140` is 320 and `0x190` is 400. R75 holds the code of the output di
 
 Ask for 500 MHz and it refuses: `no integer setting makes 500.0 MHz from a 24.576 MHz phase detector; use TICS Pro`. 500 MHz needs a fractional N or a different input, and both change more than the program edits.
 
-Copy the finished file into the `xrfclk` folder on the board and load it:
+Now look before you copy. The `xrfclk` folder on the board **already has** a file called `LMX2594_409.6.txt`. It is one of those for older boards. This is what it would do with your 245.76 MHz:
+
+```text
+LMX2594_409.6.txt: 245.76 MHz in -> phase detector 245.760 -> N 80 -> VCO 19660.80 -> /24 -> A 819.2000 MHz, B 819.2000 MHz
+  PROBLEM: the VCO would have to run at 19660.80 MHz; its range is 7500 to 15000. Is the input really 245.76 MHz?
+  PROBLEM: dividing by 24 needs a VCO at or below 11500 MHz, not 19660.80
+  PROBLEM: the name says 409.6 MHz, output A makes 819.2000 MHz (+1000000 ppm)
+  PROBLEM: the name says 409.6 MHz, output B makes 819.2000 MHz (+1000000 ppm)
+```
+
+No VCO reaches 19.7 GHz, so the chip would not lock. And `set_ref_clks` would not complain, because a file with the right name was there. So put yours in its place, as root in PYNQ's environment, and keep the old one under an ending that PYNQ does not read:
+
+```bash
+cd "$(python3 -c 'import os, xrfclk; print(os.path.dirname(xrfclk.__file__))')"
+mv LMX2594_409.6.txt LMX2594_409.6.orig
+cp /path/to/your/LMX2594_409.6.txt .
+```
+
+Then load it:
 
 ```python
 import xrfclk
@@ -159,7 +177,7 @@ Two traps in the file format, both in how PYNQ reads it:
   lines={[
     "Write the plan: input, phase detector, N, VCO, output divider, each against the data sheet",
     "Make the register file and decode it again with tics.py",
-    "Copy it into the xrfclk folder, and restart the kernel",
+    "Put it into the xrfclk folder in place of PYNQ's file of that name, and restart the kernel",
     "xrfclk.set_ref_clks(lmk_freq=245.76, lmx_freq=409.6)",
     "tile.DynamicPLLConfig(1, 409.6, 4915.2) on every tile",
     "Measure a signal that has its own reference",
@@ -278,6 +296,7 @@ loopback, DAC_A at 1300.00 MHz  capture reads 1300.00 MHz
 | --- | --- | --- |
 | `RuntimeError: Frequency ... MHz is not valid.` | No file with that number in its name, or the kernel read the folder before you added it | Check the name, restart the kernel |
 | A tile stays in state 6 | The synthesizer does not run or did not lock | `init_rf_clks()` again, then decode the file |
+| No error from `set_ref_clks`, and the tiles stay in state 6 after you made a new file | PYNQ's own file of that name was sent, made for another board | `make board` shows what is in the folder. Replace the file, restart the kernel |
 | It locks on most power-ups, not on all | Possibly the VCO calibration, which PYNQ starts without the pause TI asks for | Call `init_rf_clks()` a second time |
 | Everything reads a constant number of ppm off | The reference is not the frequency you told the tile | Decode the file, compare it with `DynamicPLLConfig` |
 | A new file does nothing at all | Lower-case digits, or lines in another order | `tics.py` names the line |

@@ -199,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tile", type=float, default=4915.2, help="sample rate to check against, MSPS (default 4915.2)")
     ap.add_argument("--fabric", type=float, default=307.2, help="fabric clock to check against, MHz (default 307.2)")
     ap.add_argument("--external", action="store_true", help="switch the reference to SMA J11")
-    ap.add_argument("--board", action="store_true", help="program the CLK104 (needs PYNQ on the ZCU208, as root)")
+    ap.add_argument("--board", action="store_true", help="program the CLK104 (needs PYNQ on the ZCU208 or ZCU216, as root)")
     ap.add_argument("--ppm", type=float, help="reference error in parts per million")
     ap.add_argument("--rf", type=float, default=1000.0, help="tone frequency in MHz for --ppm (default 1000)")
     a = ap.parse_args(argv)
