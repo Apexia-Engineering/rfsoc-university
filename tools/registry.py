@@ -10,7 +10,7 @@
 
 Sources: courses/<course>/limits.yaml, courses/<course>/questions.yaml,
 glossary/*.yaml (shared terms) and courses/<course>/glossary.yaml (terms only that course needs).
-Each file is a list of entries. STYLE.md, "Judging results", says how to write them.
+Each file is a list of entries. A large course may split one into limits-a.yaml, limits-b.yaml and so on. STYLE.md, "Judging results", says how to write them.
 lessons.json holds each lesson's title and front matter for the reference pages.
 """
 from __future__ import annotations
@@ -119,9 +119,9 @@ def collect() -> tuple[dict, list[str]]:
         if not folder.is_dir():
             continue
         pre = prefix(cid)
-        for e in read(folder / "glossary.yaml") if (folder / "glossary.yaml").exists() else []:
+        for e in (e for f in sorted(folder.glob("glossary*.yaml")) for e in read(f)):
             add_term(f"{cid}/glossary.yaml:{e.get('id')}", e)
-        for e in read(folder / "limits.yaml") if (folder / "limits.yaml").exists() else []:
+        for e in (e for f in sorted(folder.glob("limits*.yaml")) for e in read(f)):
             where = f"{cid}/limits.yaml:{e.get('id')}"
             if not clean(where, e, LIMIT_KEYS, ("id", "quantity", "zones", "basis", "why", "lesson")):
                 continue
@@ -152,7 +152,7 @@ def collect() -> tuple[dict, list[str]]:
                 errs.append(f"{where}: a datasheet limit needs a source")
             lesson_ok(where, e, cid)
             out["limits"][e["id"]] = {**e, "course": cid}
-        for e in read(folder / "questions.yaml") if (folder / "questions.yaml").exists() else []:
+        for e in (e for f in sorted(folder.glob("questions*.yaml")) for e in read(f)):
             where = f"{cid}/questions.yaml:{e.get('id')}"
             if not clean(where, e, QUESTION_KEYS, ("id", "level", "question", "answer", "weak", "lesson")):
                 continue
