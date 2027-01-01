@@ -9,9 +9,10 @@ from pathlib import Path
 import cocotb
 import pytest
 from cocotb.clock import Clock
+from cocotb.triggers import RisingEdge
 
 import f7lab
-from axi_bfm import OKAY, RESP, SLVERR, AxiMaster, reset
+from axi_bfm import OKAY, RESP, SLVERR, AxiMaster, reset, val
 
 LAB = Path(__file__).resolve().parent.parent
 
@@ -79,6 +80,37 @@ async def reader_that_stalls(dut):
     await m.write(0x0, data)
     out = await m.read_many([0x0, 0x400], 128, in_flight=2, stall=0.5)
     assert out[0][0] + out[1][0] == data
+
+
+@cocotb.test()
+async def more_reads_than_the_queue_holds(dut):
+    """A master that asks for twelve bursts ahead. Ready has to go low before an address is lost."""
+    m = await start(dut)
+    data = words(96, seed=10)
+    await m.write(0x0, data)
+    out = await m.read_many([32 * i for i in range(24)], 4, in_flight=12)
+    assert [d for burst in out for d in burst[0]] == data
+
+
+@cocotb.test()
+async def the_response_waits(dut):
+    """bvalid stays until the master takes it, however long that is."""
+    m = await start(dut)
+    dut.s_axi_awaddr.value, dut.s_axi_awlen.value, dut.s_axi_awvalid.value = 0, 0, 1
+    dut.s_axi_wdata.value, dut.s_axi_wstrb.value, dut.s_axi_wlast.value, dut.s_axi_wvalid.value = 5, 0xFF, 1, 1
+    seen = []
+    for _ in range(30):
+        await RisingEdge(dut.aclk)
+        for ch in ("aw", "w"):
+            if val(getattr(dut, f"s_axi_{ch}ready")):
+                getattr(dut, f"s_axi_{ch}valid").value = 0
+        seen.append(val(dut.s_axi_bvalid))
+    assert 1 in seen, "no response"
+    assert all(seen[seen.index(1):]), "bvalid went away before bready came"
+    dut.s_axi_bready.value = 1
+    await RisingEdge(dut.aclk)
+    dut.s_axi_bready.value = 0
+    assert (await m.read(0, 1))[0] == [5]
 
 
 @cocotb.test()

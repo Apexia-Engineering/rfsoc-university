@@ -349,7 +349,7 @@ At a depth of 64 it runs, at 90 % of the speed. Behind an RF-ADC, which cannot p
 <NumericAnswer
   id="c140-min-depth"
   title="A longer block"
-  prompt="You change the block length to 256 samples. What is the smallest depth of `late` at which the hardware does not stop for good? Both writes in `split` happen in the same clock."
+  prompt="You change the block length to 256 samples. What is the smallest depth of `late` at which the hardware does not stop for good? Both writes in `split` happen in the same clock, and `average` can finish a mean while it waits for the next sample."
   answer={256}
   tolerance={0.1}
   unit="samples"
@@ -387,6 +387,55 @@ depth 128    most held at once 70    samples per clock 1.000
 ```
 
 </GutCheck>
+
+### One loop for each process
+
+Look at the code of the three processes at the end of this page. Each has one loop, and it runs over the whole run. The obvious way to write `average` is another one: a loop over blocks, and inside it a loop over 64 samples. Both give the same values. They do not run at the same speed.
+
+<GutCheck
+  id="c140-gut-nested-loops"
+  title="A deeper FIFO, the same speed"
+  ask="Somebody wrote `average` and `subtract` with a loop inside a loop. C simulation passes, every inner loop has an II of 1, and nothing deadlocks. Behind a converter, samples go missing. The plan is to make `late` deeper, as far as 1024. Good plan?"
+  call="wrong"
+  callWhy={{
+    believe: "Follow the last column down. At which depth does it stop getting better, and what would 1024 change?",
+    check: "The table is the check. What kind of number is 0.941, when a block has 64 samples?",
+  }}
+  reasons={[
+    "0.941 is 64 / 68: after each block the inner pipeline runs empty and starts again, and in those 4 clocks nobody reads",
+    {text: "`late` is still too shallow", why: "From a depth of 72 on, the speed does not move. At a depth of 1024 it never holds more than 66 samples."},
+    {text: "The II of the inner loop cannot be 1", why: "It is 1. 64 samples take 64 clocks. The time is lost between two runs of the loop, and no II describes that."},
+  ]}
+  reason={0}
+  tell="Turn the rate into a fraction with the block length on top, and the pause stands in the denominator. A FIFO helps when somebody is late now and then. This process is late after every block, so the FIFO in front of it fills, whatever its depth. In a dataflow region I count the word `for` in each process. Two of them means: either the tool has made one loop out of them, or I pay at every turn of the outer one. Here it cannot, because `mean.write` stands between the two."
+>
+
+```cpp
+for (int b = 0; b < blocks; b++) {
+  ap_int<22> sum = 0;
+  for (int n = 0; n < BLOCK; n++) {
+#pragma HLS PIPELINE II=1
+    sum += early.read();
+  }
+  mean.write((sum + BLOCK / 2) >> 6);
+}
+```
+
+`python3 rate.py --pause 4`, for a pipeline that needs 4 clocks to run empty and start again:
+
+```text
+depth of late   samples per clock
+           64   0.901
+           72   0.941
+           80   0.941
+          128   0.941
+```
+
+</GutCheck>
+
+AMD's guide gives the price of a nest: a clock to go in, a clock to come out, and the whole depth of the inner pipeline. If there is nothing between the two loops, Vitis HLS makes one loop of them by itself. That is called <Term>flattening</Term>, and `#pragma HLS LOOP_FLATTEN` asks for it. If there is something, move it inside, behind an `if`, as the lab does.
+
+The single loop has a trap of its own. A pipeline in Vitis HLS stands still when its input is empty, and everything inside it stands still too. That is the style `stp`, the default. So `average` takes sample 64, and the mean is a few stages from the exit. The next sample does not come, because `split` waits for room in `late`. Now the mean never gets out, and the design is stuck again, at a depth of 64. `style=flp` on the pipeline cures it: the stages that hold a value go on, and the pipeline empties itself. AMD calls that flushing. A few more places in `late`, one for each stage, cure it as well. Our threads cannot show you this one. Co-simulation can.
 
 With Vitis there are two aids. `cosim.enable_dataflow_profiling=true` makes co-simulation report how full each stream got. And if a design stops and you do not know why, set `syn.dataflow.override_user_fifo_depth` to a very large number for one run. If it still stops, depth is not the cause.
 
@@ -458,17 +507,18 @@ Try `make fifo DEPTH=62` and `DEPTH=63` too, and see the edge with your own eyes
 | A constant such as `1.0` becomes −1 | The type ends just below it | One more bit in front, or a constant of 32767/32768 |
 | `make fifo` stops with another stream `FULL` | Two paths meet somewhere else too | Follow the circle from that stream |
 | `ERROR: read from empty stream` in C simulation | A process reads more than was written | Count reads and writes for one run |
+| The depth is enough and the input still pauses in every block | A loop inside a loop | One loop over the whole run |
 
 ## What to remember
 
-- `ap_fixed<W, I>`: I counts the bits before the point, sign included.
-- The defaults cut and wrap. Cutting is an offset of half a step, each time.
-- Only storing loses bits. In a loop, that is once for every turn.
+- `ap_fixed<W, I>`: I counts the bits before the point, sign included. The defaults cut and wrap.
+- Only storing loses bits. Cutting is an offset of half a step each time, and in a loop that is once for every turn.
 - +1.0 in Q1.15 is −1. In a spectrum, that is a comb of equal lines.
 - Streams are endless in C simulation and two deep in hardware.
 - Where paths split and meet, the short one must hold what the long one delays.
+- One loop for each process. A loop inside a loop pauses after every block, and no FIFO makes up for it.
 
 <Sources
   from={{}}
-  note={<>AMD UG1399: <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Overview-of-Arbitrary-Precision-Fixed-Point-Data-Types">Overview of Arbitrary Precision Fixed-Point Data Types</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Quantization-Modes">Quantization Modes</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Overflow-Modes">Overflow Modes</a> (the lab checks their examples), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/HLS-Stream-Library">HLS Stream Library</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/C-Modeling-and-RTL-Implementation">C Modeling and RTL Implementation</a> (the depth of 2), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Cosim-Deadlock-Detection">Cosim Deadlock Detection</a> (the report), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Dataflow-Configuration">Dataflow Configuration</a> and <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Co-Simulation-Configuration">Co-Simulation Configuration</a>.</>}
+  note={<>AMD UG1399: <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Overview-of-Arbitrary-Precision-Fixed-Point-Data-Types">Overview of Arbitrary Precision Fixed-Point Data Types</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Quantization-Modes">Quantization Modes</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Overflow-Modes">Overflow Modes</a> (the lab checks their examples), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/HLS-Stream-Library">HLS Stream Library</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/C-Modeling-and-RTL-Implementation">C Modeling and RTL Implementation</a> (the depth of 2), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Cosim-Deadlock-Detection">Cosim Deadlock Detection</a> (the report), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Loop_flatten">Loop_flatten</a> (what a nest costs), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Flushing-Pipelines-and-Pipeline-Types">Flushing Pipelines and Pipeline Types</a> (<code>stp</code> and <code>flp</code>), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Dataflow-Configuration">Dataflow Configuration</a> and <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Co-Simulation-Configuration">Co-Simulation Configuration</a>.</>}
 />

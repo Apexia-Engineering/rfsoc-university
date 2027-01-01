@@ -52,7 +52,7 @@ def overflow() -> dict:
 
 
 def columns(avg: np.ndarray, width: int = 8) -> tuple[np.ndarray, np.ndarray]:
-    """Passband levels in display order, the largest of every `width` bins; zeros drawn at -140."""
+    """Passband levels in display order, the mean power of every `width` bins; zeros drawn at -140."""
     s = sm.spectrum(avg)
     keep = s.passband
     f, p = s.mhz[keep], 10 ** (s.dbfs[keep] / 10)

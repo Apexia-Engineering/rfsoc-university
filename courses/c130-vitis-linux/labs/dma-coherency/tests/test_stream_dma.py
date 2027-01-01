@@ -47,6 +47,12 @@ def test_a_buffer_that_shares_a_line_is_refused(dma, offset):
     assert "bad buffer" in dma("neighbour", offset).stdout, "data at both ends of this buffer would be lost"
 
 
+def test_a_buffer_that_ends_inside_a_line_is_refused(dma):
+    """aligned(64) takes care of the start and does nothing about the end."""
+    assert dma("length", 1000).stdout.count("bad buffer") == 2, "the last line is shared with whatever the linker puts there"
+    assert "bad buffer" not in dma("length", 1024).stdout
+
+
 def test_a_silent_stream_ends_in_a_timeout(dma):
     r = dma("trouble", "none")
     assert "timeout" in r.stdout, r.stderr

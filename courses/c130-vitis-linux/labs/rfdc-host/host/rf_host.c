@@ -3,6 +3,7 @@
 //
 // Runs the application's rf.c against the register model, in a world you choose.
 //   rf_host status [no-clock|no-lock|reset|off]
+//   rf_host missing                      is ADC tile 1 running? This design does not have one
 //   rf_host tune adc|dac MHZ [off]
 //   rf_host naive adc|dac MHZ [off]      the driver calls alone, with no check before or after
 //   rf_host late-zone MHZ                DAC: set the mixer first and the Nyquist zone afterwards
@@ -32,6 +33,14 @@ static void start(XRFdc *rf, const char *how) {
         for (u32 type = 0; type < 2; type++) XRFdc_Shutdown(rf, type, 2);
 }
 
+// What any earlier function leaves on the stack. Here it is the worst it can be: fifteens, which a tile
+// that runs would show as well.
+__attribute__((noinline)) static void leave_fifteens(void) {
+    volatile u32 junk[1024];
+    for (u32 i = 0; i < 1024; i++) junk[i] = 15;
+    (void)junk[0];
+}
+
 int main(int argc, char **argv) {
     static XRFdc rf;
     const char *what = argc > 1 ? argv[1] : "status";
@@ -47,6 +56,12 @@ int main(int argc, char **argv) {
                    t->TileState, t->PowerUpState, t->PLLState, rf_waiting_for(t->TileState));
         }
         return rf_ready(&rf, XRFDC_ADC_TILE, 2) != RF_OK || rf_ready(&rf, XRFDC_DAC_TILE, 2) != RF_OK;
+    }
+    if (!strcmp(what, "missing")) {
+        start(&rf, "");
+        leave_fifteens();
+        printf("ADC tile 1: %s\n", words[rf_ready(&rf, XRFDC_ADC_TILE, 1)]);
+        return 0;
     }
     if (!strcmp(what, "late-zone") || !strcmp(what, "float")) {
         double mhz = argc > 2 ? atof(argv[2]) : 3500, got = 0;

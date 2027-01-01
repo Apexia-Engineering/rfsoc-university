@@ -72,6 +72,16 @@ def test_a_repeated_buffer_is_reported():
     assert d.step()["fresh"]
     info = d.step()
     assert not info["fresh"] and "REPEATED FRAME" in d.status(info) and d.watch.run == 1
+    assert "2 frames, 1 repeated, stuck for the last 1" in d.status(info)
+
+
+def test_a_retune_moves_the_axis_and_not_the_tone():
+    src = db.SimulatedSource()
+    d = db.Dashboard(src)
+    for centre in (1228.8, 1310.0):
+        src.tune(centre)
+        mhz, _, _ = src.frame(1)
+        assert mhz[2048] == pytest.approx(centre) and d.step()["peak_mhz"] == pytest.approx(1300, abs=0.075)
 
 
 def test_sliders_get_a_turn_while_frames_run():

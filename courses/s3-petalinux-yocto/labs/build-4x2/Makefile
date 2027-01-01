@@ -6,10 +6,11 @@
 #   make sdt                                            Vivado or Vitis:  build/sdt/
 #   make petalinux                                      PetaLinux:  build/petalinux/.../images/linux/
 #   make edf EDF_TAG=amd-edf-rel-v26.06.1               Yocto, no PetaLinux:  build/edf/
-#   make test                                           syntax only, no AMD tools
+#   make test                                           syntax and the device tree, no AMD tools
 
 BOARD_FILES ?= $(HOME)/RFSoC4x2-BSP/board_files
 EDF_TAG     ?= amd-edf-rel-v26.06.1
+PYTHON      ?= python3
 
 .PHONY: xsa sdt petalinux edf test clean
 
@@ -31,7 +32,8 @@ test:
 	bash -n build_petalinux.sh
 	bash -n build_edf.sh
 	@if command -v dtc >/dev/null; then \
-	  cat test_base.dts board.dtsi | dtc -q -I dts -O dtb -o /dev/null && echo "board.dtsi compiles"; \
+	  mkdir -p build && cat test_base.dts board.dtsi | dtc -q -I dts -O dtb -o build/board-test.dtb \
+	    && echo "board.dtsi compiles" && $(PYTHON) test_board.py build/board-test.dtb; \
 	else echo "dtc is not installed, so board.dtsi was not compiled"; fi
 
 clean:

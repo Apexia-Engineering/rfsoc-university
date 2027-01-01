@@ -22,6 +22,18 @@ def test_fixture():
 
 
 @fetched
+def test_the_last_frame_needs_no_push():
+    """The stand-in in ../../capstone assumes this: a full frame leaves without more input, in one piece."""
+    import numpy as np
+    import simulate
+    n = np.arange(simulate.N)
+    i, q = (np.round(8000 * f(2 * np.pi * 949 * n / simulate.N)).astype(np.int64) for f in (np.cos, np.sin))
+    out, info = simulate.fft(i, q, flush_frames=0)
+    assert len(out) == simulate.N and np.argmax(np.abs(out)) == 949
+    assert info["clocks"] == info["latency"] + simulate.N - 1
+
+
+@fetched
 def test_numbers_in_the_lesson():
     files = inv.read(inv.DESIGN)
     assert len(files) == 390

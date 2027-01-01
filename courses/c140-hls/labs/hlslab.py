@@ -12,7 +12,7 @@ an exercise, the reference answers in solution/. A test calls it like this:
 With H140_SRC=solution (make solution) the files in solution/ take the place of the files
 of the same name in src/. The ap_int and ap_fixed headers are AMD's, fetched once by
 get_headers.py. With HLS_INCLUDE set to the include folder of a Vitis installation, those
-headers are used instead, hls_stream.h included.
+headers are used instead, hls_stream.h included, except where a lab asks for STREAM_BOUNDED.
 """
 from __future__ import annotations
 
@@ -57,11 +57,12 @@ def source(lab: Path, name: str) -> Path:
     raise FileNotFoundError(f"{name} is in none of src/, tb/ in {lab.name}")
 
 
-def includes(lab: Path) -> list[str]:
+def includes(lab: Path, bounded: bool = False) -> list[str]:
     own = [f"-I{d}" for d in (code(lab), lab / "tb") if d.is_dir()]
     vitis = os.environ.get("HLS_INCLUDE")
-    if vitis:
+    if vitis and not bounded:
         return own + ["-isystem", vitis]
+    # Streams with a real depth (STREAM_BOUNDED, module 5) exist only in our own hls_stream.h.
     # -isystem keeps the compiler quiet about style in headers that are not ours.
     return own + ["-isystem", str(LABS / "include"), "-isystem", str(get_headers.folder())]
 
@@ -74,7 +75,7 @@ def build(test_file: str | Path, sources: list[str], defines: dict[str, object] 
     key = hashlib.sha256("\0".join([*map(str, files), *opts]).encode()).hexdigest()[:10]
     exe = lab / "build" / os.environ.get("H140_SRC", "src") / f"{Path(sources[-1]).stem}-{key}"
     exe.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [CXX, *FLAGS, *includes(lab), *opts, *map(str, files), "-o", str(exe), "-pthread"]
+    cmd = [CXX, *FLAGS, *includes(lab, "STREAM_BOUNDED" in (defines or {})), *opts, *map(str, files), "-o", str(exe), "-pthread"]
     done = subprocess.run(cmd, capture_output=True, text=True)
     if done.returncode:
         raise AssertionError(f"g++ says:\n{done.stderr[:4000]}")

@@ -48,7 +48,7 @@ def highpass_corner_hz(farads, source=50.0, load=50.0):
 def main(args):
     if args[:1] == ["--flip"]:
         print("second harmonic with one side alone at -35 dBc, converter halves 10 % unequal")
-        for amp, ph in ((0.0, 0.0), (0.4, 0.0), (0.4, 2.0), (1.5, 12.0)):
+        for amp, ph in ((0.0, 0.0), (0.4, 0.0), (0.0, 2.7), (0.4, 2.0), (1.5, 12.0)):
             a, b = (model.hd2_dbc(amp, ph, mismatch=0.1, flip=f) for f in (False, True))
             print(f"  balun {amp:.1f} dB {ph:4.1f} deg:  as built {a:6.1f} dBc   flipped {b:6.1f} dBc")
         return

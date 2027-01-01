@@ -70,9 +70,20 @@ def parse(text: str) -> LicenseFile:
     return out
 
 
+# Virtual machines often use addresses that look like a factory's. These are the makers' registered prefixes.
+VIRTUAL = {
+    "000569": "VMware", "000c29": "VMware", "001c14": "VMware", "005056": "VMware",
+    "080027": "VirtualBox", "00155d": "Hyper-V",
+}
+
+
 def mac_notes(mac: str) -> str:
     """Bit 1 of the first byte marks a locally administered address: made up by software, not by a factory."""
-    return "made by software (Docker, a VM, or Wi-Fi privacy), so it can change" if int(mac[:2], 16) & 2 else ""
+    if int(mac[:2], 16) & 2:
+        return "made by software (Docker, a VM, or Wi-Fi privacy), so it can change"
+    if mac[:6] in VIRTUAL:
+        return f"made by software ({VIRTUAL[mac[:6]]}), so it can change"
+    return ""
 
 
 def this_host() -> dict[str, str]:

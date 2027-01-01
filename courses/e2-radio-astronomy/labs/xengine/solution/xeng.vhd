@@ -7,7 +7,7 @@
 -- For each channel the block adds up
 --   aa = |a|^2        bb = |b|^2        ab = a x conj(b)
 -- and presents the sums once, during the last spectrum of the accumulation. A new accumulation starts
--- with the next spectrum, so no data is lost. Needs 3 channels or more, so that a channel's sum is
+-- with the next spectrum, so no data is lost. Needs 2 channels or more, so that a channel's sum is
 -- back in the memory before the same channel comes round again.
 
 library ieee;

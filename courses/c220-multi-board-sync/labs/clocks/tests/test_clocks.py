@@ -77,6 +77,14 @@ def test_judge(kind, seed):
     assert got == kind
 
 
+def test_a_shallow_line_is_still_a_drift():
+    """0.03 deg/s for ten minutes: 18 degrees in all, and 0.08 parts per trillion."""
+    rng = np.random.default_rng(6)
+    t = np.arange(0, 600, 3.0)
+    assert ck.judge(t, 10 + 0.03 * t + rng.normal(0, 0.5, t.size), 1e9)[0] == "drift"
+    assert ck.judge(t, 10 + rng.normal(0, 0.5, t.size), 1e9)[0] == "locked"
+
+
 def test_judge_reads_the_rate():
     _, text = ck.judge(*shape("drift", np.random.default_rng(0)), rf_hz=1e9)
     assert "+0.0025 ppb" in text

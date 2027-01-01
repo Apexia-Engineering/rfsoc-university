@@ -36,6 +36,31 @@ def test_good_build_writes_a_stamped_bitstream(tmp_path):
     assert f"BITSTREAM.CONFIG.USERID 0x{stamp}" in r.stdout
 
 
+def test_a_build_with_uncommitted_edits_is_not_named_after_the_commit(tmp_path):
+    """Two different builds must not carry the same number, so the lab is copied into its own repository."""
+    lab = tmp_path / "labs"
+    shutil.copytree(SCRIPTS, lab / "blinky-vivado", ignore=shutil.ignore_patterns("build*", ".Xil"))
+    shutil.copy(SCRIPTS / "build.tcl", lab / "blinky-vivado" / "build.tcl")
+    shutil.copytree(TESTS.parent / "rtl", lab / "blinky" / "rtl")
+    git = ["git", "-C", str(lab), "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "first"]):
+        subprocess.run([*git, *args], check=True, capture_output=True)
+    head = subprocess.run([*git, "rev-parse", "--short=8", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+    def stamp() -> str:
+        work = tmp_path / "work"
+        work.mkdir(exist_ok=True)
+        r = subprocess.run([TCLSH, str(TESTS / "vivado_stub.tcl"), str(lab / "blinky-vivado" / "build.tcl")],
+                           cwd=work, capture_output=True, text=True, check=False)
+        assert r.returncode == 0, r.stdout + r.stderr
+        return (work / "blinky_4x2.userid").read_text().strip()
+
+    assert stamp() == head
+    rtl = lab / "blinky" / "rtl" / "blinky.vhd"
+    rtl.write_text(rtl.read_text() + "-- edited\n")
+    assert stamp() != head
+
+
 def test_both_languages_read_the_right_files(tmp_path):
     for hdl, ext in (("vhdl", "vhd"), ("sv", "sv")):
         out = tcl(tmp_path, "build.tcl", HDL=hdl).stdout

@@ -9,6 +9,7 @@ import os
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 from cocotb_tools.runner import get_runner
 
@@ -38,6 +39,17 @@ def simulate(module: str, only: str) -> None:
                  defines={} if CHAIN else {"CHAIN_HAS_N": 1}, timescale=("1ns", "1ps"))
     runner.test(hdl_toplevel="spectrum_core_mb", test_module=module, test_dir=LAB / "tests", build_dir=build,
                 test_filter=only, extra_env={"CAP_N": str(N)}, results_xml=str(build / f"{module}.xml"))
+
+
+def test_the_judge_can_say_no():
+    """compare.py passes the golden answer and fails a wrong bin, a lost bit, and a floor of zeros."""
+    import compare
+    sm = compare.sm
+    golden = sm.measure(*sm.simulate([(1300.0, 0.25)], sm.NFFT, seed=3), 0)
+    assert compare.report(compare.judge(golden, golden)) == 0
+    quiet = golden < np.median(golden)
+    for wrong in (np.roll(golden, 1), golden // 4, np.where(quiet, 0, golden).astype(np.uint64)):
+        assert compare.report(compare.judge(golden, wrong)) == 1
 
 
 def test_several_runs_within_tolerance():

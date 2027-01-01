@@ -31,7 +31,7 @@ A <Term>pragma</Term> asks. If the tool can do it, it does. If it cannot, it doe
 
 They come in that order. Pipeline first. If that is not enough, unroll. Unrolling needs data, so partition. When each part is fast enough, let the parts overlap.
 
-**PIPELINE** you know from module 2. Two habits of the tool belong to it. It pipelines loops of 64 turns or more by itself, so a loop may be faster than your code suggests. And when you pipeline a loop that contains other loops, it makes copies of everything inside: an inner loop over 16 taps becomes 16 multipliers. That is often what you want. It is also how a kernel grows to fill a chip, because one pragma moved up by one line.
+**PIPELINE** you know from module 2. Two habits of the tool belong to it. It pipelines a loop by itself if the loop has 64 turns or more, or an unknown number of turns, or no other loop around it. So a loop may be faster than your code suggests. And when you pipeline a loop that contains other loops, it makes copies of everything inside: an inner loop over 16 taps becomes 16 multipliers. That is often what you want. It is also how a kernel grows to fill a chip, because one pragma moved up by one line.
 
 ## UNROLL needs data
 
@@ -52,7 +52,7 @@ FOUR:
 }
 ```
 
-Four reads in each clock do not fit on the two ports of one memory. So the array is split into two memories, which have four ports together. Without that line the pragma on the loop is obeyed, the hardware is four times as big, and the speed is half of what you paid for.
+Four reads in each clock do not fit on the two ports of one memory. So the array is split into two memories, which have four ports together. Without that line the pragma on the loop is obeyed, the hardware is four times as big, and the speed is half of what you paid for. (For an array inside the kernel, Vitis HLS may add the split by itself when a pipeline needs it. `syn.array_partition.throughput_driven` is on by default. An array that is a port of the block you split yourself.)
 
 ## ARRAY_PARTITION: which way, and how far
 
@@ -152,7 +152,7 @@ depth        LUTs   FFs  BRAM18          LUTs    FFs
     {text: "It should be in UltraRAM instead", why: "One UltraRAM has two ports too. The problem is the number of ports, and it needs several memories of any kind."},
   ]}
   reason={0}
-  tell="Multiply before you partition: 4096 × 32 = 131,072 flip-flops, and the multiplexers for eight reads come on top. With type=cyclic factor=4 the same loop runs at the same speed with four memories of 1024 words, which is 8 half block RAMs, 0.37 % of the part. Complete is for short arrays where every element is used in every clock, such as a delay line."
+  tell="Multiply before you partition: 4096 × 32 = 131,072 flip-flops, and the multiplexers for eight reads come on top. With type=cyclic factor=4 the same loop runs at the same speed with four memories of 1024 words, which is 8 half block RAMs, 0.37 % of the part. Complete is for short arrays where every element is used in every clock, such as a delay line. AMD's own guidance names complete partitioning beyond 1024 elements as a reason for very long synthesis runs, so you would also wait for this mistake."
 >
 
 A loop reads eight neighbouring samples in each clock. To get an II of 1, somebody writes:
@@ -211,7 +211,21 @@ for (int n = 0; n < N; n++) {
 return (part[0] + part[1]) + (part[2] + part[3]);
 ```
 
-Now each value has four turns to come back, and the bound is $\lceil 4/4 \rceil = 1$. But look at what happened to the numbers. `make run` in `labs/pragmas` prints:
+Now each value has four turns to come back, and the bound is $\lceil 4/4 \rceil = 1$.
+
+The bound says what is possible. The tool still has to see it, and from an index like `n % 4` it may not. Then it assumes the worst, that the next turn wants the same sum, and you are back at 4. So write the loop in a way that leaves nothing to prove: four samples in each turn, one for each partial sum, and a new turn every four clocks. Same rate, same additions, and no index that changes:
+
+```cpp
+for (int n = 0; n < N; n += 4) {
+#pragma HLS PIPELINE II=4
+  for (int k = 0; k < 4; k++) {
+#pragma HLS UNROLL
+    part[k] += x[n + k];    // one sample per clock, and each sum has 4 clocks
+  }
+}
+```
+
+That is the version in the lab. But look at what happened to the numbers. `make run` in `labs/pragmas` prints:
 
 ```text
 float, in order         266.648834
@@ -298,7 +312,7 @@ Use the same sum on other people's numbers:
     {text: "The latency is longer than the interval, which is impossible", why: "That is what overlapping blocks look like. A new one starts before the last one has finished."},
   ]}
   reason={0}
-  tell="Three numbers give the throughput: samples in a block, clocks between blocks, and the clock. 4096 / 574 × 312.5 = 2230. An II of 1 inside the loops gives the 2.5 that the efficiency is measured against, but the gaps between blocks count too. The same README works out 2.23 in another section. When a summary line is better than its own inputs, use the inputs."
+  tell="Three numbers give the throughput: samples in a block, clocks between blocks, and the clock. 4096 / 574 × 312.5 = 2230. An II of 1 inside the loops gives the 2.5 that the efficiency is measured against, but the gaps between blocks count too. The same README works out 2.23 in another section. And there is a likely source for the 2.38: the README of the same kernel for a newer chip gives an interval of 538, and 4096 / 538 × 312.5 is 2379. Summary lines travel from one build to the next, and the inputs do not. When the two disagree, use the inputs."
 >
 
 A kernel sorts packets of 4096 samples. Its notes show this table *(from a README in AMD's Vitis-Tutorials, RTL co-simulation at 312.5 MHz, shortened)*:
@@ -330,7 +344,7 @@ The tool gives it an II of 2. Two samples in a row may fall in the same bin, and
 There is a pragma to tell it otherwise:
 
 ```cpp
-#pragma HLS DEPENDENCE variable=count type=inter dependent=false
+#pragma HLS DEPENDENCE variable=count type=inter false
 ```
 
 It says: no turn depends on an earlier one through `count`. The warning goes away. The II becomes 1. C simulation passes. And it is not true. `hazard.py` plays the pipeline with different inputs:
@@ -378,9 +392,9 @@ sum of all counts      2308
 
 </GutCheck>
 
-There are honest uses. If you know that the same address comes back after four turns at the earliest, as with the partial sums above, say that: `type=inter distance=4 true`. That promise is true, and it gives the tool what it needs.
+There are honest uses. If you know that the same address comes back after D turns at the earliest, as in a circular buffer of D places, say that: `type=inter distance=D true`. That promise is true, and it gives the tool what it needs. Module 9 builds an FFT on it.
 
-For the histogram, the real cure is in the code. Keep the last bin and its count in registers, and write to the memory only when the bin changes. AMD's guide shows that version.
+For the histogram, the real cure is in the code. Keep the last bin and its count in registers, and write to the memory only when the bin changes. AMD's guide shows that version. It still needs one promise, about two accesses in the same turn, and that one is true: the bin it reads is never the bin it writes.
 
 ## The order of work
 
@@ -429,5 +443,5 @@ For the histogram, the real cure is in the code. Keep the last bin and its count
 
 <Sources
   from={{}}
-  note={<>AMD UG1399: <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Pipeline">Pipeline</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Automatic-Loop-Pipelining">Automatic Loop Pipelining</a> (the limit of 64), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Unroll">Unroll</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Array_partition">Array_partition</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Dataflow">Dataflow</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Dependence">Dependence</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Managing-Pipeline-Dependencies">Managing Pipeline Dependencies</a> (the histogram) and <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Verification-of-DATAFLOW-and-DEPENDENCE">Verification of DATAFLOW and DEPENDENCE</a>. The co-simulation table: <code>packet_receiver/README.md</code> in the AIE-ML channelizer tutorial of AMD's <a href="https://github.com/Xilinx/Vitis-Tutorials">Vitis-Tutorials</a>. Flip-flops of the XCZU48DR: AMD DS889.</>}
+  note={<>AMD UG1399: <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Pipeline">Pipeline</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Automatic-Loop-Pipelining">Automatic Loop Pipelining</a> (the limit of 64), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Array-Partition-Configuration">Array Partition Configuration</a> (the automatic split), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Unroll">Unroll</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Array_partition">Array_partition</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Dataflow">Dataflow</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Dependence">Dependence</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Managing-Pipeline-Dependencies">Managing Pipeline Dependencies</a> (the histogram) and <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Verification-of-DATAFLOW-and-DEPENDENCE">Verification of DATAFLOW and DEPENDENCE</a>. Complete partitioning and run time: AMD UG1448, <a href="https://docs.amd.com/r/en-US/ug1448-hls-guidance/Long-Run-Time">Long Run Time</a>. The co-simulation table: <code>packet_receiver/README.md</code> in the AIE-ML channelizer tutorial of AMD's <a href="https://github.com/Xilinx/Vitis-Tutorials">Vitis-Tutorials</a>, and the file of the same name in the AIE-MLv2 version for the 538 clocks. Flip-flops of the XCZU48DR: AMD DS889.</>}
 />

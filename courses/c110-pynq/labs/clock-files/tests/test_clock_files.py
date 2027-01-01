@@ -14,9 +14,9 @@ import clock_error as ce  # noqa: E402
 import tics  # noqa: E402
 
 
-def lmx(n=320, r=10, code=5, seg1=1, r0=0x241C, mash=0, num=0):
+def lmx(n=320, r=10, code=5, seg1=1, r0=0x241C, mash=0, num=0, double=0):
     """An LMX2594 file with only the fields the decoder reads, like the 4x2's 491.52 MHz plan."""
-    v = {34: n >> 16, 36: n & 0xFFFF, 11: r << 4, 12: 1, 10: 1 << 7, 9: 0, 75: code << 6, 31: seg1 << 14,
+    v = {34: n >> 16, 36: n & 0xFFFF, 11: r << 4, 12: 1, 10: 1 << 7, 9: double << 12, 75: code << 6, 31: seg1 << 14,
          37: 1 << 8, 44: mash, 43: num, 39: 1000, 45: 0, 46: 0, 0: r0}
     return [(a << 16) | v.get(a, 0) for a in range(112, -1, -1)]
 
@@ -33,6 +33,8 @@ def test_the_4x2_plan_decodes():
     assert d["pd"] == pytest.approx(24.576) and d["vco"] == pytest.approx(7864.32)
     assert d["out"] == {"A": pytest.approx(491.52), "B": pytest.approx(491.52)}
     assert tics.check_lmx(lmx(), 245.76, 491.52) == []
+    twice = tics.decode_lmx(lmx(n=160, double=1), 245.76)        # the input doubler
+    assert twice["pd"] == pytest.approx(49.152) and twice["vco"] == pytest.approx(7864.32)
     d = tics.decode_lmk(lmk(), 160.0)
     assert d["vco"] == pytest.approx(2457.6) and d["sysref"] == pytest.approx(7.68)
     assert d["outs"] == {0: pytest.approx(245.76), 4: pytest.approx(245.76), 6: pytest.approx(245.76),
@@ -83,6 +85,8 @@ def test_retune_makes_what_it_says(want, tmp_path):
 def test_retune_refuses_what_it_cannot_make():
     with pytest.raises(tics.FileError, match="TICS Pro"):
         tics.retune_lmx(lmx(), 245.76, 500.0)
+    with pytest.raises(tics.FileError, match="TICS Pro"):
+        tics.retune_lmx(lmx(), 245.76, 1446.912)       # only /8 fits, and it needs a VCO at 11575 MHz: too fast for /8
     with pytest.raises(tics.FileError, match="fractional"):
         tics.retune_lmx(lmx(mash=3, num=1), 245.76, 245.76)
 

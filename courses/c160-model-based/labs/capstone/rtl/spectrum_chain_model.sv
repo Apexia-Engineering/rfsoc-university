@@ -6,7 +6,8 @@
 // like the FFT from DSP HDL Toolbox where that matters to the logic around it:
 //
 //   - no start-of-frame input: it counts valid samples from reset, N to a frame;
-//   - a full frame comes out by itself, LATENCY clocks later, with no more input needed;
+//   - a full frame comes out by itself, LATENCY clocks later, with no more input needed (checked on
+//     a real one: test_the_last_frame_needs_no_push in ../../generated-hdl);
 //   - outputs are in bit-reversed order, which is that FFT's default.
 //
 // The arithmetic is the golden model's, so the whole instrument can be tested bit for bit.

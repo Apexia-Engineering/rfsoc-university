@@ -44,10 +44,10 @@ const Item = React.memo(function Item({t}: {t: Entry}): React.ReactElement {
               ))}
             </span>
           )}
-          {t.taught.length > 0 ? (
+          {t.taught.length + t.used.length > 0 ? (
             <span>
-              Taught in{' '}
-              {t.taught.map((id, i) => (
+              {t.taught.length ? 'Taught in' : 'Used in'}{' '}
+              {[...t.taught, ...t.used].map((id, i) => (
                 <React.Fragment key={id}>
                   {i > 0 && ', '}
                   <LessonLink id={id} />

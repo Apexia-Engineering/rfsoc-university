@@ -17,7 +17,7 @@ function [pwrOut, startOut, validOut] = spectrum_chain(dataIn, validIn)
 
 F = fimath('RoundingMethod', 'Convergent', 'OverflowAction', 'Saturate', ...
            'ProductMode', 'FullPrecision', 'SumMode', 'FullPrecision');
-W = fi(hann_q16(), 0, 16, 16, F);
+W = fi(coder.const(hann_q16()), 0, 16, 16, F);          % worked out once: no cosine in the hardware
 
 persistent fft4k n xReg wReg v1 xwReg v2 pReg sReg vReg
 if isempty(fft4k)

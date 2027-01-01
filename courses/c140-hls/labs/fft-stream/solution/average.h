@@ -30,6 +30,9 @@ FRAMES:
   BINS:
     for (int n = 0; n < N; n++) {
 #pragma HLS pipeline II=1
+      // One loop in the hardware, not two. Vitis HLS flattens a nest like this by itself if it can.
+      // If it does not, the pipeline drains after every frame, and the samples of those clocks are lost.
+#pragma HLS loop_flatten
       // A bin comes back after N turns. Until then nobody else touches its word.
 #pragma HLS dependence variable=acc type=inter distance=N true
       ap_uint<LOG2N> bin = n;

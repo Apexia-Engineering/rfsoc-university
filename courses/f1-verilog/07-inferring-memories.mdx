@@ -3,7 +3,7 @@ title: "Inferring memories: block RAM, LUT RAM or a pile of flip-flops"
 sidebar_label: "7. Inferring memories"
 sidebar_position: 7
 description: Write an array so that it becomes the memory you want, predict block RAM counts by hand, read the report to see what you got, and know what happens when a read and a write meet at one address.
-tools: [iverilog, verilator, cocotb]
+tools: [iverilog, verilator, cocotb, yosys]
 weight: core
 matters: Every capture buffer, FIFO, filter and lookup table is a memory, and one careless line turns half a block RAM into sixteen thousand flip-flops without failing a single test.
 engineer_review: pending
@@ -166,17 +166,20 @@ The code is `sp_read_first` with `DEPTH = 64`, unchanged.
 
 ## Count block RAMs before the tool does
 
-A block RAM is 36,864 bits, but you cannot cut it into any shape. Each 36 Kb block can be 1K words of 36 bits, 2K of 18, 4K of 9, 8K of 4, 16K of 2 or 32K of 1. With one port for writing and one for reading, it can also be 512 words of 72. The 18 Kb half offers the same list at half the width.
+A block RAM is 36,864 bits, but you cannot cut it into any shape. Each 36 Kb block can be 1K words of 36 bits, 2K of 18, 4K of 9, 8K of 4, 16K of 2 or 32K of 1. With one port for writing and one for reading, it can also be 512 words of 72. The 18 Kb half offers the same depths at half the width, down to 16K of 1. (Half of 9 is 4: the ninth bit cannot be shared.)
 
 Notice the widths 9, 18, 36 and 72. Each byte comes with a ninth bit, meant for parity, which you may use as data. A 16-bit word leaves two bits of every eighteen unused. A 17-bit or 18-bit word costs the same as a 16-bit one. <FieldNote>This is why people who build filters and FFTs like 18-bit data: the block RAM has room for it, and so does the multiplier input of a DSP slice. Two more bits lower the quantization noise by 12 dB and need no more memory.</FieldNote>
 
 To count blocks:
 
-1. Pick the deepest shape that is not deeper than your memory needs.
+1. Pick the shape whose depth is the **first one at or above** your number of words. For 4,096 words that is 4K, and for 1,500 words it is 2K.
 2. Divide your width by the width of that shape, and round up.
-3. If your depth is more than one shape deep, multiply by the number of rows.
+3. If half of that width would do for the last block, count it as 0.5.
+4. Deeper than 32K? Divide the depth by 32K as well, round up, and multiply.
 
-A buffer of 4,096 words of 16 bits: in the 4K by 9 shape, 16 / 9 rounds up to 2 blocks. That is the last line of the table above.
+A buffer of 4,096 words of 16 bits: in the 4K by 9 shape, 16 / 9 rounds up to 2 blocks. That is the last line of the table above. With 1,500 words of 16 bits you need 2K by 18, so one block, and Yosys agrees. With 600 words, 1K by 18 is an 18 Kb half: 0.5.
+
+For depths that are not a power of two, the result is an upper limit. A tool may stack smaller pieces instead: for 3,000 words of 16 bits the rule says 2, and Yosys finds a way with 1.5. For 5,000 words the rule says 4. Yosys uses 2.5, and pays for it with 37 LUTs that choose between the pieces.
 
 <NumericAnswer
   id="f1-bram-count"
@@ -239,7 +242,7 @@ Vivado's documented default for this style is different. For a simple dual-port 
 Three ways to stay out of trouble, in order of preference:
 
 1. **Make collisions impossible.** A capture buffer that is written first and read afterwards never has one. Neither does a FIFO that refuses to read while it is empty.
-2. **Write the read-first form**, `rdata <= mem[raddr]`, and design for the old word.
+2. **Write the read-first form**, `rdata <= mem[raddr]`, and design for the old word. This holds for one clock on both ports. With two clocks, even read-first promises nothing when the addresses meet. It also costs power: AMD's guide puts a block RAM in read-first mode at 15% more than in no-change mode, so it recommends no-change where a collision cannot happen.
 3. If you must have the new word, **write the bypass yourself**, or ask for it with the attribute, and test it.
 
 <Quiz
@@ -274,7 +277,7 @@ Three ways to stay out of trouble, in order of preference:
 
 **You cannot reset a memory.** You can reset its output register. If the contents matter after a reset, you have two honest choices: write zeros one address per clock with a small counter, or design so that nobody reads a word before it was written.
 
-**At power-up**, block RAM is not random. The configuration file loads it, and the default is all zeros. A simulator shows <Term>X</Term> for every word instead, until something writes it. Trust the X. A design that only works because the memory started at zero will fail the second time it runs without a reconfiguration.
+**At power-up**, block RAM is not random. The configuration file loads it, and the default is all zeros. UltraRAM also starts at zero, and it cannot start at anything else, so a table that has to be there from the first clock cannot live in it. A simulator shows <Term>X</Term> for every word instead, until something writes it. Trust the X. A design that only works because the memory started at zero will fail the second time it runs without a reconfiguration.
 
 **A table you never write is a ROM.** You give it its contents with `initial` and `$readmemh`, and synthesis puts them in the configuration file:
 

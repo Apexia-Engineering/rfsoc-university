@@ -3,13 +3,14 @@
 """Ask a .bit file what it is for, before you send it to a board.
 
     python3 bit_info.py design.bit
-    python3 bit_info.py design.bit --want xczu48dr      stop with an error if it is for another chip
+    python3 bit_info.py design.bit --want xczu48dr              stop with an error if it is for another chip
+    python3 bit_info.py design.bit --want xczu48dr-ffvg1517     or for another package
 
 A .bit file starts with a short text header that Vivado wrote: the design's name, its settings, the
 part, and the date. After it come the bits for the chip, and near the start of those is the 32-bit
 IDCODE of the device that may load them. The chip compares that number with its own. Neither the
 header nor the IDCODE can tell you whether the design suits your board: two boards with the same
-chip have different pins.
+chip wire its pins to different things.
 """
 from __future__ import annotations
 
@@ -95,7 +96,8 @@ def describe(b: Bit, want: str = "") -> tuple[list[str], int]:
             bad += not same
     elif b.idcode is not None:
         out.append(f"IDCODE   {b.idcode:08X}, a device this script does not know")
-    if want and not device_of(b.part) == device_of(want):
+    package = re.search(r"-([a-z]{4}\d+)", want.lower())
+    if want and (device_of(b.part) != device_of(want) or (package and package[1] not in b.part.lower())):
         out.append(f"PROBLEM: this is for {b.part}, and you want {want}")
         bad += 1
     return out, bad
@@ -104,7 +106,7 @@ def describe(b: Bit, want: str = "") -> tuple[list[str], int]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("file", type=Path)
-    ap.add_argument("--want", default="", help="the device on your board, such as xczu48dr")
+    ap.add_argument("--want", default="", help="the chip on your board, such as xczu48dr or xczu48dr-ffvg1517")
     args = ap.parse_args()
     try:
         out, bad = describe(read_bit(args.file.read_bytes()), args.want)

@@ -40,6 +40,10 @@ def test_a_stuck_tile_is_not_ready(rf, trouble, state):
     assert r.returncode == 1, f"rf_ready said yes to a tile in state {state}"
 
 
+def test_a_tile_that_is_not_there_is_not_found(rf):
+    assert "not found" in rf("missing").stdout, "rf_ready reports what was on the stack: set the structure to zero first"
+
+
 @pytest.mark.parametrize("kind,mhz,mixer", [
     ("adc", 1300, -1300), ("dac", 1300, 1300),           # first zone: an ADC mixes down, a DAC up
     ("adc", 3500, 1415.2), ("dac", 3500, -1415.2),       # second zone: mirrored, so the sign turns
@@ -50,6 +54,13 @@ def test_the_mixer_really_runs_there(rf, kind, mhz, mixer):
     assert "rf_tune: ok" in r.stdout
     assert number("the mixer runs at", r.stdout) == pytest.approx(mixer, abs=2 * STEP_MHZ)
     assert number("got", r.stdout) == pytest.approx(mhz, abs=2 * STEP_MHZ)
+
+
+def test_what_comes_back_was_read_and_not_repeated(rf):
+    """1300 MHz is no whole number of steps, so an honest readback is 6 microhertz below it."""
+    out = rf("tune", "dac", 1300).stdout
+    assert number("got", out) != 1300, "this is the request, and not what the registers hold"
+    assert number("got", out) == pytest.approx(number("the mixer runs at", out), abs=1e-12)
 
 
 def test_a_tile_that_is_off_cannot_be_tuned(rf):

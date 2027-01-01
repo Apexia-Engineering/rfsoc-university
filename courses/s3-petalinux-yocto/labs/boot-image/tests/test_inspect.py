@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Apexia LLC
 # SPDX-License-Identifier: MIT
 """The inspector on small images built in Python: good, cut short, and with parts missing."""
+import subprocess
 import sys
 from pathlib import Path
 
@@ -41,6 +42,22 @@ def test_missing_firmware_and_uboot_are_pointed_out():
 
 def test_a_cut_short_copy_is_wrong():
     assert "cut-short copy" in says(SMALL, cut=500)
+
+
+def verdict(tmp_path, blob):
+    """The word in front of each remark, and the exit code a script would see."""
+    f = tmp_path / "file.bin"
+    f.write_bytes(blob)
+    r = subprocess.run([sys.executable, str(LAB / "inspect_image.py"), str(f)], capture_output=True, text=True, check=False)
+    return [ln.split()[0] for ln in r.stdout.splitlines()[1:] if ln.split()[0].isupper()], r.returncode
+
+
+def test_only_a_broken_file_gives_a_bad_exit_code(tmp_path):
+    good, no_pl = mk.bootbin(SMALL), mk.bootbin([p for p in SMALL if p[2] != 2])
+    assert verdict(tmp_path, good) == (["OK"], 0)
+    assert verdict(tmp_path, no_pl) == (["CHECK"], 0)             # a choice in some projects, so not an error
+    assert verdict(tmp_path, good[:-500]) == (["WRONG", "OK"], 1)
+    assert verdict(tmp_path, mk.fit({"fdt-1": ("flat_dt", "none", b"d")})) == (["WRONG"], 1)
 
 
 def test_other_files_are_refused():

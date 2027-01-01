@@ -54,6 +54,20 @@ def test_things_that_stop_a_build(change):
     assert all(f.says for f in found if f.level != "OK"), "every problem says what to do"
 
 
+@pytest.mark.parametrize("os_id,version,want", [
+    ("ubuntu", "24.04.3", "OK"), ("ubuntu", "22.04.5", "OK"), ("rocky", "9.6", "OK"),
+    ("ubuntu", "24.04.5", "CHECK"), ("ubuntu", "24.04", "CHECK"), ("debian", "12", "CHECK"),
+])
+def test_petalinux_lists_point_releases(os_id, version, want):
+    assert level("system", os_id=os_id, os_version=version) == want
+
+
+def test_the_point_release_is_read_from_this_machine():
+    """VERSION_ID alone says 24.04 on every 24.04.x, which would hide the point release."""
+    h = ch.probe(".")
+    assert h.os_version[:1].isdigit() and h.os_version in Path("/etc/os-release").read_text()
+
+
 def test_dash_matters_to_petalinux_only():
     assert level("/bin/sh", sh="/usr/bin/dash") == "CHECK"
     assert level("/bin/sh", "yocto-scarthgap", sh="/usr/bin/dash") == "OK"

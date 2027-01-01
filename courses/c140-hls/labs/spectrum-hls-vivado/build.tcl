@@ -20,6 +20,9 @@ set kernel [get_ipdefs -filter {VLNV =~ "*:spectrum_hls:*"}]
 if {[llength $kernel] != 1} { fail "expected one spectrum_hls in the IP catalog, found [llength $kernel]. Run make ip first" }
 
 # ------------------------------------------------------------------ 2. out with the old, in with the new
+# The nets that only served the old core go first, so that no loose end stays on the bus or on irqs/In1.
+delete_bd_objs [get_bd_intf_nets -of_objects [get_bd_intf_pins spectrum_core/s_axi]]
+delete_bd_objs [get_bd_nets -of_objects [get_bd_pins {spectrum_core/irq zero/dout}]]
 delete_bd_objs [get_bd_cells spectrum_core] [get_bd_cells zero]
 create_bd_cell -type ip -vlnv $kernel spectrum_core
 
@@ -46,6 +49,8 @@ update_compile_order -fileset sources_1      ;# the ports are the same, so the o
 
 # ------------------------------------------------------------------ 3. build, and look at the numbers
 foreach {run more} {synth_1 {} impl_1 {-to_step write_bitstream}} {
+  # The same strategy as course 120, or the two cores are not compared on equal terms.
+  if {$run eq "impl_1"} { set_property strategy Performance_ExplorePostRoutePhysOpt [get_runs impl_1] }
   launch_runs $run {*}$more -jobs [setting JOBS 4]
   wait_on_run $run
   if {[get_property PROGRESS [get_runs $run]] ne "100%"} { fail "$run stopped: [get_property STATUS [get_runs $run]]" }

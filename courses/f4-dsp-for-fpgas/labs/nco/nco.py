@@ -5,6 +5,7 @@
 
     python3 nco.py                       the spur table and the dither comparison
     python3 nco.py --tune 307.2 12.5     tuning word for 12.5 MHz at 307.2 MSPS
+    python3 nco.py --raster              the largest spur on eight neighbouring channels
     python3 nco.py --write               write rtl/quarter_sine.vhd and .sv
 """
 from __future__ import annotations
@@ -79,6 +80,27 @@ def spur_rows(out_w: int = OUT_W) -> list[tuple[int, float, float, float]]:
     return rows
 
 
+def raster_rows(fs: float = 307.2e6, first: float = 70e6, step: float = 12.5e3, channels: int = 8) -> list[tuple[float, int, float]]:
+    """(MHz, tuning word, largest spur in dBc) for neighbouring channels, with 12 phase bits and 18-bit output.
+
+    These words do not fit the record, so the spectrum needs a window. A flat-top one (HFT116D) reads
+    every line at its true level, wherever it falls between two bins.
+    """
+    n, k = 65536, np.arange(65536)
+    terms = (1, -1.9575375, 1.4780705, -0.6367431, 0.1228389, -0.0066288)
+    w = sum(a * np.cos(2 * np.pi * i * k / n) for i, a in enumerate(terms))
+    rows = []
+    for c in range(channels):
+        f = first + c * step
+        ftw, _ = tuning_word(fs, f)
+        cos, sin = nco(n, ftw, 12, 18)
+        level = np.abs(np.fft.fft((cos + 1j * sin) * w))
+        top = int(level.argmax())
+        rest = np.delete(level, np.arange(top - 8, top + 9) % n)
+        rows.append((f / 1e6, ftw, float(20 * np.log10(rest.max() / level[top]))))
+    return rows
+
+
 def verilog(t: np.ndarray) -> str:
     w = ADDR_W - 2
     body = "\n".join(f"      {w}'d{i}: data <= {OUT_W - 1}'d{int(v)};" for i, v in enumerate(t))
@@ -150,7 +172,13 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tune", nargs=2, type=float, metavar=("FS", "F"), help="sample rate and frequency, both in MHz")
     ap.add_argument("--write", action="store_true")
+    ap.add_argument("--raster", action="store_true")
     a = ap.parse_args()
+    if a.raster:
+        print("channel (MHz)   tuning word   largest spur")
+        for f, ftw, spur in raster_rows():
+            print(f"{f:13.4f}   0x{ftw:08X}    {spur:7.1f} dBc")
+        return
     if a.write:
         (HERE / "rtl/quarter_sine.sv").write_text(verilog(quarter_table()))
         (HERE / "rtl/quarter_sine.vhd").write_text(vhdl(quarter_table()))

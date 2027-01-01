@@ -8,6 +8,7 @@ import type * as Preset from '@docusaurus/preset-classic';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import registry from './plugins/registry.mjs';
+import rawLabJson from './plugins/raw-lab-json.mjs';
 
 // Placeholders until the repository and domain are decided. Override in CI with
 // SITE_URL, BASE_URL and REPO_URL rather than editing this file.
@@ -101,6 +102,7 @@ const config: Config = {
     ],
   ],
 
+  plugins: [rawLabJson],
   themes: [
     '@docusaurus/theme-mermaid',
     [
@@ -191,7 +193,7 @@ const config: Config = {
     prism: {
       theme: prismThemes.github,
       darkTheme: prismThemes.dracula,
-      additionalLanguages: ['vhdl', 'verilog', 'tcl', 'bash', 'python', 'yaml', 'makefile'],
+      additionalLanguages: ['vhdl', 'verilog', 'tcl', 'bash', 'python', 'yaml', 'makefile', 'c', 'cpp', 'json', 'ini', 'docker', 'matlab', 'powershell', 'diff'],
     },
     mermaid: {
       theme: {light: 'neutral', dark: 'dark'},

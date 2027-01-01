@@ -5,6 +5,7 @@
 //   dma_host receive               two blocks in a row into the same buffer
 //   dma_host send                  two blocks in a row out of the same buffer
 //   dma_host neighbour OFFSET      a buffer that starts OFFSET bytes into a line, with a busy neighbour
+//   dma_host length BYTES          a buffer that starts on a line, and is BYTES long
 //   dma_host trouble none|decode   the stream never delivers, or the address is not in the DMA's map
 //   dma_host mistake KIND [quiet|again]  KIND is none, before, after or both: which cache calls are made.
 //                                  The program marks the buffer once, before the first block.
@@ -104,6 +105,13 @@ int main(int argc, char **argv) {
             printf("\n");
         }
         return bad;
+    }
+    if (!strcmp(what, "length")) {
+        arrive(1 << 16);
+        u32 bytes = (u32)atoi(arg);
+        printf("dma_receive: %s\n", words[dma_receive(&dma, buffer, bytes, 1000)]);
+        printf("dma_send: %s\n", words[dma_send(&dma, buffer, bytes, 1000)]);
+        return 0;
     }
     if (!strcmp(what, "trouble")) {
         dma_world = !strcmp(arg, "decode") ? DMA_DECODE_ERROR : DMA_NO_DATA;

@@ -110,7 +110,7 @@ An RF-ADC does not read ready. It delivers one sample per clock, and if you lowe
 
 Now the generated version. In Simulink you draw only data and valid. HDL Coder writes ready and the stall logic for you, if your design has **one** stream in and one out. It ties ready to the enable of the whole design, as you just did by hand.
 
-With **more than one** stream it stops helping. It still makes the ready pins and it does not connect them to anything. This is not a theory. Here is a line from the report of a real design with two input streams, one for I and one for Q:
+With **more than one** stream it stops helping. It still makes the ready pins, and they mean nothing: MathWorks' page says that the core ties its own ready output high and ignores the ready that comes back from the receiver. This is not a theory. Here is a line from the report of a real design with two input streams, one for I and one for Q:
 
 ```text
 Warning: Auto-generation of Ready signal logic on AXI4-Stream interfaces has been
@@ -138,7 +138,7 @@ That design has no need of it, because its input is an ADC. Yours may. If you mo
 
 ### Registers you did not ask for
 
-Ports that you map to AXI4-Lite become registers. HDL Coder adds some of its own at the bottom of the address range. From the same report:
+Ports that you map to AXI4-Lite become registers. HDL Coder adds some of its own at the bottom of the address range. From the reports of that design and of the transmitter that ships with it:
 
 | Offset | Register | What it is |
 | --- | --- | --- |
@@ -171,10 +171,12 @@ Three of these will matter to you:
 
 ## Make the IP core
 
+This section needs HDL Coder **and** a Vivado that MATLAB can start. Without the Vivado, generate plain HDL with `makehdl` and put the shell from the lab around it: same result, one more file that is yours.
+
 The model is small. Build it once by hand, because then you know what each setting does:
 
 1. New Simulink model, saved as `fir_stream.slx`. Solver: fixed step, discrete.
-2. Add a Subsystem named `DUT`. Give it inputs `x_data` and `x_valid`, outputs `y_data` and `y_valid`.
+2. Add a Subsystem named `DUT`. Give it inputs `x_data` and `x_valid`, outputs `y_data` and `y_valid`. In its block parameters switch on **Treat as atomic unit**: the IP core workflow requires it.
 3. Inside, put a MATLAB Function block and paste `labs/axis-fir/matlab/fir_step.m`. It is the S6 filter.
 4. Set the input port `x_data` to `fixdt(1,16,15)`, `x_valid` to `boolean`, and both sample times to 1.
 5. Outside the DUT, drive it from the workspace and log the outputs. Simulate. Compare with the S6 vectors.
@@ -187,8 +189,8 @@ Then run the script:
 Three lines decide where this can go:
 
 - `'TargetPlatform', 'Generic Xilinx Platform'` names no board. The result is an ordinary IP core that you can place in any Vivado design, for the RFSoC 4x2 or anything else.
-- `RunTaskCreateProject = false` and the three lines after it stop before Vivado is called. So the version trouble from [S6 module 2](../s6-matlab-setup/02-version-pairs.mdx) does not touch you.
-- `'GenerateValidationModel', 'on'` gives you a <Term>generated model</Term> as well: the design as it will be built, with every register the tool added, next to the one you drew.
+- `RunTaskCreateProject = false` and the three lines after it stop before a project or a bitstream is made. One Vivado run is left, at the end of the step that you do want: Vivado packs the files into a core. That is why the script names a part, and why MATLAB needs a Vivado ([S6 module 2](../s6-matlab-setup/02-version-pairs.mdx)). If yours is newer than the tested one, set `AllowUnsupportedToolVersion` to `true`. MathWorks does not recommend it. For this small job you can check the result yourself: the core either opens in the Vivado you build with, or it does not.
+- `'GenerateValidationModel', 'on'` adds a check. HDL Coder always writes a <Term>generated model</Term>: the design as it will be built, with every register the tool added. The **validation model** puts that one next to the one you drew, lines the two up, and stops with an assertion where they differ.
 
 In Vivado, add the folder of the core to the project's IP repositories, and the core appears in the catalog under **HDL Coder Generated IP**. From there it is a block like any other.
 
@@ -306,7 +308,15 @@ first output 8238 clocks after the first input
 
 </GutCheck>
 
-The peak is 1758 and not 0.43 because this FFT does not scale: its output is the plain sum. And the first output comes after 8238 clocks, two frames and a little. One frame has to arrive, and one more is needed to put the bins into order. Remember both facts for module 6.
+The peak is 1758 and not 0.43 because this FFT does not scale: its output is the plain sum. And the first output comes after 8238 clocks, two frames and a little. One frame has to arrive, and one more is needed to put the bins into order.
+
+The script's last line answers a question that the documentation leaves open. Give this FFT one frame and then nothing at all, with valid low for ever. Does the frame come out?
+
+```text
+one frame and then no more input: all 4096 results come out, the last after 12333 clocks
+```
+
+It does, and 8238 + 4095 is 12333, so they come out without a gap. Many streaming FFTs, the capstone's own among them, need the next frame to push the last one out. Remember all three facts for module 6.
 
 <Ask id="c160-ask-backpressure" />
 
@@ -326,6 +336,7 @@ The peak is 1758 and not 0.43 because this FFT does not scale: its output is the
 | TLAST is one sample early or late | It does not take the same path as the data | Delay it by the same number of *enabled* clocks |
 | `checkhdl` complains about the sample time | A block inside the DUT has a continuous or inherited rate | Give the input ports a discrete sample time |
 | The DMA never finishes | TLAST comes after 1024 samples and you asked for another number | Write the packet size register, or ask for 1024 |
+| The IP core step stops at a tool version or a missing tool | MATLAB has no Vivado, or an untested one | `hdlsetuptoolpath`, then `AllowUnsupportedToolVersion`, or plain HDL with the lab's shell |
 | The core does not answer at `0x0` | It has no default registers, or no clock | The report says which; then check the AXI clock |
 
 ## What to remember
@@ -333,10 +344,10 @@ The peak is 1758 and not 0.43 because this FFT does not scale: its output is the
 - Freeze everything with one enable: output empty, or output being taken. The input's ready is that enable.
 - HDL Coder writes the stall logic for one stream, not for several.
 - The first registers of a generated core are the tool's. The timestamp tells you which build is running.
-- The generic platform gives an IP core for any board, and keeps Vivado out of MATLAB.
+- The Generic Xilinx Platform gives an IP core for any board. Vivado packs it, so MATLAB needs one it can start. Plain HDL needs none.
 - Generated HDL is long and regular. Navigate by the type comments, and trust the driver of an enable, not its name.
 
 <Sources
   from={{}}
-  note={<>MathWorks: <a href="https://www.mathworks.com/help/hdlcoder/ug/model-design-for-axi4-stream-interface-generation.html">model design for AXI4-Stream interfaces</a>, <a href="https://www.mathworks.com/help/hdlcoder/ug/map-dut-ports-to-multiple-axi-interfaces.html">several AXI interfaces</a>, <a href="https://www.mathworks.com/help/hdlcoder/ug/generate-a-custom-ip-core.html">generate a custom IP core</a>, <a href="https://www.mathworks.com/help/hdlcoder/ref/hdlcoder.workflowconfig-properties.html">workflow configuration properties</a>, <a href="https://www.mathworks.com/help/hdlcoder/ug/generated-model-and-validation-model.html">generated and validation model</a>. Arm, <i>AMBA AXI-Stream Protocol Specification</i> (IHI 0051). University of Strathclyde, <a href="https://github.com/strath-sdr/rfsoc_sam">rfsoc_sam</a>, BSD 3-Clause, copyright 2020 Lewis Mclaughlin and David Northcote: the generated VHDL and the two IP core reports quoted here. Its counts and simulation results come from <code>labs/generated-hdl</code>.</>}
+  note={<>MathWorks: <a href="https://www.mathworks.com/help/hdlcoder/ug/model-design-for-axi4-stream-interface-generation.html">model design for AXI4-Stream interfaces</a>, <a href="https://www.mathworks.com/help/hdlcoder/ug/map-dut-ports-to-multiple-axi-interfaces.html">several AXI interfaces</a>, <a href="https://www.mathworks.com/help/hdlcoder/ug/generate-a-custom-ip-core.html">generate a custom IP core</a>, <a href="https://www.mathworks.com/help/hdlcoder/ug/generate-board-independent-hdl-ip-core.html">generate a board-independent IP core</a>, <a href="https://www.mathworks.com/help/hdlcoder/ref/hdlcoder.workflowconfig-properties.html">workflow configuration properties</a>, <a href="https://www.mathworks.com/help/hdlcoder/ug/generated-model-and-validation-model.html">generated and validation model</a>. Arm, <i>AMBA AXI-Stream Protocol Specification</i> (IHI 0051). University of Strathclyde, <a href="https://github.com/strath-sdr/rfsoc_sam">rfsoc_sam</a>, BSD 3-Clause, copyright 2020 Lewis Mclaughlin and David Northcote: the generated VHDL and the two IP core reports quoted here. Its counts and simulation results come from <code>labs/generated-hdl</code>.</>}
 />

@@ -98,6 +98,7 @@ def test_the_sequence_that_ti_asks_for(lib):
         assert words[2:115] == plan_files.lmx(), "the file, R112 first and R0 last"
         again = [t for x, t in w[115:] if x >> 16 == 0 and x & 8]
         assert again and again[-1] - w[114][1] >= 10, "R0 once more with FCAL_EN, at least 10 ms later"
+        assert len(again) == 1, "every write of R0 with FCAL_EN set starts a calibration: clear it while you read back"
 
 
 def test_registers_are_left_as_the_file_wants_them(lib):

@@ -65,6 +65,11 @@ def test_near_end_crosstalk_peaks_and_vanishes():
     assert lines.near_end_db(-3, quarter / 2, 2e9, 1.0) == pytest.approx(-4.76, abs=0.01)
 
 
+def test_amds_spacing_rule_is_a_voltage():
+    assert lines.amd_rule_db(1, 1) == pytest.approx(-6.02, abs=0.01)       # half the voltage at s = h
+    assert lines.amd_rule_db(10, 1) == pytest.approx(-40.1, abs=0.05)      # 40 dB for ten times the distance
+
+
 def test_width_solver():
     w = lines.width_for(50, lambda w: lines.microstrip(w, 1.5, 4.4)[0])
     assert w == pytest.approx(2.87, abs=0.01)

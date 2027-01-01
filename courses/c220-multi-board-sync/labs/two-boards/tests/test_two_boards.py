@@ -69,6 +69,14 @@ def test_saved_captures_one_second_apart(tmp_path, capsys):
     assert "a label is wrong by 1 s" in capsys.readouterr().out
 
 
+def test_the_clock_input_is_always_chosen_by_hand():
+    regs = [0x014009, 0x01474A, 0x014B06]
+    assert bp.choose_input(regs, external=True) == [0x014009, 0x01470A, 0x014B06]
+    assert bp.choose_input(regs, external=False) == [0x014009, 0x01471A, 0x014B06]
+    with pytest.raises(AssertionError):
+        bp.choose_input([0x014009], external=True)
+
+
 def test_phase_between_channels_does_not_depend_on_the_start():
     t = np.arange(0, 600, 60.0)
     ph = [bp.between(x, y, bp.TONE, fs) for x, y, fs in bp.simulate(t, "locked")]

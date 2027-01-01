@@ -20,7 +20,7 @@ def test_good_firmwares_pass() -> None:
     assert c.api(V1).startswith("v1") and c.api(V2).startswith("v2")
 
 
-@pytest.mark.parametrize("pynq, n", [("3.0.1", 0), ("2.7.0", 0), ("3.1", 1), ("3.1.1", 1), ("4.0.0", 1), (None, 0)])
+@pytest.mark.parametrize("pynq, n", [("3.0.1", 0), ("2.7.0", 0), ("3.1", 1), ("3.1.1", 1), ("4.0.0", 1), ("4.1.0", 1), (None, 0)])
 def test_pynq_version(pynq: str | None, n: int) -> None:
     assert len(c.judge_versions(pynq, "0.2")) == n
 

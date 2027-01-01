@@ -26,8 +26,12 @@ LATENCY = {"ssr_fir": 5, "ssr_phase": 2}
 INC = 0x2F6E_B1C5                     # a phase step with no special bits
 
 
+def coefs() -> np.ndarray:
+    return ssr.unpack([int(w, 16) for w in (LAB / "coefs.mem").read_text().split()], 1)
+
+
 def serial_fir(x: np.ndarray) -> np.ndarray:
-    h = ssr.unpack([int(w, 16) for w in (LAB / "coefs.mem").read_text().split()], 1)
+    h = coefs()
     return np.clip((np.convolve(x, h)[: len(x)] + (1 << 14)) >> 15, -32768, 32767)
 
 
@@ -69,7 +73,10 @@ async def same_as_serial(dut):
     cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
     if TOP == "ssr_fir":
         rng = np.random.default_rng(10)
-        x = np.concatenate([[32767], np.zeros(23, int), rng.integers(-32768, 32768, 296)])
+        worst = np.where(coefs()[::-1] >= 0, 32767, -32768)          # the largest sum there is: it must saturate
+        # -16384 times an odd coefficient is exactly half a step: it tells half up from every other rounding
+        x = np.concatenate([[32767], np.zeros(23, int), [-16384], np.zeros(15, int), worst, -worst - 1, rng.integers(-32768, 32768, 248)])
+        assert {32767, -32768} <= set(serial_fir(x).tolist()), "the stimulus no longer reaches both limits"
         got, want = ssr.unpack(await play(dut, ssr.pack(x, L)), L), serial_fir(x)
     else:
         dut.phase_inc.value = INC

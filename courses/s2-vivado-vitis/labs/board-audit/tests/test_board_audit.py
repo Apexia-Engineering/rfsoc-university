@@ -41,6 +41,13 @@ def test_each_difference_is_named(silicon, word):
     assert len(diffs) == 1 and word in diffs[0]
 
 
+def test_two_lids_on_one_pinout_are_told_apart_from_another_pinout():
+    """ffvg1517 and fsvg1517 share a footprint (AMD DS889), ffve1156 does not."""
+    lid = ba.compare(BOARD.part, ba.parse_silicon("XCZU48DR-2FSVG1517E"))[0]
+    other = ba.compare(BOARD.part, ba.parse_silicon("XCZU48DR-2FFVE1156E"))[0]
+    assert "share one pinout" in lid and "will not match" in other
+
+
 def test_same_part_has_nothing_to_say():
     assert ba.compare(BOARD.part, ba.parse_silicon("XCZU48DR-2FFVG1517E")) == []
 

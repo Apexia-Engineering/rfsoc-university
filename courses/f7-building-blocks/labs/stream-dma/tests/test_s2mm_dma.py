@@ -157,6 +157,30 @@ async def bad_address(dut):
 
 
 @cocotb.test()
+async def refused_address(dut):
+    """The memory answers SLVERR. That is a slave error and not a decode error."""
+    b = await start(dut)
+    b.ram.refuse = range(0x4000, 0x5000)
+    await b.arm(0x4000, 64)
+    await b.stream.send(packet(8))
+    s = await b.status_after()
+    assert s & SLV_ERR and s & HALTED and not s & DEC_ERR, f"DMASR = 0x{s:08X}"
+
+
+@cocotb.test()
+async def slow_responses(dut):
+    """Eight bursts and a memory that answers very late. Idle may not come before the last answer."""
+    b = await start(dut)
+    b.ram.latency = 600
+    data = packet(128, seed=8)
+    await b.arm(0x1000, 1024)
+    await b.stream.send(data)
+    assert await b.status_after(clocks=20_000) & IDLE
+    assert len(b.ram.bursts) == 8 and not b.ram._b, f"Idle, and {len(b.ram._b)} bursts have no response yet"
+    check_memory(b.ram, 0x1000, data)
+
+
+@cocotb.test()
 async def interrupt(dut):
     """The interrupt is a level: it stays until software writes 1 to the status bit."""
     b = await start(dut)
@@ -167,6 +191,8 @@ async def interrupt(dut):
     assert int(dut.irq.value) == 1
     s = await b.cpu.peek(DMASR)
     assert s & IOC_IRQ
+    await b.cpu.poke(DMASR, ERR_IRQ)
+    assert await b.cpu.peek(DMASR) & IOC_IRQ, "writing 1 to another bit cleared IOC_Irq"
     await b.cpu.poke(DMASR, IOC_IRQ)
     await RisingEdge(dut.aclk)
     assert int(dut.irq.value) == 0

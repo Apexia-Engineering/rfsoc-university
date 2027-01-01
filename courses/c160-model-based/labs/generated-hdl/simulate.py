@@ -45,10 +45,11 @@ def build() -> Path:
     return exe
 
 
-def fft(i: np.ndarray, q: np.ndarray) -> tuple[np.ndarray, dict]:
-    """Whole frames of 16-bit I and Q -> the generated FFT's outputs, as it orders and scales them."""
+def fft(i: np.ndarray, q: np.ndarray, flush_frames: int = 2) -> tuple[np.ndarray, dict]:
+    """Whole frames of 16-bit I and Q -> the generated FFT's outputs, as it orders and scales them.
+    Frames of zeros follow. With flush_frames=0 validIn stays low after the last sample instead."""
     exe = build()
-    flush = np.zeros(2 * N, dtype=np.int64)
+    flush = np.zeros(flush_frames * N, dtype=np.int64)
     np.savetxt(BUILD / "in.txt", np.column_stack([np.r_[i, flush], np.r_[q, flush]]), fmt="%d")
     clocks, first, seconds = sh(exe, len(i), capture_output=True).stdout.split()
     out = np.loadtxt(BUILD / "out.txt", dtype=np.int64)
@@ -73,6 +74,8 @@ def main() -> int:
     print(f"first output {info['latency']} clocks after the first input")
     print(f"{info['clocks']} clocks in {info['seconds']:.2f} s: {rate / 1e3:.0f} thousand a second, "
           f"1/{307.2e6 / rate:,.0f} of a 307.2 MHz fabric")
+    alone, info = fft(i[:N], q[:N], flush_frames=0)
+    print(f"one frame and then no more input: all {len(alone)} results come out, the last after {info['clocks']} clocks")
     return 0
 
 

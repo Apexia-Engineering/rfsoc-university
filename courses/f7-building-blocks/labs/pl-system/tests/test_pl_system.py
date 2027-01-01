@@ -89,11 +89,15 @@ async def one_capture(dut):
 
 @cocotb.test()
 async def many_captures(dut):
-    """Six captures of different lengths into different places. Each must start at sample 0."""
+    """Six captures of different lengths into different places. Each must start at sample 0, also
+    the first one, although somebody has left the source running."""
     s = await start(dut)
+    await s.bus.poke(driver.CTRL, 1)
+    for _ in range(200):
+        await RisingEdge(dut.aclk)
     rng = random.Random(3)
-    for _ in range(6):
-        beats, addr, gap = rng.randrange(1, 250), rng.randrange(0, 0x4000) & ~7, rng.choice([0, 0, 1, 5])
+    for k in range(6):
+        beats, addr, gap = rng.randrange(1, 250) if k else 200, rng.randrange(0, 0x4000) & ~7, rng.choice([0, 0, 1, 5])
         got = await driver.capture(s.bus, addr, size=8 * beats + 64, beats=beats, gap=gap)
         assert got == driver.Capture(nbytes=8 * beats, dropped=0), f"{got} for {beats} beats"
         x = await s.samples(addr, 8 * beats)
@@ -141,6 +145,10 @@ async def a_memory_that_is_too_busy(dut):
     at = driver.first_gap(x)
     assert at is not None, "beats were dropped, so the samples must have a gap"
     dut._log.info(f"{got.dropped} beats dropped, first gap at sample {at}: {x[at - 1]} is followed by {x[at]}")
+    s.busy = 0.0
+    got = await driver.capture(s.bus, 0x0, size=512, beats=64)
+    assert got.dropped == 0, f"{got.dropped} beats dropped: those belong to the capture before this one"
+    assert await s.bus.peek(driver.STATUS) & 1 == 0, "the sticky overflow flag still shows the capture before this one"
 
 
 @cocotb.test()

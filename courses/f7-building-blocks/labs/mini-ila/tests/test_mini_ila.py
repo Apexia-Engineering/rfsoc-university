@@ -73,15 +73,21 @@ async def trigger_sits_at_trig_pos(dut):
 
 @cocotb.test()
 async def waits_until_the_past_is_full(dut):
-    """The value comes up 3 clocks after arming and again one counter turn later. Only the second
-    one has enough history in front of it."""
+    """The value comes up soon after arming and again one counter turn, 256 clocks, later. If the
+    first one comes too early it has too little history in front of it, and the second one counts.
+    The sweep goes across the clock in which the history is just complete."""
     await start(dut, first=0xFF00)
     dut.trig_mask.value = 0x00FF
-    base = int(dut.probe.value)
-    dut.trig_value.value = base + 4 & 0xFF
-    got = await capture(dut)
-    assert got[POS] & 0xFF == base + 4 & 0xFF
-    assert got == [got[0] + i & 0xFFFF for i in range(DEPTH)]
+    turns = set()
+    for ahead in (4, *range(max(1, POS - 1), POS + 6)):
+        base = int(dut.probe.value)
+        dut.trig_value.value = base + ahead & 0xFF
+        got = await capture(dut)
+        assert got[POS] & 0xFF == base + ahead & 0xFF, f"value {ahead} clocks after arming: the trigger is not at position {POS}"
+        assert got == [got[0] + i & 0xFFFF for i in range(DEPTH)], (
+            f"value {ahead} clocks after arming: the capture contains samples from before the arming")
+        turns.add((got[POS] - base & 0xFFFF) > 0xFF)
+    assert POS == 0 or turns == {False, True}, "the sweep did not cross the limit"
 
 
 @cocotb.test()

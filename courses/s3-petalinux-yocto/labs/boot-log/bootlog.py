@@ -17,8 +17,9 @@ from pathlib import Path
 # What each stage prints first, and where to look if it is the last thing you see.
 STAGES = [
     ("FSBL", r"First Stage Boot Loader",
-     "The FSBL ran, so the card, BOOT.BIN and the serial port work. Next it sets up DDR and loads "
-     "the other partitions: suspect DDR settings, or a partition that is missing or damaged."),
+     "The FSBL ran, so the card, BOOT.BIN and the serial port work, and the DDR passed its training, "
+     "which comes before this line. Next it loads the other partitions: suspect one that is missing "
+     "or damaged, then the DDR settings."),
     ("PMU firmware", r"^PMU Firmware|PMU_ROM Version",
      "The power manager is running. TF-A comes next: check bl31.elf is in BOOT.BIN."),
     ("TF-A", r"NOTICE:\s+BL31",
@@ -94,7 +95,8 @@ def report(text: str) -> str:
     if n < 0:
         printable = sum(c.isprintable() for c in text) / max(1, len(text))
         if not text:
-            return "NOTHING: no byte arrived. Wrong port, no power, or the board never found BOOT.BIN."
+            return ("NOTHING: no byte arrived. Wrong port, no power, the board never found BOOT.BIN, or the FSBL "
+                    "is stuck in the DDR training that it does before it prints.")
         return ("GARBAGE: bytes arrive and do not make words. Wrong baud rate." if printable < 0.9
                 else "No boot stage found in this text.")
     out = [f"reached: {STAGES[n][0]}  ({', '.join(s[0] for s in STAGES[:n + 1] if any(re.search(s[1], x) for x in lines))})",

@@ -64,7 +64,7 @@ def test_another_ip_version_falls_back_with_a_warning():
     assert type(b.ol.capture.packet_generator) is fh.DefaultIP
 
 
-@pytest.mark.parametrize("n", [64, 1000, 4096])
+@pytest.mark.parametrize("n", [64, 1000, 1001, 4096])                # 1001 needs a 126th beat for its last sample
 def test_transfer(n):
     b = Board()
     x = b.ol.capture.transfer(n)
@@ -79,6 +79,14 @@ def test_captures_are_separate_and_survive_the_buffer():
     assert type(first) is np.ndarray  # not a view of memory that has been freed
     assert first[0] == 0 and second[0] == 64
     assert b.pg.packets == 2
+
+
+def test_the_buffer_goes_back_to_the_pool(monkeypatch):
+    """512 MB serves every capture on the board, so a driver that keeps its buffers runs dry."""
+    freed = []
+    monkeypatch.setattr(fh.memory.Buffer, "freebuffer", lambda self: freed.append(self.nbytes))
+    Board().ol.capture.transfer(64)
+    assert freed == [128]
 
 
 def test_limits():

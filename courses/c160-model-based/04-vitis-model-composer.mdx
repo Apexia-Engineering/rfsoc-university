@@ -33,7 +33,7 @@ Both turn Simulink drawings into hardware. They come from different sides:
 | Types | `sfix16_En15`, set on signals | `Fix_16_15`, set at Gateway In and in each block |
 | Used by | Teams that start in MATLAB | Teams that start at the chip, and CASPER in radio astronomy |
 
-One model cannot use both inside the same DUT. MathWorks' IP core workflow does not accept AMD blocks inside the design. So you choose per subsystem, and join the results in Vivado.
+Can one design use both? For plain HDL, yes, with conditions. You keep AMD's blocks in a subsystem of their own with its own Hub, and `makehdl` calls Model Composer for that part. MathWorks asks for Model Composer 2024.1 or later, **Windows**, and VHDL or Verilog. The IP core workflow from module 2 is the exception: it accepts no AMD blocks inside the DUT. The simple way, which works everywhere, is to generate each part with its own tool and join them in Vivado.
 
 For an RFSoC, AMD's library has something that matters: **SSR** blocks, for *super sample rate*. A converter often delivers several samples in each clock. An SSR block takes a vector of them and builds the parallel hardware for you. You set the number, and the FIR or the FFT does the rest. Course [230](../c230-wideband-datapaths) is about why this is hard to do by hand.
 
@@ -102,7 +102,7 @@ The tool against this is free and hardly anybody uses it. Simulink can color eve
 
 What to look for:
 
-- **A filter after a decimator that has the color of the input.** It computes every result several times over, and its DSPs could do with a fraction of the work.
+- **A filter after a decimator that has the color of the input.** It works on held samples, each one repeated, so it does several times the work and it is not the filter you designed.
 - **One color too many.** A block runs at a rate that you never planned, often because a Constant block has an inherited sample time.
 - **Everything in one color, in a design that decimates.** Somebody changed the rate with a valid signal and not with a sample time. That is legal and common. Then the enable is part of your data path, and every register has to respect it.
 
@@ -111,14 +111,14 @@ What to look for:
   title="Read the colors"
   questions={[
     {
-      prompt: "Behind a decimator by 8 there is a 64-tap filter. The timing legend shows that it runs at the input rate, not at the output rate. The output values are right. What does it cost you?",
+      prompt: "Behind a decimator by 8 there is a 64-tap filter. The timing legend shows that it runs at the input rate, not at the output rate. The simulation runs without a warning. What is the damage?",
       choices: [
-        {text: "Nothing, since the values are right", why: "Values are half of the story. The hardware still does eight times the work."},
+        {text: "None, since Simulink accepts it", why: "Simulink simulates what you drew. It cannot know what you meant."},
         "Up to eight times the multipliers that are needed, and a filter whose cutoff is not where you think",
         {text: "A delay of 8 samples", why: "A wrong rate is not a delay."},
       ],
       answer: 1,
-      explain: "At the slow rate, one multiplier could do 8 taps in turn. And a filter's cutoff is a fraction of its own sample rate: run it 8 times as fast with repeated samples, and its response is stretched by 8.",
+      explain: "At the slow rate, one multiplier could do 8 taps in turn. And a filter's cutoff is a fraction of its own sample rate. Here the 64 taps see only 8 different samples, each one eight times, so the cutoff lies 8 times too high and the filter hardly filters.",
     },
   ]}
 />
@@ -132,7 +132,7 @@ set_multicycle_path 8 -setup -to [get_cells p_reg*]
 set_multicycle_path 7 -hold  -to [get_cells p_reg*]
 ```
 
-Model Composer writes such constraints for its slower parts. HDL Coder does it when you set `MulticyclePathConstraints` to `on`, and it is off unless you ask. Both are careful: their constraints name registers by the enable that drives them.
+Model Composer writes such constraints for its slower parts. HDL Coder does it when you set `MulticyclePathConstraints` to `on`, and it is off unless you ask. Both are careful: their constraints find registers by the enable that drives them, and not by name. You can read a real one in the [constraint file](https://github.com/strath-sdr/rfsoc_radio/blob/master/boards/ip/iprepo/receiver_v1_0/constrs/receiver.xdc) that System Generator wrote for Strathclyde's radio receiver. It starts at the flip-flop that makes the enable, collects every register that this enable reaches, and grants the extra clocks only **from** registers of a slow group **to** registers of a slow group. Compare that with the two lines above, which say where the path ends and nothing about where it starts.
 
 A constraint is not a measurement. It is a **promise**, and Vivado takes your word for it. "Timing met" after a wrong promise means nothing. Here is the promise, in full:
 
@@ -247,7 +247,7 @@ The wizard knows only the ports. For a block with one clock it gives every port 
 
 ## Look at the result before Vivado does
 
-The Hub block can run Vivado's synthesis on the design and bring the report back into the model. Under **Analysis**, choose *Post Synthesis* and then *Timing* or *Resource*. Select a row in the result table, and the blocks along that path, or the block with that cost, light up in the drawing. That is the strongest feature of the whole tool, because it closes the gap between "path from reg_417 to reg_92" and a thing that you drew.
+The Hub block can run Vivado's synthesis on the design and bring the report back into the model. In its **Analyze** tab, set *Perform Analysis* to *Post Synthesis* and *Analysis Type* to *Timing* or *Resource*. Select a row in the result table, and the blocks along that path, or the block with that cost, light up in the drawing. That is the strongest feature of the whole tool, because it closes the gap between "path from reg_417 to reg_92" and a thing that you drew.
 
 Use it for the two questions of this course: which block has the 28-bit multiplier, and which path is the slowest at my clock. And when you read its timing result, remember what you know now about constraints.
 
@@ -280,5 +280,5 @@ Use it for the two questions of this course: which block has the 28-bit multipli
 
 <Sources
   from={{}}
-  note={<>AMD UG1483: <a href="https://docs.amd.com/r/en-US/ug1483-model-composer-sys-gen-user-guide/Timing-and-Clocking">timing and clocking</a>, <a href="https://docs.amd.com/r/en-US/ug1483-model-composer-sys-gen-user-guide/Multicycle-Path-Constraints">multicycle path constraints</a>, <a href="https://docs.amd.com/r/en-US/ug1483-model-composer-sys-gen-user-guide/Using-Super-Sample-Rate-SSR-Blocks-in-Model-Composer">SSR blocks</a>, <a href="https://docs.amd.com/r/en-US/ug1483-model-composer-sys-gen-user-guide/Vitis-Model-Composer-Hub-Block-Parameters">Hub block parameters</a>, <a href="https://docs.amd.com/r/2022.1-English/ug1483-model-composer-sys-gen-user-guide/Configuration-Wizard-Fine-Points">Black Box wizard</a>. MathWorks: <a href="https://www.mathworks.com/help/hdlcoder/ug/enable-based-multicycle-constraints.html">enable-based multicycle constraints</a>, <a href="https://www.mathworks.com/help/hdlcoder/ref/enablebasedconstraints.html">MulticyclePathConstraints</a>, <a href="https://www.mathworks.com/help/simulink/ug/how-to-view-sample-time-information.html">sample time colors and the timing legend</a>. All numbers come from <code>labs/rates</code>.</>}
+  note={<>AMD UG1483: <a href="https://docs.amd.com/r/en-US/ug1483-model-composer-sys-gen-user-guide/Timing-and-Clocking">timing and clocking</a>, <a href="https://docs.amd.com/r/en-US/ug1483-model-composer-sys-gen-user-guide/Multicycle-Path-Constraints">multicycle path constraints</a>, <a href="https://docs.amd.com/r/en-US/ug1483-model-composer-sys-gen-user-guide/Using-Super-Sample-Rate-SSR-Blocks-in-Model-Composer">SSR blocks</a>, <a href="https://docs.amd.com/r/en-US/ug1483-model-composer-sys-gen-user-guide/Vitis-Model-Composer-Hub-Block-Parameters">Hub block parameters</a>, <a href="https://docs.amd.com/r/en-US/ug1483-model-composer-sys-gen-user-guide/Cross-Probing-from-the-Timing-Analysis-Results-to-the-Model">cross probing</a>, <a href="https://docs.amd.com/r/2022.1-English/ug1483-model-composer-sys-gen-user-guide/Configuration-Wizard-Fine-Points">Black Box wizard</a>. University of Strathclyde, <a href="https://github.com/strath-sdr/rfsoc_radio">rfsoc_radio</a> (BSD 3-Clause), for a real constraint file. MathWorks: <a href="https://www.mathworks.com/help/hdlcoder/ug/generate-code-using-vitis-model-composer.html">AMD blocks in an HDL Coder design</a>, <a href="https://www.mathworks.com/help/hdlcoder/ug/enable-based-multicycle-constraints.html">enable-based multicycle constraints</a>, <a href="https://www.mathworks.com/help/hdlcoder/ref/enablebasedconstraints.html">MulticyclePathConstraints</a>, <a href="https://www.mathworks.com/help/simulink/ug/how-to-view-sample-time-information.html">sample time colors and the timing legend</a>. All numbers come from <code>labs/rates</code>.</>}
 />

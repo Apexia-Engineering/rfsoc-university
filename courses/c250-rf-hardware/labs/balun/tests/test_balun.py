@@ -43,6 +43,15 @@ def test_flip_changes_hd2_only_when_both_ends_are_to_blame():
     assert change(0.4, 0.0, 0.1) > 10           # both, and about equal
 
 
+def test_flip_cannot_see_a_pure_phase_error():
+    """Both ends are to blame, about equally, and the flip shows nothing."""
+    balun_alone, converter_alone = model.hd2_dbc(0.0, 2.7), model.hd2_dbc(0.0, 0.0, mismatch=0.1)
+    assert balun_alone == pytest.approx(converter_alone, abs=1)
+    built, flipped = (model.hd2_dbc(0.0, 2.7, mismatch=0.1, flip=f) for f in (False, True))
+    assert built == pytest.approx(flipped, abs=0.05)
+    assert built > balun_alone + 2
+
+
 def test_balance_reads_the_files():
     loss, amp, phase = balun.balance(ts.read(LAB / "data" / "wide.s3p").at(3.5e9))
     assert (loss, amp, phase) == pytest.approx((1.65, 1.0, 10.6), abs=0.05)

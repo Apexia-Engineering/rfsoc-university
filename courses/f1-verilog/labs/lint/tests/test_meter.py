@@ -67,8 +67,10 @@ async def peak_new_peak_and_count(dut):
     peak = count = 0
     for k in range(600):
         if k == 300:
-            await tick(dut, rst=1, in_valid=1)
+            await tick(dut, rst=1, x=2047, in_valid=1)  # a big sample in the clock of the reset
             peak = count = 0
+            after = (uint(dut.peak), uint(dut.new_peak), uint(dut.count))
+            assert after == (0, 0, 0), f"after a reset (peak, new_peak, count) is {after}: all three must be 0"
         size = 20 + 3 * (k % 300)  # the range grows, so new peaks keep coming
         x, valid = int(rng.integers(0, size)), int(rng.random() < 0.7)
         await tick(dut, rst=0, x=x, offset=0, gain=0, in_valid=valid)

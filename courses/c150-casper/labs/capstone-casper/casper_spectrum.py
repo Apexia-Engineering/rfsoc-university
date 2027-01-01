@@ -253,7 +253,10 @@ def collect(host: str, lab101: float) -> acceptance.Capture:
     input("Transmitters off, a 50 ohm terminator on ADC_A, then Enter ")
     cap.floor(spec.measure(0), spec.measure(8), known_spurs_mhz=(1228.8,))
     print("60 seconds without touching anything")
-    cap.soak(*spec.soak(60.5))
+    try:
+        cap.soak(*spec.soak(60.5))
+    except RuntimeError as why:                         # keep the other five tests, and report this one as missing
+        print(f"test 6 not run: {why}")
     return cap
 
 

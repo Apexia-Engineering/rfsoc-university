@@ -42,3 +42,10 @@ def test_failed_timing_stops_the_build():
 def test_windows_paths():
     line = r"CRITICAL WARNING: [Common 17-55] 'set_property' expects at least one object. [C:\work\pins.xdc:7]"
     assert vt.triage(line).dropped == ["pins.xdc:7"]
+
+
+def test_failed_timing_stops_you_even_if_somebody_lowered_its_severity():
+    """set_msg_config can turn a critical warning into an ordinary one. The timing has still failed."""
+    line = "WARNING: [Timing 38-282] The design failed to meet the timing requirements. Please see the report.\n"
+    t = vt.triage(line)
+    assert t.count["CRITICAL WARNING"] == 0 and t.timing_failed and t.stop

@@ -15,6 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
+from scipy.optimize import curve_fit
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "labs"))
@@ -100,6 +101,29 @@ def t1() -> None:
     print(f"t1-short: seed {seed}, {d.t1:.0f} +- {d.t1_err:.0f} us, start {d.start:.2f}, floor {d.floor:.2f}, chi {np.std(d.resid):.3f}")
 
 
+def wrong_clock() -> None:
+    """The table of gut check e1-gut-wrong-clock: T1 and a Ramsey fringe, with a true and with a stretched time axis."""
+    offset, half = 0.15, gaussian(ex.SIGMA, ex.LENGTH, PI / 4)
+    f_read, n = Q.f_r + Q.chi2 / 2, int(round(ex.READ * F_DECIMATED))
+
+    def ramsey(wait: float) -> Shot:
+        first, second = (Pulse(Q.qubit_ch, t, Q.f_q + offset, half, 0.002) for t in (0.0, ex.LENGTH + wait))
+        start = second.end + 0.01
+        probe = Pulse(0, start, f_read, np.array([ex.READ_GAIN], complex), ex.READ)
+        return Shot((first, second, probe), (Window(0, start + Q.delay, n, f_read),), start + Q.delay + ex.READ + 300.0)
+
+    def fringe(t: np.ndarray, f: float, t2: float, mid: float, size: float, phase: float) -> np.ndarray:
+        return mid + size * np.exp(-t / t2) * np.cos(2 * np.pi * f * t + phase)
+
+    for name, seed, stretch in (("old script", 1, 1.0), ("new script", 7, 614.4 / 409.6)):
+        wait = np.linspace(0.02, 310.0, 32)
+        d = judge.fit_decay(wait * stretch, scale(ex.points(Bench(Q, seed=seed), [ex.shot(Q, PI, w) for w in wait], 400)))
+        short = np.linspace(0.02, 40.0, 61)
+        y = scale(ex.points(Bench(Q, seed=seed), [ramsey(w) for w in short], 400))
+        p, c = curve_fit(fringe, short * stretch, y, (offset / stretch, 50.0, 0.5, 0.5, 0.0))
+        print(f"wrong-clock, {name}: T1 {d.t1:.1f} +- {d.t1_err:.1f} us, fringe {p[0]:.4f} +- {np.sqrt(c[0, 0]):.4f} MHz")
+
+
 def clouds() -> None:
     b = Bench(Q, seed=7)
     g, e = (ex.singles(b, ex.shot(Q, v), 4000) for v in (0.0, PI))
@@ -164,5 +188,5 @@ def phase_runs() -> None:
 
 
 if __name__ == "__main__":
-    for make in (running_average, rabi, t1, clouds, resonator, traces, phase_runs):
+    for make in (running_average, rabi, t1, wrong_clock, clouds, resonator, traces, phase_runs):
         make()

@@ -47,13 +47,13 @@ Every lab has the same layout and the same commands.
 | `make waves` | Runs the tests and keeps a waveform for GTKWave or Surfer |
 | `make solution` | Runs the same tests on the reference answer |
 
-Activate the virtual environment first, from the top of the repository: `source .venv/bin/activate`. `make cost` needs one package that S1 did not install:
+Activate the virtual environment first, from the top of the repository: `source .venv/bin/activate`. `make cost` uses Yosys, an open-source synthesizer. The repository's `requirements.txt` installs it with the other Python packages (S1, module 4). If you set up your environment before Yosys was on that list, add it:
 
 ```bash
 pip install yowasp-yosys
 ```
 
-It is a build of the open-source Yosys synthesizer that installs like any Python package. Without it, every lab still works, and the tests that count hardware are skipped.
+Without it, every lab still works, and the tests that count hardware are skipped. Look for the word `skipped` in the last line of the output. In module 7, for example, the skipped test is the only one that knows whether your buffer became a block RAM.
 
 **Which language first, this or [F2 VHDL](../f2-vhdl)?** The circuits are the same and so are the habits. Pick the one your team or your target job uses. AMD's own IP and most open-source RFSoC code mix both, so you will end up reading both.
 

@@ -43,18 +43,33 @@ def between(own: np.ndarray, other: np.ndarray, f: float, fs: float) -> tuple[fl
     return a, b, (pb - pa + 180) % 360 - 180
 
 
+def choose_input(regs: list[int], external: bool) -> list[int]:
+    """The LMK04828's registers with its input chosen by hand: CLKin0 is the SMA connector, CLKin1 the
+    board's own oscillator. The file's own 0x4A lets the chip choose, so it could take the 10 MHz on the
+    connector even when you asked for the internal one."""
+    where = [i for i, r in enumerate(regs) if r >> 8 == 0x0147]
+    assert len(where) == 1, "this clock file does not look like the one the lab was written for"
+    out = list(regs)
+    out[where[0]] = 0x01470A if external else 0x01471A
+    return out
+
+
+def freeze_calibration(ol) -> None:
+    """Stop the background calibration of every ADC. 500 MHz is fs/8 here, a frequency at which AMD's gain
+    calibration cannot use the signal, so left running it would adjust to noise (210 module 2)."""
+    for t, tile in ol.mts.adc_dict["Tiles"].items():
+        for b in tile["Blocks"]:
+            ol.rfdc.adc_tiles[t].blocks[b].CalFreeze = {"DisableFreezePin": 1, "FreezeCalibration": 1}
+
+
 def load_overlay(external: bool):
-    """Load the overlay, with the clock chip forced to the 10 MHz on SMA J11 if asked."""
+    """Load the overlay, with the clock chip's input set by hand: the SMA connector, or the board's own."""
     import xrfclk
     import xrfclk.xrfclk as clk
 
-    if external:
-        clk._find_devices()                            # fill the register tables before the overlay does
-        clk._read_tics_output()
-        regs = clk._Config["lmk04828"][500.0]
-        where = [i for i, r in enumerate(regs) if r >> 8 == 0x0147]
-        assert len(where) == 1, "this clock file does not look like the one the lab was written for"
-        regs[where[0]] = 0x01470A                      # CLKin0 by hand. The file's own 0x4A chooses by itself
+    clk._find_devices()                                # fill the register tables before the overlay does
+    clk._read_tics_output()
+    clk._Config["lmk04828"][500.0] = choose_input(clk._Config["lmk04828"][500.0], external)
     from rfsoc_mts.overlay import Overlay
 
     tiles = 0b0101 if os.getenv("BOARD") == "RFSoC4x2" else 0b1111      # as in the overlay's own notebooks
@@ -103,6 +118,7 @@ def main() -> int:
         input("playing 500 MHz; press Enter to stop ")
         ol.signal_player.disable()
         return 0
+    freeze_calibration(ol)
     fs = ol.adc_reftile.blocks[0].BlockStatus["SamplingFreq"] * 1e9
     print("channels:", ol.signal_capture.bram_hierarchies)
     start = time.time()

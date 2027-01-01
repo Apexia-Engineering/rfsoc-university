@@ -53,6 +53,13 @@ def test_a_tone_reads_its_level_and_frequency(d):
     assert level[k] == pytest.approx(-20 - 6.02, abs=0.05)
 
 
+def test_the_upper_half_of_the_channels_lies_below_the_nco():
+    mhz = sp.Spectrometer(None, sp.COMPLEX).mhz()
+    assert (mhz[0], mhz[1]) == pytest.approx((983.04, 984.0))
+    assert (mhz[1023], mhz[1024], mhz[2047]) == pytest.approx((1965.12, 0.0, 982.08))
+    assert sp.Spectrometer(None, sp.REAL).mhz()[2047] == pytest.approx(982.56)
+
+
 def test_channels_are_dealt_out_like_cards():
     s = sp.Spectrometer(sp.SimFpga(sp.COMPLEX), sp.COMPLEX)
     s.fpga.words = np.arange(2048, dtype=np.uint64) + (np.uint64(7) << np.uint64(40))

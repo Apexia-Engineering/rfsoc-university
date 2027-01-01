@@ -44,3 +44,16 @@ def test_where_the_limit_is(bounded) -> None:
 
 def test_the_deadlock_is_the_same_every_time(bounded) -> None:
     assert len({bounded(2).stdout for _ in range(20)}) == 1
+
+
+def test_no_depth_makes_up_for_a_pause_in_every_block() -> None:
+    """A loop over samples inside a loop over blocks: 4 clocks between two blocks, 64 samples every 68 clocks."""
+    assert [round(rate.run(d, pause=4)[0], 3) for d in (128, 1024, 4096)] == [round(64 / 68, 3)] * 3
+
+
+def test_every_process_is_one_loop() -> None:
+    """C simulation cannot see the difference, so look at the code: one `for` in each of the three processes."""
+    code = hlslab.source(hlslab.lab_of(__file__), "remove_mean.cpp").read_text()
+    for name in ("split", "average", "subtract"):
+        body = code.split(f"void {name}(", 1)[1].split("\n}\n", 1)[0]
+        assert body.count("for (") == 1, f"{name}() has a loop inside a loop: its pipeline drains after every block"

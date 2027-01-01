@@ -49,12 +49,12 @@ Tests 2 to 5 are about values. Test 1 is about registers, and test 6 is about ti
 
 Most of it you know. The window and the FFT come from module 9, unchanged. `accumulate` is its averager with two additions: it remembers the largest bin, and it writes the last frame straight into the result memory. So no extra pass over the data is needed.
 
-One call is one run of $4096 \cdot 2^k$ samples. Every process handles all of them in a single loop, and so they all work at the same time. Nothing in the chain waits for the end of a frame.
+One call is one run of $4096 \cdot 2^k$ samples. Every process handles all of them in a single loop, and so they all work at the same time. Nothing in the chain waits for the end of a frame. `accumulate` is the one to watch: it is written as two loops, frames and bins, with nothing between them, so that Vitis HLS can make one of them ([module 5](./05-fixed-point-and-streams.mdx)). If that fails, every frame costs some clocks, and every frame loses some samples.
 
 <Parsons
   id="c140-capstone-region"
   title="The dataflow region"
-  prompt="Put the body of run() in order. Two lines do not belong."
+  prompt="Put the body of run() in order, with all declarations before the first call. Two lines do not belong."
   lines={[
     "#pragma HLS dataflow",
     "hls::stream<iq_t> samples;",
@@ -211,8 +211,9 @@ Before you open the report, write down what it should say:
 | Look at | Expect | Why |
 | --- | --- | --- |
 | II of every loop | 1 | Anything else loses samples |
+| The loop of `accumulate` | One, called `FRAMES_BINS` | Two loops mean a pause after every frame |
 | DSP | About 46 | The card below |
-| Block RAM | About 30 (36 Kb) | 20 for the same memories as in the RTL core, and 8 more: HLS keeps the running sum and the result in two memories |
+| Block RAM | 28 to 30 of 36 Kb, so up to 60 in the column BRAM_18K | 20 for the same memories as in the RTL core, and 8 more: HLS keeps the running sum and the result in two memories. How the tool packs the small delay lines moves it by one or two |
 | Co-simulation | PASS, about 12,500 clocks per run | Two frames are 8192 samples. Add 64 stale ones and about 4200 clocks to empty the chain |
 
 <Limits id="c140-kernel-dsp" />
@@ -258,14 +259,14 @@ The script does not draw a new block design. It takes the one of course [120](..
    ```
 
 2. Copy the bitstream: `make board IP=...` on your computer.
-3. First the stopwatch, because it takes one second and finds the worst fault:
+3. First the stopwatch, because it takes a few seconds and finds the worst fault:
 
    ```bash
    cd /home/xilinx/jupyter_notebooks/rfsoc-university/courses/c140-hls/labs/spectrum-hls-vivado
    python3 run_on_board.py /home/xilinx/rf.bit --time
    ```
 
-   65,536 frames must take 873.8 ms, give or take the few milliseconds of a Python program.
+   65,536 frames must take 873.8 ms, plus what a Python program needs to notice. The second line it prints is the sharp one: the long run minus one of half the length, turned into clocks lost in every frame. It must be 0, give or take the jitter of Linux. Ten would be a pause after every frame, and in the first line you could take its 2 ms for slow software.
 4. Then all six tests, with your reference level in place of −12.4:
 
    ```bash
@@ -349,6 +350,7 @@ Write the test first. `csim.py` gives you the whole instrument as a Python objec
 | `reads 0x00000000: wrong address, wrong bitstream, or the core has no clock` | The driver talks to the kernel without `CapstoneMap` | Wrap the MMIO object |
 | `the kernel is still busy` | A run waits for samples that do not come | Check `TVALID` at the input. Then reload the bitstream: a run cannot be stopped |
 | Twice the frequency offset and twice the time | An II of 2 | Look at the loops of `take`, `window`, every stage, and `accumulate` |
+| The long run takes a few milliseconds too long, and the script counts lost clocks in every frame | A pause after every frame | `FRAMES` and `BINS` were not made into one loop |
 | Co-simulation does not end | A FIFO or a scalar that waits | See "One flag, and a deadlock avoided", and module 13 |
 | The peak is mirrored about 1228.8 MHz | I and Q are exchanged | Even stream to `s_axis_i`, odd stream to `s_axis_q` |
 | Test 5 names a line at 1228.8 MHz | Interleaving offset of the ADC, or your own rounding | [Module 13](./13-debug-and-gotchas.mdx) tells them apart |

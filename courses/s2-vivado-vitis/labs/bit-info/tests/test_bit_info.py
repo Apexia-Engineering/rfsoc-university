@@ -76,3 +76,11 @@ def test_command_line(tmp_path):
     r = subprocess.run([sys.executable, str(LAB / "bit_info.py"), str(f), "--want", "xczu48dr"],
                        capture_output=True, text=True, check=False)
     assert r.returncode == 1 and "PROBLEM: this is for xczu7ev" in r.stdout
+
+
+def test_the_right_chip_in_another_package_is_a_problem():
+    """The ZCU208 and the RFSoC 4x2 carry the same chip, so the package is the only warning in the file."""
+    blob = make_bit(part="xczu48dr-fsvg1517-2-e")
+    assert text_of(blob, "xczu48dr")[1] == 0
+    text, bad = text_of(blob, "xczu48dr-ffvg1517")
+    assert bad == 1 and "you want xczu48dr-ffvg1517" in text

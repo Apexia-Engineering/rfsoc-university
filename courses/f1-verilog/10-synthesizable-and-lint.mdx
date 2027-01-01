@@ -3,7 +3,7 @@ title: "Synthesizable code and linting: what the tools build, and what they warn
 sidebar_label: "10. Synthesizable code and linting"
 sidebar_position: 10
 description: Know which SystemVerilog becomes hardware, which is ignored and which changes meaning. Sort lint warnings into bugs and noise, waive the noise properly, and recognize the bugs that lint cannot see.
-tools: [iverilog, verilator, cocotb]
+tools: [iverilog, verilator, cocotb, yosys]
 weight: core
 matters: A lint run takes two seconds and finds bugs that a simulation hides, but only if you can tell the warning that matters from the noise around it.
 engineer_review: pending
@@ -24,15 +24,17 @@ Verilog was made for simulation. Synthesis came later and uses a part of the lan
 | What synthesis does | Constructs | What it means for you |
 | --- | --- | --- |
 | **Builds it** | `assign`, `always_ff`, `always_comb`, instances, functions, generate, `if`, `case`, `+ - *`, `for` with constant bounds | The design language |
-| **Refuses it** | `while` that depends on data, `wait`, `real` signals, `$fopen`, classes, `fork` | The build stops. Annoying, and safe |
-| **Ignores it** | `#5` delays, `$display`, most `initial` blocks | Your simulation has something that the hardware will not have |
+| **Refuses it** | `while` that depends on data, `wait`, `real` signals, `fork` | The build stops. Annoying, and safe |
+| **Ignores it** | `#5` delays, `$display`, and `initial` blocks, except for starting values of registers and memories (modules 4 and 7) | Your simulation has something that the hardware will not have |
 | **Reads it differently** | an incomplete sensitivity list, X and Z in comparisons, `casex` | Simulation and hardware disagree, and nobody tells you |
 
 The last two groups are the ones to fear. When a tool refuses, you find out in a second. When it ignores or reinterprets, you find out on the board.
 
+Each tool draws these lines in its own place. Yosys stops at `$fopen` and at a class, for example, while AMD's synthesis guide lists `$fopen` as ignored and classes as supported. So "it built" in one tool is no promise for the next.
+
 **Delays are ignored.** `assign #5 q = d;` is five nanoseconds late in simulation, and a plain wire in hardware. Yosys drops the delay without comment. You cannot make a delay by writing one. Time in hardware is counted in clocks, with registers.
 
-**Some things build, and you would rather they did not.** `assign q = a / b;` with two 16-bit inputs is legal. Yosys makes it from 262 LUTs and 100 carry blocks in one long chain, with no register inside, and neither Icarus nor Verilator says a word about it. Dividing by a power of two is free, since it is only wiring. <FieldNote>The habit that saves you is to ask of every operator what it costs. `+` is about one LUT per bit, `*` is a DSP slice, `>>` by a constant is nothing, and `/` or `%` by a variable is a project. A surprising number of timing failures start with an innocent percent sign in a counter.</FieldNote>
+**Some things build, and you would rather they did not.** `assign q = a / b;` with two 16-bit inputs is legal. Yosys makes it from 292 LUTs and 100 carry blocks in one long chain, with no register inside, and neither Icarus nor Verilator says a word about it. Dividing an unsigned number by a power of two is free, since it is only wiring. <FieldNote>The habit that saves you is to ask of every operator what it costs. `+` is about one LUT per bit, `*` is a DSP slice, `>>` by a constant is nothing, and `/` or `%` by a variable is a project. A surprising number of timing failures start with an innocent percent sign in a counter.</FieldNote>
 
 ### When the two disagree
 
@@ -136,7 +138,7 @@ Here is what its warnings mean. Each one on this list was produced by running Ve
 | `UNDRIVEN`, `IMPLICIT`, `PINMISSING` | A wire with no source, a name nobody declared, a port nobody connected | A typing mistake (module 2) |
 | `SELRANGE` | An index outside the vector | Off by one |
 | `UNOPTFLAT` | Logic that feeds itself with no register in between | A combinational loop. Its value may never settle |
-| `MULTIDRIVEN` | Two blocks with different clocks, or two `assign` lines, drive one signal | Two owners for one wire |
+| `MULTIDRIVEN` | Two blocks with different clocks, or two `assign` lines, drive one `logic` signal | Two owners for one wire |
 
 **Look. Could be either.**
 
@@ -232,6 +234,8 @@ Lint knows the language. It does not know what you wanted. These faults leave it
 
 - **Signed and unsigned in one expression**, as above, once the widths match.
 - **Two `always_ff` blocks with the same clock that both write one register.** Verilator warns only when the clocks differ, and Icarus runs it. Yosys reports `multiple conflicting drivers`. Read the synthesis log, too.
+- **Two `assign` lines on one `wire`.** The language allows it, so lint is silent, and the simulation shows X wherever the two disagree. Declare the signal as `logic` and both tools object at once.
+- **A starting value where you meant a connection**: `logic [7:0] y = a + b;`, the trap from module 1.
 - **A wrong number**: a counter that stops at 9 and should stop at 10.
 - **A path that is too slow**, such as the divider above. Only timing analysis sees it.
 - **A signal that crosses from one clock to another with no synchronizer.** [F6](../f6-fpga-engineering) is about finding those.

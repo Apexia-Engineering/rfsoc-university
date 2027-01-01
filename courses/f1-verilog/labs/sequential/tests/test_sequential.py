@@ -29,8 +29,9 @@ async def three_clocks_late(dut):
 
 
 async def wave(dut, periods: list[int], limit: int) -> None:
-    """Send one rising edge, then one more after each period, and check every reading."""
-    readings = 0
+    """Send one rising edge, then one more after each period, and check every reading.
+    Between two readings, period has to keep the value it had."""
+    readings, shown = 0, None
     await tick(dut, sig=0)
     for k, p in enumerate([*periods, 2]):
         high = max(1, p // 3)
@@ -43,7 +44,9 @@ async def wave(dut, periods: list[int], limit: int) -> None:
             if expect_valid:
                 want = min(periods[k - 1], limit)
                 assert uint(dut.period) == want, f"sig repeats every {periods[k - 1]} clocks: period={uint(dut.period)}, expected {want}"
-                readings += 1
+                readings, shown = readings + 1, want
+            elif shown is not None:
+                assert uint(dut.period) == shown, f"clock {c} of period {k}: period moved to {uint(dut.period)} with valid low. It must keep {shown}"
     assert readings == len(periods)
 
 

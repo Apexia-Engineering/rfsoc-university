@@ -63,3 +63,11 @@ def test_locally_administered_bit():
 
 def test_empty_file_is_a_problem():
     assert lc.judge(lc.parse("# nothing\n"), BUILD_PC, TODAY)[1] == 1
+
+
+def test_virtual_machine_addresses_look_real_and_are_not():
+    for mac, maker in (("000c29aabbcc", "VMware"), ("080027123456", "VirtualBox"), ("00155d010203", "Hyper-V")):
+        assert maker in lc.mac_notes(mac)
+    text, bad = lc.judge(lc.parse("INCREMENT A xilinxd 2027.11 12-nov-2027 uncounted HOSTID=080027123456"),
+                         {"080027123456"}, TODAY)
+    assert bad == 1 and "VirtualBox" in "\n".join(text)

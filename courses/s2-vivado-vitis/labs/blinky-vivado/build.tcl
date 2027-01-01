@@ -87,8 +87,13 @@ if {$board ne "4x2"} { say "PASS, no bitstream for a part with no board"; exit 0
 
 # ---------------------------------------------------------------- stamp it, write it
 # USERID is a 32-bit number stored in the bitstream. Vivado can read it back from the chip, so
-# program.tcl can prove that the chip holds this build and not yesterday's.
-if {[catch {exec git -C $here rev-parse --short=8 HEAD} stamp]} { set stamp [format %08x [clock seconds]] }
+# program.tcl can prove that the chip holds this build and not yesterday's. The git commit names
+# the build only if nothing was edited since. With uncommitted edits, or no git, use the time.
+if {[catch {exec git -C $here status --porcelain --untracked-files=no -- $here $here/../blinky} edits] || $edits ne ""
+    || [catch {exec git -C $here rev-parse --short=8 HEAD} stamp]} {
+  set stamp [format %08x [clock seconds]]
+  say "uncommitted changes or no git, so this build is named after the time"
+}
 set stamp [string range $stamp 0 7]
 set_property BITSTREAM.CONFIG.USERID 0x$stamp [current_design]
 write_bitstream -force $top.bit

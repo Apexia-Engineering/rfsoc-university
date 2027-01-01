@@ -44,6 +44,12 @@ FLOWS = {
     "yocto-wrynose": Flow(disk_gb=140, ram_gb=32, cores=4, python=(3, 9), gcc=10, needs_bash_sh=False),
 }
 
+# The systems AMD UG1144 lists for PetaLinux 2026.1 and 2026.2, with their point releases.
+PETALINUX_HOSTS = {
+    "ubuntu": ("22.04.3", "22.04.4", "22.04.5", "24.04.3"), "almalinux": ("8.10", "9.4"),
+    "rocky": ("9.6",), "opensuse-leap": ("15.4",),
+}
+
 # Build-host packages the Yocto manual lists for Ubuntu and Debian, as commands we can look for.
 COMMANDS = [
     "gcc", "g++", "make", "git", "chrpath", "cpio", "diffstat", "file", "gawk", "makeinfo",
@@ -58,7 +64,9 @@ class Host:
     """Everything the rules look at. Tests build these by hand."""
 
     machine: str = "x86_64"
-    os_name: str = "Ubuntu 24.04"
+    os_name: str = "Ubuntu 24.04.3 LTS"
+    os_id: str = "ubuntu"
+    os_version: str = "24.04.3"
     cores: int = 16
     ram_gb: float = 32.0
     swap_gb: float = 8.0
@@ -94,6 +102,11 @@ def judge(h: Host, flow: Flow) -> list[Finding]:
     ok = h.machine == "x86_64"
     add("OK" if ok else "STOP", "processor", h.machine,
         "" if ok else "AMD's tools and its prebuilt cache are for x86_64 hosts. Use an x86_64 machine or VM.")
+    if flow.needs_bash_sh:  # PetaLinux only: the Yocto Project's list is longer, and its manual has it
+        listed = h.os_version in PETALINUX_HOSTS.get(h.os_id, ())
+        add("OK" if listed else "CHECK", "system", h.os_name.removesuffix(" LTS"),
+            "" if listed else "PetaLinux lists Ubuntu 22.04.3 to 22.04.5 and 24.04.3, AlmaLinux 8.10 and 9.4, "
+            "Rocky Linux 9.6, openSUSE Leap 15.4.")
     add("STOP" if h.uid == 0 else "OK", "user", "root" if h.uid == 0 else f"uid {h.uid}",
         "BitBake and the PetaLinux installer refuse to run as root. Use a normal account." if h.uid == 0 else "")
 
@@ -182,6 +195,9 @@ def probe(directory: str) -> Host:
     return Host(
         machine=os.uname().machine,
         os_name=release.get("PRETTY_NAME", "unknown").strip('"'),
+        os_id=release.get("ID", "unknown").strip('"'),
+        # Ubuntu keeps its point release in VERSION ("24.04.3 LTS ..."), and VERSION_ID has only 24.04.
+        os_version=max(release.get("VERSION", "").strip('"').split(" ")[0], release.get("VERSION_ID", "").strip('"'), key=len),
         cores=os.cpu_count() or 1,
         ram_gb=_meminfo("MemTotal"),
         swap_gb=_meminfo("SwapTotal"),

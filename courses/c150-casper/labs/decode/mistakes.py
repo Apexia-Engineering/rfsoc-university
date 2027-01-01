@@ -42,7 +42,7 @@ def snapshots(board, fpga, together: bool) -> tuple[bytes, bytes]:
     if together:
         hi.arm(), lo.arm()
         fpga.registers.snapshot_ctrl.write(start="pulse")
-        return hi.read_raw(arm=False)[0]["data"], lo.read_raw(arm=False)[0]["data"]
+        return hi.read_raw(arm=False, timeout=5)[0]["data"], lo.read_raw(arm=False, timeout=5)[0]["data"]
     return hi.read_raw(man_trig=True)[0]["data"], lo.read_raw(man_trig=True)[0]["data"]
 
 

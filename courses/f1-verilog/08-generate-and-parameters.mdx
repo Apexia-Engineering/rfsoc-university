@@ -3,7 +3,7 @@ title: "Generate blocks and parameters: one file, every size"
 sidebar_label: "8. Generate and parameters"
 sidebar_position: 8
 description: Write a module once and build it at any width, depth or number of channels. Work out derived sizes with $clog2, copy hardware with generate, refuse sizes that cannot work, and predict the flip-flops of an adder tree.
-tools: [iverilog, verilator, cocotb]
+tools: [iverilog, verilator, cocotb, yosys]
 weight: core
 matters: RFSoC designs process 4, 8 or 16 samples per clock on several channels, so nearly every block you write or reuse is one module built at many sizes.
 engineer_review: pending
@@ -280,7 +280,7 @@ FATAL: adder_tree.sv:40: adder_tree: N is 6, not a power of two
 
 Module 10 returns to `SYNTHESIS`, which synthesis tools define and simulators do not.
 
-With these two, Icarus, Verilator and Yosys all refuse N = 6. Vivado's synthesis guide documents a third form: `$error` inside an `initial` block, as long as it only looks at constants. So when you build with Vivado, add `initial if (...) $error("...");` outside the `` `ifndef ``, and try a bad size once to see it fire. Keep that form out of files that Yosys reads: it stops at a `$error` in an `initial` block even when N is fine.
+With these two, Icarus, Verilator and Yosys all refuse N = 6. Vivado's synthesis guide documents a third form: `$error` inside an `initial` block, as long as it only looks at constants. So when you build with Vivado, add `initial if (...) $error("...");` outside the `` `ifndef ``, and try a bad size once to see it fire. Yosys copes with that form as well. With a good N it drops the line, and with a bad one it stops, although its message does not help much: ``Can't resolve task name `$error'``.
 
 <FieldNote>A module that refuses bad sizes is a gift to the next person, who is often you. The alternative is a design that builds, simulates at the default size, and adds up six of eight channels on the day somebody turns two of them off.</FieldNote>
 
@@ -290,10 +290,10 @@ The starter has the ports, the checks and the leaves. You write the loop and the
 
 <CodeBlock language="systemverilog" title="labs/generate/rtl/adder_tree.sv">{starter}</CodeBlock>
 
-Two rules of the language to know before you start:
+One rule of the language and one limit of Icarus to know before you start:
 
 - `x` is declared as a packed array, `[N-1:0][W-1:0]`. An element of it, `x[i]`, is **unsigned**, whatever you meant it to be. The leaf uses `$signed(x[i])` before it makes the number wider, as module 5 explained.
-- `node` is driven by `assign` in the leaves. One array cannot be driven by `assign` in some places and by an `always` block in others: Icarus refuses with `Unable to assign words of unresolved wire array`. So give each node a register of its own inside the loop, and drive `node[k]` from it with `assign`. Each copy made by the loop gets its own.
+- `node` is driven by `assign` in the leaves. The standard looks at each element of such an array on its own, so you may drive some elements with `assign` and others from an `always` block, and Verilator accepts it. The course's Icarus does not: it stops with `Unable to assign words of unresolved wire array`. So give each node a register of its own inside the loop, and drive `node[k]` from it with `assign`. Each copy made by the loop gets its own.
 
 ```bash
 cd ~/rfsoc-university/courses/f1-verilog/labs/generate
@@ -311,7 +311,7 @@ make sizes     # your flip-flops against the formula
 
 | What you see | Cause | Fix |
 | --- | --- | --- |
-| `Unable to assign words of unresolved wire array` | `node` has both `assign` and `always_ff` drivers | Declare a register inside the loop and `assign node[k]` from it |
+| `Unable to assign words of unresolved wire array` from Icarus | Some elements of `node` have an `assign` and others an `always_ff` | Declare a register inside the loop and `assign node[k]` from it |
 | `part select valid_q[-1:0] is out of order` | The valid delay does not work for L = 1 | `L'({valid_q, in_valid})` |
 | Large wrong sums as soon as an input is negative | `x[i]` was widened as an unsigned number | `$signed(x[i])` before the cast |
 | `out_valid is 1; a set sent at clock s should come out 1 clock(s) later` | The valid path and the data path have different lengths | One register per level in both |

@@ -43,6 +43,18 @@ def test_the_address_comes_from_the_memory_map_not_from_the_block():
     assert (led["phys_addr"], led["addr_range"]) == (0xA0090000, 0x8000)
 
 
+def test_in10_comes_after_in2(root):
+    """A concat with twelve inputs, listed out of order. Sorted as text, In10 would come before In2."""
+    concat = next(m for m in root.iter("MODULE") if m.get("MODTYPE") == "xlconcat")
+    many = ElementTree.SubElement(root.find("MODULES"), "MODULE", FULLNAME="/many", INSTANCE="many", MODTYPE="many")
+    outs = ElementTree.SubElement(many, "PORTS")
+    for k in (11, 2, 10, 3, 4, 5, 6, 7, 8, 9):
+        ElementTree.SubElement(concat.find("PORTS"), "PORT", DIR="I", NAME=f"In{k}", SIGNAME=f"extra_{k}")
+        ElementTree.SubElement(outs, "PORT", DIR="O", NAME=f"irq{k}", SIGNAME=f"extra_{k}")
+    pins = hwh.interrupt_pins(root)
+    assert [pins[f"many/irq{k}"][1] for k in range(2, 12)] == list(range(2, 12))
+
+
 def test_a_wide_concat_input_shifts_the_ones_after_it():
     """Make In0 three bits wide: the buttons move from input 1 to input 3."""
     wide = TEXT.replace('LEFT="0" NAME="In0"', 'LEFT="2" NAME="In0"')

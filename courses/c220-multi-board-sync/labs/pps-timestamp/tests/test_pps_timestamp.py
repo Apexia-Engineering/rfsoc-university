@@ -30,7 +30,7 @@ class Board:
             setattr(self, s, getattr(dut, f"{s}_{name}"))
         for s in ("pps", "set_valid", "set_sec", "start_arm", "start_sec", "start_tick"):
             getattr(self, s).value = 0
-        self.started = None
+        self.started, self.label = None, None
         cocotb.start_soon(Clock(self.clk, period, unit="ps").start())
         cocotb.start_soon(self.watch())
 
@@ -38,6 +38,8 @@ class Board:
         while True:
             await RisingEdge(self.start)
             self.started = cocotb.utils.get_sim_time(unit="ps")
+            await ReadOnly()
+            self.label = int(self.sec.value), int(self.tick.value)
 
     async def pulse(self, valid, **values):
         await FallingEdge(self.clk)
@@ -100,6 +102,8 @@ async def same_second_same_start(dut):
     gap = b.started - a.started
     dut._log.info("board B started %d ps after board A", gap)
     assert abs(gap) <= T, f"{gap} ps apart"
+    for x in (a, b):                              # start is a register, so it comes one tick after the match
+        assert x.label == (1002, 101), f"asked to start at 1002 + 100, started at {x.label}"
 
 
 @cocotb.test()

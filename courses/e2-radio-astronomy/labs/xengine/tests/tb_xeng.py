@@ -88,10 +88,10 @@ async def gaps_in_the_data(dut):
 
 @cocotb.test()
 async def waits_for_channel_0(dut):
-    """After reset the block must ignore data until a spectrum starts."""
+    """After reset the block must ignore data until a spectrum starts, even if more than a whole one goes by."""
     rng = np.random.default_rng(5)
     await start(dut, 2)
-    for _ in range(3):
+    for _ in range(NCH + 3):
         dut.in_valid.value, dut.in_chan0.value, dut.a_re.value, dut.b_re.value = 1, 0, 7, 7
         await FallingEdge(dut.clk)
     a, b = codes(rng, 2), codes(rng, 2)

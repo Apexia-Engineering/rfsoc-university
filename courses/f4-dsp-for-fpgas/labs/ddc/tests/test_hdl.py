@@ -97,12 +97,20 @@ async def block(dut):
         c, s = np.maximum(c, -131071), np.maximum(s, -131071)      # the NCO never makes -131072
         got, ti, to = await stream(dut, {"x": x, "cosine": c, "sine": s}, ["i", "q"], gaps=0.3)
         compare("mixer", got, np.stack(m.mix(x, c, s), 1), ti, to)
+        # 128 times an odd multiple of 128 is exactly half a step, where half up differs from every other rounding
+        c, s = (v.ravel() for v in np.meshgrid([128, -128, 384, -384], [128, -128, 384, -384]))
+        x = np.full(len(c), 128)
+        got, ti, to = await stream(dut, {"x": x, "cosine": c, "sine": s}, ["i", "q"])
+        compare("mixer, exact halves", got, np.stack(m.mix(x, c, s), 1), ti, to)
     elif TOP == "cic_decim":
         top = (1 << 17) - 1
+        halves = np.zeros(192, int)                                 # sums that end exactly halfway between two outputs
+        halves[[7, 70, 134]] = -(1 << 17), 1 << 16, -(1 << 16)
         for what, x, gaps in (
             ("white noise", white(480, 18, 4), 0.0),
             ("full-scale DC", np.full(400, top), 0.0),
             ("full-scale negative DC, with gaps", np.full(240, -top - 1), 0.3),
+            ("single samples, exact halves", halves, 0.0),
         ):
             got, ti, to = await stream(dut, {"x": x}, ["y"], gaps=gaps)
             compare(what, got, m.cic(x)[:, None], ti, to)
@@ -115,6 +123,7 @@ async def block(dut):
             ("impulse", np.concatenate([[top], np.zeros(39, int)]), 0.0),
             ("worst case, both signs", np.concatenate([[0], worst, [0], -worst, [0, 0]]), 0.0),
             ("white noise with gaps", white(90, 18, 5), 0.2),
+            ("an impulse of -2^17, exact halves", np.concatenate([[0, -top - 1], np.zeros(38, int)]), 0.0),
         ):
             got, ti, to = await stream(dut, {"x": x}, ["y"], spacing=8, gaps=gaps)
             compare(what, got, m.fir(x)[:, None], ti, to)

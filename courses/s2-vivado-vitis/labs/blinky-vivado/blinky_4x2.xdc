@@ -13,7 +13,8 @@ set_property IOSTANDARD  LVDS [get_ports {sys_clk_p sys_clk_n}]
 # On the board this clock passes through two 10 nF capacitors (C920, C921), with 100 ohms across
 # the pair at the chip (R267) and nothing to set its DC level. The input buffer must supply that
 # level itself. UG571: for an AC-coupled LVDS input in an HP bank, DQS_BIAS = TRUE gives VCCO/2,
-# and EQUALIZATION must then be EQ_LEVEL0 or higher.
+# and EQUALIZATION must then be EQ_LEVEL0 or higher. These pins are in bank 64, an HP bank whose
+# VCCO is 1.8 V, so the level is 0.9 V. Never use DQS_BIAS on a clock that is DC-coupled.
 # The properties go on the P port, which drives the buffer.
 set_property DQS_BIAS     TRUE      [get_ports sys_clk_p]
 set_property EQUALIZATION EQ_LEVEL0 [get_ports sys_clk_p]

@@ -63,6 +63,22 @@ def test_coherence_lost_to_the_frame():
     assert rho.mean() == pytest.approx(theory.frame_loss(64, 20e6, 0.8e-6), abs=0.01)
 
 
+def test_a_polyphase_filter_loses_less_than_a_plain_fft():
+    """Noise through both filter banks, one input 15 samples late in frames of 64."""
+    n, late, rng = 64, 15, np.random.default_rng(3)
+    s = rng.standard_normal((n * 20_000 + late, 2)) @ [1, 1j]
+    for w, expect in ((np.ones(n), 1 - late / n), (theory.polyphase(n), np.sinc(late / n))):
+        out = []
+        for x in (s[late:], s[:-late]):
+            blocks, taps = x.reshape(-1, n), len(w) // n
+            frames = len(blocks) - taps + 1
+            out.append(np.fft.fft(sum(blocks[t: t + frames] * w[t * n: (t + 1) * n] for t in range(taps)), axis=1))
+        a, b = out
+        got = np.mean(np.abs(c.coefficient(c.visibility(a, b), c.visibility(a, a).real, c.visibility(b, b).real)))
+        assert got == pytest.approx(theory.filter_loss(w, late), abs=0.01)
+        assert got == pytest.approx(expect, abs=0.02)
+
+
 def test_closure_phase_forgets_the_antennas():
     rng = np.random.default_rng(6)
     d = two_dishes.Array(east_m=(0, 60, 150), cable_s=(0, 11e-9, 35e-9), phase_deg=(10, -95, 70), gain=(1, 1, 1))

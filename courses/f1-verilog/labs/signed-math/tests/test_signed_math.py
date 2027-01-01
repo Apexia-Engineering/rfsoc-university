@@ -57,9 +57,12 @@ async def negative_samples_and_gains(dut):
 
 @cocotb.test()
 async def rounds_to_nearest(dut):
-    """Small gains, where truncation would be one step low about half the time."""
+    """Small gains, where truncation would be one step low about half the time. Then exact ties:
+    at a gain of 0.5 every odd sample lies half-way between two steps, and has to go up."""
     rng = np.random.default_rng(53)
-    await compare(dut, rng.integers(0, 32768, 1000), rng.integers(0, 16384, 1000))
+    x, g = rng.integers(0, 32768, 1000), rng.integers(0, 16384, 1000)
+    ties = np.array([1, 3, 5, 32767, -1, -3, -5, -32767])
+    await compare(dut, np.concatenate([x, ties]), np.concatenate([g, np.full(len(ties), 8192)]))
 
 
 @cocotb.test()

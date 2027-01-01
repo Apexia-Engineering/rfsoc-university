@@ -63,6 +63,26 @@ def test_sine_slew():
     assert clock.min_sine_vppd(245.76e6, 4.0) > parts.RF_CLOCK_VPPD[1]
 
 
+def test_the_loop_filter_reproduces_amds_figures():
+    """AMD lists five parts, and 32.7 kHz with 69 degrees at a 15 GHz VCO. The model must turn one into the other."""
+    amd = parts.LMX_LOOP_AMD
+    bandwidth, margin = clock.loop_point(amd["f_pd"], amd["f_vco"])
+    assert bandwidth == pytest.approx(amd["bandwidth"], rel=0.01)
+    assert margin == pytest.approx(amd["margin_deg"], abs=1)
+
+
+def test_bandwidth_follows_charge_pump_and_phase_detector():
+    slow, _ = clock.loop_point(24.576e6)
+    assert slow == pytest.approx(23.1e3, rel=0.01)                  # the same parts at 7864 MHz
+    assert clock.loop_point(24.576e6, icp=15e-3)[0] == pytest.approx(clock.loop_point(122.88e6)[0], rel=0.001)
+    assert clock.loop_point(245.76e6, icp=15e-3)[1] < 5             # almost an oscillator
+
+
+@pytest.mark.parametrize("settings, fs", [({}, 156.2), ({"icp": 15e-3}, 98.0), ({"f_pd": 122.88e6}, 93.7), ({"bandwidth": 200e3}, 90.6)])
+def test_totals_quoted_in_the_lesson(settings, fs):
+    assert clock.total_fs(**settings) == pytest.approx(fs, abs=0.1)
+
+
 def test_budget_at_the_ends():
     """Close in the reference rules, far out the VCO and the divider do."""
     near, far = clock.budget(1e3), clock.budget(1e7)

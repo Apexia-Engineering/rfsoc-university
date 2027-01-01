@@ -64,6 +64,7 @@ def test_a_wrong_clock_is_a_plain_factor(monkeypatch):
 def test_the_board_program():
     r = c130lab.run(show.board(SRC))
     assert r.returncode == 0, r.stderr
-    gone = re.findall(r"(\d+) Hz: \d+ ticks in 100 ms, ([\d.]+) %", r.stdout)
-    assert [int(hz) for hz, _ in gone] == [1000, 10000, 100000]
-    assert float(gone[2][1]) == pytest.approx(20, abs=1)
+    gone = re.findall(r"(\d+) Hz: (\d+) ticks in 100 ms, ([\d.]+) %", r.stdout)
+    assert [int(hz) for hz, _, _ in gone] == [1000, 10000, 100000]
+    assert [int(n) for _, n, _ in gone] == pytest.approx([100, 1000, 10000], abs=1), "the count starts at 0 with every start"
+    assert float(gone[2][2]) == pytest.approx(20, abs=1)

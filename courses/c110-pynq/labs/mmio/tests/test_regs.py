@@ -59,6 +59,8 @@ def test_repeats_every():
     _, r = block({0: 1, 4: 2, 8: 3, 12: 4}, decode=16)
     assert regs.repeats_every(r, 0x0, 0x1000) == 16
     assert r.read(0) == 1
+    _, r = block({0: 1, 4: 2}, decode=8)
+    assert regs.repeats_every(r, 0x0, 0x1000) == 8
     _, r = block({0: 1, 4: 1, 8: 1})  # neighbours that happen to hold the same value are not mirrors
     assert regs.repeats_every(r, 0x0, 0x1000) is None
 

@@ -80,6 +80,6 @@ def test_two_port_order_is_s11_s21_s12_s22(tmp_path):
 
 def test_defaults_and_noise_block(tmp_path):
     p = tmp_path / "b.s2p"
-    p.write_text("! no option line: GHz, MA, 50 ohms\n2 0.1 0 0.9 -90 0.9 -90 0.1 0\n4 0.1 0 0.8 180 0.8 180 0.1 0\n2 1.1 0.3 20 0.2\n")
+    p.write_text("! no option line: GHz, MA, 50 ohms\n2 0.1 0 0.9 -90 0.9 -90 0.1 0\n4 0.1 0 0.8 180 0.8 180 0.1 0\n2 1.1 0.3 20 0.2\n4 1.4 0.4 35 0.3\n")
     net = ts.read(p)
     assert list(net.f) == [2e9, 4e9] and net.s[0, 1, 0] == pytest.approx(-0.9j, abs=1e-12)

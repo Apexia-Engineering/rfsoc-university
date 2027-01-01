@@ -31,7 +31,8 @@ module uart_rx #(
   typedef enum logic [2:0] {IDLE, START, DATA, STOP, LINE_LOW} state_t;
 
   state_t        state;
-  logic          rx_meta, rx_sync;
+  // The attribute tells Vivado that these two belong together: keep both, and place them side by side.
+  (* async_reg = "true" *) logic rx_meta, rx_sync;
   logic [CW-1:0] clks;     // clocks to wait before the next sample, minus one
   logic [2:0]    bit_idx;
   logic [7:0]    shreg;

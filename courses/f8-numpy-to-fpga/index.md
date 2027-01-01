@@ -32,7 +32,7 @@ You know Python, and C helps. You need only a little HDL to begin: modules 1 to 
 
 **How the labs work.** The files you edit are in `work/`, the reference answers in `solution/`. `make test` checks yours, and `make solution` runs the same tests on the reference. HDL labs take `HDL=sv` (the default) or `HDL=vhdl`. Modules 5 to 7 use the vectors that you freeze in module 2, so take the modules in order.
 
-**Where the exercise in module 4 comes from:** SiliconForgeReserve suggested it on r/FPGA, down to the eight samples. Thank you.
+**Where the exercise in module 4 comes from:** SiliconForgeReserve suggested it on r/FPGA, down to the eight samples. Thank you. The code and the rest of that page were written here, so please send the mistakes to us.
 
 :::note[Status]
 **In review.** All nine modules are written. Every lab runs in simulation or on the processor, in both HDLs where the page says so, and every output, count and timing on these pages came from a run. The processor benchmarks come from one machine and yours will differ. **Not checked:** nothing here has been built in Vivado, so every FPGA clock speed is an assumption and says so. The Vitis HLS script in module 8 has not been run. No engineer has worked through the pages yet. If something did not work for you, [tell us what you saw](https://github.com/Apexia-Engineering/rfsoc-university/issues/new?template=lesson-error.yml).

@@ -43,13 +43,23 @@ def quantize(x, levels, step):
 
 
 def band_loss(bandwidth_hz, tau):
-    """Coherence left when a flat band with a delay error tau is averaged into one number."""
+    """Coherence left when a flat band with sharp edges and a delay error tau is averaged into one number."""
     return np.abs(np.sinc(bandwidth_hz * tau))
 
 
 def frame_loss(n, fs_hz, tau):
-    """Coherence left in one channel: two FFT frames of n samples that share only part of the signal."""
+    """Coherence left in one channel of a plain FFT: two frames of n samples that share only part of the signal."""
     return np.maximum(0.0, 1 - np.abs(tau) * fs_hz / n)
+
+
+def filter_loss(weights, shift):
+    """The same for any filter bank: its weights against themselves, `shift` samples later."""
+    return np.sum(weights[shift:] * weights[:len(weights) - shift]) / np.sum(weights ** 2)
+
+
+def polyphase(n, taps=4):
+    """The prototype filter of module 2, a sinc times a Hamming window."""
+    return np.hamming(n * taps) * np.sinc((np.arange(n * taps) + 0.5) / n - taps / 2)
 
 
 def fringe_hz(baseline_m, f_hz, dec_deg, ha_deg):
@@ -92,11 +102,13 @@ def main():
         for rms in (0.25, 0.5, 1, 2, 2.83, 4, 6, 10):
             print(f"  {rms:5.2f}   {efficiency(15, 1 / rms):.3f}")
     if a.delay or every:
-        print("\ndelay error   1 GHz band   20 MHz band   one 480 kHz channel   frame of 4096 at 1966.08 MSPS")
+        print("\ndelay error   1 GHz band   20 MHz band   ideal 480 kHz channel   FFT frame of 4096 at 1966.08 MSPS")
         for ps in (10, 100, 500, 1000, 10000, 100000):
             t = ps * 1e-12
             print(f"{ps:8d} ps   {band_loss(1e9, t):10.4f}   {band_loss(20e6, t):11.4f}   "
-                  f"{band_loss(480e3, t):19.5f}   {frame_loss(4096, 1966.08e6, t):29.5f}")
+                  f"{band_loss(480e3, t):21.5f}   {frame_loss(4096, 1966.08e6, t):33.5f}")
+        print(f"500 ns, or 983 samples: ideal channel {band_loss(480e3, 500e-9):.3f}, plain FFT {filter_loss(np.ones(4096), 983):.3f}, "
+              f"4-tap polyphase filter {filter_loss(polyphase(4096), 983):.3f}")
     if a.cost or every:
         print("\ninputs   channels        F part        X part      FX total      XF total   XF / FX")
         for m, n in ((2, 2048), (8, 2048), (64, 4096), (256, 4096), (2048, 1024)):

@@ -11,7 +11,7 @@ function [y, validOut] = fir_core(x, validIn)
 
 F = fimath('RoundingMethod', 'Convergent', 'OverflowAction', 'Saturate', ...
            'ProductMode', 'FullPrecision', 'SumMode', 'FullPrecision');
-h = fi(fir_coeffs(), 1, 16, 15, F);
+h = fi(coder.const(fir_coeffs()), 1, 16, 15, F);    % a table, worked out before any hardware
 
 persistent taps yReg vReg
 if isempty(taps)

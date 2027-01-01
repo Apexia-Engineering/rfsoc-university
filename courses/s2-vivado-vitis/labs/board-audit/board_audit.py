@@ -79,7 +79,11 @@ def compare(board: Part, silicon: Part) -> list[str]:
     if board.device != silicon.device:
         out.append(f"DIFFERENT DEVICE: the board file says {board.device}, the chip is {silicon.device}. A bitstream will not load.")
     if board.package != silicon.package:
-        out.append(f"DIFFERENT PACKAGE: {board.package} against {silicon.package}. Pin names will not match.")
+        # AMD: packages with the same last letter and number (G1517) have one footprint and one pinout.
+        same_pinout = re.search(r"[a-z]\d+$", board.package)[0] == re.search(r"[a-z]\d+$", silicon.package)[0]
+        out.append(f"DIFFERENT PACKAGE: {board.package} against {silicon.package}. " + (
+            "They share one pinout, so no tool will complain. Is this the file of another board?"
+            if same_pinout else "Pin names will not match."))
     if board.speed != silicon.speed:
         out.append(
             f"DIFFERENT SPEED GRADE: the board file says -{board.speed}, the chip is -{silicon.speed}. "

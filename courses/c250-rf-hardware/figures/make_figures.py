@@ -90,7 +90,7 @@ def clock_budget():
     rows = [clock.budget(x) for x in o]
     s = [{"name": k, "x": r(o, 0), "y": r(np.maximum([q[k] for q in rows], -180), 1), "dash": True} for k in rows[0]]
     s.append({"name": "total", "x": r(o, 0), "y": r([clock.power_sum(*q.values()) for q in rows], 1)})
-    return {"settings": "MODEL · LMX2594 AT 491.52 MHz · PFD 24.576 MHz · LOOP 32.7 kHz · DATA SHEET TYPICALS",
+    return {"settings": "MODEL · LMX2594 AT 491.52 MHz · PFD 24.576 MHz · LOOP 23 kHz · DATA SHEET TYPICALS",
             "x": {"label": "Offset from the carrier (Hz)", "log": True, "min": 1e3, "max": 2e7}, "y": {"label": "Phase noise (dBc/Hz)", "min": -175, "max": -105}, "series": s}
 
 

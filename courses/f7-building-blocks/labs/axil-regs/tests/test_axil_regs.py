@@ -12,7 +12,7 @@ from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge
 
 import f7lab
-from axi_bfm import OKAY, RESP, SLVERR, AxiLiteMaster, reset
+from axi_bfm import OKAY, RESP, SLVERR, AxiLiteMaster, reset, val
 
 LAB = Path(__file__).resolve().parent.parent
 ID, CTRL, LEN, STATUS, COUNT = 0x00, 0x04, 0x08, 0x0C, 0x10
@@ -77,6 +77,26 @@ async def holds_the_response(dut):
 
 
 @cocotb.test()
+async def two_writes_two_responses(dut):
+    """The second write arrives while the first response is still waiting. Both must be answered."""
+    await start(dut)
+    dut.s_axil_bready.value = 0
+    sent = {"aw": 0, "w": 0}
+    dut.s_axil_awaddr.value, dut.s_axil_wdata.value, dut.s_axil_wstrb.value = CTRL, 7, 0xF
+    dut.s_axil_awvalid.value = dut.s_axil_wvalid.value = 1
+    answers = 0
+    for clock in range(60):
+        await RisingEdge(dut.aclk)
+        for ch in sent:
+            sent[ch] += val(getattr(dut, f"s_axil_{ch}valid")) and val(getattr(dut, f"s_axil_{ch}ready"))
+            getattr(dut, f"s_axil_{ch}valid").value = int(sent[ch] < 2)
+        answers += val(dut.s_axil_bvalid) and val(dut.s_axil_bready)
+        dut.s_axil_bready.value = int(clock >= 20)  # the master is busy with something else at first
+    assert sent == {"aw": 2, "w": 2}, "the second write was never accepted"
+    assert answers == 2, f"2 writes went in and {answers} response(s) came out: the master waits for ever"
+
+
+@cocotb.test()
 async def unknown_address(dut):
     bus = await start(dut)
     await bus.poke(CTRL, 5)
@@ -98,11 +118,24 @@ async def sticky_status(dut):
     assert await bus.peek(STATUS) == 0b0101
     await bus.poke(STATUS, 0b0001)
     assert await bus.peek(STATUS) == 0b0100, "writing 1 to bit 0 must clear bit 0 and only bit 0"
-    dut.event_in.value = 0b0100  # held high across the clear
-    await bus.poke(STATUS, 0b0100)
-    dut.event_in.value = 0
-    await RisingEdge(dut.aclk)
-    assert await bus.peek(STATUS) == 0b0100, "an event in the same clock as its clear was lost"
+    await bus.write(STATUS, 0b0100, strb=0b1110)
+    assert await bus.peek(STATUS) == 0b0100, "a write with the strobe of byte 0 at 0 must not clear anything"
+
+    # Move an event of one clock across the clear. Only the one that comes before it may be lost.
+    lost = []
+    for offset in range(10):
+        write = cocotb.start_soon(bus.write(STATUS, 0b0100))
+        cleared = None  # the edge on which the clear took effect: bvalid shows up one edge later
+        for edge in range(16):
+            dut.event_in.value = 0b0100 if edge == offset else 0
+            await RisingEdge(dut.aclk)
+            if cleared is None and val(dut.s_axil_bvalid):
+                cleared = edge - 1
+        await write
+        if await bus.peek(STATUS) == 0:
+            lost.append(offset - cleared)
+    assert all(k < 0 for k in lost), "an event in the same clock as its clear, or after it, was lost"
+    assert lost, "no event came before the clear, so this sweep proves nothing"
 
 
 @cocotb.test()

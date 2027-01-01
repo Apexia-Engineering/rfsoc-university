@@ -38,8 +38,12 @@ TAKE:
       gap = true;
     }
   }
-  seen[SEEN_OVERFLOW] = overflow;
-  seen[SEEN_GAP] = gap;
+  // Both bits at once. Setting them one by one in `seen` would read the old value first, and so
+  // turn an output of the dataflow region into an input as well.
+  ap_uint<2> flags = 0;
+  flags[SEEN_OVERFLOW] = overflow;
+  flags[SEEN_GAP] = gap;
+  seen = flags;
 }
 
 #endif

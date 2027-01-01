@@ -63,6 +63,8 @@ There is a third way, and it is the right one for a block between two streams th
 #pragma HLS INTERFACE mode=ap_ctrl_none port=return
 ```
 
+It takes away the start bit and not the pause. A kernel with a loop of 1024 turns still ends that loop and begins it again, and loses the same clocks in between. To run without gaps, the code must have no end to come to: one sample for each call of a pipelined function, as in module 8, or one loop over the whole run.
+
 <Quiz
   id="c140-start-modes"
   title="Who starts it?"
@@ -85,7 +87,7 @@ There is a third way, and it is the right one for a block between two streams th
         {text: "Back-pressure on the streams", why: "TVALID and TREADY belong to the streams and stay."},
       ],
       answer: 1,
-      explain: "A block that never starts has no beginning to signal. It also limits what co-simulation can do: AMD's guide lists the conditions, and an II of 1 or nothing but streams on the ports meets them.",
+      explain: "A block that never starts has no beginning to signal. It also limits what co-simulation can do. AMD's guide lists the conditions, and an II of 1 or nothing but streams on the ports meets them. It also wants the function's return on AXI4-Lite as soon as any argument is, so do not count on co-simulating this filter together with its gain register.",
     },
   ]}
 />
@@ -222,7 +224,7 @@ Here is the shape every packet kernel has. It reads until TLAST comes in, and pa
 <Parsons
   id="c140-packet-loop"
   title="One packet in, one packet out"
-  prompt="Put the loop in order. One line does not belong."
+  prompt="Put the loop in order. Look for the end of the packet only after the data has been processed. One line does not belong."
   lines={[
     "bool last = false;",
     "do {",
@@ -243,7 +245,7 @@ In this version the whole beat goes through, so TKEEP and TLAST come along for f
 
 ### What goes where in TDATA
 
-An I/Q sample is two numbers in one beat. In this course **I is in the low half and Q in the high half**. Others swap them, so write it next to the type. When you put more samples in a beat, the oldest goes lowest. On the RFSoC 4x2 and the ZCU208 the RFDC itself keeps I and Q apart, on two streams, and a small block joins them or your kernel takes two inputs. If you use a `struct` as the stream's type, the tool packs it the same way: the first member gets the lowest bits.
+An I/Q sample is two numbers in one beat. In this course **I is in the low half and Q in the high half**. Others swap them, so write it next to the type. When you put more samples in a beat, the oldest goes lowest. On the RFSoC 4x2 and the ZCU208 an RF-ADC keeps I and Q apart, on two streams, and a small block joins them or your kernel takes two inputs. An RF-DAC wants them on one. If you use a `struct` as the stream's type, the tool packs it the same way: the first member gets the lowest bits.
 
 Two rules about widths:
 
@@ -271,7 +273,7 @@ Two rules about widths:
 
 **`ap_memory`** is what an array argument becomes. The kernel puts out an address and gets the data a clock later. Use it to connect a block RAM directly. The energy kernel of module 1 has two of these ports.
 
-**<Term>m_axi</Term>** lets the kernel read and write DDR by itself, in bursts of up to 4 KB. It is powerful and heavy. It needs buffers and address logic, and a read takes many clocks to answer. Three rules keep you out of trouble:
+**<Term>m_axi</Term>** lets the kernel read and write DDR by itself, in bursts of up to 4 KB. Without a word from you a burst has at most 16 beats, which is 64 bytes on a 32-bit port: `max_read_burst_length` and `max_write_burst_length` on the pragma raise that. It is powerful and heavy. It needs buffers and address logic, and a read takes many clocks to answer. Three rules keep you out of trouble:
 
 - Copy a block from DDR into a local array in one loop, work on the array, and copy back in another. A pipelined loop over rising addresses becomes one burst. Single reads spread through the code do not.
 - Give each port its own `bundle` if two of them must be busy at the same time.

@@ -17,6 +17,7 @@ OK = dict(board_id=166, rev_rcs=1, scratch_ok=True, clock_mhz=246.1, want_mhz=24
         ("wrong-clock", {"clock_mhz": 245.9, "want_mhz": 250.0}, "1.6 % low: delay cannot do that"),
         ("wrong-clock", {"clock_mhz": 122.9}, "half"),
         ("wrong-clock", {"clock_mhz": 491.7}, "double"),
+        ("wrong-clock", {"clock_mhz": 307.3}, "a quarter too high: no network is that slow"),
         ("no-clock", {"clock_mhz": 0.0}, "the counter never moved"),
         ("no-link", dict(board_id=0, rev_rcs=0, scratch_ok=False, clock_mhz=0.0), "zeros everywhere: the clock reading says nothing"),
         ("no-link", dict(board_id=0xFFFFFFFF, rev_rcs=0xFFFFFFFF, scratch_ok=False, clock_mhz=0.0), "ones everywhere"),

@@ -52,3 +52,12 @@ def test_order():
     late = power.check_order(dict(ok, **{"RF input": 0}))
     assert len(late) == 2 and all("RF input" in p for p in late)
     assert any("recommended" in p for p in power.check_order({"VCCINT": 5, "VCCBRAM": 1}))
+
+
+def test_each_rule_on_its_own():
+    """Break one step of a good log at a time. Exactly the rule for that step must speak."""
+    ok = power.LOGS["sequencer, as designed"]
+    for change, words in (({"RF clock": 4}, "RF clock"), ({"VCCAUX": 1}, "VCCAUX is up before VCCBRAM"), ({"VCCO": 4}, "VCCO is up before VCCAUX"),
+                          ({"RF input": 6}, "RF input is up before ADC_AVCC:")):
+        found = power.check_order(dict(ok, **change))
+        assert len(found) == 1 and words in found[0], f"{change}: {found}"

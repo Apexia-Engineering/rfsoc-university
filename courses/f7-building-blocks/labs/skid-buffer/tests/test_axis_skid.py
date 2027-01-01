@@ -24,13 +24,14 @@ async def start(dut):
     return source, sink
 
 
-def compare(got: list[tuple[int, int]], sent: list[int]) -> None:
-    """Say which beat went wrong first, and how."""
+def compare(got: list[tuple[int, int]], sent: list[int], ends: set[int] | None = None) -> None:
+    """Say which beat went wrong first, and how. `ends` holds the numbers of the beats with TLAST."""
+    ends = ends or {len(sent) - 1}
     for i, ((data, last), want) in enumerate(zip(got, sent)):
         if data != want:
             kind = "lost" if data in sent[i + 1 : i + 4] else "repeated" if data in sent[:i] else "changed"
             raise AssertionError(f"beat {i}: got 0x{data:08X}, expected 0x{want:08X} (a beat was {kind})")
-        assert last == (i == len(sent) - 1), f"beat {i}: tlast = {last}"
+        assert last == (i in ends), f"beat {i}: tlast = {last}, and it went in with {int(i in ends)}"
     assert len(got) == len(sent), f"{len(got)} beats came out, {len(sent)} went in"
 
 
@@ -53,15 +54,20 @@ async def one_stall(dut):
 
 @cocotb.test()
 async def random_stalls(dut):
-    """5,000 beats with gaps and stalls of every kind."""
+    """5,000 beats in short packets, with gaps and stalls of every kind."""
     source, sink = await start(dut)
     rng = random.Random(7)
     sent = [rng.getrandbits(32) for _ in range(5000)]
     source.gap, sink.stall = 0.3, 0.4
-    await source.send(sent)
+    at, ends = 0, set()
+    while at < len(sent):
+        packet = sent[at : at + rng.randrange(1, 6)]
+        await source.send(packet)
+        at += len(packet)
+        ends.add(at - 1)
     for _ in range(50):
         await RisingEdge(dut.aclk)
-    compare(sink.beats, sent)
+    compare(sink.beats, sent, ends)
 
 
 @cocotb.test()

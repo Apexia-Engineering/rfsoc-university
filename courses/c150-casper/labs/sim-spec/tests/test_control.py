@@ -26,6 +26,15 @@ def test_start_works_when_the_length_gets_shorter(make):
     assert board.clock.time() - before < 5 and board.spectra == 1 << 12
 
 
+def test_start_waits_for_the_sync_even_when_acc_cnt_moves(make):
+    """A design that is running already goes on counting after the reset. That is not the new grid yet."""
+    board, fpga = make()
+    control.start(fpga, 1 << 10, board.clock)
+    board.clock.sleep(0.1)
+    control.start(fpga, 1 << 10, board.clock)
+    assert board.synced and board.spectra == 1 << 10
+
+
 def test_start_gives_up_when_there_is_no_clock(make):
     board, fpga = make(hz=0)
     with pytest.raises(TimeoutError):

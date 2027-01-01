@@ -3,6 +3,7 @@
 """140 module 12: the HLS kernel against the capstone's golden model, driver and acceptance tests."""
 from __future__ import annotations
 
+import functools
 import sys
 from pathlib import Path
 
@@ -52,20 +53,39 @@ def test_registers() -> None:
     assert spec.status() == 0
     spec.measure(0)
     assert spec.status() == regs.STATUS_DONE | regs.STATUS_OVERFLOW
-    spec.bus.source = None
+    spec.bus.mmio.source = lambda count: np.zeros((2, count), np.int64)  # a quiet run does not clear the flag
+    spec.measure(0)
+    assert spec.status() == regs.STATUS_DONE | regs.STATUS_OVERFLOW
+    spec.bus.mmio.source = None                                       # and clearing it takes no samples
     spec.reset()
     assert spec.status() == 0 and spec.bus.read(regs.FRAMES) == 0
     spec.bus.write(regs.AVG_LOG2, 31)
     assert spec.bus.read(regs.AVG_LOG2) == 16
 
 
+@pytest.mark.parametrize("value, clipped", [(32764, True), (32763, False), (-32765, True), (-32764, False)])
+def test_both_ends_of_the_range(value: int, clipped: bool) -> None:
+    """The converter's 14 bits sit at the top of the word, so the last two bits do not count."""
+    i = np.zeros(4096, np.int64)
+    i[1000] = value
+    spec = analyzer(i, 0 * i)
+    spec.measure(0)
+    assert bool(spec.status() & regs.STATUS_OVERFLOW) == clipped
+
+
+@functools.lru_cache(maxsize=None)
+def door_bench():
+    return hlslab.build(__file__, ["tb_take.cpp"])
+
+
 def front_door(*args: int) -> list[int]:
-    return [int(v) for v in hlslab.build(__file__, ["tb_take.cpp"])(*args).stdout.split()]
+    return [int(v) for v in door_bench()(*args).stdout.split()]
 
 
 @pytest.mark.parametrize("wait, gap_at, gap, rail_at, overflow, missed", [
     (0, -1, 0, -1, 0, 0),
     (500, -1, 0, -1, 0, 0),                                 # silence before the first sample is not a gap
+    (0, 0, 2, -1, 0, 0),                                    # nor between the last stale sample and the first real one
     (0, 1, 1, -1, 0, 1),                                    # one clock without a sample, near the start
     (0, 8191, 3, -1, 0, 1),                                 # and before the last sample
     (0, -1, 0, 8191, 1, 0),                                 # the last sample at full scale

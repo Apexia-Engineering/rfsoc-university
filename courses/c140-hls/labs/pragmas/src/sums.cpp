@@ -17,8 +17,11 @@ ADD:
   return sum;
 }
 
-// Give each partial sum its own turn. Each one is used every fourth iteration, so an adder
-// of up to four clocks can keep an II of 1. The order of the additions is another one.
+// Give each partial sum its own turn. One iteration takes four samples in four clocks, one for
+// each partial sum, so each sum has four clocks to come back and the rate is one sample per clock.
+// `part[n % LANES] += x[n]` at an II of 1 is the same idea and the same arithmetic, but then the tool
+// must find out by itself that an index comes back only after four turns. Here it has nothing to prove.
+// The order of the additions is another one than in sum_plain.
 float sum_lanes(const float x[N]) {
   float part[LANES];
 #pragma HLS ARRAY_PARTITION variable=part type=complete
@@ -28,9 +31,13 @@ CLEAR:
     part[k] = 0;
   }
 ADD:
-  for (int n = 0; n < N; n++) {
-#pragma HLS PIPELINE II=1
-    part[n % LANES] += x[n];
+  for (int n = 0; n < N; n += LANES) {
+#pragma HLS PIPELINE II=4
+  LANE:
+    for (int k = 0; k < LANES; k++) {
+#pragma HLS UNROLL
+      part[k] += x[n + k];
+    }
   }
   return (part[0] + part[1]) + (part[2] + part[3]);
 }
@@ -76,7 +83,7 @@ CLEAR:
 COUNT:
   for (int n = 0; n < SAMPLES; n++) {
 #pragma HLS PIPELINE II=1
-#pragma HLS DEPENDENCE variable=count type=inter dependent=false
+#pragma HLS DEPENDENCE variable=count type=inter false
     ap_uint<8> b = x[n];
     count[b] = count[b] + 1;
   }

@@ -71,6 +71,14 @@ def test_spurs_follow_the_phase_bits() -> None:
     assert model.worst_spur(6553 << 16, 10, dither=True) < -85
 
 
+def test_spurs_over_a_channel_raster() -> None:
+    """An error that repeats every q samples makes a line (pi/q) / sin(pi/q) larger than 2**-P. One channel in six has q = 2."""
+    got = [spur for _, _, spur in model.raster_rows()]
+    for spur, q in zip(got, (3, 2, 3, 6, 1, 6, 3, 2)):
+        want = -20 * np.log10(2) * 12 + 20 * np.log10((np.pi / q) / np.sin(np.pi / q)) if q > 1 else None
+        assert spur == pytest.approx(want, abs=0.1) if want else spur < -110
+
+
 def test_no_spurs_when_no_phase_bits_are_cut() -> None:
     assert model.worst_spur(103 << 22, 10) < -105
 

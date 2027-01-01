@@ -20,7 +20,8 @@ sys.path[:0] = [str(LABS / "spectrum-hls"), str(LABS.parents[1] / "c120-vivado-r
 import analyzer  # noqa: E402
 import hls_map  # noqa: E402
 
-FRAMES_LOG2 = 16
+LONG = 16                       # the longest run: 65,536 frames
+FABRIC_MHZ = 307.2
 
 
 class HlsBoard(analyzer.Pynq):
@@ -29,19 +30,37 @@ class HlsBoard(analyzer.Pynq):
         self.spec = hls_map.CapstoneMap(self.spec)
 
 
-def expected_ms(avg_log2: int, clock_mhz: float = 307.2) -> float:
+def expected_ms(avg_log2: int, clock_mhz: float = FABRIC_MHZ) -> float:
     """One sample per clock: 4096 x 2^k samples, and about 4200 clocks until the last frame is out."""
     return (4096 * 2**avg_log2 + 4200) / clock_mhz / 1000
 
 
+def shortest_ms(board: analyzer.Analyzer, avg_log2: int, tries: int = 3) -> float:
+    """The shortest of a few runs. Linux can only make a run look longer, never shorter."""
+    took = []
+    for _ in range(tries):
+        begin = time.monotonic()
+        board.core.start(avg_log2)
+        board.core.wait()
+        took.append((time.monotonic() - begin) * 1000)
+    return min(took)
+
+
+def lost_clocks(long_ms: float, half_ms: float) -> float:
+    """Clocks lost in every frame, from a long run and one of half the length. What the software costs is
+    the same in both, so it drops out. One clock in every frame is 0.107 ms here."""
+    frames = 2 ** (LONG - 1)
+    return (long_ms - half_ms) * 1000 * FABRIC_MHZ / frames - 4096
+
+
 def time_a_run(board: analyzer.Analyzer) -> bool:
     """If the kernel ever makes the converter wait, samples are lost and the run takes longer."""
-    board.core.start(FRAMES_LOG2)
-    begin = time.monotonic()
-    board.core.wait()
-    took, want = (time.monotonic() - begin) * 1000, expected_ms(FRAMES_LOG2)
-    print(f"{2**FRAMES_LOG2} frames took {took:.1f} ms, one sample per clock takes {want:.1f} ms")
-    return abs(took - want) < 5
+    long, half = shortest_ms(board, LONG), shortest_ms(board, LONG - 1)
+    lost = lost_clocks(long, half)
+    print(f"{2**LONG} frames took {long:.1f} ms, one sample per clock takes {expected_ms(LONG):.1f} ms")
+    print(f"the second half of them took {long - half:.2f} ms, one sample per clock takes "
+          f"{expected_ms(LONG) - expected_ms(LONG - 1):.2f} ms: {lost:+.1f} clocks in every frame")
+    return abs(lost) < 3
 
 
 def main() -> int:

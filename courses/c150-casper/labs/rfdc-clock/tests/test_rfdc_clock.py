@@ -57,6 +57,7 @@ def test_widths_stop_at_512_mhz():
     assert rc.widths(5000, 1) == [10, 11, 12]               # 5000 / 10 = 500
     assert rc.widths(3932.16, 2)[0] == 4                    # 491.52
     assert rc.widths(4915.2, 2)[0] == 5
+    assert rc.widths(4096, 1)[0] == 8                       # 512 exactly is still allowed
 
 
 def test_each_mistake_has_its_messenger():

@@ -44,6 +44,6 @@ for f = 1:frames
 end
 
 out = fopen(fullfile(vectors, 'p_matlab.txt'), 'w');
-fprintf(out, '%lu\n', words);
+fprintf(out, '%u\n', words);
 fclose(out);
 fprintf('%d calls for %d frames. Now: make compare FILE=vectors/p_matlab.txt\n', call, frames);

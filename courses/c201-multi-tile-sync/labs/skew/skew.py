@@ -93,10 +93,10 @@ class Slope:
 def phase_slope(freqs_mhz, dphi_deg, max_skew_ps: float) -> Slope:
     """Delay from phase against frequency.
 
-    Phase is only known to a whole turn. Every delay up to max_skew_ps is tried on a fine grid, the
-    one where the tones agree best is kept, and a straight-line fit then finishes the job. If the
-    closest pair of tones is more than 1/(2 max_skew) apart, two delays can fit equally well, and
-    this refuses to guess.
+    Phase is only known to a whole turn. Every delay up to max_skew_ps is tried on a fine grid. Around
+    each one where the tones nearly agree a straight line is fitted, and the line with the smallest
+    scatter wins. If the closest pair of tones is more than 1/(2 max_skew) apart, two delays can fit
+    equally well, and this refuses to guess.
     """
     f = np.asarray(freqs_mhz, float)
     p = np.asarray(dphi_deg, float)
@@ -108,13 +108,20 @@ def phase_slope(freqs_mhz, dphi_deg, max_skew_ps: float) -> Slope:
     step = 1e6 / (np.ptp(f) * 8)
     grid = np.arange(-max_skew_ps, max_skew_ps + step, step)
     score = np.abs(np.exp(1j * np.radians(p[None, :] + 360e-6 * f[None, :] * grid[:, None])).sum(axis=1))
-    coarse = grid[int(np.argmax(score))]
-    rest = p + degrees(coarse, f)
-    centre = np.degrees(np.angle(np.exp(1j * np.radians(rest)).sum()))
-    unwrapped = centre + wrap(rest - centre)
-    m, c = np.polyfit(f, unwrapped, 1)
-    res = unwrapped - (m * f + c)
-    return Slope(coarse - m / 360e-6, float(wrap(c)), float(np.sqrt(np.mean(res**2))))
+    best = None
+    # The grid is up to half a step off the true delay, which costs a score of less than 5 %.
+    for coarse in grid[score > 0.9 * score.max()]:
+        rest = p + degrees(coarse, f)
+        centre = np.degrees(np.angle(np.exp(1j * np.radians(rest)).sum()))
+        unwrapped = centre + wrap(rest - centre)
+        m, c = np.polyfit(f, unwrapped, 1)
+        res = float(np.sqrt(np.mean((unwrapped - (m * f + c)) ** 2)))
+        delay = coarse - m / 360e-6
+        if abs(delay) <= max_skew_ps + step and (best is None or res < best.residual_deg):
+            best = Slope(delay, float(wrap(c)), res)
+    if best is None:
+        raise ValueError("no delay within the limit fits these phases")
+    return best
 
 
 # ------------------------------------------------------------------ cross-correlation

@@ -213,6 +213,7 @@ class AxiWriteMemory:
     size        bytes of memory from address 0. A burst that starts past it gets DECERR
     stall       chance, each clock, that the memory is not ready for data
     latency     clocks from the last beat of a burst to its response
+    refuse      addresses, as a range. A burst that starts in it gets SLVERR
     """
 
     def __init__(self, dut, prefix: str, clk, size: int = 1 << 20, seed: int = 3):
@@ -221,6 +222,7 @@ class AxiWriteMemory:
         self.p, self.rst = _Port(dut, prefix, clk), dut.aresetn
         self.rng = random.Random(seed)
         self.size, self.stall, self.latency = size, 0.0, 4
+        self.refuse = range(0)
         self.mem = bytearray(b"\xEE" * size)
         self.bursts: list[tuple[int, int]] = []  # (address, beats) of every burst
         self.beats = 0
@@ -277,7 +279,7 @@ class AxiWriteMemory:
                 if beat == beats:
                     self._aw.pop(0)
                     beat = 0
-                    self._b.append((self.clock + self.latency, DECERR if addr >= self.size else OKAY))
+                    self._b.append((self.clock + self.latency, DECERR if addr >= self.size else SLVERR if addr in self.refuse else OKAY))
             if bvalid and val(self.p.bready):
                 bvalid = False
             if not bvalid and self._b and self.clock >= self._b[0][0]:

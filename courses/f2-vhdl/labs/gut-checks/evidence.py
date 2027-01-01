@@ -162,6 +162,8 @@ COUNTS: dict[str, tuple[list[str], str, list[tuple[str, str]]]] = {
     "pwm8": (["pwm/solution/pwm8.vhd"], "pwm8", []),
     "pwm8, no shadow register": (
         ["pwm/solution/pwm8.vhd"], "pwm8", [("if count < duty_q then", "if count < unsigned(duty) then")]),
+    "popcount16, the loop": (["loops/solution/popcount16.vhd"], "popcount16", []),
+    "popcount16, a tree": (["gut-checks/rtl/popcount_tree.vhd"], "popcount_tree", []),
     "delay_line, 8 stages": (["loops/rtl/delay_line.vhd"], "delay_line", [("positive := 4", "positive := 8")]),
     "uart_echo": (UART, "uart_echo", []),
     "uart_echo, FIFO memory reset": (

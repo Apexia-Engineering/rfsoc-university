@@ -5,6 +5,10 @@
 import glossaryJson from '@site/src/data/glossary.json';
 import {lessons, norm, orderOf} from './lib';
 
+// For each term, the first lessons that use it, found when the site is built.
+declare const require: (path: string) => {default: Record<string, string[]>};
+const use = require('!!./term-use.loader.cjs!./term-use.stub.js').default;
+
 type Raw = {id: string; term: string; short: string; aliases?: string[]; more?: string; lesson?: string; course?: string};
 export type Entry = Raw & {
   letter: string;
@@ -12,6 +16,8 @@ export type Entry = Raw & {
   also: string[];
   see: {id: string; term: string}[];
   taught: string[];
+  /** For terms that name no lesson: the first lessons that use them. */
+  used: string[];
   fields: string[];
 };
 
@@ -45,7 +51,7 @@ function mentions(text: string, self: string, max: number): string[] {
   return out;
 }
 
-// Lessons whose title names a term, for the shared terms that do not name a lesson themselves.
+// Lessons whose title names a term, for the terms that do not name a lesson themselves.
 const titled = new Map<string, string[]>();
 for (const l of [...lessons].sort((a, b) => orderOf(a.course) - orderOf(b.course))) {
   for (const id of mentions(l.title, '', 6)) titled.set(id, [...(titled.get(id) ?? []), l.id]);
@@ -59,13 +65,15 @@ export const TERMS: Entry[] = raw
       .charAt(0)
       .toUpperCase();
     const key = plain(norm(t.term));
+    const taught = t.lesson ? [t.lesson] : (titled.get(t.id) ?? []).slice(0, 2);
     return {
       ...t,
       course: t.course ?? t.lesson?.split('/')[0],
       letter: /[A-Z]/.test(first) ? first : '#',
       also: (t.aliases ?? []).filter((a) => plain(norm(a)) !== key),
       see: mentions(`${t.short} ${t.more ?? ''}`, t.id, 5).map((id) => ({id, term: byId.get(id)!.term})),
-      taught: t.lesson ? [t.lesson] : (titled.get(t.id) ?? []).slice(0, 2),
+      taught,
+      used: taught.length ? [] : (use[t.id] ?? []),
       fields: [norm(t.term), norm((t.aliases ?? []).join(' ')), norm(`${t.short} ${t.more ?? ''}`)],
     };
   })

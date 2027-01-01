@@ -3,7 +3,7 @@ title: "Data types and signed arithmetic: numbers that look right and are wrong"
 sidebar_label: "5. Signed arithmetic"
 sidebar_position: 5
 description: Choose types and widths, predict how SystemVerilog treats signs in any expression, and write a gain block with rounding and saturation that matches NumPy bit for bit.
-tools: [iverilog, verilator, cocotb]
+tools: [iverilog, verilator, cocotb, yosys]
 weight: core
 matters: Samples from a converter are signed, neither Icarus nor Verilator warns when you lose the sign, and the results often look plausible enough to ship.
 engineer_review: pending
@@ -136,7 +136,40 @@ Before anything is calculated, the tool looks for the widest thing in the expres
 
 Lines 8 and 9 look the same to a reader, and differ by 128.
 
-A **comparison** has no left-hand side to rescue it. Take two unsigned 8-bit numbers, `p` = 200 and `q` = 100. `p + q > 8'd250` is *false*, because everything in it is 8 bits wide and 300 has become 44. `p + q > 250` is true, because a plain `250` is 32 bits wide. The same thing happens inside `{ }`: `{p + q}` is 44, even if you assign it to 9 bits. Alarms, limits and "is there room in the buffer" checks are where this one hides.
+A **comparison** has no left-hand side to rescue it. Take two unsigned 8-bit numbers, `p` = 200 and `q` = 100. `p + q > 8'd250` is *false*, because everything in it is 8 bits wide and 300 has become 44. `p + q > 250` is true, because a plain `250` is 32 bits wide. The same thing happens inside `{ }`: `{p + q}` is 44, even if you assign it to 9 bits. Alarms, limits and "is there room" checks are where this one hides:
+
+<GutCheck
+  id="f1-gut-room-check"
+  title="Is there room for one more burst?"
+  ask="A buffer of 240 words raises `hold` when the next burst would not fit. The author tried a level just below the limit and one just above it, and both were right. Icarus and Verilator have nothing to say about the code. Would you trust it?"
+  call="wrong"
+  callWhy={{
+    believe: "The rows at 176 and 180 are right, and they are the two that the author tried. Now add up the last two rows yourself.",
+    check: "The table already holds the proof. 192 + 64 is 256. Is that more than 240?",
+  }}
+  reasons={[
+    "At levels 192 and 230 the burst fits even less than at 180, and `hold` is low again: the sum has wrapped past 255",
+    {text: "At level 176, `hold` should be high", why: "176 + 64 is exactly 240, and the buffer holds 240 words. It fits."},
+    {text: "The burst never changes, so the test proves nothing", why: "A better test would change it. But two of these five rows are wrong, and that is enough."},
+  ]}
+  reason={0}
+  tell="A limit check that works just above the limit and fails far above it has a sum that wraps. So the protection switches itself off when it is needed most. The quick test is to push the input to its largest value, and not only past the limit. Every operand here is 8 bits wide, so the sum is too. Give it a name and 9 bits, or compare with a plain `240`."
+>
+
+```systemverilog
+assign hold = level + burst > 8'd240;     // level and burst are logic [7:0]
+```
+
+```text
+level  burst  hold
+  100     64     0
+  176     64     0
+  180     64     1
+  192     64     0
+  230     64     0
+```
+
+</GutCheck>
 
 The safe habit is to give every intermediate result a name and a width:
 
