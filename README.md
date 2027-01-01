@@ -2,17 +2,21 @@
 
 **A free, open curriculum for the AMD Zynq UltraScale+ RFSoC, from your first line of HDL to multi-board, phase-coherent systems.** Published by [Apexia LLC](https://apexia-us.com), Palm Bay, Florida.
 
-29 courses in five groups:
+30 courses in five groups:
 
 | Group | Courses | Hardware |
 | --- | --- | --- |
 | Setup | S1 to S7: free simulators, Vivado and Vitis, PetaLinux, PYNQ, CASPER, MATLAB, ZCU208/216 bring-up | as each course needs |
-| Tier 0: Foundations | F1 Verilog/SystemVerilog, F2 VHDL, F3 verification, F4 DSP, F5 RF sampling, F6 FPGA engineering, F7 building blocks | none, free tools only |
+| Tier 0: Foundations | F1 Verilog/SystemVerilog, F2 VHDL, F3 verification, F4 DSP, F5 RF sampling, F6 FPGA engineering, F7 building blocks, F8 from NumPy to FPGA | none, free tools only |
 | Tier 1 | 101 First light, then one course per flow: 110 PYNQ, 120 Vivado + RTL, 130 Vitis + Linux, 140 HLS, 150 CASPER, 160 model-based | RFSoC 4x2 |
 | Tier 2 | 201 multi-tile sync, 210 coherence, 220 multi-board sync, 230 wideband datapaths, 240 applications, 250 RF hardware | ZCU208 or ZCU216 |
 | Electives | E1 quantum control with QICK, E2 radio astronomy | RFSoC 4x2 or ZCU216 |
 
-Every Tier 1 flow ends in the same capstone, a wideband receiver and spectrum analyzer, so you can compare flows on equal terms.
+Every Tier 1 flow ends in the same capstone, a real-time spectrum analyzer with six acceptance tests ([`capstone/`](capstone)), so you can compare flows on equal terms.
+
+**What makes it different:** every lesson teaches you to judge a result. Each important number has its left and right limits (normal, check it, wrong), and gut checks show you real output and ask whether you would believe it. All the limits are in one searchable page, [Left and right limits](https://university.apexia-us.com/limits).
+
+**Status:** every course is in review except 240, which is not published yet. Labs that run in free tools pass in CI. Most steps on a board or in licensed tools have not been run yet, and an engineer's read-through is still pending: each page says which. Found a mistake? Please open an issue.
 
 ## Start here
 
@@ -29,6 +33,8 @@ catalog.yaml              every course: code, group, phase, tools, prerequisites
 toolchains/versions.yaml  every pinned tool version; lessons never state a version by hand
 toolchains/containers/    sim (free tools), vivado (bring your own installer), casper (Ubuntu 20.04)
 courses/<id>/             one folder per course: index.md, numbered lessons, labs/<lab>/
+glossary/                 terms shared by every course; each course adds its own glossary.yaml
+capstone/                 the Tier 1 capstone: golden model, portable core, tests
 courses/_template/        copy this to start a course
 site/                     Docusaurus site that renders courses/
 tools/catalog.py          checks catalog, folders and front matter; generates stubs and site data
@@ -39,6 +45,7 @@ tools/catalog.py          checks catalog, folders and front matter; generates st
 
 ```bash
 make catalog    # validate catalog.yaml and courses/, generate missing stubs, export site data
+make lessons    # check every exercise, limit, link and front matter
 make labs       # run every lab whose lab.yaml says ci: sim
 make site-dev   # live preview at http://localhost:3000
 make site       # production build into site/build
