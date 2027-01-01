@@ -38,6 +38,7 @@ begin
 
   process (clk)
   begin
+
     if rising_edge(clk) then
       -- stage 1: add the low halves
       lo1 <= resize(unsigned(a(HALF - 1 downto 0)), HALF + 1) + unsigned(b(HALF - 1 downto 0));
@@ -46,10 +47,11 @@ begin
       v1  <= in_valid;
 
       -- stage 2: add the high halves and the carry; the low half only waits
-      s(HALF - 1 downto 0)  <= std_logic_vector(lo1(HALF - 1 downto 0));
-      s(WIDTH downto HALF)  <= std_logic_vector(resize(a1, HALF + 1) + b1 + lo1(HALF downto HALF));
-      out_valid <= v1;
+      s(HALF - 1 downto 0) <= std_logic_vector(lo1(HALF - 1 downto 0));
+      s(WIDTH downto HALF) <= std_logic_vector(resize(a1, HALF + 1) + b1 + lo1(HALF downto HALF));
+      out_valid            <= v1;
     end if;
+
   end process;
 
 end architecture rtl;

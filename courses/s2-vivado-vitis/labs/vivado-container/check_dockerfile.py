@@ -32,9 +32,9 @@ def problems(text: str) -> list[str]:
             out.append(f"{word} sets a license: pass it with `docker run -e` instead, so it is not stored in the image")
         if word in ("COPY", "ADD") and re.search(r"\.lic\b", rest):
             out.append(f"{word} puts a license file in a layer. Deleting it later does not remove it")
-        if word in ("COPY", "ADD") and re.search(r"\.(tar|tgz|tar\.gz|bin|exe)\b|INSTALLER", rest):
+        if word in ("COPY", "ADD") and re.search(r"installer|unified|\.(tar|bin)(\s|$)", rest, re.I):
             out.append(f"{word} puts the installer in a layer. A later rm hides it, and the image keeps its full size")
-        if word == "FROM" and not re.search(r":[\w.-]*\d", rest.split(" ")[0]) and "@sha256:" not in rest:
+        if word == "FROM" and not re.search(r"[:@](?!latest\b)\w", rest.split(" ")[0]):
             out.append(f"FROM {rest} has no fixed version, so next month's build starts from something else")
     return out
 

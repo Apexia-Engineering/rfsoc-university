@@ -28,9 +28,11 @@ begin
 
   process (clk)
   begin
+
     if rising_edge(clk) then
       y <= std_logic_vector(unsigned(a) + unsigned(b));
     end if;
+
   end process;
 
 end architecture rtl;
@@ -55,7 +57,7 @@ end entity mux16_reg;
 
 architecture rtl of mux16_reg is
 
-  type word_array_t is array (0 to 15) of std_logic_vector(WIDTH - 1 downto 0);
+  type word_array_t is array(0 to 15) of std_logic_vector(WIDTH - 1 downto 0);
 
   signal word : word_array_t;
 
@@ -67,9 +69,11 @@ begin
 
   process (clk)
   begin
+
     if rising_edge(clk) then
       y <= word(to_integer(unsigned(sel)));
     end if;
+
   end process;
 
 end architecture rtl;
@@ -97,6 +101,7 @@ begin
 
   process (clk)
   begin
+
     if rising_edge(clk) then
       if a = b then
         eq <= '1';
@@ -104,6 +109,7 @@ begin
         eq <= '0';
       end if;
     end if;
+
   end process;
 
 end architecture rtl;
@@ -133,6 +139,7 @@ begin
 
   process (clk)
   begin
+
     if rising_edge(clk) then
       if rst = '1' then
         count <= (others => '0');
@@ -140,6 +147,7 @@ begin
         count <= count + 1;
       end if;
     end if;
+
   end process;
 
   q <= std_logic_vector(count);

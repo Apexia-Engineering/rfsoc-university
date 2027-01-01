@@ -11,6 +11,7 @@ right when it returns these integers, bit for bit.
 
     python3 spectrum_model.py                       a simulated 1300 MHz tone, as the core sees it
     python3 spectrum_model.py --rf 1310 --amp 0.5 --avg-log2 8
+    python3 spectrum_model.py --avg-log2 1 --vectors build/vectors      test vectors, as text
 
 Frequencies in MHz. Needs NumPy.
 """
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -224,18 +226,38 @@ def simulate(tones: list[tuple[float, float]], count: int, noise_dbfs: float | N
     return word(x.real), word(x.imag)
 
 
+def write_vectors(folder, i: np.ndarray, q: np.ndarray, avg_log2: int, n: int = NFFT) -> Path:
+    """Test vectors as plain decimal text, for a testbench in any language.
+
+    samples.txt    one sample per line, `I Q`, 16-bit signed
+    fft.txt        the first frame after the FFT, `re im` for each bin in natural order, 24-bit signed
+    power.txt      one averaged power per line, bin 0 first, 64-bit unsigned"""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    count = n << avg_log2
+    i, q = np.asarray(i[:count], np.int64), np.asarray(q[:count], np.int64)
+    re, im = fft_fixed(*apply_window(i[:n], q[:n]))
+    np.savetxt(folder / "samples.txt", np.column_stack([i, q]), fmt="%d")
+    np.savetxt(folder / "fft.txt", np.column_stack([re, im]), fmt="%d")
+    (folder / "power.txt").write_text("".join(f"{int(p)}\n" for p in measure(i, q, avg_log2, n)), encoding="ascii")
+    return folder
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--rf", type=float, default=1300.0, help="tone frequency, MHz (default 1300)")
     ap.add_argument("--amp", type=float, default=0.25, help="tone amplitude, 1.0 is full scale (default 0.25)")
     ap.add_argument("--avg-log2", type=int, default=4, help="average 2^k frames (default 4)")
     ap.add_argument("--nco", type=float, default=NCO, help="centre frequency, MHz (default 1228.8)")
+    ap.add_argument("--vectors", type=Path, metavar="FOLDER", help="also write samples.txt, fft.txt and power.txt")
     args = ap.parse_args(argv)
     i, q = simulate([(args.rf, args.amp)], NFFT << args.avg_log2, nco=args.nco)
+    if args.vectors:
+        write_vectors(args.vectors, i, q, args.avg_log2)
     avg = measure(i, q, args.avg_log2)
     s = spectrum(avg, nco=args.nco)
     f, level = s.peak()
-    away = s.passband & (np.abs(s.mhz - f) > 1.0)
+    away = s.passband & (np.abs(s.mhz - f) > 5.0)
     floor = 10 * np.log10(np.mean(10 ** (s.dbfs[away] / 10)))
     print(f"simulated: {NFFT} bins of {FS / NFFT * 1000:.1f} kHz, RBW {s.rbw_khz:.1f} kHz, "
           f"{1 << args.avg_log2} frames in {(NFFT << args.avg_log2) / FS:.2f} us")

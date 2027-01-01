@@ -16,6 +16,7 @@ closure, analog behaviour or Linux. When the board disagrees with it, believe th
 """
 from .bus import Block, Bus, BusError, FakeHardwareError, MMIO, SimTimeout
 from .dma import AxiDma
+from .dmadriver import DMA
 from .driver import DefaultHierarchy, DefaultIP, FakeOverlay, UnsupportedConfiguration
 from .gpio import AxiGpio
 from .intc import AxiIntc, Interrupt
@@ -24,7 +25,7 @@ from .memory import Buffer, Dram
 from .regs import PacketGenerator, RegBlock
 
 __all__ = [
-    "AxiDma", "AxiGpio", "AxiIntc", "Block", "Buffer", "Bus", "BusError", "DefaultHierarchy",
+    "AxiDma", "AxiGpio", "AxiIntc", "Block", "Buffer", "Bus", "BusError", "DMA", "DefaultHierarchy",
     "DefaultIP", "Dram", "FakeHardwareError", "FakeOverlay", "Interrupt", "MMIO", "Machine",
     "PacketGenerator", "RegBlock", "SimTimeout", "UnsupportedConfiguration", "allocate",
 ]

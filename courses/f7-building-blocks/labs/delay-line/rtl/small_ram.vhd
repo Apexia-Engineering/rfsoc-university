@@ -25,7 +25,7 @@ end entity small_ram;
 
 architecture rtl of small_ram is
 
-  type mem_t is array (0 to 2 ** ADDR_WIDTH - 1) of std_logic_vector(WIDTH - 1 downto 0);
+  type mem_t is array(0 to 2 ** ADDR_WIDTH - 1) of std_logic_vector(WIDTH - 1 downto 0);
 
   signal mem : mem_t;
 
@@ -33,11 +33,13 @@ begin
 
   process (clk)
   begin
+
     if rising_edge(clk) then
       if we = '1' then
         mem(to_integer(unsigned(waddr))) <= wdata;
       end if;
     end if;
+
   end process;
 
   rdata <= mem(to_integer(unsigned(raddr)));

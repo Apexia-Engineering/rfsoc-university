@@ -1,0 +1,406 @@
+---
+title: "Sequential logic: registers, resets and enables"
+sidebar_label: "4. Sequential logic"
+sidebar_position: 4
+description: Write registers that behave the same in every simulator and in the chip, choose resets and enables on purpose, and build a frequency counter that is not off by one.
+tools: [iverilog, verilator, cocotb]
+weight: core
+matters: Almost every bug that works in the demo and fails in the field lives here, in a race, a missing reset or a count that is off by one.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import meterStarter from '!!raw-loader!./labs/sequential/rtl/period_meter.sv';
+import shiftStarter from '!!raw-loader!./labs/sequential/rtl/shift3.sv';
+import raceTb from '!!raw-loader!./labs/sequential/tb/tb_race.sv';
+import tickPuzzle from './exercises/tick5.wave.json';
+import meterPuzzle from './exercises/period-meter.wave.json';
+
+By the end of this module you can write registers that behave the same in every simulator and on the chip, decide what gets a reset and what does not, build counters that count what you think they count, and judge whether a measured period is real or off by one.
+
+**You need:** [modules 1 to 3](./index.md), and the virtual environment active.
+
+## The register, again
+
+This is the block you will write more often than any other:
+
+```systemverilog
+always_ff @(posedge clk) begin
+  if (rst) begin
+    q <= 8'd0;
+  end else if (en) begin
+    q <= d;
+  end
+end
+```
+
+`always_ff` says "flip-flops, please", and `@(posedge clk)` says when they look. Reset comes first, so it beats everything. Then the **<Term>clock enable</Term>**: with `en` low, nothing is assigned and the register keeps its value.
+
+This shape fits the hardware. Each flip-flop in UltraScale+ has a clock pin, a data pin, a clock-enable pin and a set/reset pin. The code above uses all four and needs no LUT at all:
+
+```text
+reg8              0 LUTs, 8 flip-flops
+```
+
+Turn the two conditions around, with the enable first and the reset inside it, and the same register costs a LUT. In the flip-flop the reset pin beats the enable pin. Your code now asks for the opposite, so the tool has to build a gate that holds the reset back while `en` is low. One LUT is nothing. But the code also means something else: a reset that arrives while `en` is low is *ignored*. Write reset first unless you want that.
+
+## Why registers use `<=`
+
+In module 1, two registers swapped values with `a <= b; b <= a;`. That works because `<=`, the **<Term>nonblocking assignment</Term>**, happens in two steps. At the clock edge every right-hand side is read first. Only when all of them have been read do the left-hand sides change. So every register sees what its neighbours held *before* the edge, which is what flip-flops do.
+
+The other assignment, `=`, is the **<Term>blocking assignment</Term>**. It takes effect at once, and the next line already sees the new value. In `always_comb` that is what you want. In a clocked block it breaks things in two ways.
+
+### First: registers disappear
+
+This is meant to delay `d` by three clocks:
+
+<CodeBlock language="systemverilog" title="labs/sequential/rtl/shift3.sv">{shiftStarter}</CodeBlock>
+
+Follow one edge. `s1` takes `d` at once. Then `s2` takes `s1`, which is already the new value. Then `q` takes `s2`. After one edge `q` equals `d`. Three flip-flops have become one:
+
+```text
+cost: shift3: 0 LUTs, 1 flip-flop        (with =)
+cost: shift3: 0 LUTs, 3 flip-flops       (with <=)
+```
+
+Here the flip-flop count tells you at once. That is why you count first.
+
+### Second: the answer depends on the simulator
+
+Now put the two registers of a chain in two separate blocks:
+
+```systemverilog
+always @(posedge clk) p1 = d;
+always @(posedge clk) q1 = p1;
+```
+
+Both blocks wake at the same edge. Which runs first? The standard does not say, and it says that it does not say. If the first block wins, `q1` gets the new `p1`. If the second wins, it gets the old one. This is a <Term>race</Term>.
+
+The lab sends a pulse, one clock wide, through such a pair. It does so with the blocks in both orders, and again with `<=`. `q` should be high after edge 1, and only then.
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/sequential
+make race
+```
+
+```text
+Icarus Verilog:
+after edge   d   = writer first   = reader first   <= writer first   <= reader first
+     0       1        1                0                 0                 0
+     1       0        1                0                 1                 1
+     2       0        0                0                 0                 0
+     3       0        0                0                 0                 0
+Verilator:
+after edge   d   = writer first   = reader first   <= writer first   <= reader first
+     0       1        0                0                 0                 0
+     1       0        1                1                 1                 1
+     2       0        0                0                 0                 0
+     3       0        0                0                 0                 0
+```
+
+Look at the Icarus columns with `=`. In one, the pulse is two clocks long. In the other, it has vanished. Icarus did not even keep to one order from edge to edge, and it does not have to. Verilator printed the right answer for all four, so if you only ran Verilator you would never know. The two columns with `<=` are right everywhere.
+
+<details>
+<summary>The testbench: <code>tb/tb_race.sv</code></summary>
+
+<CodeBlock language="systemverilog" title="labs/sequential/tb/tb_race.sv">{raceTb}</CodeBlock>
+
+</details>
+
+So there are three rules, and they have no exceptions worth learning yet:
+
+1. In `always_ff`, use `<=`.
+2. In `always_comb`, use `=`.
+3. Assign each signal in one block only.
+
+<Quiz
+  id="f1-nonblocking"
+  title="Before and after the edge"
+  questions={[
+    {
+      prompt: "Before the edge, `a` is 1, `b` is 2 and `c` is 3. A clocked block says `a <= b; b <= c; c <= a;`. What do they hold after the edge?",
+      choices: [
+        {text: "a = 2, b = 3, c = 2", why: "That gives `c` the new value of `a`. With `<=`, every right side is read before anything changes, so `c` gets the old `a`."},
+        "a = 2, b = 3, c = 1",
+        {text: "a = 3, b = 3, c = 3", why: "That would need the lines to run from the bottom up, each one seeing the last result."},
+      ],
+      answer: 1,
+      explain: "All three right sides are read first: 2, 3 and 1. Then all three change together. The values rotate, and nothing is lost.",
+    },
+    {
+      prompt: "The same three lines with `=` in place of `<=`. What does `c` hold after the edge?",
+      choices: [
+        "2",
+        {text: "1", why: "`a` has already been overwritten with 2 by the time the third line runs."},
+        {text: "3", why: "`c` is assigned, so it does not keep its old value."},
+      ],
+      answer: 0,
+      explain: "With `=`, the first line makes `a` 2. The last line then copies that new `a` into `c`. The old value 1 is lost, as it would be in Python.",
+    },
+  ]}
+/>
+
+## Resets
+
+A reset gives a register a known value. You have to decide two things: when it acts, and who gets one.
+
+**When.** The code above has a **synchronous** reset. It acts at a clock edge, like any other input. An **asynchronous** one acts the moment it rises, clock or no clock:
+
+```systemverilog
+always_ff @(posedge clk or posedge rst) begin
+  if (rst) q <= 8'd0;
+  else if (en) q <= d;
+end
+```
+
+Use the synchronous form unless you have a reason not to. AMD recommends it for its devices, because the registers inside block RAMs and DSP slices only have synchronous resets, and because it lets the tools move logic around more freely. An asynchronous reset also needs care when it *ends*. If it is released close to a clock edge, some flip-flops leave reset one clock before others. F6 covers that. You will see asynchronous resets in code that began life in a chip design, where they are common.
+
+**Who.** Everything that *controls* something must be reset: states, counters, valid bits, enables. Data that always travels with a valid bit usually does not need it. Nobody looks at it while its valid bit is low. Leaving data without a reset saves wiring, and it lets delay lines fit into LUTs.
+
+The value does not have to be 0. Reset a register to whatever makes the circuit right in the first cycle afterwards. You will meet a bit in the lab that has to start at 1.
+
+### The reset you forgot
+
+An FPGA register also has a value when the chip has just been configured. It is 0, unless the code gives another with `initial` or in the declaration. That is handy, and it hides mistakes:
+
+<GutCheck
+  id="f1-gut-warm-reset"
+  title="It worked in the demo"
+  ask="A counter of received words was shown on the board this morning: power up, send ten words, read 10. The simulation agrees. Would you ship it?"
+  call="check"
+  callWhy={{
+    believe: "The one run that was shown is right. Read the code under `if (rst)` and ask what the second run starts from.",
+    wrong: "The first run really is right, and it proves that the counting works. What is missing is a run nobody has tried.",
+  }}
+  reasonPrompt="What has nobody tried?"
+  reasons={[
+    "A reset while it is running. `count` is not in the reset branch, so it would keep its old value",
+    {text: "More than 255 words", why: "True, 8 bits wrap at 256, and somebody should decide what happens then. But that is a limit of the specification. The code has a mistake that shows much sooner."},
+    {text: "A faster clock", why: "The clock rate matters for timing, and nothing here suggests a problem with it. Look at the code you were given."},
+  ]}
+  reason={0}
+  tell="One run after power-up cannot test a reset, because every register starts at 0 anyway. Two checks take seconds. Read the clocked block and tick off each signal: everything assigned in the `else` part should appear under `if (rst)`, or you should be able to say why not. And make the testbench reset the design twice, with traffic in between. This is a very common way for a design to pass in the lab and fail at a customer: the board is power-cycled in one place and only reset in the other."
+>
+
+```systemverilog
+initial count = 8'd0;
+
+always_ff @(posedge clk) begin
+  if (rst) begin
+    busy <= 1'b0;
+  end else if (word) begin
+    busy  <= 1'b1;
+    count <= count + 8'd1;
+  end
+end
+```
+
+```text
+after power-up    : sent 10 words, count = 10
+```
+
+</GutCheck>
+
+Here is the whole run, from `make warm-reset`:
+
+```text
+after power-up    : sent 10 words, count = 10
+after a reset     : sent 10 words, count = 20
+after another one : sent 10 words, count = 30
+```
+
+Without the `initial` line, the simulation would have shown `count` as X from the start, and somebody would have asked. The starting value makes simulation and chip agree, which is good, and it takes that warning away.
+
+<FieldNote>When something on a board fails only "the second time", think of state that survived the reset. It is a short list: a register that is not in the reset branch, the contents of a memory (a reset does not clear a RAM), and a second clock domain that did not get the reset at all.</FieldNote>
+
+## Enables, not gated clocks
+
+To make a register run at a tenth of the clock rate, give it an enable that is high in one cycle out of ten. Do not build a slower clock out of logic:
+
+```systemverilog
+assign slow_clk = clk & gate;                       // never do this
+always_ff @(posedge slow_clk) q <= d;
+
+always_ff @(posedge clk) if (tick) q <= d;          // do this
+```
+
+The clock reaches every flip-flop through a special network that is built to arrive everywhere at nearly the same moment. A signal that comes out of a LUT is not on that network. It arrives late, by an amount that changes with every build, and it can carry glitches. Each glitch is an extra clock edge. One clock and many enables is the basis of almost every FPGA design. When you really need another clock, a dedicated clock block makes it (F6).
+
+### Making a tick
+
+An enable that is high once every $N$ clocks comes from a counter that runs from 0 to $N-1$:
+
+<WaveDraw puzzle={tickPuzzle} />
+
+<NumericAnswer
+  id="f1-tick-count"
+  title="A 1 kHz tick"
+  prompt="Your clock is 100 MHz and you need a tick every millisecond. The counter starts at 0. With which value do you compare it to end the count?"
+  answer={99999}
+  tolerance={0.1}
+  traps={[
+    {value: 100000, why: "From 0 to 100,000 is 100,001 values. Your millisecond would be 10 ns too long. That is only 10 parts in a million, so nobody notices for months."},
+    {value: 1000, why: "That is the tick rate in hertz. You need the number of clocks in a millisecond."},
+    {value: 99998, why: "That gives 99,999 values, one clock too few."},
+  ]}
+  hint="How many clocks are in a millisecond? And how many values does a counter from 0 to 4 have?"
+  explain="100 MHz × 1 ms = 100,000 clocks. Counting from 0, the last value is 99,999. The counter needs 17 bits, because `$clog2(100000)` is 17."
+/>
+
+An error of one count at 100,000 is invisible. The same mistake in a divide-by-4 makes a 25 MHz rate into 20 MHz. So test counters with **small** numbers, where an off-by-one is large.
+
+## Lab: a frequency counter
+
+You have everything you need for a real instrument. To measure a frequency, count your own clock from one rising edge of the signal to the next:
+
+$$
+f_\text{sig} = \frac{f_\text{clk}}{\text{period in clocks}}
+$$
+
+Three small pieces do it:
+
+- **An edge detector.** One flip-flop remembers last cycle's `sig`. An edge is "high now, and low a clock ago".
+- **A counter** that restarts at every edge.
+- **A result register** that copies the counter at the edge and keeps it until the next one, with a `valid` bit that is high for one clock.
+
+Work out the timing by hand before you write it. It saves you an hour.
+
+<WaveDraw puzzle={meterPuzzle} />
+
+Two details decide whether the meter is right:
+
+- **What does the count restart from?** The cycle after the edge is already the first cycle of the new period.
+- **What does `sig_q` hold after reset?** If `sig` is high when the reset ends and `sig_q` starts at 0, the meter sees an edge that never happened.
+
+There is also a third, about what the instrument says when there is nothing to measure. If `sig` stops, the counter must not wrap around to small numbers, because a small number looks like a fast signal. Let it stop at all ones, which anybody can recognize. <FieldNote>Good instruments fail loudly. All ones, or a flag that says "no signal", is an answer. A reading that wrapped around is a lie that looks like data.</FieldNote>
+
+Here are the two files. `shift3` is the repair job from the top of the page. `period_meter` has its edge detector, and the rest is yours to write:
+
+<CodeBlock language="systemverilog" title="labs/sequential/rtl/period_meter.sv">{meterStarter}</CodeBlock>
+
+```bash
+make test
+make lint
+make cost
+```
+
+Write down the flip-flop count before the last command. The meter has two 16-bit registers and three single bits. Verilator calls the fault in `shift3` by name, `BLKSEQ`: a blocking assignment in a sequential block.
+
+### Use it
+
+`make measure` points your meter at a 1.2288 MHz square wave, with a clock of 100 MHz. The two have nothing to do with each other, as on a real bench.
+
+<GutCheck
+  id="f1-gut-two-periods"
+  title="A reading that will not settle"
+  ask="The signal comes from a clean, steady source. The readings keep jumping between two values. Is the meter broken?"
+  call="believe"
+  callWhy={{
+    check: "Work out the answer you expect first. How many 10 ns clocks fit into one period of 1.2288 MHz?",
+    wrong: "Divide 100 by 1.2288. Can a counter of whole clocks ever show that number?",
+  }}
+  reasonPrompt="Why two values?"
+  reasons={[
+    "The true period is 81.38 clocks, and a counter can only say 81 or 82. It has to mix them to be right on average",
+    {text: "The source has jitter", why: "A real source has a little. But jitter would spread the readings in a small cloud, and it would not give this exact mixture. This source is simulated and perfectly steady."},
+    {text: "The meter misses an edge now and then", why: "A missed edge would read about twice as much, near 163."},
+  ]}
+  reason={0}
+  tell="Two neighbouring values in a steady mixture are the signature of a correct counter looking at a signal that is not a whole number of clocks long. The mixture itself is the measurement: 1000 readings average 81.380, and 100 / 81.380 gives 1.2288 MHz. What would worry me is three or more different values, a value far away from the others, or only one value when the arithmetic says it cannot be a whole number."
+>
+
+```text
+first readings: 81 81 82 81 82 81 81 82 81 81 82 81
+average of 1000 readings: 81.380 clocks
+that is 1.2288 MHz
+```
+
+</GutCheck>
+
+<Limits id="f1-period-reading" />
+
+One reading is only good to one clock in 81, a bit over 1%. To do better, measure for longer: count the clocks over many periods, and the same error of one clock is spread over all of them.
+
+<NumericAnswer
+  id="f1-gate-time"
+  title="How long to measure?"
+  prompt="You want the 1.2288 MHz signal to one part in 10,000, still with a 100 MHz clock and an error of one clock. Over how many of its periods must you count? Round up."
+  answer={123}
+  tolerance={0.5}
+  unit="periods"
+  traps={[
+    {value: 10000, why: "That is how many *clocks* you need. Each period already brings about 81 of them."},
+    {value: 82, why: "That is the length of one period in clocks."},
+    {value: 1, why: "One period is 81 clocks, so an error of one clock is more than 1%."},
+  ]}
+  hint="An error of one clock is one part in 10,000 when the total count is 10,000."
+  explain="You need 10,000 clocks in total, and one period has 81.38. 10,000 / 81.38 = 122.9, so 123 periods, which take 100 µs. Ten times better costs ten times longer. Every frequency counter you can buy makes this trade, and the time it takes is called the gate time."
+/>
+
+<GutCheck
+  id="f1-gut-always-99"
+  title="Nearly right, every time"
+  ask="Somebody tests their meter with three signals whose periods are exact numbers of clocks. 'It is within one count, and a counter is only good to one count anyway.' Do you accept it?"
+  call="wrong"
+  callWhy={{
+    believe: "An error of one count that comes and goes is normal. Look at whether this one ever goes the other way.",
+    check: "There are enough readings here to decide. What is the error at each of the three periods, and does it ever change?",
+  }}
+  reasons={[
+    "The error is always −1, at every period. Real rounding gives both neighbours, and here the periods are exact",
+    {text: "9 instead of 10 is an error of 10%", why: "True, and it shows why short periods make good tests. But it is a consequence. What convicts the design is that the error is the same everywhere."},
+    {text: "Six readings are too few", why: "Six readings with no variation at all are plenty. Another thousand would be the same."},
+  ]}
+  reason={0}
+  tell="Errors have a shape. Noise and rounding scatter to both sides. A fault in the gain grows with the value. A constant −1 is a counting fault, always. Here the counter restarts from 0 instead of 1, so the first clock of every period is not counted. Because it is 0.1% at a period of 1000 and 10% at a period of 10, a test with only long periods would have let it through."
+>
+
+```text
+sig repeats every 1000 clocks: 999 999 999 999 999 999
+sig repeats every 100 clocks: 99 99 99 99 99 99
+sig repeats every 10 clocks: 9 9 9 9 9 9
+```
+
+</GutCheck>
+
+<FieldNote>In the testbench, `sig` passes through two flip-flops before it reaches the meter. A signal from outside the chip can change right at a clock edge, and a flip-flop that is caught by it needs time to make up its mind. That is called metastability. The two flip-flops are the standard cure, and F6 explains it. Until then, give every input from outside two flip-flops before you use it.</FieldNote>
+
+## The older Verilog you will meet
+
+- `always @(posedge clk)` in place of `always_ff @(posedge clk)`. The flip-flops are the same. `always_ff` also lets tools complain when the block describes something else.
+- **`reg q = 1'b0;`** sets a starting value in the declaration. It works on AMD parts, as you saw. In a custom chip (an ASIC) it has no effect at all.
+- **Active-low resets**, `rst_n` or `aresetn`, with `if (!rst_n)`. AXI uses them everywhere. The `n` means "active when low". Check the polarity whenever you connect two people's code. A reset of the wrong polarity holds the design in reset for ever, and every output stays quiet.
+- **`#1` in front of a right-hand side**, as in `q <= #1 d;`. It adds a small delay that makes waveforms easier to read. Synthesis ignores it.
+
+<Ask id="f1-ask-nonblocking" />
+
+## Check your work
+
+- [ ] `make test` passes, `make lint` is clean, and `make cost` reports 3 and 35 flip-flops.
+- [ ] `make measure` prints 81 and 82 in a mixture, and an average of 81.380.
+- [ ] You can explain the Icarus column where the pulse vanished.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `sig repeats every 5 clocks: period=4, expected 5` | The count restarts from 0 | Restart from 1: the next cycle is the first of the new period |
+| `clock 0 of period 1: valid=0, expected 1` | `valid` is a clock late, or the starter's stubs are still there | Set `valid` in the same branch that copies the count |
+| `high_during_reset_is_not_an_edge` fails | `sig_q` resets to 0 | Reset it to 1 |
+| `valid` stays high | Nothing sets it back to 0 | Put `valid <= 1'b0;` at the top of the `else` part, as a default |
+| `stops_at_all_ones` reads 16 for a period of 80 | The 6-bit counter wrapped: 80 − 64 = 16 | Only count while `count != '1` |
+| A register is X for ever | It is not in the reset branch, or the reset polarity is wrong | Look at `rst` itself first |
+
+## What to remember
+
+- `always_ff` with `<=`, `always_comb` with `=`, and one block per signal. Then there are no races.
+- Two simulators that disagree are telling you about your code, not about themselves.
+- Reset everything that controls. Test the reset twice, with traffic in between.
+- One clock, and enables for everything slower.
+- A counter for $N$ runs from 0 to $N-1$. Test it with small $N$.
+- An error that is always the same count is a counting fault. An error that hops between two neighbours is a measurement.
+
+<Sources
+  from={{}}
+  note={<>IEEE Std 1800, <i>SystemVerilog</i> (nonblocking assignments, the event scheduler and its races, <code>always_ff</code>). C. Cummings, "Nonblocking assignments in Verilog synthesis, coding styles that kill!", SNUG San Jose, 2000. AMD <a href="https://docs.amd.com/r/en-US/ug949-vivado-design-methodology/Resets">UG949</a>, <i>UltraFast Design Methodology Guide</i> (synchronous against asynchronous resets, where to use a reset, register values after configuration). AMD <a href="https://docs.amd.com/r/en-US/ug574-ultrascale-clb">UG574</a> (flip-flop control pins). Every table of results on this page was printed by the lab, except the three lines in the last gut check, which come from the reference meter with its restart value changed to 0.</>}
+/>

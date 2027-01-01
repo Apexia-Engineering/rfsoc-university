@@ -26,6 +26,7 @@ module fir_serial (
   logic signed [15:0]         mem [0:31];  // a ring: one address per sample
   logic        [4:0]          newest;      // where the newest sample sits
   logic        [4:0]          k;           // which tap is being read
+  logic        [5:0]          filled;      // samples taken since reset, up to 32
   logic                       busy;
 
   // One register after each step: read, multiply, accumulate, round.
@@ -34,25 +35,26 @@ module fir_serial (
   logic signed [ACC_BITS-1:0] acc, rounded;
   logic                       run1, run2, first1, first2, last1, last2, done;
 
-  initial for (int i = 0; i < 32; i++) mem[i] = '0;  // zeros before the first sample
-
   assign s_ready = !busy || (k == LAST);     // the last read and the next write share a clock
 
   always_ff @(posedge clk) begin
     if (s_valid && s_ready) mem[newest + 5'd1] <= s_data;
-    x_q <= mem[newest - k];
+    // A memory has no reset: after one, old samples are still in there. Read them as zero.
+    x_q <= (6'(k) < filled) ? mem[newest - k] : '0;
     h_q <= fir_coefs_pkg::coef(int'(k));
     p_q <= x_q * h_q;
     if (run2) acc <= (first2 ? HALF : acc) + ACC_BITS'(p_q);
 
     if (rst) begin
       newest <= '0;
+      filled <= '0;
       k      <= '0;
       busy   <= 1'b0;
       {run1, run2, first1, first2, last1, last2, done, m_valid} <= '0;
     end else begin
       if (s_valid && s_ready) begin
         newest <= newest + 5'd1;
+        if (!filled[5]) filled <= filled + 6'd1;
         k      <= '0;
         busy   <= 1'b1;
       end else if (busy) begin

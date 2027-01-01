@@ -1,0 +1,360 @@
+---
+title: "AXI GPIO and interrupts from Python"
+sidebar_label: "3. GPIO and interrupts"
+sidebar_position: 3
+description: Drive outputs and read inputs through AXI GPIO, follow an interrupt from a pin to a waiting coroutine, and recognise an interrupt that fires once, for ever, or one time too many.
+tools: [pynq, pytest]
+weight: useful
+matters: Every DMA, timer and converter event reaches software this way. The button is only the easiest one to press.
+board_check: pending
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import panelStarter from '!!raw-loader!./labs/gpio-irq/starter/panel.py';
+import irqPuzzle from './exercises/irq-capture.wave.json';
+
+By the end of this module you can drive LEDs and read buttons through an AXI GPIO, and prove that the pin really moved. You can follow an interrupt from a pin in the fabric to a line of Python that was waiting for it, and when an interrupt fires once and never again, or returns for ever, you can say which end was not cleared.
+
+**You need:** modules [1](./01-setup.mdx) and [2](./02-overlays-and-mmio.mdx). The lab runs on your laptop. The board part uses the base overlay's LEDs and buttons.
+
+## The AXI GPIO block and its driver
+
+An AXI GPIO is the simplest useful block there is: one or two channels of up to 32 pins. Each channel has a data register and a direction register, where 1 makes a pin an input and 0 an output.
+
+| Offset | Register | |
+| --- | --- | --- |
+| `0x000` | DATA | channel 1 pins |
+| `0x004` | TRI | channel 1 direction, the <Term>tri-state</Term> control |
+| `0x008`, `0x00C` | DATA2, TRI2 | the same for channel 2 |
+| `0x11C` | GIER | bit 31 enables the block's interrupt output |
+| `0x120` | ISR | bit 0: a channel 1 input changed. Write 1 to **toggle** |
+| `0x128` | IER | bit 0 lets channel 1 raise the interrupt |
+
+PYNQ binds its `AxiGPIO` class to this block. You work with a channel, and take slices of it:
+
+```python
+leds = ol.leds_gpio.channel1
+leds.setdirection('out')
+leds.setlength(4)
+
+leds[0:4].write(0b0101)
+leds[1].toggle()
+```
+
+An input channel gives `read()`. Slices count from the lowest pin, and `leds[0:4]` has four pins, like any Python slice.
+
+Three things this class does are easy to trip over. All three come straight from its source:
+
+- **The default direction is `'inout'`.** Writing a slice then turns its pins into outputs, and *reading* it turns them into inputs. Read an LED you have just switched on, and it goes dark. Call `setdirection` first, always.
+- **`setdirection('out')` is a note to Python.** It decides which methods a slice has. It never writes the TRI register.
+- **`read()` on an output slice returns Python's copy.** It makes no bus access at all.
+
+The second one matters as soon as you build your own overlay. Unless the block was made with its **All Outputs** option, its pins are inputs after the bitstream loads, because the default of the direction register is all ones. The base overlay's LED block must have All Outputs set, since PYNQ never writes its direction register and the LEDs still light.
+
+<GutCheck
+  id="c110-gut-dark-leds"
+  title="Python says 5"
+  call="wrong"
+  callWhy={{
+    believe: "The 5 comes from the driver's own memory. The direction register comes from the hardware, and the two disagree.",
+    check: "The check is already on the screen: the direction register says that all four pins are inputs.",
+  }}
+  reasons={[
+    "The direction register reads 15, so all four pins are inputs and nothing drives the LEDs",
+    {text: "write(5) should light LEDs 1 and 3, and the read-back should be 10", why: "5 is binary 0101, which is pins 0 and 2. The number is right. It never reached the pins."},
+    {text: "The data register should be read, not the slice", why: "For output pins the data register reads 0 by design, so that would tell you even less."},
+  ]}
+  reason={0}
+  tell="Ask of every read-back: who answered? leds[0:4].read() is answered by Python. Offset 0x4 is answered by the block, and 15 means four inputs. Write 0 to offset 0x4, or rebuild the block with All Outputs."
+>
+
+In your first own overlay, the LEDs stay dark:
+
+```text
+In [3]: leds.setdirection('out')
+In [4]: leds[0:4].write(5)
+In [5]: leds[0:4].read()
+Out[5]: 5
+In [6]: ol.leds_gpio.read(0x4)
+Out[6]: 15
+```
+
+</GutCheck>
+
+## Ask, or be told
+
+To notice a button, a program can **poll**: read the input again and again. At human speed that is a perfectly good design. Reading a button every 10 ms costs a few tens of microseconds each time.
+
+<NumericAnswer
+  id="c110-poll-cost"
+  title="What does polling cost?"
+  prompt="One poll of the buttons takes 20 µs of processor time, and you poll every 10 ms. What share of one processor core is that, in percent?"
+  answer={0.2}
+  tolerance={0.01}
+  unit="%"
+  traps={[
+    {value: 2, why: "20 µs out of 10,000 µs is one part in 500."},
+    {value: 0.002, why: "That is the fraction. Times 100 for percent."},
+  ]}
+  explain="20 / 10,000 = 0.002, or 0.2 %. Polling a slow thing slowly is cheap. It becomes expensive when you poll as fast as you can, which is what a loop without a sleep does: 100 % of a core."
+/>
+
+Polling stops being good enough when the event is rare and the answer is urgent, or when something else has to run meanwhile. Then the hardware should speak first. That is an <Term>interrupt</Term>.
+
+Interrupts are not a way to be exact. Linux has to notice, wake the Python process, and the <Term>event loop</Term> has to get round to your code. Measured in samples, that is a long time.
+
+<NumericAnswer
+  id="c110-irq-latency-samples"
+  title="How many samples go by?"
+  prompt="Say your code runs 100 µs after the interrupt was raised. At 2457.6 MSPS, how many complex samples pass in that time?"
+  answer={245760}
+  tolerance={10}
+  unit="samples"
+  traps={[
+    {value: 245.76, why: "2457.6 MSPS is 2457.6 samples in each microsecond, so 100 µs is a hundred times that."},
+    {value: 491520, why: "That uses the converter's 4915.2 MSPS. After decimation by 2 the stream runs at 2457.6 MSPS."},
+  ]}
+  explain="100 µs × 2457.6 samples/µs = 245,760. The longest capture the base overlay can take is 32,768 samples. So software can react to an event, but it can never place a capture in time. Triggers belong in the fabric."
+/>
+
+## From a pin to Python
+
+Follow one button press through the base overlay:
+
+```mermaid
+flowchart LR
+  B["button pin"] --> G["btns_gpio<br/>ISR, IER, GIER"]
+  G -->|"ip2intc_irpt"| C["axi_intc_concat<br/>input 1"]
+  C --> I["axi_intc_0<br/>status, enable, acknowledge"]
+  I -->|"pl_ps_irq0"| L["Linux<br/>a UIO device"]
+  L --> E["asyncio event<br/>in your process"]
+  E --> Y["your await returns"]
+```
+
+There are two places that remember the event, and that is the heart of this module:
+
+- **The source.** The GPIO's own ISR bit. It holds the interrupt line high until software clears it.
+- **The <Term>interrupt controller</Term>.** It gathers all the lines of the overlay into the single one that goes to the processor, and keeps a status bit for each.
+
+PYNQ's `Interrupt` object looks after the controller. When you `await pin.wait()`, it enables that input. When the interrupt comes, it disables the input again and acknowledges it in the controller. **It never touches the source.** It cannot: how to clear a GPIO differs from how to clear a DMA. That is the driver's job, and forgetting it is the classic mistake.
+
+PYNQ needs the hardware wired its way: every interrupt goes through an AXI interrupt controller whose output drives the first input of `pl_ps_irq0`. A design with a single interrupt may connect it there directly.
+
+## Waiting in Python
+
+`wait()` is a <Term>coroutine</Term>, so you `await` it. A notebook already runs an event loop, and `await` works directly in a cell:
+
+```python
+await ol.btns_gpio.ip2intc_irpt.wait()
+```
+
+In a script, put it in a function and give that to `asyncio.run`:
+
+```python
+import asyncio
+
+async def main():
+    await ol.btns_gpio.channel1[0].wait_for_value_async(1)
+    print("button 0 is down")
+
+asyncio.run(main())
+```
+
+While one coroutine waits, others run. That is the whole benefit: a capture, a plot and a stop button in one process, with no threads. The price is that everybody has to be polite. A coroutine that computes for a second, or calls a function that blocks, such as a DMA's plain `wait()`, stops all the others for that second.
+
+`wait_for_value_async` is worth reading in PYNQ's source, because it shows the right pattern:
+
+```python
+while self.read() != value:
+    await self._parent.wait_for_interrupt_async()
+```
+
+It is a loop around a condition. The interrupt only says "look again". The next two sections show why it must be a loop.
+
+## Level, edge, and the source you forgot
+
+The controller can capture each input in one of two ways. By **level**: whenever the line is high, the status bit is set. By **edge**: only when the line goes from low to high.
+
+<WaveDraw puzzle={irqPuzzle} />
+
+Now leave the source uncleared, and the same mistake shows two different faces. `make demo` in `labs/gpio-irq` runs all four combinations on the fake hardware. The button changes at 200, 600 and 1100 µs, and each line is one return of `wait()`:
+
+```text
+level input, handler does not clear the source
+  return 1    201.2 us   ISR=1  button=1
+  return 2    202.4 us   ISR=1  button=1
+  return 3    203.6 us   ISR=1  button=1
+  ...
+edge input, handler does not clear the source
+  return 1    201.2 us   ISR=1  button=1
+  and then it waits for ever
+```
+
+- **Level, not cleared: it returns at once, for ever.** The program works flat out and looks busy.
+- **Edge, not cleared: it fires once.** The line stays high, so there is never another rising edge. The program looks dead.
+
+Most engineers look for the "fires once" bug in the controller, or in Linux. Look at the source's own status register first. If it is set while you wait, you have found it.
+
+To clear the GPIO, write its ISR. That register is **toggle-on-write**: writing 1 flips the bit. So writing 1 when the bit is already 0 *sets* it, and makes an interrupt out of nothing. Read it first, and write only if it is set.
+
+<Ask id="c110-ask-level-edge" />
+
+### One wakeup too many
+
+Here is the handler that does everything right, on a level input:
+
+<GutCheck
+  id="c110-gut-extra-wakeup"
+  title="Six returns for three changes"
+  call="believe"
+  callWhy={{
+    check: "Worth a look the first time. The pattern is regular: each change is followed by exactly one empty return, and then it goes quiet.",
+    wrong: "Nothing is lost and nothing repeats for ever. Every second return simply finds nothing new.",
+  }}
+  reasons={[
+    "Each change gives one real return and one empty one, which is what acknowledging the controller before the source produces",
+    {text: "The button is bouncing", why: "Bounce would show the level changing back and forth. Here the second return of each pair sees the same level and a clear source."},
+    {text: "Two different interrupts share the line", why: "There is one source on this input, and its status reads 0 on the second return."},
+  ]}
+  reason={0}
+  tell="Exactly two returns for each event, with the source already clear on the second one. wait() acknowledges the controller while the source is still high, so a level input is captured again before the handler clears the source. The cost is one extra trip round the loop. That is why the loop tests the condition and never counts returns."
+>
+
+```text
+level input, handler clears the source
+  return 1    201.2 us   ISR=1  button=1
+  return 2    202.6 us   ISR=0  button=1
+  return 3    601.8 us   ISR=1  button=0
+  return 4    603.1 us   ISR=0  button=0
+  return 5   1101.3 us   ISR=1  button=1
+  return 6   1102.7 us   ISR=0  button=1
+```
+
+</GutCheck>
+
+The order of the two clears explains it. An interrupt is clean if you clear the source first and the controller second. PYNQ's `wait()` has already done the controller when it returns to you, so the order is fixed, and the extra return comes with it. PYNQ's own DMA driver copes the same way: its `wait_async` loops until the DMA says it is idle.<FieldNote>PYNQ's documentation suggests switching the controller's inputs to edge capture. That removes the extra return, and turns a forgotten clear from "runs for ever" into "fires once". Vivado chooses level by itself when the source declares a level interrupt, as the GPIO and the DMA do. Either works if the driver clears its source and tests a condition.</FieldNote>
+
+### One bit cannot count
+
+The GPIO's ISR has one bit for the whole channel. Press a button, and while your handler is still busy with that, press another. Both changes land in the same bit, and you get one return for two events. The bit says "something changed since you last cleared this". It does not say what, or how often.
+
+So read the inputs after every return and compare them with what you knew. If you need a true count, count in the fabric and read the counter.
+
+Mechanical buttons make this visible. Their contacts bounce for a few milliseconds, and each bounce is a change.
+
+<Limits id="c110-button-edges" />
+
+<Quiz
+  id="c110-irq-rules"
+  title="Interrupt rules"
+  questions={[
+    {
+      prompt: "A driver clears the GPIO's ISR by writing 1 to it after every return of `wait()`, without reading it first. The input is captured by level. What happens on the extra, empty return?",
+      choices: [
+        {text: "Nothing, because the bit is already 0", why: "On this register a write of 1 flips the bit. Flipping a 0 gives a 1."},
+        "The write sets the bit, so the line goes high and another interrupt follows",
+        {text: "The write is ignored because the interrupt is disabled", why: "The controller's input is disabled, but the GPIO's own register still takes the write."},
+      ],
+      answer: 1,
+      explain: "Toggle-on-write punishes blind clearing: the driver makes a new false interrupt each time round and never stops. Read, then write only if the bit is set.",
+    },
+    {
+      prompt: "Your coroutine waits for a button. In the same notebook, a plain `dma.recvchannel.wait()` is stuck because no data comes. What happens when you press the button?",
+      choices: [
+        {text: "The coroutine handles it and the DMA keeps waiting", why: "That is how threads would behave. Coroutines share one thread, and the plain wait() never gives it back."},
+        "Nothing, until the DMA's wait ends: it blocks the one thread that runs the event loop",
+        {text: "The interrupt is lost", why: "The hardware keeps its status bits set. The event is delayed, not lost."},
+      ],
+      answer: 1,
+      explain: "One blocking call stops every coroutine. Use the async version, `await dma.recvchannel.wait_async()`, next to other coroutines, with a timeout around it.",
+    },
+  ]}
+/>
+
+### Give up in time
+
+An `await` on an interrupt that never comes lasts for ever. Put a limit on it:
+
+```python
+try:
+    await asyncio.wait_for(pin.wait(), timeout=2.0)
+except asyncio.TimeoutError:
+    print(hex(gpio.read(0x120)), hex(gpio.read(0x128)), hex(gpio.read(0x11C)))
+```
+
+The timeout by itself is worth little. What makes it useful is printing the source's three registers at that moment. Status 1 with both enables set means that the source is shouting and something further along is deaf. Status 0 means that nothing ever happened at the pin.
+
+## Lab: LEDs that light and buttons that interrupt
+
+`labs/gpio-irq/starter/panel.py` has two drivers to finish. `Leds` must light its LEDs even on a block whose pins start as inputs. `Buttons` must return every change exactly once, on level and edge inputs alike, and must not lose a change that happens while the program is busy elsewhere.
+
+```bash
+cd courses/c110-pynq/labs/gpio-irq
+make demo      # the four symptoms, on the fake hardware
+make test      # your drivers
+```
+
+<details>
+<summary>The starter: <code>labs/gpio-irq/starter/panel.py</code></summary>
+
+<CodeBlock language="python" title="labs/gpio-irq/starter/panel.py">{panelStarter}</CodeBlock>
+
+</details>
+
+The tests look at the fake block's pads, which is what you would see on the board, and not at what the driver reports. If `test_every_change_is_seen_once` passes for one kind of input and fails for the other, go back to the four symptoms and find yours.
+
+### The same file on the board
+
+Your drivers take the same description that PYNQ gives its own:
+
+```python
+import sys
+sys.path.insert(0, '/home/xilinx/jupyter_notebooks/rfsoc-university/courses/c110-pynq/labs/gpio-irq/starter')
+import panel
+from pynq.overlays.base import BaseOverlay
+
+base = BaseOverlay('base.bit', download=False)
+leds = panel.Leds(base.ip_dict['leds_gpio'])
+buttons = panel.Buttons(base.ip_dict['btns_gpio'])
+
+for _ in range(6):
+    state = await buttons.next_change()
+    leds.set(state & 0xF)
+    print(f"{state:05b}")
+buttons.close()
+```
+
+Press and release slowly, then quickly. Count the returns for one quick tap and compare with the limits above.
+
+## Check your work
+
+- [ ] `make test` passes in `labs/gpio-irq` for level and edge inputs.
+- [ ] On the board, each button lights its LED and releasing it turns it off, with no change missed when you go slowly.
+- [ ] You can explain why `make demo` shows six returns in one case and two in another for the same three changes.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| LEDs stay dark, `read()` gives your value | The pins are inputs | Write 0 to offset `0x4`, or build the block with All Outputs |
+| An LED goes dark when you read it | The channel is still `'inout'` | `setdirection('out')` |
+| `RuntimeError: You cannot read from an output` | `channel.read()` on an output channel | Read a slice, and remember that it is Python's copy |
+| `RuntimeError: Interrupts not available for this IP` | The `.hwh` shows no interrupt from this block | Enable the block's interrupt and wire it to the controller |
+| `ValueError: Could not find UIO device for interrupt pin for IRQ number ...` | The controller is not on the processor's first interrupt line | Connect its output to `pl_ps_irq0`, input 0 |
+| The interrupt comes once and never again | The source was not cleared, edge input | Clear the source after every return |
+| One processor core at 100 %, the same event for ever | The source was not cleared, level input | The same fix |
+| All coroutines freeze together | One of them made a blocking call | Use the `_async` version, or a thread |
+
+## What to remember
+
+- Ask who answered: the hardware, or Python's memory of it.
+- An interrupt is remembered in two places. PYNQ clears the controller. Your driver clears the source.
+- Forgotten source: an edge input fires once, a level input fires for ever.
+- Wait in a loop around a condition. Never count returns.
+- Interrupts tell software that something happened. They are far too slow to say when.
+
+<Sources
+  from={{}}
+  note={<>AMD PG144 (AXI GPIO registers, toggle-on-write status, default direction) and DS747 (AXI INTC, level and edge capture). PYNQ 4.0.0 source: <code>lib/axigpio.py</code>, <code>interrupt.py</code>, <code>uio.py</code>; and its documentation on <a href="https://pynq.readthedocs.io/en/latest/pynq_libraries/interrupt.html">interrupts</a>. Interrupt wiring of the base overlay: <code>base.tcl</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>. The register sequences on this page were checked by running PYNQ's AxiGPIO and Interrupt classes on the lab's fake hardware.</>}
+/>

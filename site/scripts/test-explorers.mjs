@@ -252,7 +252,7 @@ const same = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want
   const alone = cascade.chain({...s, stages: []});
   near(alone.system, 20.975, 0.001, 'the ADC alone sets the noise figure without a front end');
   const hot = {...s, input: -28};
-  same([s, {...s, input: -20}, hot, {...s, stages: stages.slice(0, 1)}].map((x) => cascade.judgeChain(x).verdict), ['right', 'wrong', 'wrong', 'suspicious'], 'chain verdicts');
+  same([s, {...s, input: -20}, hot, {...s, stages: stages.slice(0, 1)}, {...s, stages: [pad(10), ...stages.slice(1)]}].map((x) => cascade.judgeChain(x).verdict), ['right', 'wrong', 'wrong', 'suspicious', 'suspicious'], 'chain verdicts');
 }
 
 // ---------- timing

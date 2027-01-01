@@ -6,7 +6,8 @@
 //   sample Q1.15  x  window Q0.16 (unsigned)  ->  31 fraction bits
 //   rounded to the FFT's 24-bit Q2.22         ->  22 fraction bits
 //
-// The ROM is filled at elaboration from $cos, so there is no file to find.
+// The ROM is filled at elaboration from $cos, so there is no file to find. For a
+// synthesizer that cannot do that, define SPECTRUM_TABLE_FILES and run `make tables`.
 
 `default_nettype none
 
@@ -26,20 +27,27 @@ module hann_window #(
   output logic signed [23:0]      out_im
 );
 
-  localparam int  AW      = $clog2(N);
-  localparam int  LATENCY = 6;
-  localparam real TWO_PI  = 6.283185307179586476925;
+  localparam int AW      = $clog2(N);
+  localparam int LATENCY = 6;
 
   // round(65536 w), held at 65535 near the middle, where w reaches 1 and Q0.16 stops just short.
+  (* rom_style = "block" *) logic [15:0] rom [0:N-1];
+`ifdef SPECTRUM_TABLE_FILES
+  // hannNNNN.mem, written by `make tables`
+  localparam logic [95:0] FILE = {"hann", 8'(48 + N / 1000), 8'(48 + N / 100 % 10),
+                                  8'(48 + N / 10 % 10), 8'(48 + N % 10), ".mem"};
+  initial $readmemh(FILE, rom);
+`else
   // Two nested loops, because Yosys stops unrolling one loop at 4000 passes.
   `define HANN(n) $rtoi(65536.0 * (0.5 - 0.5 * $cos(TWO_PI * (n) / N)) + 0.5)
-  (* rom_style = "block" *) logic [15:0] rom [0:N-1];
+  localparam real TWO_PI = 6.283185307179586476925;
   initial begin
     for (int b = 0; b < N / 16; b++)
       for (int j = 0; j < 16; j++)
         rom[16*b + j] = 16'(`HANN(16*b + j) - (`HANN(16*b + j) >> 16));
   end
   `undef HANN
+`endif
 
   logic [LATENCY-1:0] valid, sof;
   always_ff @(posedge clk) begin

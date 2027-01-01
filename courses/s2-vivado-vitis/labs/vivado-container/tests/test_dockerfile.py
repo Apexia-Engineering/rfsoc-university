@@ -24,6 +24,7 @@ def test_the_pattern_is_clean():
         ("ARG LM_LICENSE_FILE=1702@localhost", "sets a license"),
         ("COPY Xilinx.lic /root/.Xilinx/", "license file in a layer"),
         ("COPY ${INSTALLER} /tmp/installer.tar\nRUN tar -xf /tmp/installer.tar && rm /tmp/installer.tar", "installer in a layer"),
+        ("COPY vivado-installer/ /vivado-installer/", "installer in a layer"),
         ("FROM ubuntu", "no fixed version"),
         ("FROM ubuntu:latest", "no fixed version"),
     ],
@@ -40,3 +41,16 @@ def test_ignore_file_keeps_licenses_and_installers_out():
 
 def test_mentions_in_comments_are_fine():
     assert cd.problems("FROM ubuntu:24.04\n# COPY Xilinx.lic /root\n") == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "FROM ubuntu:noble",
+        "FROM ubuntu@sha256:0123abcd",
+        "ADD --checksum=sha256:0123 https://example.org/tool.tar.gz /opt",
+        "RUN --mount=type=bind,from=installer,target=/mnt/installer /mnt/installer/xsetup -h",
+    ],
+)
+def test_harmless_lines_are_left_alone(line):
+    assert cd.problems(line) == []

@@ -1,0 +1,330 @@
+---
+title: "IP cores and wizards: use them without trusting them"
+sidebar_label: "6. IP and wizards"
+sidebar_position: 6
+description: Make a core from a script, read back what the wizard really chose, wrap it so that it survives being reconfigured, and check its data sheet with a test of your own.
+tools: [vivado, ghdl, iverilog, cocotb]
+weight: core
+matters: Most of an RFSoC design is vendor IP, so the bugs you will be paid to find sit where your code meets somebody else's core.
+engineer_review: pending
+tool_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import clkWiz from '!!raw-loader!./labs/vivado-build/scripts/clk_wiz.tcl';
+import scalerVhd from '!!raw-loader!./labs/ip-wrapper/rtl/scaler.vhd';
+import scalerSv from '!!raw-loader!./labs/ip-wrapper/rtl/scaler.sv';
+
+By the end of this module you can create a vendor core from a script, find out what its wizard really chose, wrap the core so that your design survives when somebody configures it differently, and test the claims in its data sheet. You will use dozens of cores on an RFSoC. The converters themselves are reached through one.
+
+**You need:** modules [4](./04-rtl-paradigm.mdx) and [5](./05-fpga-clocks.mdx), and the lab `labs/ip-wrapper`. The Vivado steps are optional.
+
+## What an IP core is
+
+An <Term>IP core</Term> is a generator, not a file. You give it settings, and it writes HDL, constraints and a simulation model for exactly those settings. Four words help to keep the parts apart:
+
+| Word | What it is | Keep in version control? |
+| --- | --- | --- |
+| **Catalog** | The list of generators that came with your Vivado | No. It comes with the tool |
+| **Customization**, an `.xci` file | Your settings for one core | **Yes**, or a Tcl script that creates it |
+| **Output products** | What the generator wrote: HDL, constraints, models | No. They can be written again |
+| **<Term>Checkpoint</Term>**, a `.dcp` file | The core, already synthesized | No, unless you need to keep an old version alive |
+
+The **wizard** is only the window in which you choose the settings. What matters is what comes out.
+
+Why use IP at all? Because some jobs are finished already, and better than you would do them this month: an FFT, a memory controller, 100G Ethernet, the connection to the RF converters. And because some hardware can only be reached through it. Why not use it for everything? Because each core brings its own latency, its own constraints, its own license and its own upgrade schedule.
+
+| Use a core | Write it yourself |
+| --- | --- |
+| It wraps hard silicon: converters, transceivers, DDR, processors | It is shorter than the core's list of settings |
+| It took somebody a year: FFT, Ethernet, DMA | You need to know every clock cycle of it |
+| A standard bus must be followed exactly: AXI | You must move to another vendor one day |
+
+A 16-entry FIFO, a counter or a small multiplier does not need a generator. Ten lines of HDL infer the same hardware, simulate everywhere, and never need an upgrade.
+
+## A wizard as a script
+
+Clicking through a wizard leaves no record of what you chose, or why. The same thing in Tcl is short, and it can be reviewed:
+
+```tcl
+create_ip -vlnv ... -module_name clk_fabric
+set_property -dict [list \
+  CONFIG.PRIM_IN_FREQ 200.000 \
+  CONFIG.CLKOUT1_REQUESTED_OUT_FREQ 307.200 \
+  CONFIG.USE_LOCKED true \
+  CONFIG.RESET_TYPE ACTIVE_LOW \
+] [get_ips clk_fabric]
+generate_target all [get_ips clk_fabric]
+```
+
+Two tips for finding the names. Set the core up once in the window and copy the commands from the journal. Or ask the core itself: `report_property [get_ips clk_fabric]` lists every setting it has.
+
+Notice the word `REQUESTED`. **You ask; the wizard decides.** The clocking wizard has to find an M, a D and an O that exist, and sometimes there is none for the frequency you want. It then gives you the nearest one. So the script in `labs/vivado-build` does not stop after creating the core. It reads back what it got:
+
+```tcl
+set m [get_property CONFIG.MMCM_CLKFBOUT_MULT_F $ip]
+set d [get_property CONFIG.MMCM_DIVCLK_DIVIDE $ip]
+set o [get_property CONFIG.MMCM_CLKOUT0_DIVIDE_F $ip]
+puts "output  [expr {$fin * $m / $d / $o}] MHz, asked for $fout MHz"
+```
+
+With Vivado on your path, try it, and compare the answer with your own plan from module 5:
+
+```bash
+cd ~/rfsoc-university/courses/f6-fpga-engineering/labs/vivado-build
+make clkwiz                            # 200 MHz in, 307.2 MHz out
+make clkwiz FIN=100.000 FOUT=491.520   # the one with no exact answer
+```
+
+<GutCheck
+  id="f6-gut-ugly-numbers"
+  title="Ugly numbers"
+  ask="You asked for 307.2 MHz from 200 MHz, and the wizard answered with this. Odd fractions, and the clock has 145 ps of jitter. Did it fail to find a good setting?"
+  call="believe"
+  callWhy={{
+    wrong: "Multiply it out: 200 × 24 / 5 / 3.125 is 307.2 exactly. The VCO is at 960 MHz, inside its range.",
+    check: "Two multiplications settle it. The output is exact and the VCO is legal. The jitter is what a 40 MHz phase detector gives.",
+  }}
+  reasons={[
+    "The setting is exact and legal, and the ratio 307.2 / 200 has no simpler form that an MMCM can build",
+    {text: "All wizard results can be trusted", why: "Then you would also trust the one with no exact answer. You trust this one because you multiplied it out."},
+    {text: "145 ps is below the limit in the data sheet", why: "The data sheet does not give a jitter limit for the output. It points to the wizard for the value."},
+  ]}
+  reason={0}
+  tell="Three checks, half a minute: does M / D / O give exactly the frequency I need, is the VCO between 800 and 1600 MHz, and is D small? Here D = 5 is the price of starting from 200 MHz. With this jitter, the uncertainty on one clock is 0.081 ns, 2.5 % of the period. Fine."
+>
+
+| Setting | Value |
+| --- | --- |
+| M | 24.000 |
+| D | 5 |
+| O | 3.125 |
+| Output jitter | 145.255 ps |
+| Phase error | 196.976 ps |
+
+The values saved in rfsoc_sam, a published spectrum analyzer design for the RFSoC 4x2.
+
+</GutCheck>
+
+<GutCheck
+  id="f6-gut-near-miss"
+  title="So close"
+  ask="Your samples arrive at 491.52 MHz from the converter. A second clock for the processing is made from 100 MHz, and this is the best setting there is. The two are joined by a FIFO. Will it run?"
+  call="wrong"
+  callWhy={{
+    believe: "29 parts per million sounds like nothing. At this rate it is more than 14,000 samples per second, in one direction, for ever.",
+    check: "The arithmetic is already decisive: 491.534392 − 491.52 = 0.0144 MHz. One side of the FIFO is faster, so it will run empty again and again.",
+  }}
+  reasons={[
+    {text: "The VCO is out of range", why: "1290 MHz is comfortably inside 800 to 1600 MHz."},
+    "The clocks differ by 14,392 cycles per second, so a steady stream cannot pass from one to the other without gaps",
+    {text: "A FIFO cannot connect two clocks", why: "It can, and it is the right tool. What it cannot do is hide a difference in average rate."},
+  ]}
+  reason={1}
+  tell="Near is a different frequency. Here the reading side is faster, so the FIFO runs empty 14,000 times a second and the stream has holes, unless your design expects them. If it were slower, samples would be lost. For streams, the error must be zero, which means both clocks come from one reference."
+>
+
+```text
+100 MHz to 491.52 MHz, -1 speed grade
+      M    D       O   detector(MHz)   VCO(MHz)   output(MHz)   error(ppm)
+116.125    9   2.625          11.111   1290.278    491.534392       29.280
+```
+
+From `mmcm.py 100 491.52` in the module 5 lab: the best of all legal settings.
+
+</GutCheck>
+
+<Limits id="f6-clock-error" />
+
+## Built apart, used together
+
+By default, Vivado synthesizes each core on its own, before your design. This is called **<Term>out-of-context</Term>** synthesis. It saves time, because a core that did not change is not built again. In your design, the core is then a **black box**: a shape with ports and nothing inside, until implementation links the finished netlist in.
+
+Two things about this surprise people.
+
+**A black box is normal until the end.** During synthesis you may see a warning that a cell is an unresolved black box. That is fine for a core that is linked later. After implementation, it is not fine: then the core is missing, usually because its output products were never generated.
+
+**The core was built for a clock of its own.** It was synthesized before anyone knew what would drive it, so it uses a default speed unless you set one. Here is a real warning about that, from the same published ADC core as in [module 1](./01-tool-flow.mdx):
+
+<GutCheck
+  id="f6-gut-ooc-period"
+  title="Built for another speed"
+  ask="This is one of the six single warnings in that log. Worth your time?"
+  call="check"
+  callWhy={{
+    believe: "The core was built for a clock five times slower than the one it gets. It may still work, because the final timing check uses the real clock, but nobody has asked that question yet.",
+    wrong: "The netlist is not broken. The warning says the core was optimized for the wrong target, and only the timing report after routing can say whether that matters.",
+  }}
+  reasons={[
+    "The core was synthesized for 50 MHz and runs at 250 MHz, so it was never optimized for the speed it needs",
+    {text: "The clock pin of the memory is not connected", why: "The message knows the actual period on that pin, so a clock does arrive."},
+    {text: "A memory has no timing, so the message can be ignored", why: "A block RAM has a clock-to-output delay of more than 1 ns without its output register. Memories are often the critical path."},
+  ]}
+  reason={0}
+  tell="Period 20 against 4: read such messages as a ratio. Then do two things. Set the core's target clock in its settings, so that it is built for the right speed. And look at the final timing report, where the real 4 ns constraint applies to every path, including those inside the core."
+>
+
+```text
+WARNING: [Timing 38-316] Clock period '20.000' specified during out-of-context synthesis of instance 'FAKE_ROM' at clock pin 'clka' is different from the actual clock period '4.000', this can result in different synthesis results.
+```
+
+</GutCheck>
+
+To set the target clock, look for a property whose name ends in `FREQ_HZ`, for example `CONFIG.core_clk.FREQ_HZ` on a FIFO, and give it your frequency in hertz.
+
+## The seam between your code and the core
+
+A core's data sheet makes promises, and you build on them. These are the ones that go wrong in practice. Write the answers down for every core you use, in the file that instantiates it:
+
+| Question | Why it bites |
+| --- | --- |
+| How many clocks from input to output? Is it fixed? | Your valid bit must take exactly as long |
+| Is there a valid, and does the output hold when it is low? | Some cores keep showing the last value, some show garbage |
+| Is the reset active high or low, and how long must it be? | An AXI reset is active low. A reset that is never released looks like a dead core |
+| Can it make me wait? (`ready`) | If you ignore it, data disappears under load only |
+| What does it do at full scale? | It may wrap, saturate or round. Three different answers |
+| Which bit is the binary point? | An error of one bit is a factor of two |
+| Does it start with garbage in its pipeline? | The first outputs after configuration may be old data |
+
+The first is the classic. Many cores are configured with a number of pipeline stages. Someone raises it from 3 to 4 to fix timing, the core is right, and every result is now one clock away from its valid bit.
+
+## Lab: a wrapper that survives
+
+`mult_core` stands in for a vendor multiplier: a product, `LATENCY` clocks later, no valid bit, no reset. `scaler` wraps it and carries the valid bit and a channel number beside the data. It was written when the core had a latency of 3:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/ip-wrapper/rtl/scaler.vhd">{scalerVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/ip-wrapper/rtl/scaler.sv">{scalerSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd ~/rfsoc-university/courses/f6-fpga-engineering/labs/ip-wrapper
+make test            # add HDL=sv for SystemVerilog
+```
+
+The same test runs with the core configured for 3, 4 and 6 clocks. The starter passes the first and fails the other two:
+
+```text
+AssertionError: result 0: y is 913954878, expected 466003398; that product belongs to no recent input
+```
+
+Change `scaler` so that the delay beside the core is built from `LATENCY` itself. One setting, used in two places, can never disagree with itself. This is the most useful pattern in the module: **derive, do not copy.**
+
+<Parsons
+  id="f6-wrapper-order"
+  title="The side path, in SystemVerilog"
+  prompt="Build a delay of LATENCY clocks for the valid bit and the channel number. Two lines do not belong."
+  lines={[
+    "logic [3:0] side [1:LATENCY];",
+    "always_ff @(posedge clk) begin",
+    "  side[1] <= {in_valid, in_ch};",
+    "  for (int i = 2; i <= LATENCY; i++)",
+    "    side[i] <= side[i-1];",
+    "end",
+    "assign {out_valid, out_ch} = side[LATENCY];",
+  ]}
+  distractors={[
+    {text: "assign {out_valid, out_ch} = side[3];", why: "That is the starter's mistake again: a copied number. It is right until someone changes the core."},
+    {text: "    side[i] = side[i-1];", why: "A blocking assignment in a clocked block. The value would run through the whole chain in one clock."},
+  ]}
+/>
+
+The test also **measures** the latency instead of believing it: it notes when the first input goes in and when the first result comes out, and prints the difference. Do that for every new core. Five lines in a testbench replace an hour of reading, and they keep checking after the next upgrade.
+
+<NumericAnswer
+  id="f6-side-path-cost"
+  title="What does the side path cost?"
+  prompt="The core has a latency of 6 clocks. Beside it travel a valid bit, a 3-bit channel number and a 12-bit timestamp. How many register bits does the side path need, if it is built from registers only?"
+  answer={96}
+  tolerance={0.1}
+  unit="bits"
+  traps={[
+    {value: 16, why: "That is one stage. Each of the 6 stages holds all 16 bits."},
+    {value: 90, why: "You left out the valid bit: 1 + 3 + 12 = 16 bits per stage."},
+    {value: 80, why: "A latency of 6 needs 6 stages, not 5. The last one drives the output."},
+  ]}
+  explain="(1 + 3 + 12) × 6 = 96 bits. Synthesis usually packs such a delay into shift-register LUTs instead, 16 of them here, as long as you do not put a reset on it."
+/>
+
+## Living with IP over the years
+
+**Each Vivado release carries one version of each core.** Open an old project in a new release and its cores are **locked**: they can be used as they were generated, but not changed, until you upgrade them. An upgrade deletes the old output products. So generate everything before you move a project to a new release, keep a copy, and read the core's change log. `report_ip_status` tells you which cores are locked and why.
+
+**Licenses come in levels.** Most cores are included with Vivado. Some have to be bought. For those, a **hardware evaluation** license lets you build a bitstream that works on the board for a limited time. AMD's page says 2 to 8 hours, depending on the core.
+
+<Quiz
+  id="f6-ip-life"
+  title="Strange, or expected?"
+  questions={[
+    {
+      prompt: "A design with a new Ethernet core works. Every time you leave it running, it stops a few hours after configuration. Loading the bitstream again makes it work for the same time. What is the first thing to check?",
+      choices: [
+        {text: "The temperature of the chip", why: "Heat would depend on the room and the load. This is the same time on every run."},
+        "The license level of the core: an evaluation license builds a core that stops by itself after some hours",
+        {text: "A memory leak in the software", why: "Loading only the bitstream fixes it, so the software is not the cause."},
+      ],
+      answer: 1,
+      explain: "A failure that repeats at the same time after configuration points to a timer. Vivado's messages during implementation say which cores were built with an evaluation license.",
+    },
+    {
+      prompt: "You move a project to a new Vivado release, and the FIFO core is now locked. The design must ship this week. What is the safest choice?",
+      choices: [
+        {text: "Upgrade the core and build", why: "An upgrade can change ports, latency and resources, and it deletes what you had. That is a change to verify, not a formality."},
+        "Use the output products that were generated in the old release, and plan the upgrade for after shipping",
+        {text: "Delete the lock in the .xci file by hand", why: "The lock says the generator for this version is not there. Editing the file does not bring it back."},
+      ],
+      answer: 1,
+      explain: "A locked core with its output products still builds as it was. That is why you generate everything before you change releases.",
+    },
+  ]}
+/>
+
+<FieldNote>When something is wrong in a design full of IP, the vendor's core is the first suspect in everyone's mind and rarely the culprit. Put your effort on the seams: latency, reset level, clock frequency and number format. Most of the bugs are there.</FieldNote>
+
+<Ask id="f6-ask-ip" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/ip-wrapper` for all three latencies.
+- [ ] You can name three properties to read back from a clocking wizard, and say what each should be.
+- [ ] You know which files of a core belong in version control.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The lab passes for 3 and fails for 4 and 6 | The side path still has a fixed length | Use `LATENCY` for the size of the delay, not a number |
+| The product is right but the label is another channel | The valid bit and the channel number take different numbers of clocks | Keep them in one word, so that they cannot separate |
+| Vivado: an IP is locked | It was made in another release or for another part | `report_ip_status`, then upgrade on purpose, or use the old output products |
+| Vivado: the core is still a black box after `link_design` or `opt_design` | Its output products were not generated, or not read | `generate_target all` and `synth_ip`, and read the `.xci`, not only the `.dcp` |
+
+<details>
+<summary>The clocking wizard script: <code>labs/vivado-build/scripts/clk_wiz.tcl</code></summary>
+
+<CodeBlock language="tcl" title="labs/vivado-build/scripts/clk_wiz.tcl">{clkWiz}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- IP is a generator. Keep the settings, not the output.
+- A wizard gets a request and makes a choice. Read the choice back.
+- Two clocks for one stream must be exactly in ratio. A few ppm of error means lost or missing samples.
+- A core is built on its own. Tell it its real clock frequency.
+- Derive the delay of your valid bit from the core's own setting, and measure the latency in a test.
+- Same failure after the same number of hours: suspect an evaluation license.
+
+<Sources
+  from={{}}
+  note={<>AMD UG896, <i>Designing with IP</i> (terminology, output products, out-of-context synthesis, target clock period, upgrading and locked IP); PG065, <i>Clocking Wizard</i>; UG835 (<code>create_ip</code>, <code>generate_target</code>); AMD's page on license keys for LogiCORE IP (evaluation time limit). The warning is from <code>ADC_core_block.vds</code> in <a href="https://github.com/casper-astro/mlib_devel">casper-astro/mlib_devel</a>. Wizard values: <a href="https://github.com/strath-sdr/rfsoc_sam">rfsoc_sam</a>.</>}
+/>

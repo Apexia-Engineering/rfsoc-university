@@ -1,0 +1,268 @@
+---
+title: "Setup: Jupyter Lab, VS Code remote and PYNQ.remote"
+sidebar_label: "1. Setup"
+sidebar_position: 1
+description: Set up three places to run this course's Python, on a laptop with fake hardware, on the board, and on a laptop that drives the board, and always know which one you are in.
+tools: [pynq, pytest]
+weight: useful
+matters: Half of the "PYNQ is broken" reports are code running in the wrong Python, or a kernel that still holds yesterday's version.
+board_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [13]
+  notebooks: [A1, A3]
+  note: The chapter surveys the design tools for RFSoC radios. The notebooks introduce JupyterLab and PYNQ on the board.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import where from '!!raw-loader!./labs/where/where.py';
+
+By the end of this module you can write and test drivers on your laptop with no board, run the same files on the board from JupyterLab or your own editor, and say in one command which Python, which machine and which board you are using.
+
+**You need:** a laptop with Git and Python 3.10 or later. For the board parts, a board that passed [S4](../s4-pynq-bringup) on the network. No Vivado and no license.
+
+## Three places to run the same code
+
+This course runs Python in three places. They look alike, and mixing them up costs more time than any bug in the code.
+
+| | Laptop with fake hardware | On the board | PYNQ.remote |
+| --- | --- | --- | --- |
+| Python runs on | your laptop | the RFSoC's Arm cores | your laptop |
+| Registers are | a Python model | real | real, over the network |
+| One register access costs | no bus at all | a few µs to tens of µs | a network <Term>round trip</Term> |
+| Interrupts | modelled | yes | not supported yet |
+| Use it to | write drivers, run tests, work on a train | do real work | keep big data and plots on the laptop |
+
+Most of the work in modules 2 to 6 happens in the first column. A driver is mostly logic: which register, which bit, in what order, and what to do when the answer is wrong. All of that can be tested without a board, and a model can be told to fail, which real hardware only does when you are not ready.
+
+```mermaid
+flowchart LR
+  D["your driver<br/>read(offset), write(offset, value)"]
+  D --> F["labs/fakehw<br/>a model of the register block"]
+  D --> M["pynq.MMIO<br/>/dev/mem on the board"]
+  D --> R["PYNQ.remote<br/>gRPC to the board"]
+  M --> H["the real block in the fabric"]
+  R --> H
+```
+
+The driver calls `read` and `write` and does not know which of the three is underneath. That one decision is what makes everything else in this course testable.
+
+## Set up the laptop
+
+If you did [S1](../s1-free-sim-tools/04-python-and-cocotb.mdx) you have this already. Otherwise:
+
+```bash
+git clone https://github.com/Apexia-Engineering/rfsoc-university.git
+cd rfsoc-university
+python3 -m venv .venv
+source .venv/bin/activate            # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+make -C courses/c110-pynq/labs/fakehw test
+```
+
+The last line runs the tests of the <Term id="golden-model">model</Term> itself:
+
+```text
+................                                                         [100%]
+16 passed, 1 skipped
+```
+
+The skipped file, `test_with_pynq.py`, runs PYNQ's own DMA, GPIO and interrupt drivers against the same fake blocks. It needs the `pynq` package, which an ordinary laptop does not have.<FieldNote>A model you wrote yourself and tested only with your own code proves that you agree with yourself. Running somebody else's working driver against it is a much stronger check. These fake blocks were checked that way with PYNQ 4.0.0, and the first run found a mistake in the test.</FieldNote>
+
+Each lab in this course has a `starter/` folder for your code, a `solution/` folder, and two commands: `make test` runs the tests on your code, and `make solution` runs them on the reference.
+
+## Set up your editor on the board
+
+[S4 module 6](../s4-pynq-bringup/06-pynq-remote.mdx) connected VS Code to the board over SSH. Two details matter now.
+
+**Scripts need root.** PYNQ maps the registers through `/dev/mem`, and only root may open it. The `xilinx` account gets this instead, from PYNQ's own code:
+
+```text
+OSError: Root permissions required.
+```
+
+In the editor's terminal, `sudo -i` gives a root shell with PYNQ's environment active. Run your scripts there.
+
+**Notebooks should use the board's Jupyter server.** A notebook you open in VS Code over SSH starts its own <Term>kernel</Term> as `xilinx`, so it hits the same wall. Connect it to the server that already runs as root: choose **Select Kernel**, **Select Another Kernel**, **Existing Jupyter Server**, and enter `http://192.168.3.1:9090` with your board's address, then the server's password when it asks. The browser and VS Code can then even share one running kernel.
+
+Keep code in `.py` files and use notebooks to look at things. A file can be tested on your laptop, reviewed and compared with Git. A notebook is for the part where you turn a knob and look at a plot.
+
+## The kernel remembers
+
+A notebook's kernel is one long-lived Python process. Three of its habits matter when it controls hardware.
+
+**It imports a file once.** Edit `capture.py`, run the cell that imports it again, and nothing changes: Python sees that the module is already loaded. Put this in the first cell of every notebook you develop in:
+
+```python
+%load_ext autoreload
+%autoreload 2
+```
+
+Autoreload replaces functions and methods. It does not rebuild objects you already made, so after a change to `__init__`, make the object again.
+
+**It owns the board together with every other kernel.** Two kernels can open the same registers, and neither knows about the other. If values change "by themselves", look in JupyterLab's **Running** panel for a second kernel before you suspect the fabric.
+
+**The fabric outlives it.** Restarting a kernel clears Python's variables. It does not touch the bitstream, and every register keeps its value. A transmitter that was on is still on. What is lost is the driver's memory of what it wrote: PYNQ's `AxiGPIO` starts again from "all outputs are 0", so the first `leds[0].on()` after a restart writes `0001` and turns off the other three.
+
+<Quiz
+  id="c110-restart-what"
+  title="What a restart resets"
+  questions={[
+    {
+      prompt: "A DAC tone is on, started from a notebook. You restart the kernel and run nothing. What is the DAC doing?",
+      choices: [
+        "Still transmitting: the registers in the fabric kept their values",
+        {text: "Silent, because the overlay object is gone", why: "The Python object is gone. The bitstream and its registers are in the fabric, which never heard of the kernel."},
+        {text: "Silent, because PYNQ turns outputs off when it exits", why: "PYNQ does nothing of the kind. If you want that, write it: a try and finally that turns the transmitter off."},
+      ],
+      answer: 0,
+      explain: "Software state and hardware state end at different times. Make it a habit to put the hardware in a known state at the start of a notebook, not to assume it.",
+    },
+    {
+      prompt: "You fix a bug in `capture.py` on the board and run `import capture` again in the same notebook. The bug is still there. Why?",
+      choices: [
+        {text: "The editor did not save the file", why: "Possible, and quick to rule out. But even a saved file changes nothing here."},
+        "Python keeps the module it loaded the first time, until you reload it or restart the kernel",
+        {text: "Jupyter reads a copy of the file from its cache", why: "There is no second copy. The old code is simply still in memory."},
+      ],
+      answer: 1,
+      explain: "An import of a loaded module is a dictionary lookup. Use autoreload, or restart the kernel and run all cells.",
+    },
+  ]}
+/>
+
+<GutCheck
+  id="c110-gut-same-numbers"
+  title="The fix that fixed nothing"
+  call="check"
+  callWhy={{
+    believe: "You changed the formula, and the answer is the same to the last digit. Something between the edit and the output did not happen.",
+    wrong: "Nothing here shows that the fix is wrong. It shows that the fix may not have run.",
+  }}
+  reasons={[
+    "The output is identical to the last digit, so the new line was never executed",
+    {text: "A level of −12.04 dBFS is not possible", why: "It is an ordinary level: an amplitude of 0.25 of full scale."},
+    {text: "The function should return an integer", why: "A level in dB is rarely a whole number."},
+  ]}
+  reason={0}
+  tell="Two runs of changed code never agree to fifteen digits by luck. Print something from inside the function, or look at `module.__file__` and the line you changed with `inspect.getsource`. If the new line is not there, restart the kernel. Ten seconds, and it saves an hour of looking for a second bug that does not exist."
+>
+
+A notebook calls `level(x)` from `levels.py`. It printed a level that looked 3 dB low, so you opened `levels.py`, corrected the scale factor, saved, and ran the two cells again:
+
+```text
+In [7]: import levels
+In [8]: levels.level(x)
+Out[8]: -12.041199826559248      # before the edit
+
+In [9]: import levels
+In [10]: levels.level(x)
+Out[10]: -12.041199826559248     # after the edit
+```
+
+</GutCheck>
+
+## Know where you are
+
+`labs/where/where.py` answers one question: where does this Python run, and will PYNQ work in it? Run the same file everywhere.
+
+```bash
+cd courses/c110-pynq/labs/where
+python3 where.py
+```
+
+On the machine that built this page:
+
+```text
+Python 3.13 on a computer with no board attached (x86_64), pynq not installed, NumPy 2.5.3, root: yes
+  - no board and no pynq here: use the fake hardware in labs/fakehw, which needs neither
+```
+
+On a healthy board, in a JupyterLab terminal, the first line should name Python 3.12, `aarch64`, pynq 4.0.0, NumPy 1.26.4 and root, and the second should say `PYNQ should work here`. Now log in with `ssh xilinx@...` and run it again without `sudo -i`. It names the problem before PYNQ does.
+
+It decides that it is on a board by looking for `/sys/class/fpga_manager/fpga0/firmware`, the file PYNQ itself looks for, and not by the processor type. Plenty of laptops are `aarch64` too.
+
+<Parsons
+  id="c110-board-script"
+  title="Run a script on the board"
+  prompt="You edited `capture_test.py` on your laptop and want to run it on the board, as PYNQ needs. Put the steps in order. Two do not belong."
+  lines={[
+    "rsync -av my_project/ xilinx@192.168.3.1:/home/xilinx/jupyter_notebooks/my_project/",
+    "ssh xilinx@192.168.3.1",
+    "sudo -i",
+    "cd /home/xilinx/jupyter_notebooks/my_project",
+    "python3 capture_test.py",
+  ]}
+  distractors={[
+    {text: "sudo python3 capture_test.py", why: "Plain sudo resets the PATH and reaches Ubuntu's own Python, which has no pynq. Use sudo -i first."},
+    {text: "source ~/rfsoc-university/.venv/bin/activate", why: "That is the laptop's environment. On the board, the login shell of sudo -i activates PYNQ's own."},
+  ]}
+/>
+
+## PYNQ.remote, and what a round trip costs
+
+[S4 module 6](../s4-pynq-bringup/06-pynq-remote.mdx) covered what PYNQ.remote is, how to install its client, and that it is beta. Here is what it does to your code.
+
+With PYNQ.remote, `pynq.MMIO` on your laptop turns each `read` and each `write` into one gRPC message to the board and waits for the answer. `allocate` makes a buffer on the board and a copy on your laptop, and `flush()` and `invalidate()` really move the data across the network. The API is the same. The price list is different:
+
+- **Many small accesses are slow.** At a round trip of 1 ms, a loop can do at most 1000 register accesses a second. Fifty registers to set up is 50 ms and nobody notices. Polling a status bit 100,000 times is 100 seconds.
+- **One large transfer is fine.** A buffer of a few megabytes crosses a gigabit link in tens of milliseconds.
+- **Interrupts do not work yet**, so anything from [module 3](./03-gpio-and-interrupts.mdx) that awaits an interrupt has to poll.
+
+<NumericAnswer
+  id="c110-remote-loop"
+  title="A polling loop over the network"
+  prompt="`ping` to the board says 0.8 ms. Over PYNQ.remote, a driver reads 12 registers and writes 8 to configure a block. What is the least time that takes, in ms?"
+  answer={16}
+  tolerance={0.2}
+  unit="ms"
+  traps={[
+    {value: 0.8, why: "That is one round trip. Each access waits for its own answer before the next one starts."},
+    {value: 9.6, why: "That counts only the reads. A write also waits for its acknowledgement."},
+    {value: 8, why: "That is half a round trip for each access. The client waits for the full trip, there and back."},
+  ]}
+  explain="20 accesses × 0.8 ms = 16 ms. The same 20 accesses on the board take some tens to hundreds of microseconds."
+/>
+
+<Limits id="c110-ping" />
+
+Use PYNQ.remote when the work after the capture is heavy and the control is light. Use the board's own Python when the control is a loop.
+
+<Ask id="c110-ask-laptop-tests" />
+
+## Check your work
+
+- [ ] `make -C courses/c110-pynq/labs/fakehw test` passes on your laptop.
+- [ ] `where.py` says `PYNQ should work here` in a JupyterLab terminal on the board, and names a problem in a plain SSH shell.
+- [ ] A notebook in your editor, connected to the board's Jupyter server, runs `import pynq; pynq.__version__`.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `OSError: Root permissions required.` | The Python process is not root | `sudo -i`, or a notebook on the board's Jupyter server |
+| `ModuleNotFoundError: No module named 'pynq'` on the board | Ubuntu's Python, not PYNQ's | `sudo -i` first. `sudo python3` is not enough |
+| `ModuleNotFoundError: No module named 'fakehw'` | The package is in `labs/fakehw`, not installed | Run tests with `make`, or add `labs/fakehw` to `sys.path` |
+| `RuntimeError: No Devices Found` on a laptop | The `pynq` client is installed, and `PYNQ_REMOTE_DEVICES` was not set before `import pynq` | Set it first, then restart the kernel |
+| Registers change when you did not change them | A second kernel or a script is using the overlay | **Running** panel, then shut the other kernel down |
+| You edit a file and nothing changes | The kernel still has the old module | Autoreload, or restart the kernel |
+
+<details>
+<summary>The tool: <code>labs/where/where.py</code></summary>
+
+<CodeBlock language="python" title="labs/where/where.py">{where}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- The driver talks to `read` and `write`. What is behind them, a model, a board or a network, is a choice you make each time.
+- PYNQ on the board needs root and PYNQ's own Python. `sudo -i` gives both.
+- Restarting a kernel resets Python. It does not reset the fabric.
+- When a fix changes nothing at all, check that the new code ran before you look for another bug.
+- Over a network, count round trips, not bytes.
+
+<Sources
+  from={{}}
+  note={<>PYNQ 4.0.0 source: <code>pl_server/embedded_device.py</code> (root check, board detection), <code>pl_server/remote_device.py</code> (one gRPC call for each register access, buffer copies), <code>lib/axigpio.py</code>, and the <a href="https://pynq.readthedocs.io/en/latest/pynq_remote.html">PYNQ.remote</a> status page (interrupts not yet supported). VS Code documentation: <a href="https://code.visualstudio.com/docs/datascience/jupyter-kernel-management">Manage Jupyter kernels</a>. IPython documentation, autoreload extension.</>}
+/>

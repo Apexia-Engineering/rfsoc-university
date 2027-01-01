@@ -39,7 +39,7 @@ module irq_ctrl (
 
     axil_bus #(.ADDR_W(8)) bus (.*);
 
-    wire unused = &{1'b0, wr_strb, rd_en, wr_data[31:4]};
+    wire unused = &{1'b0, wr_strb, rd_en, wr_data[31:4], rd_addr[1:0]};
 
     assign wr_err  = |wr_addr[7:3];            // only 0x00 and 0x04 exist
     assign rd_err  = |rd_addr[7:3];
@@ -55,7 +55,7 @@ module irq_ctrl (
             irq     <= 1'b0;
         end else begin
             event_q <= event_in;
-            pending <= (pending | rise) & ~clear;      // set wins over clear
+            pending <= (pending & ~clear) | rise;      // set wins over clear
             if (wr_en && wr_addr == 8'h04) enable <= wr_data[3:0];
             irq     <= (pending & enable) != 0;        // a level, straight from a flip-flop
         end

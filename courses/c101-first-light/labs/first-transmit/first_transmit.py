@@ -188,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--coherence", action="store_true", help="board: phase check instead of gain sweep")
     ap.add_argument("--tone", type=float, default=1500.0, help="board sweep frequency, MHz (default 1500)")
     ap.add_argument("--tx", type=int, default=1, help="transmitter channel (default 1, DAC_A)")
-    ap.add_argument("--rx", type=int, default=2, help="receiver channel (default 2: use your module 1 map)")
+    ap.add_argument("--rx", type=int, default=3, help="receiver channel (default 3, ADC_A)")
     args = ap.parse_args(argv)
 
     if args.freq is not None:

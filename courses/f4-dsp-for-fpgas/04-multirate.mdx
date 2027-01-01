@@ -1,0 +1,393 @@
+---
+title: "Multirate filters: decimation, CIC and polyphase"
+sidebar_label: "4. Multirate, CIC, polyphase"
+sidebar_position: 4
+description: Lower a sample rate without folding noise on top of your signal, build a CIC from adders alone, and compute only the outputs you keep.
+tools: [ghdl, iverilog, cocotb]
+weight: core
+matters: RF converters run at billions of samples per second and your signal almost never needs that, so a rate change sits at the front of nearly every RFSoC design.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import cicWrap from './figures/cic-wrap.json';
+import order from './figures/polyphase-order.json';
+import cicVhd from '!!raw-loader!./labs/cic/rtl/cic_decim.vhd';
+import cicSv from '!!raw-loader!./labs/cic/rtl/cic_decim.sv';
+import polyVhd from '!!raw-loader!./labs/polyphase/rtl/pfir_decim.vhd';
+import polySv from '!!raw-loader!./labs/polyphase/rtl/pfir_decim.sv';
+import polyPy from '!!raw-loader!./labs/polyphase/polyphase.py';
+
+By the end of this module you can lower a sample rate without letting unwanted signals fold onto yours, size a <Term>CIC filter</Term> so that its overflows cancel, and build a decimating FIR that does only a quarter of the work. You will also know why a filter with the right gain at 0 Hz can still be completely wrong.
+
+**You need:** modules [1](./01-number-formats.mdx) to [3](./03-fir-architectures.mdx). Work in `labs/cic` and `labs/polyphase`.
+
+## Throwing samples away folds the spectrum
+
+To <Term>decimate</Term> by M, keep every M-th sample. The new sample rate is $f_s/M$, and everything above half of it folds down, exactly as it does in an ADC. A tone at 50 MHz in a 307.2 MSPS stream is well behaved. Decimate by 4 and the rate is 76.8 MSPS. The tone is now above half the rate, 38.4 MHz, and shows up at 76.8 − 50 = 26.8 MHz.
+
+So filter first, then drop samples. The filter has one job: remove whatever would fold onto the band you want to keep. If you keep 0 to $f_p$, the lowest frequency that lands in that band comes from $f_s/M - f_p$. The stop band has to start there and not at half the new rate. The stretch between is free to alias, because it lands outside your band.
+
+<NumericAnswer
+  id="f4-poly-alias"
+  title="Where does it land?"
+  prompt="A 307.2 MSPS stream holds an interferer at 130 MHz. Somebody decimates by 4 without a filter. At what frequency does the interferer appear in the 76.8 MSPS output, in MHz?"
+  answer={23.6}
+  tolerance={0.05}
+  unit="MHz"
+  traps={[
+    {value: 53.2, why: "That is 130 − 76.8, which is still above half the output rate, 38.4 MHz. It folds once more."},
+    {value: 32.5, why: "Decimation does not divide frequencies. It folds them around multiples of the new rate."},
+    {value: 130, why: "A 76.8 MSPS stream cannot show anything above 38.4 MHz."},
+  ]}
+  explain="The nearest multiple of 76.8 MHz is 153.6, and 153.6 − 130 = 23.6 MHz. For a real signal the sign does not matter, so it appears at 23.6 MHz."
+/>
+
+<NumericAnswer
+  id="f4-poly-stopband-start"
+  title="Where must the stop band start?"
+  prompt="You decimate 307.2 MSPS by 4 and keep 0 to 30 MHz. From which frequency on must the filter reject, in MHz?"
+  answer={46.8}
+  tolerance={0.05}
+  unit="MHz"
+  traps={[
+    {value: 38.4, why: "That is half the output rate. What lies between 38.4 and 46.8 MHz folds to between 30 and 38.4 MHz, outside the band you keep."},
+    {value: 30, why: "That leaves no transition at all, and such a filter would need endless taps."},
+  ]}
+  explain="76.8 − 30 = 46.8 MHz. The transition from 30 to 46.8 MHz is twice as wide as it would be up to 38.4 MHz, so the filter needs half the taps."
+/>
+
+## CIC: a filter made of adders
+
+For a large rate change, a sharp FIR at the full input rate is expensive. A <Term>CIC filter</Term> has no multipliers at all.
+
+Start with the simplest low-pass there is: add up the last R samples. That needs R − 1 additions per output. Now notice that the sum of the last R samples is a running total of everything so far, minus the running total R samples ago. So an <Term>integrator</Term> (a running total) followed by a <Term>comb</Term> (subtract an older value) does the same with two adders, whatever R is.
+
+And there is a second saving. The comb looks back exactly R samples, and you are about to keep only every R-th sample anyway. So drop samples *between* the two. The comb then looks back one sample and runs at the slow rate.
+
+```mermaid
+flowchart LR
+  X["x, full rate"] --> I1["integrator"] --> I2["integrator"] --> I3["integrator"] --> DEC["keep 1 in R"] --> C1["comb"] --> C2["comb"] --> C3["comb"] --> Y["y, rate / R"]
+```
+
+One pair gives a poor filter, so use N of them in a row. The result is exactly an FIR: N boxes of length R convolved together. Its response, with $f$ measured in *output* sample rates and for a large R, is
+
+$$
+|H(f)| \approx \left|\frac{\sin \pi f}{\pi f}\right|^{N}
+$$
+
+Two features follow. The zeros sit at $f = 1, 2, 3 \dots$, which are precisely the frequencies that fold to 0 Hz. And the gain falls slowly inside the band you keep. That is <Term>droop</Term>. Look at both:
+
+<CicExplorer />
+
+Set R = 16, N = 4 and a band of 0.25 and compare with the lab's script:
+
+```bash
+cd courses/f4-dsp-for-fpgas/labs/cic
+python3 cic.py
+```
+
+```text
+CIC: decimate by 16, 4 stages, 16-bit input
+gain at 0 Hz      65536 (96.3 dB)
+register width    32 bits
+droop at the edge -3.63 dB at 0.25 of the output rate
+after correction  0.017 dB from highest to lowest, with a 7-tap FIR at the output rate
+worst alias       -41.7 dB, from 0.75 of the output rate
+```
+
+<Limits id="f4-cic-droop-4" />
+
+Droop is a fixed, known curve, so a few taps at the slow rate undo it. Aliases are not recoverable. That sets the order of your worries: choose N for the aliases, keep the band narrow, and correct the droop afterwards. Moving the band edge from 0.25 to 0.1 of the output rate takes the worst alias of these four stages from −42 to −77 dB, for nothing.
+
+<Quiz
+  id="f4-cic-more-stages"
+  title="What do you change?"
+  questions={[
+    {
+      prompt: "A 4-stage CIC decimates by 16. An interferer folds into the edge of your band only 42 dB down, and you need 60 dB. Your band goes up to 0.25 of the output rate. Which changes help?",
+      choices: [
+        "Use 6 stages: each one adds about 10.4 dB at that frequency",
+        "Decimate by 8 instead and finish with a small FIR: the band is then 0.125 of the CIC's output rate",
+        {text: "Make the registers wider", why: "Width prevents overflow. It does not change the response at all."},
+        {text: "Add a longer correction filter after the CIC", why: "Once the interferer has folded into your band, no later filter can tell it from your signal."},
+      ],
+      answer: [0, 1],
+      explain: "More stages deepen every notch. A lower rate change puts your band closer to the centre of the notches, where the rejection is much better. Practical designs do the second: a CIC for most of the rate change, then an FIR by 2 or 4.",
+    },
+  ]}
+/>
+
+### It overflows all the time, and that is fine
+
+Each integrator adds up everything it ever saw. Give it a constant and it grows until it wraps, again and again. Yet the output is right, to the last bit.
+
+The reason is that two's complement addition is arithmetic modulo $2^B$. Wrapping subtracts a multiple of $2^B$. The combs only take differences, so those multiples stay multiples of $2^B$ all the way to the end, and in B bits they are zero. The only condition is that the **true output** fits in B bits. Each stage multiplies a constant by R, so:
+
+$$
+B = B_\text{in} + \lceil N \log_2 R \rceil
+$$
+
+and every register, in every integrator and every comb, has that width.
+
+<GutCheck
+  id="f4-gut-cic-wrap"
+  title="An integrator gone wild"
+  call="believe"
+  callWhy={{
+    wrong: "The jumps are real overflows, and in most circuits that would be a bug. Look at the other trace, which is what the next block sees.",
+    check: "Fair instinct. What would you check? The output is smooth and in range, and the register width matches the formula.",
+  }}
+  reasons={[
+    "An integrator in a CIC may wrap, because the combs take differences and the true output fits in the register",
+    {text: "The output is small, so the errors are small too", why: "A wrap is an error of the full range, not a small one. It cancels exactly or it ruins everything."},
+    {text: "The filter averages the jumps away", why: "Averaging would leave something behind. The cancellation is exact, bit for bit."},
+  ]}
+  reason={0}
+  tell="Wrapping integrators are the sign of a healthy CIC with a large input. What would worry me is the opposite: an integrator that flattens out at the top. That means somebody added saturation, and a saturated integrator never recovers its lost count."
+>
+
+A 4-stage CIC decimates by 16, with a 16-bit input close to full scale and 32-bit registers. You look at the last integrator and at the output:
+
+<Plot data={cicWrap} alt="The last integrator of a CIC jumps between the top and bottom of its range many times per cycle of the input. The output after the combs is a smooth sine." caption="The last integrator wraps again and again. The output is a clean sine. Simulated, bit-true." />
+
+</GutCheck>
+
+<NumericAnswer
+  id="f4-cic-width"
+  title="Size the registers"
+  prompt="A CIC with 5 stages decimates 16-bit samples by 10. How many bits does every register need?"
+  answer={33}
+  tolerance={0.1}
+  unit="bits"
+  traps={[
+    {value: 32, why: "5 × log2(10) is 16.6. Round up: 16 bits of growth are not enough for a gain of 100,000."},
+    {value: 20, why: "That is the growth of one stage, log2(10) rounded up. There are five."},
+    {value: 66, why: "The growth is N × log2(R), not N × R."},
+  ]}
+  explain="5 × log2(10) = 16.61, rounded up to 17, plus 16 is 33 bits. The gain is 10^5 = 100,000, and 2^17 = 131,072 is the first power of two above it."
+/>
+
+A wrong width has a nasty property: **small signals come out perfectly.** The true output is small too, so it fits. The fault only appears near full scale, often weeks later, when somebody turns up the input. Always test a CIC at full scale, with a constant and with noise.
+
+### Keep the right bits
+
+The output of that last example has 33 bits, and the next block wants 16. Taking the top 16 divides by $2^{17}$, but the gain was only 100,000. So the level drops by $20\log_{10}(100000/131072)$.
+
+<GutCheck
+  id="f4-gut-cic-level"
+  title="Two decibels have gone"
+  call="believe"
+  callWhy={{
+    wrong: "Work out the gain of five stages that decimate by 10, and compare it with the power of two you divide by.",
+    check: "There is one thing to check, and you can do it in your head: is 10 to the 5th a power of two?",
+  }}
+  reasons={[
+    "The CIC's gain is 100,000 and taking the top 16 of 33 bits divides by 131,072, which is 2.35 dB less",
+    {text: "It is droop", why: "The tone is at 0.1% of the output rate. Droop there is far below a thousandth of a decibel."},
+    {text: "It is rounding loss", why: "Dropping bits adds noise. It does not change the level of a strong tone by 2 dB."},
+  ]}
+  reason={0}
+  tell="Know this number before you measure. Only a rate change that is a power of two gives a CIC a gain that bits can undo. Otherwise you are between 0 and 6 dB low, by an amount you can compute, and one multiplier at the slow rate puts it back."
+>
+
+A 5-stage CIC decimates by 10. Its registers are 33 bits wide and the output is their top 16 bits. A tone near 0 Hz goes in at −1.00 dBFS (simulated):
+
+```text
+input level    -1.00 dBFS
+output level   -3.36 dBFS
+```
+
+</GutCheck>
+
+<Ask id="f4-ask-cic" />
+
+### Lab: the CIC
+
+The starter has working integrators. Write the combs, and choose the register width. The width in the starter is enough for one stage.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/cic/rtl/cic_decim.vhd">{cicVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="verilog" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/cic/rtl/cic_decim.sv">{cicSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+make test HDL=vhdl        # or HDL=verilog
+```
+
+Write the combs first and run the tests before you touch the width. `small_signal` passes and the two full-scale tests fail. Remember how that looks: it is what a real CIC with too few bits does in a lab.
+
+The combs here have a register each, so the output arrives N output samples later than a pure formula would say. That is harmless, and it lets the combs run at any clock rate.
+
+## Polyphase: compute only what you keep
+
+For a smaller rate change you want a real FIR. The obvious way computes every output and then throws most of them away. With 64 taps and a decimation by 4, that is 256 multiplications for every output you keep, of which 192 are wasted.
+
+Write out one kept output. With block size M, output $i$ ends at input sample $n = iM + M - 1$:
+
+$$
+y[i] = \sum_{k=0}^{NM-1} h[k]\,x[iM + M - 1 - k]
+$$
+
+Split $k$ into $k = jM + p$, with $p$ from 0 to M − 1. For each $p$ you get a small filter with the coefficients $h[p], h[p+M], h[p+2M] \dots$, and it only ever sees the input samples whose position in the block is $M - 1 - p$. So the big filter falls apart into M small ones that take turns, each at the slow rate. That is a <Term>polyphase</Term> filter. Nothing was approximated:
+
+```python
+def polyphase(x, h, m):
+    blocks = len(x) // m
+    y = np.zeros(blocks, dtype=np.int64)
+    for p in range(m):
+        y += np.convolve(x[m - 1 - p :: m], h[p::m])[:blocks]
+    return y
+```
+
+```text
+64 taps, decimate by 4: pass band ripple 0.037 dB, stop band -62.1 dB
+filter then drop equals polyphase: True
+multiplies per output sample: 256 the obvious way, 64 polyphase
+```
+
+In hardware with one sample per clock, M small filters that take turns can share the same multipliers. 64 taps and M = 4 need 16 multipliers, each with a tiny table of four coefficients, and one accumulator that adds up the four turns:
+
+```mermaid
+flowchart LR
+  X["x, one per clock"] --> L0["delay line, a tap every M samples"]
+  L0 --> M0(("× h0..h3, in turn"))
+  L0 --> M1(("× h4..h7, in turn"))
+  L0 --> MK(("× h60..h63, in turn"))
+  M0 --> S["sum"]
+  M1 --> S
+  MK --> S
+  S --> ACC["add up M turns"] --> Y["y, one per M clocks"]
+```
+
+<NumericAnswer
+  id="f4-poly-multipliers"
+  title="Count the multipliers"
+  prompt="A 120-tap FIR decimates a 307.2 MSPS complex stream by 8. The logic runs at 307.2 MHz. How many DSP slices do the multiplications need, without using symmetry?"
+  answer={30}
+  tolerance={0.1}
+  unit="slices"
+  traps={[
+    {value: 15, why: "That is one real filter. I and Q need one each."},
+    {value: 240, why: "That computes every output at the input rate. Only one in 8 is kept."},
+    {value: 120, why: "One per tap would be right for a real filter with no decimation. Here each multiplier serves 8 taps, and there are two streams."},
+  ]}
+  explain="120 / 8 = 15 multipliers per real stream, each busy on every clock, and two streams: 30. Symmetry can halve it again, but the two samples of a pair then arrive in different turns and the delay line gets more complicated."
+/>
+
+### Which way round?
+
+The branches have to be served in the right order. The newest sample of a block goes with $h[0]$. But the oldest sample arrives first. So the coefficient index has to count **down** while time counts up. Get it backwards and something instructive happens.
+
+<Plot data={order} alt="Frequency response of the 64-tap filter with the coefficients in the right order and with each group of four reversed. The right one has a stop band at minus 62 dB. The reversed one has the same gain at 0 Hz and almost no stop band: its gain returns to minus 0.6 dB." caption="The same 64 numbers, in the right order and with each group of four reversed. Both have a gain of 1.0 at 0 Hz. Arithmetic, before decimation." />
+
+<GutCheck
+  id="f4-gut-poly-order"
+  title="The gain passed, the filter did not"
+  call="wrong"
+  callWhy={{
+    believe: "The first line is right, but it would be right for any order of the coefficients. The second line says there is no stop band.",
+    check: "You have seen enough: the design promises 62 dB and the hardware gives less than 1. No tolerance explains that.",
+  }}
+  reasons={[
+    "A right gain at 0 Hz and a missing stop band mean the coefficients are all there, in the wrong order",
+    {text: "The coefficients were rounded too coarsely", why: "Rounding to 16 bits costs a stop band below about −80 dB. It never brings it up to −0.6 dB."},
+    {text: "The tone is in the pass band after folding, so it should be there", why: "It should have been removed before it could fold. That is the filter's whole purpose."},
+  ]}
+  reason={0}
+  tell="A constant cannot see order. When the DC test passes and a tone fails, suspect the sequence: branch order, a reversed delay line, or swapped halves. Then send an impulse at each of the M positions in a block. Together they read back every coefficient and show exactly which ones are swapped."
+>
+
+A polyphase decimator by 4 with 64 taps, designed for a 62 dB stop band, is tested with a constant and with a tone that the filter should remove (simulated):
+
+```text
+constant at full scale:   gain 1.001, expected 1.001
+tone at 0.25 fs, 0 dBFS:  -0.6 dBFS at the output
+```
+
+</GutCheck>
+
+### Lab: the polyphase decimator
+
+One line in the starter is wrong, and it is that one. Fix the coefficient index.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/polyphase/rtl/pfir_decim.vhd">{polyVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="verilog" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/polyphase/rtl/pfir_decim.sv">{polySv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd courses/f4-dsp-for-fpgas/labs/polyphase
+make test HDL=vhdl
+```
+
+Look at the test names while it fails: `dc_gain` passes from the start.
+
+<details>
+<summary>The model: <code>labs/polyphase/polyphase.py</code></summary>
+
+<CodeBlock language="python" title="labs/polyphase/polyphase.py">{polyPy}</CodeBlock>
+
+</details>
+
+## Choosing
+
+| Situation | Use | Because |
+| --- | --- | --- |
+| Rate change of 8 or more, narrow band | CIC, then an FIR by 2 or 4 | No multipliers at the fast rate; the FIR corrects the droop and sharpens the edge |
+| Rate change of 2 | Half-band FIR | Almost half its coefficients are zero |
+| Rate change of 3 to 8, wide band | Polyphase FIR | Full control of the response at 1/M of the multipliers |
+| You want many channels at once | Polyphase filter bank with an FFT | All channels share one filter |
+| The signal comes straight from an RF-ADC | The converter's own decimation filters first | They are free, and they run where the sample rate is highest |
+
+That last line matters on an RFSoC. Each RF-ADC has decimation filters in silicon, with a pass band of 80% of the output's half rate. Use them as far as they go, and build your own only for what they cannot do.
+
+<FieldNote>Interpolation is the same machinery run backwards: a CIC with the combs first and the integrators last, or a polyphase filter whose branches take turns at the output. The filter then removes the copies that appear when you raise the rate. If you can draw one direction, you can draw the other.</FieldNote>
+
+## Check your work
+
+- [ ] Both labs pass in your language.
+- [ ] You have seen `small_signal` pass while the full-scale tests failed, and can explain why.
+- [ ] Given a rate change and a band, you can say where the stop band must start, and how many bits a CIC needs.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| CIC: `small_signal` passes, `full_scale_steady` fails | The registers are too narrow for the gain | `ACC_W = IN_W + N * R_LOG2` |
+| CIC: every output is a slowly growing ramp | The combs pass their input through | Each comb subtracts the value it had at the previous output sample |
+| CIC: right at first, then a constant error for ever | One comb delay was updated in a different clock from the others | Update all comb registers on the same strobe |
+| Polyphase: `dc_gain` passes, `impulses` fails | The coefficient index runs the wrong way | The sample that arrives first needs the last coefficient of each group |
+| Polyphase: the outputs are right, and one block late | `y_valid` and the accumulator are out of step | Both are delayed with the data: three clocks after the sample |
+
+## What to remember
+
+- Filter, then drop samples. The stop band starts at the new rate minus the band you keep.
+- A CIC is N running totals, a rate drop and N differences. It needs the input width plus N log2 R bits in every register, and then its overflows do not matter.
+- Choose the number of CIC stages for the aliases. Fix the droop later with a few taps.
+- Test a CIC at full scale. At low level, one that is too narrow looks perfect.
+- Polyphase computes only the outputs you keep: taps / M multipliers at one sample per clock.
+- A constant proves the sum of the coefficients, never their order.
+
+<Sources
+  from={{}}
+  note={<>E. B. Hogenauer, "An economical class of digital filters for decimation and interpolation", IEEE Trans. Acoustics, Speech, and Signal Processing 29(2), 1981 (the CIC, its word length and its wrapping). F. J. Harris, <i>Multirate Signal Processing for Communication Systems</i> (polyphase filters). AMD PG269, <i>Zynq UltraScale+ RFSoC RF Data Converter</i> (the converters' decimation filters). All numbers and plots come from <code>labs/cic</code>, <code>labs/polyphase</code> and <code>figures/make_figures_a.py</code>.</>}
+/>

@@ -1,0 +1,410 @@
+---
+title: "FIFOs"
+sidebar_label: "7. FIFOs"
+sidebar_position: 7
+description: What a FIFO can absorb and what it cannot, how to size one with three sums, how one crosses between two clocks, and the kind that fills up overnight.
+tools: [ghdl, iverilog, cocotb]
+weight: core
+matters: There is a FIFO at every border in an RFSoC design. When samples go missing, one of them overflowed, and you need to know why before you make it deeper.
+engineer_review: pending
+tool_check: pending
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import syncVhd from '!!raw-loader!./labs/fifo/rtl/fifo_sync.vhd';
+import syncSv from '!!raw-loader!./labs/fifo/rtl/fifo_sync.sv';
+import asyncVhd from '!!raw-loader!./labs/fifo/rtl/fifo_async.vhd';
+import asyncSv from '!!raw-loader!./labs/fifo/rtl/fifo_async.sv';
+import depthPy from '!!raw-loader!./labs/fifo/fifo_depth.py';
+import fwftPuzzle from './exercises/fwft.wave.json';
+import nightFig from './figures/fifo-overnight.json';
+
+By the end of this lesson you can build a FIFO, say how deep it has to be from the rates on both sides, explain how one carries data between two clocks, and recognize a FIFO that will overflow next week.
+
+**You need:** lessons [3](./03-block-ram-and-ultraram.mdx), [4](./04-distributed-ram-and-srls.mdx) and [6](./06-clocking-resources.mdx) and their tools.
+
+## A queue in hardware
+
+A <Term>FIFO</Term> is a memory with two counters. One says where the next word goes in, the other where the next one comes out. Neither side needs to know an address, or what the other side is doing. That makes it the standard part for three jobs:
+
+1. **Absorb a burst.** One side is faster for a while, and the other catches up later.
+2. **Cross between two clocks.** One side writes on one clock and the other reads on another.
+3. **Separate two blocks**, so that a pause in one does not freeze the other at once.
+
+There is a fourth job it cannot do: **make a slow reader fast enough.** If more goes in than comes out on average, every FIFO overflows, whatever its depth. Most trouble with FIFOs comes from asking one to do this.
+
+### Two kinds of output
+
+| Kind | When is a word on the output? | `rd_en` means |
+| --- | --- | --- |
+| Standard | One clock **after** you ask | "Give me the next one" |
+| **<Term>first-word fall-through</Term>** | As soon as there is one | "I have taken this one" |
+
+The second kind behaves like a <Term>valid/ready handshake</Term>: `not empty` is valid, and `rd_en` is ready. It is the easier one to use, and it is what the lab builds. Mixing them up costs one word: the first word is read twice, or never.
+
+<WaveDraw puzzle={fwftPuzzle} />
+
+## Build one
+
+The trick is in the counters. Give each of them **one bit more** than the address needs, and let them run:
+
+- The low bits are the address.
+- *Written minus read* is the number of words inside, even after the counters wrap.
+- Equal counters mean empty. A difference of exactly one full depth means full. The extra bit is what tells the two apart, because the addresses are the same in both cases.
+
+With a depth of 8 and 4-bit counters: the write counter has wrapped round to 2, and the read counter is at 12. Then 2 − 12 = −10, which in 4 bits is 6. Six words are inside, and no special case was needed.
+
+<NumericAnswer
+  id="f7-fifo-pointers"
+  title="How full is it?"
+  prompt="A FIFO of 16 words uses 5-bit counters. The write counter shows 3 and the read counter shows 19. How many words are inside?"
+  answer={16}
+  tolerance={0.01}
+  unit="words"
+  traps={[
+    {value: -16, why: "In 5 bits, minus 16 and 16 are the same pattern. A count is never negative."},
+    {value: 0, why: "The addresses are equal, 3 and 19 - 16 = 3, but the top bits differ. That is a full queue, not an empty one."},
+    {value: 22, why: "You subtracted or added the wrong way round. It is written minus read, in 5 bits."},
+  ]}
+  explain="3 - 19 = -16, and in 5 bits that is 16. The FIFO is exactly full. Without the fifth bit both counters would show 3 and nobody could tell full from empty."
+/>
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/fifo/rtl/fifo_sync.vhd">{syncVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/fifo/rtl/fifo_sync.sv">{syncSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd courses/f7-building-blocks/labs/fifo
+make test HDL=vhdl      # or HDL=sv
+```
+
+The reference answer is four lines. The output is read without a clock edge, so this FIFO lives in <Term>distributed RAM</Term>. That suits up to about 64 words. A deeper one belongs in block RAM, which needs a stage on the output that fetches the next word ahead of time. That stage is fiddly to write, and a good reason to use a macro.
+
+## How deep?
+
+Three questions, and each has its own sum.
+
+### 1. A burst
+
+$B$ words arrive at rate $w$, and leave at rate $r$. The burst lasts $B / w$. In that time $B \cdot r / w$ words have left, so the rest has piled up:
+
+$$
+\text{depth} = B \left(1 - \frac{r}{w}\right)
+$$
+
+<NumericAnswer
+  id="f7-fifo-burst"
+  title="A burst from the converter"
+  prompt="A block sends bursts of 2,000 words at 245.76 million words a second. The reader takes 184.32 million a second. How many words pile up?"
+  answer={500}
+  tolerance={1}
+  unit="words"
+  traps={[
+    {value: 2000, why: "That would be right if the reader waited until the burst was over. It reads the whole time."},
+    {value: 1500, why: "That is how many words leave during the burst. The rest stays."},
+    {value: 667, why: "You divided by the reading rate. The burst lasts as long as the writer takes, so divide by the writing rate."},
+  ]}
+  explain="2,000 x (1 - 184.32 / 245.76) = 2,000 x 0.25 = 500 words. Real FIFOs come in powers of two, so take 1,024. 512 would leave 12 words for the delay of the flags, and that is too tight when two clocks are involved."
+/>
+
+Then ask how long it takes to empty: 500 words at 184.32 million a second are 2.7 µs. If the next burst comes sooner, the second one starts on top of the first.
+
+### 2. A pause
+
+The reader stops for a time $T$, and the writer does not. Then the depth is $T \times w$.
+
+Memory does this. DDR has to refresh itself, other masters get their turn, and a DMA engine needs time between two transfers. A converter never waits, so the pause has to fit into the FIFO. At 307.2 million words a second, every microsecond costs 307 words. In the base overlay a word is 8 samples wide, so the numbers add up quickly.
+
+<NumericAnswer
+  id="f7-fifo-stall"
+  title="A pause in memory"
+  prompt="A 256-bit stream at 307.2 MHz goes to memory, and the memory port can pause for up to 3 µs. How many block RAMs of 36 Kb does a FIFO of the next power of two take?"
+  answer={7.5}
+  tolerance={0.3}
+  unit="blocks"
+  traps={[
+    {value: 1, why: "That holds 1,024 words of 36 bits. Each word here is 256 bits."},
+    {value: 922, why: "That is the number of words. Now work out what 1,024 x 256 takes."},
+    {value: 15, why: "That is 2,048 words. 3 µs are 922, and the next power of two is 1,024."},
+  ]}
+  explain="307.2 x 3 = 922 words, so 1,024. At 1,024 words an 18 Kb block is 18 bits wide: 256 / 18 = 14.2, so 15 halves, or 7.5 blocks. 8 is fine too. A wide stream makes even a short pause expensive."
+/>
+
+### 3. Two rates that should be equal
+
+This is the one that gets shipped. The writer and the reader are supposed to run at the same rate, and they differ by a few parts per million. The FIFO gains or loses a word now and then, always in the same direction:
+
+$$
+\text{words per second} = \text{rate} \times \frac{\text{ppm}}{10^6}
+$$
+
+```bash
+python3 fifo_depth.py drift 9.9 --write 245.76 --depth 4096
+python3 fifo_depth.py drift 0.001 --write 245.76 --depth 4096
+```
+
+```text
+9.9 ppm of 245.76 M/s is 2433 words a second
+  4096 words fill in 1.68 s, and a deeper FIFO only makes the wait longer
+0.001 ppm of 245.76 M/s is 0.2458 words a second
+  4096 words fill in 4.63 hours, and a deeper FIFO only makes the wait longer
+```
+
+**No depth is enough.** A FIFO twice as deep fails twice as late. The cure is to remove the difference: one clock for both sides, or a reader that can go faster, or a deliberate rule for which samples to drop.
+
+<Quiz
+  id="f7-fifo-three-sums"
+  title="Which sum?"
+  questions={[
+    {
+      prompt: "A design loses a few samples every 90 seconds, very regularly. Somebody doubles the FIFO, and now it loses them every 180 seconds. What does that tell you?",
+      choices: [
+        {text: "The FIFO should be doubled once more", why: "Then it will be every six minutes. The pattern shows that depth only moves the failure."},
+        "The two sides run at different average rates, and the depth has nothing to do with the cause",
+        {text: "The memory port pauses every 90 seconds", why: "A deeper FIFO would have covered a pause completely, and the loss would have stopped."},
+      ],
+      answer: 1,
+      explain: "Time to overflow in proportion to depth is the signature of a rate difference. Burst problems and pauses go away when the FIFO is deep enough.",
+    },
+    {
+      prompt: "A FIFO between a converter and a DMA engine never goes above 30 words in the lab, with 4,096 places. Is it too deep?",
+      choices: [
+        {text: "Yes, cut it to 64", why: "The lab did not show the worst case. Find out how long the memory can pause when other traffic is present."},
+        "Not until you know the longest pause it has to survive",
+        {text: "No, a FIFO can never be too deep", why: "It can: depth costs block RAM, and a full FIFO adds its whole length to the delay."},
+      ],
+      answer: 1,
+      explain: "Depth is for the worst moment, not for the average. Write down where the number came from: 'covers a 13 µs pause at 307.2 MHz' is a design, and '4,096 to be safe' is a guess.",
+    },
+  ]}
+/>
+
+Play with the first and the third:
+
+<FifoExplorer />
+
+Three things to try. Make the burst twice as long and watch the peak. Set the gap so that the average rates are exactly equal, then take one sample off the gap. Then make the FIFO much deeper and see which of the problems goes away.
+
+<Limits id="f7-fifo-peak" />
+
+<GutCheck
+  id="f7-gut-fifo-overnight"
+  title="Eight hours without an overflow"
+  ask="Two FIFOs were watched through an eight-hour test. Neither overflowed, so the report says: passed. Would you ship both?"
+  call="wrong"
+  callWhy={{
+    believe: "Neither line reached the top. Now look at what each line is doing when the test stops.",
+    check: "The plot already has the answer. Put a ruler on FIFO A and read off when it meets the top line.",
+  }}
+  reasons={[
+    "FIFO A climbs in a straight line and is full after about nine hours",
+    {text: "FIFO B is nearly empty, so its reader must be broken", why: "A low, level line is what a healthy FIFO looks like. The reader keeps up."},
+    {text: "4,096 is an unusual depth", why: "It is an ordinary one. The depth only decides when FIFO A fails."},
+  ]}
+  reason={0}
+  tell="A slope. The level between bursts should come back to the same place for ever, and this one gains 7 words a minute. That is one word every eight seconds, out of nearly two billion that passed through. The check takes a minute: read the level now, read it again in ten minutes, and compare. I would rather see that number in a test report than eight hours without an error."
+>
+
+<Plot
+  data={nightFig}
+  alt="Level of two FIFOs over 480 minutes. FIFO B stays between 180 and 205 words. FIFO A starts at the same level and climbs in a straight line to about 3,700 words at the end, close to the full mark at 4,096."
+  caption="Simulated: 245.76 million words a second, and a difference of half a part per billion on FIFO A."
+/>
+
+</GutCheck>
+
+<Limits id="f7-fifo-trend" />
+
+## Two clocks
+
+When the two sides have different clocks, each counter lives on its own clock, and the other side needs to see it. That is the whole difficulty of a dual-clock FIFO.
+
+A counter that goes from 7 to 8 changes four bits: `0111` to `1000`. Another clock can catch it in the middle, with some bits old and some new, and read any number at all. A FIFO that believes such a number overwrites good data.
+
+The answer is **<Term>Gray code</Term>**, a way to count in which only **one bit changes** at each step. Caught in the middle, the reading is either the old number or the new one. Both are safe.
+
+| Number | Binary | Gray |
+| --- | --- | --- |
+| 6 | 0110 | 0101 |
+| 7 | 0111 | 0100 |
+| 8 | 1000 | 1100 |
+| 9 | 1001 | 1101 |
+
+The conversion is one line: `gray = b xor (b >> 1)`. After it come two flip-flops on the other clock, a <Term>synchronizer</Term>, which give an undecided value time to settle.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/fifo/rtl/fifo_async.vhd">{asyncVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/fifo/rtl/fifo_async.sv">{asyncSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Each side sees the other's counter two or three clocks late. That has a consequence which looks like a bug the first time you meet it:
+
+<GutCheck
+  id="f7-gut-two-levels"
+  title="The two sides disagree"
+  ask="This is the level of one dual-clock FIFO, as each side works it out, beside the true level from the simulator. The two sides never agree. Is the FIFO broken?"
+  call="believe"
+  callWhy={{
+    check: "Compare each column with the last one. In which direction is each side wrong?",
+    wrong: "They disagree, and both are right to. What would happen if the errors went the other way?",
+  }}
+  reasons={[
+    "The writer never sees less than the truth and the reader never sees more, so neither can do any harm",
+    {text: "The differences are small enough to ignore", why: "One word too many in the wrong direction would already lose data. It is the direction that makes it safe, not the size."},
+    {text: "The two clocks are almost the same", why: "They are 250 and 192 MHz. The design works for any two clocks."},
+  ]}
+  reason={0}
+  tell="Each side works with old news. The writer has not heard of the latest reads, so it thinks the FIFO is fuller than it is. The reader has not heard of the latest writes, so it thinks it is emptier. Both mistakes are on the safe side. What I would not accept is a design that takes one side's count and uses it on the other side for an exact decision."
+>
+
+```text
+ time   writer thinks   reader thinks   really inside
+  6 ns               1               0               1
+ 12 ns               2               0               2
+ 18 ns               4               1               4
+ 24 ns               5               4               5
+ 30 ns               7               4               6
+ 36 ns               6               4               5
+ 42 ns               5               4               4
+ 48 ns               4               3               3
+ 54 ns               2               2               2
+ 60 ns               2               0               0
+```
+
+From `labs/fifo/tb/two_views.sv`, run on Icarus Verilog.
+
+</GutCheck>
+
+Simulation cannot show the real danger. In a simulator, a value is always old or new, never undecided. In silicon a flip-flop that is caught changing can hover, and how often that gets past the synchronizer depends steeply on the clock:
+
+<MtbfExplorer />
+
+Start with two flip-flops at 300 MHz, then move the receiving clock to 600 MHz and watch the number. Add a third flip-flop. The constants in it are examples, and the steepness is real: this is why nobody argues about a third flip-flop on a fast clock.
+
+The logic is half of it. The tools also have to know that the two clocks are unrelated, and that the bits of one counter must not arrive too far apart. The macros below bring those constraints with them. If you write your own dual-clock FIFO, you have to write them as well, and [F6](../f6-fpga-engineering) shows how. Use a macro for real work, and keep your own for learning.
+
+## Get one in a design
+
+| Way | Use it when |
+| --- | --- |
+| **Your own**, on one clock, in LUTs | Up to 64 words, or when you want to see inside |
+| **XPM_FIFO_SYNC and XPM_FIFO_ASYNC** | The normal choice in HDL |
+| **AXI4-Stream Data FIFO** | The normal choice in a block design |
+| **FIFO Generator** | Unusual shapes, or an older project that has it already |
+
+Every block RAM has a FIFO controller built in, which the last three can use. A dual-clock FIFO of 1,024 words of 32 bits with an <Term>XPM macro</Term>:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+```vhdl
+library xpm;
+use xpm.vcomponents.all;
+...
+fifo : xpm_fifo_async
+  generic map (
+    FIFO_MEMORY_TYPE => "block",
+    FIFO_WRITE_DEPTH => 1024,      -- a power of two, 16 or more
+    WRITE_DATA_WIDTH => 32,
+    READ_DATA_WIDTH  => 32,
+    READ_MODE        => "fwft",
+    FIFO_READ_LATENCY => 0,        -- must be 0 with fwft
+    CDC_SYNC_STAGES  => 2
+  )
+  port map (
+    rst    => wr_rst,              -- synchronous to wr_clk
+    wr_clk => adc_clk, wr_en => s_valid, din  => s_data, full  => full,
+    rd_clk => mem_clk, rd_en => m_ready, dout => m_data, empty => empty,
+    sleep  => '0', injectsbiterr => '0', injectdbiterr => '0'
+  );
+```
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+```systemverilog
+xpm_fifo_async #(
+    .FIFO_MEMORY_TYPE ("block"),
+    .FIFO_WRITE_DEPTH (1024),      // a power of two, 16 or more
+    .WRITE_DATA_WIDTH (32),
+    .READ_DATA_WIDTH  (32),
+    .READ_MODE        ("fwft"),
+    .FIFO_READ_LATENCY(0),         // must be 0 with fwft
+    .CDC_SYNC_STAGES  (2)
+) fifo (
+    .rst(wr_rst),                  // synchronous to wr_clk
+    .wr_clk(adc_clk), .wr_en(s_valid), .din(s_data), .full(full),
+    .rd_clk(mem_clk), .rd_en(m_ready), .dout(m_data), .empty(empty),
+    .sleep(1'b0), .injectsbiterr(1'b0), .injectdbiterr(1'b0)
+);
+```
+
+</TabItem>
+</Tabs>
+
+Written from AMD's libraries guide and not run here. Two habits save days with these macros:
+
+- **Watch the reset.** After `rst`, the FIFO is busy for a number of clocks on both sides and says so on `wr_rst_busy` and `rd_rst_busy`. Words written during that time are lost. If the first samples of every capture are missing, look here first.
+- **Connect `overflow`.** It goes high for one clock when a write was refused. Catch it in a register that stays set until software clears it. Without that, an overflow is only a small jump in the data, and nobody will ever know.<FieldNote>Put three numbers where software can read them: the highest level each FIFO has reached, a sticky overflow bit, and the level right now. They cost about 30 flip-flops each. They turn "it loses samples sometimes" into an answer in the first five minutes.</FieldNote>
+
+An XPM FIFO of 1,024 words holds a word or two more or less than that, depending on the mode. The libraries guide has the exact number. Do not build a design that depends on it.
+
+<Ask id="f7-ask-fifo-depth" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/fifo`.
+- [ ] You can size a FIFO for a burst and for a pause, and say why neither sum helps when the average rates differ.
+- [ ] You can explain why the counters have an extra bit, and why they cross in Gray code.
+- [ ] You can say what the writer's count and the reader's count of a dual-clock FIFO may be used for.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `empty is wrong with 0 words inside` | The starter's constant 0 | Derive it from the two pointers |
+| `full is wrong with 8 of 8 words inside` | Full is tested one word early, or on the address bits alone | Use the extra bit: full is a difference of one whole depth |
+| `level` is right until the pointers wrap | The subtraction is done in a wider type | Keep the result at `ADDR_WIDTH + 1` bits |
+| `dout` is one word behind | You built a standard FIFO | The oldest word must be visible before `rd_en` |
+
+## What to remember
+
+- A FIFO absorbs bursts and pauses. It cannot fix a reader that is slower on average.
+- Burst: $B(1 - r/w)$. Pause: $T \cdot w$. A rate difference: no depth is enough.
+- Look at the level between bursts. Level is healthy, and a slope is a failure with a date.
+- Counters one bit wider than the address, in Gray code when they cross to another clock.
+- Each side of a dual-clock FIFO is wrong in the safe direction.
+- Make overflow sticky and readable. A FIFO that overflows in silence costs weeks.
+
+Next: [the handshake](./08-axi4-stream.mdx) that connects FIFOs, filters and DMA engines to each other.
+
+<Sources
+  from={{}}
+  note={<>AMD UG573, <i>UltraScale Architecture Memory Resources</i> (built-in FIFO). AMD UG974, <i>UltraScale Architecture Libraries Guide</i> (XPM_FIFO_SYNC and XPM_FIFO_ASYNC: parameters, reset behaviour). The Gray-code pointer scheme is described in C. Cummings, <i>Simulation and Synthesis Techniques for Asynchronous FIFO Design</i>, SNUG 2002; the code here is our own.</>}
+/>
+
+<details>
+<summary>The depth calculator: <code>labs/fifo/fifo_depth.py</code></summary>
+
+<CodeBlock language="python" title="labs/fifo/fifo_depth.py">{depthPy}</CodeBlock>
+
+</details>

@@ -17,6 +17,7 @@ import f7lab
 LAB = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(LAB))
 import dsp_count  # noqa: E402
+import power_meter  # noqa: E402
 
 
 
@@ -71,3 +72,10 @@ def test_count_by_hand():
     assert [dsp_count.dsps(*x) for x in ((16, 16), (27, 18), (18, 27), (28, 18), (27, 19), (32, 32))] == [1, 1, 1, 2, 2, 4]
     assert dsp_count.guard_terms(27, 18) == 15
     assert dsp_count.guard_terms(16, 16) == 131071
+
+
+def test_power_meter_wraps():
+    """Right while the tone is weak, negative when it is strong."""
+    assert power_meter.power_sum(41_000)[0] == power_meter.power_sum(41_000)[1]
+    shown, true = power_meter.power_sum(80_000)
+    assert shown < 0 < true

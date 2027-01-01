@@ -1,0 +1,111 @@
+- id: c110-ping
+  quantity: Network round trip from your laptop to the board
+  context: "`ping` over the USB link or one Ethernet cable, board idle"
+  unit: ms
+  zones:
+    - {upto: 0.05, verdict: check, says: "Faster than two network stacks and a cable usually manage. Check the address: you may be pinging your own computer."}
+    - {upto: 3, verdict: normal, says: "A direct link. With PYNQ.remote, each register access costs at least this much, so 1 ms means at most 1000 accesses a second."}
+    - {upto: 30, verdict: check, says: "Typical of Wi-Fi or a busy network. Notebooks feel fine. PYNQ.remote loops will crawl."}
+    - {verdict: wrong, says: "Not a local board. You are going through a VPN, a remote site or a failing link. Fix this before you debug anything else."}
+  basis: rule-of-thumb
+  why: A 64-byte packet takes under 2 µs on a gigabit wire. The rest is software at both ends, which takes tenths of a millisecond. Anything over a few milliseconds is waiting in a queue somewhere.
+  lesson: c110-pynq/setup
+- id: c110-mmio-read-time
+  quantity: Time for one MMIO.read() from Python
+  context: On the board, PYNQ's own MMIO class, timed over thousands of calls
+  unit: µs
+  zones:
+    - {upto: 0.4, verdict: wrong, says: "Faster than Python alone. PYNQ's read() takes about 0.45 µs on a fast desktop processor with no bus at all. You timed a slice, a cached value, or nothing."}
+    - {upto: 40, verdict: normal, says: "A Python call and one bus access. A few µs to some tens of µs, depending on the processor. Nearly all of it is Python."}
+    - {upto: 150, verdict: check, says: "Slow for an idle board. Look for another busy process with `top`, or a register_map access, which does far more Python per read."}
+    - {verdict: wrong, says: "This is a network round trip: you are on PYNQ.remote, where every read is a message to the board. Or the block answers late because its clock is very slow."}
+  basis: rule-of-thumb
+  why: "The floor is the interpreter: argument checks, an index, a conversion. Users have reported about 20 µs a read on a 650 MHz Zynq-7000, and the same read from C took about 0.1 µs. The RFSoC's 1.2 GHz Cortex-A53 should sit between that and a desktop. Measure yours with `make rate`."
+  lesson: c110-pynq/overlays-and-mmio
+- id: c110-mmio-stream
+  quantity: Data rate through a Python loop of MMIO.read()
+  context: 32-bit registers, one at a time, on the board
+  unit: MB/s
+  zones:
+    - {upto: 0.02, verdict: check, says: "More than 200 µs a word. Something else is in the loop, such as a print, or the calls go over the network."}
+    - {upto: 4, verdict: normal, says: "4 bytes every 1 to 200 µs. Right for settings and status, hopeless for samples."}
+    - {upto: 100, verdict: check, says: "Too fast for one call per word. Fine if you copied a slice of mmio.array, which is one call for many words."}
+    - {verdict: wrong, says: "No processor reads device registers one at a time this fast. Each read has to come back before the next can start. Check that the data is real."}
+  basis: arithmetic
+  why: "4 bytes divided by the time of one call. At 10 µs that is 0.4 MB/s. One RF-ADC channel of the base overlay makes 9830 MB/s, about 25,000 times more."
+  lesson: c110-pynq/overlays-and-mmio
+- id: c110-button-edges
+  quantity: Interrupts from one press and release of a push button
+  context: AXI GPIO input with no debounce circuit, driver that clears the source
+  unit: interrupts
+  zones:
+    - {upto: 0.5, verdict: wrong, says: "None. Check the global enable, the channel enable, and that the interrupt pin is in the overlay's interrupt_pins."}
+    - {upto: 1.5, verdict: wrong, says: "One, and a press and a release are two changes. The source was never cleared, or you are only counting one kind of change."}
+    - {upto: 20, verdict: normal, says: "Two if the contacts are clean. More if they bounce, and a slow reader merges bounces that come close together."}
+    - {upto: 100, verdict: check, says: "Heavy bounce, or a floating input. Wait 10 to 20 ms after a change and read the level again."}
+    - {verdict: wrong, says: "No finger does this. The handler returns with the source still set, so the same interrupt comes back every time."}
+  basis: rule-of-thumb
+  why: AXI GPIO raises its interrupt on any change of an input, so a clean press and release gives two. Metal contacts bounce for some milliseconds, and each bounce is a change.
+  lesson: c110-pynq/gpio-and-interrupts
+- id: c110-dma-rate
+  quantity: Measured rate of one DMA transfer
+  context: One direction, one 128-bit port between fabric and DDR, port clock up to 333 MHz
+  unit: MB/s
+  zones:
+    - {upto: 50, verdict: check, says: "Small transfers, or a slow source. Divide the bytes by the rate: if the time is about the same for every size, you are measuring Python, not the DMA."}
+    - {upto: 5000, verdict: normal, says: "Possible. Compare it with width times clock for your design: 4960 MB/s for 128 bits at 310 MHz. Large transfers get within some tens of percent of it."}
+    - {upto: 5328, verdict: check, says: "Above 94 % of the best case. Real for a long burst at 333 MHz, but check the clock first."}
+    - {verdict: wrong, says: "More than 128 bits at 333 MHz can carry. The timer started late, the transfer had already ended, or you counted bytes that did not move."}
+  basis: datasheet
+  why: 16 bytes times 333 MHz is 5328 MB/s, and DS926 allows no faster clock on these ports. One beat per clock is the most an AXI port can do.
+  source: AMD DS926, PS-PL interface performance (maximum AXI interface clock 333 MHz); AMD UG1085, PS-PL AXI interfaces (128-bit ports)
+  lesson: c110-pynq/buffers-and-dma
+- id: c110-dma-shortfall
+  quantity: Bytes received divided by bytes asked for
+  context: S2MM transfer in direct register mode, read from recvchannel.transferred
+  unit: "%"
+  zones:
+    - {upto: 0.001, verdict: wrong, says: "Nothing arrived. The value is from before the transfer, or the packet was empty."}
+    - {upto: 99.999, verdict: check, says: "TLAST came early. Right if the packet was meant to be shorter. Otherwise beats were lost upstream, and the rest of the buffer holds old data."}
+    - {upto: 100.001, verdict: normal, says: "The packet filled the buffer exactly."}
+    - {verdict: wrong, says: "Impossible. The DMA cannot report more than the length you wrote. Check the units: samples, beats and bytes are easy to mix up."}
+  basis: datasheet
+  why: At the end of a receive, the DMA replaces the length register with the number of bytes it wrote. PYNQ copies that to transferred and does not compare it with anything.
+  source: AMD PG021, S2MM_LENGTH register
+  lesson: c110-pynq/buffers-and-dma
+- id: c110-hwh-gap
+  quantity: How much later the .bit was written than the .hwh
+  context: One full build of an RFSoC overlay, timestamps from inside the two files
+  unit: minutes
+  zones:
+    - {upto: 0, verdict: wrong, says: "The .hwh is newer. Somebody changed the block design after this bitstream was built, so the addresses in it may belong to another design."}
+    - {upto: 10, verdict: check, says: "Very quick for synthesis and implementation of an RFSoC design. Possible for a tiny one or an incremental build."}
+    - {upto: 600, verdict: normal, says: "The time the build took. Six public RFSoC overlays show 42 minutes to 2 hours 16 minutes."}
+    - {verdict: check, says: "Longer than most builds. The bitstream may come from a later run than the .hwh. Rebuild, or copy both files from the same run."}
+  basis: rule-of-thumb
+  why: Vivado writes the .hwh when it generates the block design and the .bit at the very end, so the gap is the build time. The normal range comes from six public overlays for the ZU28DR, ZU48DR and ZU49DR.
+  lesson: c110-pynq/bit-and-hwh
+- id: c110-bit-size
+  quantity: Size of a full RFSoC bitstream
+  context: ".bit file for a ZU28DR, ZU48DR or ZU49DR, bitstream compression off"
+  unit: MB
+  zones:
+    - {upto: 5, verdict: wrong, says: "Far too small for the whole device. A partial bitstream, a failed copy, or a Git LFS pointer file of about 130 bytes. Look at it with `head -c 200`."}
+    - {upto: 33, verdict: check, says: "Smaller than the device. Normal if the build turned compression on. Otherwise check that the copy finished."}
+    - {upto: 36, verdict: normal, says: "34.4 MB, whatever the design holds. The file sets every cell in the chip, used or not."}
+    - {verdict: wrong, says: "Larger than the device's configuration memory. This is for another part, or it is not a .bit file."}
+  basis: rule-of-thumb
+  why: A full bitstream configures the whole chip, so its size depends on the device and not on the design. Six public overlays for these three parts are all 34,437,356 bytes long.
+  lesson: c110-pynq/bit-and-hwh
+- id: c110-capture-length
+  quantity: Samples returned by a capture driver, against samples asked for
+  context: The Capture driver of this module's lab, 8 samples in each 128-bit beat
+  unit: samples more than asked
+  zones:
+    - {upto: -0.5, verdict: wrong, says: "Short. A good driver raises an error here. If it returned quietly, it is not checking `transferred`."}
+    - {upto: 0.5, verdict: normal, says: "Exact, because the driver cut the padding off."}
+    - {upto: 7.5, verdict: check, says: "You are seeing the padding to a whole beat. Harmless, but it makes two captures with different n hard to compare."}
+    - {verdict: wrong, says: "More than one beat too many. The packet size was written in samples where the hardware counts beats, or the buffer was not resized."}
+  basis: arithmetic
+  why: A stream moves whole beats, so a request is rounded up to the next multiple of 8. The padding is never more than 7 samples.
+  lesson: c110-pynq/drivers

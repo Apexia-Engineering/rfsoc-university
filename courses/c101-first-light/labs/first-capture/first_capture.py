@@ -6,7 +6,7 @@ transfer() returns, and move the RF-ADC's NCO.
 
     python3 first_capture.py --simulate                    a simulated 1000 MHz tone
     python3 first_capture.py --simulate --rf 1500 --nco 1600
-    python3 first_capture.py --board --tx 1 --rx 2         the board (PYNQ image, as root)
+    python3 first_capture.py --board --tx 1 --rx 3         the board (PYNQ image, as root)
 
 Frequencies in MHz. Needs NumPy.
 """
@@ -102,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--nco", type=float, default=NCO, help="RF-ADC NCO, MHz (default 1228.8)")
     ap.add_argument("--n", type=int, default=N, help="samples, 16 to 32768 (default 4096)")
     ap.add_argument("--tx", type=int, default=1, help="transmitter channel, board only (default 1, DAC_A)")
-    ap.add_argument("--rx", type=int, default=2, help="receiver channel, board only (default 2: use your module 1 map)")
+    ap.add_argument("--rx", type=int, default=3, help="receiver channel, board only (default 3, ADC_A)")
     ap.add_argument("--gain", type=float, default=0.5, help="amplitude controller, board only")
     args = ap.parse_args(argv)
     if not 16 <= args.n <= 32768:

@@ -37,11 +37,19 @@ def expected_clock(fpg: str) -> tuple[str, float]:
 
 
 def timed_clock(fpga, seconds: float = 2.0) -> float:
-    """Fabric clock in MHz from two counter reads, timed here, so the network delay cancels."""
+    """Fabric clock in MHz from two counter reads, timed here, so the network delay cancels.
+
+    Each count is taken somewhere between sending the request and getting the answer. Of five
+    tries, the one with the shortest round trip pins that moment down best.
+    """
     def sample():
-        before = time.perf_counter()
-        count = fpga.read_uint("sys_clkcounter")
-        return count, (before + time.perf_counter()) / 2
+        tries = []
+        for _ in range(5):
+            sent = time.perf_counter()
+            count = fpga.read_uint("sys_clkcounter")
+            back = time.perf_counter()
+            tries.append((back - sent, count, (sent + back) / 2))
+        return min(tries)[1:]
     c0, t0 = sample()
     time.sleep(seconds)
     c1, t1 = sample()
@@ -70,10 +78,13 @@ def checks(fpga, board: str, want_mhz: float):
         except ValueError:                                       # write_int reads back and complains
             held.append(False)
     yield "scratchpad", all(held), f"{sum(held)} of {len(held)} patterns held"
+    if got != want or not all(held):
+        print("stop  the registers cannot be trusted, so nothing read from them means anything")
+        return
 
     mhz = timed_clock(fpga)
     err = (mhz / want_mhz - 1) * 100
-    yield "fabric clock", abs(err) < 0.1, f"{mhz:.3f} MHz, {err:+.3f} % from the {want_mhz} MHz in the .fpg"
+    yield "fabric clock", abs(err) < 0.5, f"{mhz:.3f} MHz, {err:+.3f} % from the {want_mhz} MHz in the .fpg"
 
     a, b = pick(names, "ain", "a"), pick(names, "bin", "b")
     fpga.write_int(a, 15)

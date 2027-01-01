@@ -26,6 +26,7 @@ begin
 
   process (clk)
   begin
+
     if rising_edge(clk) then
       strobe <= '0';
       if rst = '1' then
@@ -37,6 +38,7 @@ begin
         count <= count + 2;
       end if;
     end if;
+
   end process;
 
   phase <= std_logic_vector(to_unsigned(count, 3));

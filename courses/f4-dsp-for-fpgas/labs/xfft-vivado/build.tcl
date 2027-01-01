@@ -8,7 +8,7 @@
 set here  [file dirname [file normalize [info script]]]
 set tb    [file join [file dirname $here] xfft tb tb_xfft.sv]
 set build [pwd]
-set part  [expr {[info exists ::env(PART)] ? $::env(PART) : "xczu48dr-ffvg1517-1-e"}]
+set part  [expr {[info exists ::env(PART)] ? $::env(PART) : "xczu48dr-ffvg1517-2-e"}]
 
 create_project -force xfft $build/vivado -part $part
 

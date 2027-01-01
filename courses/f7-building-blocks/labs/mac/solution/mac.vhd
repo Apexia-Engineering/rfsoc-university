@@ -45,6 +45,7 @@ begin
 
   process (clk)
   begin
+
     if rising_edge(clk) then
       a1 <= a;
       b1 <= b;
@@ -63,9 +64,11 @@ begin
         acc3 <= kept + m2; -- one adder: first only hides the old sum
       end if;
     end if;
+
   end process;
 
-  kept <= (others => '0') when first2 = '1' else acc3;
+  kept <= (others => '0') when first2 = '1' else
+          acc3;
   p    <= acc3;
 
 end architecture rtl;

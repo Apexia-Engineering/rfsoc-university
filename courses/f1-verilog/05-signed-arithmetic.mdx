@@ -1,0 +1,399 @@
+---
+title: "Data types and signed arithmetic: numbers that look right and are wrong"
+sidebar_label: "5. Signed arithmetic"
+sidebar_position: 5
+description: Choose types and widths, predict how SystemVerilog treats signs in any expression, and write a gain block with rounding and saturation that matches NumPy bit for bit.
+tools: [iverilog, verilator, cocotb]
+weight: core
+matters: Samples from a converter are signed, neither Icarus nor Verilator warns when you lose the sign, and the results often look plausible enough to ship.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import gainStarter from '!!raw-loader!./labs/signed-math/rtl/gain.sv';
+import avgStarter from '!!raw-loader!./labs/signed-math/rtl/avg2.sv';
+import signsTb from '!!raw-loader!./labs/signed-math/tb/tb_signs.sv';
+import model from '!!raw-loader!./labs/signed-math/gain_model.py';
+import signFig from './figures/gain-sign.json';
+import wrapFig from './figures/gain-wrap.json';
+import holdFig from './figures/gain-hold.json';
+
+By the end of this module you can look at any arithmetic expression in SystemVerilog and say how wide it is calculated and whether the signs survive. You will write a gain block with rounding and saturation that matches NumPy bit for bit, and you will recognize the three classic failures by the shape of their output.
+
+**You need:** [modules 1 to 4](./index.md), and the virtual environment active.
+
+## Types: fewer than you think
+
+SystemVerilog has many types. For hardware you need one, and the others explain themselves:
+
+| Type | Width | Values per bit | Use it for |
+| --- | --- | --- | --- |
+| `logic` | You choose | 0, 1, X, Z | Every signal in a design |
+| `logic signed` | You choose | 0, 1, X, Z | Every signed number in a design |
+| `int` | 32, signed | 0, 1 | Loop counters and parameters |
+| `bit` | You choose | 0, 1 | Testbench data. It cannot show X, so keep it out of designs |
+| `integer`, `reg`, `wire` | 32, or you choose | 0, 1, X, Z | The older names |
+
+`logic [15:0] x` is a **packed** vector: 16 bits that also work as one number. `logic [15:0] mem [1024]` has an **unpacked** part as well, 1024 words of 16 bits, and that is a memory (module 7).
+
+You can take a slice out of a vector. `x[7:4]` is four bits. When the position is a variable, write `x[i*8 +: 8]`: start at bit `i*8` and take 8 bits upwards.
+
+A number in the code can carry its size, its base and its sign:
+
+| You write | It is |
+| --- | --- |
+| `8'd200` | 8 bits, **unsigned** |
+| `8'sd100` | 8 bits, **signed**. Note the `s` |
+| `-8'sd8` | Minus 8, signed |
+| `100` | 32 bits, **signed** |
+| `'0`, `'1` | All zeros, all ones, as wide as needed |
+
+Keep an eye on the second column. Much of this module is about what the missing `s` in the first row does.
+
+## Signed numbers in bits
+
+In <Term>two's complement</Term>, the top bit counts negative. For 8 bits:
+
+$$
+\text{value} = -128\, b_7 + 64\, b_6 + 32\, b_5 + \dots + 2\, b_1 + b_0
+$$
+
+So `1111_1000` is −128 + 64 + 32 + 16 + 8 = −8. Read as unsigned, the same bits are 248. The bits do not know which one you mean. Only the operators do, and they go by the declarations.
+
+Three facts follow, and all three will cost you an afternoon one day:
+
+- **The two readings differ by 256**, which is $2^{8}$. When a wrong result is off by exactly a power of two, suspect a sign or a width, and not the arithmetic.
+- **The range is lopsided**: −128 to 127. There is no +128, so `-x` overflows for `x = -128` and gives −128 again.
+- **Making a signed number wider means copying the top bit.** This is called <Term>sign extension</Term>. `1111_1000` becomes `1111_1111_1111_1000`, still −8. Fill with zeros instead, and you get 248.
+
+<NumericAnswer
+  id="f1-off-by-power"
+  title="A suspicious difference"
+  prompt="Your 16-bit output should be −1200, but the log says 64336. Without looking at the code, what do you get when you subtract the expected value from the wrong one?"
+  answer={65536}
+  tolerance={0.1}
+  traps={[
+    {value: 63136, why: "That is 64336 − 1200. The expected value is negative, so subtracting it adds 1200."},
+    {value: 32768, why: "Half of it. Do the subtraction exactly: 64336 + 1200."},
+  ]}
+  explain="64336 − (−1200) = 65,536 = 2^16, exactly. The bits are right, and something read them as unsigned. It may be only the print statement. A difference that is exactly a power of two takes ten seconds to check and saves you from debugging good arithmetic."
+/>
+
+## Ten small expressions
+
+Here is the whole difficulty on one screen. `a` is −8 and `big` is 100, both signed and 8 bits wide. `u` is 3, unsigned. Cover the numbers on the right, and predict each one before you look.
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/signed-math
+make signs
+```
+
+```text
+ 1  y8  = a >>> 1                  -4
+ 2  y8  = a >> 1                  124
+ 3  y8  = (a >>> 1) + 8'd0        124
+ 4  y16 = a                        -8
+ 5  y16 = a[7:0]                  248
+ 6  y16 = a * u                   744
+ 7  y16 = a * signed'({1'b0,u})  -24
+ 8  y8  = (big + big) / 2         100
+ 9  y8  = (big + big) >>> 1       -28
+10  y9  = big + big               200
+
+a < u is false.  a < 1 is  true.  a < 8'd1 is false.
+```
+
+Icarus and Verilator agree on every line, because these are the rules of the language. Nobody guesses most of them right the first time. Two rules explain all ten.
+
+### Rule 1: one unsigned operand makes everything unsigned
+
+An arithmetic expression is signed only if **every** operand in it is signed. One unsigned operand, anywhere, and the whole expression is calculated as unsigned. That includes the parts that were signed a moment ago.
+
+- **Line 3** adds zero, and the result changes from −4 to 124. `8'd0` is unsigned, so `a` is read as 248 and `>>>` shifts in zeros. Adding nothing broke it.
+- **Line 6** multiplies by an unsigned 3. So −8 is read as 248, and 248 × 3 = 744.
+- **The comparisons**: `a < u` asks "is 248 less than 3?". `a < 1` works, because a plain `1` is signed. `a < 8'd1` does not.
+
+These things are **always unsigned**, whatever you started from:
+
+- a slice, even the whole of it: `a[7:0]` (line 5)
+- anything joined with `{ }`
+- a literal with a size and no `s`
+- a port or signal that somebody declared without `signed`
+
+To use an unsigned number in signed arithmetic, give it a zero on top, so that it cannot be read as negative, and then say that it is signed: `signed'({1'b0, u})`, as in line 7. In older code the same thing is written `$signed({1'b0, u})`.
+
+### Rule 2: the width comes from the widest operand, and the destination counts
+
+Before anything is calculated, the tool looks for the widest thing in the expression, *including the left-hand side*. It stretches every operand to that width and then does the arithmetic.
+
+- **Line 10** is right because `y9` has 9 bits, so the addition is done in 9 bits.
+- **Line 9** is wrong because nothing there has more than 8 bits. 100 + 100 = 200 does not fit, so it becomes −56, and half of that is −28. The amount in a shift does not count as an operand.
+- **Line 8** is right by luck. The plain `2` is 32 bits wide, so everything is done in 32 bits.
+
+Lines 8 and 9 look the same to a reader, and differ by 128.
+
+The safe habit is to give every intermediate result a name and a width:
+
+```systemverilog
+logic signed [8:0] sum;
+assign sum = 9'(a) + 9'(b);     // 9'( ) stretches a value to 9 bits and keeps its sign
+assign y   = 8'(sum >>> 1);    // half of it always fits in 8 bits
+```
+
+<FieldNote>NumPy has the same trap. `np.int8` arrays wrap just like an 8-bit wire: 100 + 100 gives −56. So if you model hardware in Python, do the arithmetic in `int64` and cut it to size on purpose. A model that wraps by accident in the same place as the hardware will agree with it, and both will be wrong.</FieldNote>
+
+<Quiz
+  id="f1-sign-rules"
+  title="Signed or not?"
+  questions={[
+    {
+      prompt: "`x` and `y` are `logic signed [15:0]`. Which of these expressions are calculated as signed? Choose every one.",
+      choices: [
+        "x + y",
+        {text: "x + 16'd1", why: "`16'd1` is unsigned, so the whole sum is. Write `16'sd1`, or just `1`."},
+        "x - 1",
+        {text: "{x[15], x} + y", why: "Joining with { } gives an unsigned result, even when you did it to extend the sign."},
+        "17'(x) + 17'(y)",
+      ],
+      answer: [0, 2, 4],
+      explain: "Every operand must be signed. A plain decimal number is signed, and a cast that changes only the size keeps the sign.",
+    },
+    {
+      prompt: "You write `if (level > 8'd10)`, where `level` is `logic signed [7:0]` and holds −3. What happens?",
+      choices: [
+        {text: "False, because −3 is less than 10", why: "It would be, if the comparison were signed. `8'd10` makes it unsigned."},
+        "True, because the comparison is unsigned and −3 is read as 253",
+        {text: "The tool reports a type error", why: "Mixing signs is legal. Icarus and Verilator say nothing about it."},
+      ],
+      answer: 1,
+      explain: "253 > 10. An alarm that triggers on small negative values is a typical first symptom of this bug.",
+    },
+  ]}
+/>
+
+## Nobody warns you
+
+Now a real block. It multiplies a sample by a gain. Gains like this are everywhere in a receiver:
+
+<CodeBlock language="systemverilog" title="labs/signed-math/rtl/gain.sv">{gainStarter}</CodeBlock>
+
+`g` is in <Term>Q format</Term>: a signed 16-bit number with 14 bits after the point, so 16384 means 1.0.
+
+<NumericAnswer
+  id="f1-q214"
+  title="Encode a gain"
+  prompt="Which whole number do you write to `g` for a gain of 0.7071, in Q2.14? Round to the nearest."
+  answer={11585}
+  tolerance={0.5}
+  traps={[
+    {value: 23170, why: "That is Q1.15, with 15 bits after the point. In Q2.14, 1.0 is 16384."},
+    {value: 7071, why: "The scale is a power of two, 2^14 = 16384, not ten thousand."},
+  ]}
+  explain="0.7071 × 16384 = 11585.1, so 11585."
+/>
+
+The starter compiles without a message. Verilator's only remark is that some bits of `product` are not used, which sounds harmless. Nothing says "you mixed a signed and an unsigned number". Icarus and Verilator have no such warning. Vivado's linter has a rule for it, ASSIGN-2, if you run it. So you need a test, and you need the right one:
+
+<GutCheck
+  id="f1-gut-unity-gain"
+  title="A thousand samples, no errors"
+  ask="The author tests the gain block above with 1,000 random samples over the full signed range and a gain of exactly 1.0. All of them match NumPy. Would you use the block?"
+  call="check"
+  callWhy={{
+    believe: "The samples were well chosen: the full range, both signs. Look at the other input of the multiplier.",
+    wrong: "You may well be right. But this test shows no error at all. What would a better test change?",
+  }}
+  reasonPrompt="What is weak about the test?"
+  reasons={[
+    "It uses one gain, and 1.0 is the friendliest gain there is: nothing to round, nothing to clip, and a sign error can cancel",
+    {text: "1,000 samples are too few", why: "A million samples at a gain of 1.0 would all pass as well. More of the same does not help."},
+    {text: "Random samples hardly ever hit the largest value", why: "A good thought for other tests. But at a gain of 1.0 even the largest value comes out unchanged."},
+  ]}
+  reason={0}
+  tell="Be suspicious of tests at 0, at 1 and at powers of two. They are the values where wrong arithmetic gives right answers. Here it is striking. The block reads a negative x as x + 65536, so the product is too large by 65536 × g. At g = 1.0 that error is 2^30, which lies just above the 16 bits that are kept, and it disappears without a trace. At a gain of 0.5 the same block is wrong for every negative sample. Ask for a second gain, one that is not a power of two, and a negative one."
+>
+
+```text
+** test_signed_math.gain_of_one   PASS
+```
+
+</GutCheck>
+
+This is what the same block does with a sine at a gain of 0.5:
+
+<Plot data={signFig} alt="Two periods of a sine. The expected output is a clean sine of amplitude 6000. The output of the block follows it in the positive half, and in the negative half it jumps up by 32768." caption="Simulated. The starter of the lab at a gain of 0.5. The positive halves are right. The negative halves are too high by exactly 32,768." />
+
+Learn that picture. **When positive values are right and negative ones are off by a constant, the sign was lost.** The constant is a power of two times the gain, and it tells you where the extra bits went in.
+
+## Too big
+
+With the sign repaired, try a gain of 1.5 on a large sine:
+
+<GutCheck
+  id="f1-gut-wrap"
+  title="A sine, slightly amplified"
+  ask="The input is a clean sine at 80% of full scale, and the gain is 1.5. Is this what the output should look like?"
+  call="wrong"
+  callWhy={{
+    believe: "The result is too big for 16 bits, so something has to give. But look at which way it goes at the top of the wave.",
+    check: "No measurement needed. Could any amplifier go from its largest positive value to its largest negative value in one sample?",
+  }}
+  reasons={[
+    "At the peaks the output jumps from near +32767 to near −32768, so the result has wrapped around",
+    {text: "The output is distorted", why: "With this input and this gain some distortion cannot be avoided: 26000 × 1.5 = 39000 does not fit. The question is which kind."},
+    {text: "The sine has the wrong frequency", why: "There are still two periods in the plot. The extra jumps only make it look busier."},
+  ]}
+  reason={0}
+  tell="A jump across the whole range in one sample is the signature of wraparound. Real analog signals do not do that, and neither does a well-designed digital one. In a spectrum the same fault looks like a raised floor with spurs everywhere, and people lose days looking for interference. The cure is saturation: hold at the largest value. If a signal touches the rails, look at it in the time domain first."
+>
+
+<Plot data={wrapFig} alt="Two periods of a distorted sine. Where the wave should exceed 32767 it jumps to large negative values, and where it should go below minus 32768 it jumps to large positive values." caption="Simulated. 16-bit output of the gain block with the sign repaired and no saturation." />
+
+</GutCheck>
+
+Here is the same input with **<Term>saturation</Term>**:
+
+<Plot data={holdFig} alt="Two periods of a sine with flat tops at plus 32767 and flat bottoms at minus 32768." caption="Simulated. The same signal with saturation. It is still distorted, and every sample is as close to the truth as 16 bits allow." />
+
+Flat tops are not good either. They add harmonics. But the error is as small as it can be, and it ends when the signal gets smaller. In code:
+
+```systemverilog
+if (rounded > 18'sd32767)        y <= 16'sh7FFF;
+else if (rounded < -18'sd32768)  y <= 16'sh8000;
+else                             y <= rounded[15:0];
+```
+
+Notice the `s` in every literal. Leave one out and rule 1 turns the whole comparison unsigned. Every negative number is then "larger than 32767", and your saturation block creates the very fault it was meant to prevent.
+
+## Half a step
+
+The product of a 16-bit sample and a Q2.14 gain has 14 bits after the point, and you keep none of them. What you do with them matters more than it seems.
+
+**Cutting them off** always moves the result down, towards minus infinity, by anything from 0 to just under 1 output step. On average that is half a step. **Rounding** adds half a step first and then cuts. The error is now between −½ and +½, and it averages to zero.
+
+$$
+y = \left\lfloor \frac{x g + 2^{13}}{2^{14}} \right\rfloor
+$$
+
+`make errors` tries both on 10,000 random pairs in NumPy:
+
+<GutCheck
+  id="f1-gut-rounding"
+  title="Suspiciously neat"
+  ask="Somebody reports the last line as the error of their rounded gain block against floating point. Is it too good to be true?"
+  call="believe"
+  callWhy={{
+    check: "Work out the largest error that rounding to the nearest whole step can make. Then look at the numbers again.",
+    wrong: "Neat numbers are suspicious when they have no reason to be neat. These have one: nearest means at most half a step away.",
+  }}
+  reasonPrompt="Why is it right that the numbers are so neat?"
+  reasons={[
+    "The nearest step is never more than half a step away, and errors to both sides cancel",
+    {text: "10,000 samples are enough to average anything to zero", why: "They were enough for the first line too, and that one averages −0.496. An average only goes to zero if nothing pushes it."},
+    {text: "NumPy and the hardware use the same code, so the error has to be zero", why: "The error here is against floating point, and it is not zero. Single values are up to half a step off."},
+  ]}
+  reason={0}
+  tell="Know the error you are entitled to. Rounding gives a mean near 0 and never more than 0.5. Cutting off gives a mean near −0.5 and never more than 1. When a block claims to round and its worst error is 0.9, it does not round. And when the worst error is exactly 0, the test only used values that divide evenly."
+>
+
+```text
+truncated  mean -0.496   smallest -1.000   largest +0.000   (output steps)
+rounded    mean +0.002   smallest -0.500   largest +0.500   (output steps)
+```
+
+</GutCheck>
+
+Half a step sounds like nothing. But it is the *same* half step in every sample, so it is a constant offset, and a constant is a line at 0 Hz in the spectrum.
+
+<NumericAnswer
+  id="f1-trunc-dc"
+  title="How big is the line?"
+  prompt="A block cuts off bits, so its 16-bit output is half a step too low on average. Full scale is 32768 steps. How large is that offset, in dBFS?"
+  answer={-96.3}
+  tolerance={0.15}
+  unit="dBFS"
+  traps={[
+    {value: -90.3, why: "That is a whole step: 20 log10(1/32768). The average error is half of that."},
+    {value: -48.2, why: "That uses 10 log10. An offset is an amplitude, so use 20 log10."},
+    {value: 96.3, why: "The size is right and the sign is not. Everything below full scale is negative."},
+  ]}
+  hint="20 log10(offset / full scale)."
+  explain="20 log10(0.5 / 32768) = −96.3 dBFS. A long FFT of a quiet signal has a noise floor far below that, so the line at 0 Hz stands out clearly. Chain ten such blocks and it grows by up to 20 dB."
+/>
+
+<Limits id="f1-rounding-mean" />
+
+## Check it against NumPy
+
+This is the model that the lab's tests use. Three lines do the work:
+
+<CodeBlock language="python" title="labs/signed-math/gain_model.py">{model}</CodeBlock>
+
+Two habits make a model like this useful. It works in `int64`, so nothing in it can overflow by accident. And it returns whole numbers, so the test can ask for **equal**, not for "close". When hardware and model differ by one step in one sample out of a thousand, that is a real difference with a cause, and `assert got == want` finds it. A tolerance hides it.
+
+## The older Verilog you will meet
+
+- **Before 2001 Verilog had no signed vectors at all.** Old filters extend signs by hand: `{{8{x[7]}}, x}`. It is correct, and by rule 1 the result is unsigned.
+- **`$signed(x)` and `$unsigned(x)`** do the same as `signed'(x)` and `unsigned'(x)`.
+- **`integer`** is the older name for a 32-bit signed number whose bits may also be X.
+- **`reg signed [15:0]`** and **`wire signed [15:0]`** are `logic signed [15:0]`.
+
+Look at the ports first when you connect an older block. A module that treats its data as signed inside may have ports with no `signed` on them. That is harmless as long as the widths match. When they do not, the port fills with zeros and not with the sign.
+
+## Lab: an average and a gain
+
+**`avg2`** is one line long and wrong for large values. It is line 9 of the table.
+
+<CodeBlock language="systemverilog" title="labs/signed-math/rtl/avg2.sv">{avgStarter}</CodeBlock>
+
+**`gain`** needs its sign, its rounding and its saturation. Repair them in that order, and run `make test` after each:
+
+```bash
+make test
+make lint
+make cost
+```
+
+The four tests of `gain` are named after what they check, so each repair turns one more of them from FAIL to PASS: `gain_of_one`, `negative_samples_and_gains`, `rounds_to_nearest`, `holds_at_full_scale`. Look at the message from the last one before you fix anything. A large sample times a gain of nearly 2 comes out as −4. Not a wild number. Not a full-scale number. A small, quiet, completely wrong one.
+
+`make cost` should show one <Term>DSP slice</Term>. A DSP48E2 multiplies 27 by 18 bits, so 16 by 16 fits into one.
+
+<Ask id="f1-ask-signed" />
+
+<details>
+<summary>The ten expressions: <code>tb/tb_signs.sv</code></summary>
+
+<CodeBlock language="systemverilog" title="labs/signed-math/tb/tb_signs.sv">{signsTb}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes, and `make cost` shows 1 DSP slice for `gain`.
+- [ ] You can explain lines 3, 8 and 9 of the table without looking.
+- [ ] Given a plot, you can tell a lost sign from a wraparound.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `average of -128 and -128: y=0, expected -128` | The sum was calculated in 8 bits | Make a 9-bit signed sum first |
+| `x=15228 g=-1.0000 (-16384): y=-19852, NumPy says -15228` | `g` is unsigned, so everything is | `input logic signed [15:0] g` |
+| `x=364 g=+0.6177 (10120): y=224, NumPy says 225` | Cut off instead of rounded | Add 8192, which is half a step, before the shift |
+| `x=32767 g=+1.9999 (32767): y=-4, NumPy says 32767` | The result wrapped around | Compare the wide result with both ends before you cut it |
+| Every negative result comes out as 32767 | One literal in the saturation has no `s` | `18'sd32767`, and the same for the other |
+| Verilator: `Bits of signal are not used: 'product'[31:30,13:0]` | You select bits straight from `product` | It goes away once you round and compare the whole value |
+
+## What to remember
+
+- One unsigned operand makes the whole expression unsigned. Slices, joins and sized literals without `s` are unsigned.
+- The width is the widest operand or the destination. Name your intermediate results and give them a width.
+- Off by exactly a power of two: a sign or a width. Positive right and negative wrong: a sign. A jump across the range: a wrap.
+- Round before you cut, and hold at the ends.
+- Never test arithmetic only at gains of 0, 1 or a power of two.
+- Compare with NumPy for equality, and calculate the model in `int64`.
+
+<Sources
+  from={{}}
+  note={<>IEEE Std 1800, <i>SystemVerilog</i> (integer types, expression bit lengths, the rules for signed expressions). AMD <a href="https://docs.amd.com/r/en-US/ug901-vivado-synthesis/List-of-Linter-Rules">UG901</a> (linter rules ASSIGN-1, arithmetic overflow, and ASSIGN-2, mixed signs). AMD <a href="https://docs.amd.com/r/en-US/ug949-vivado-design-methodology/Coding-for-Optimal-DSP-and-Arithmetic-Inference">UG949</a> (signed arithmetic in DSP slices). The plots are computed by <code>figures/make_figures_a.py</code> with a model of the lab's starter that was checked against the real starter in Icarus, sample by sample.</>}
+/>

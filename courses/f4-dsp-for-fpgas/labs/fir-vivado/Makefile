@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 #
 # F4 module 3: build the four FIR structures in Vivado and compare slices and timing.
-#   make test                                  all four, for the -1 speed grade
-#   make test PART=xczu48dr-ffvg1517-2-e       another part (RFSoC parts need a license)
+#   make test                                  all four, for the -2 speed grade
+#   make test PART=xczu48dr-ffvg1517-1-e       the slower grade (RFSoC parts need a license)
 #   make test PERIOD_NS=2.0                    another clock period
 #   make test HDL=vhdl                         the VHDL versions
 #   make test SYM=rtl                          your fir_symmetric instead of the reference
@@ -13,8 +13,8 @@
 # and is covered by the free tier.
 
 VIVADO    ?= vivado
-PART      ?= xczu48dr-ffvg1517-1-e
-PERIOD_NS ?= 1.9
+PART      ?= xczu48dr-ffvg1517-2-e
+PERIOD_NS ?= 1.6
 HDL       ?= verilog
 SYM       ?= solution
 

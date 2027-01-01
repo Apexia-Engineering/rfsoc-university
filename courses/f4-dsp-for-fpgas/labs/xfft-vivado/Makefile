@@ -11,7 +11,7 @@
 
 VIVADO   ?= vivado
 PYTHON   ?= python3
-PART     ?= xczu48dr-ffvg1517-1-e
+PART     ?= xczu48dr-ffvg1517-2-e
 SCHEDULE ?= 2 2 2 3
 
 .PHONY: test clean

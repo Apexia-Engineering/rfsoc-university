@@ -36,15 +36,21 @@ module fft_stage #(
   output logic signed [23:0]      out_im
 );
 
-  localparam int  D      = L / 2;
-  localparam int  AW     = $clog2(D);
-  localparam real TWO_PI = 6.283185307179586476925;
+  localparam int D  = L / 2;
+  localparam int AW = $clog2(D);
   localparam logic signed [17:0] ONE = 18'sd65536;   // 1.0 in Q2.16, exact
 
   // ------------------------------------------------------------------ twiddles
   // Q2.16, rounded to nearest. {imaginary, real}
-  `define TW(x) $rtoi(65536.0 * (x) + (((x) >= 0.0) ? 0.5 : -0.5))
   logic [35:0] rom [0:D-1];
+`ifdef SPECTRUM_TABLE_FILES
+  // twLLLL.mem, written by `make tables`
+  localparam logic [79:0] FILE = {"tw", 8'(48 + L / 1000), 8'(48 + L / 100 % 10),
+                                  8'(48 + L / 10 % 10), 8'(48 + L % 10), ".mem"};
+  initial $readmemh(FILE, rom);
+`else
+  `define TW(x) $rtoi(65536.0 * (x) + (((x) >= 0.0) ? 0.5 : -0.5))
+  localparam real TWO_PI = 6.283185307179586476925;
   initial begin
     for (int b = 0; b < (D + 15) / 16; b++)
       for (int j = 0; j < 16 && j < D; j++)
@@ -52,6 +58,7 @@ module fft_stage #(
                          18'(`TW( $cos(TWO_PI * (16*b + j) / L)))};
   end
   `undef TW
+`endif
 
   // ------------------------------------------------- clock 1: number the sample
   logic [7:1]         valid;

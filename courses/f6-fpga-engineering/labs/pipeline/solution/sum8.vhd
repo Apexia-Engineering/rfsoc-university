@@ -16,7 +16,7 @@ entity sum8 is
   );
   port (
     clk       : in    std_logic;
-    rst       : in    std_logic; -- synchronous, resets the valid bits only
+    rst       : in    std_logic;                      -- synchronous, resets the valid bits only
     in_valid  : in    std_logic;
     x         : in    std_logic_vector(127 downto 0); -- eight signed 16-bit samples, x0 in the low bits
     out_valid : out   std_logic;
@@ -26,11 +26,11 @@ end entity sum8;
 
 architecture rtl of sum8 is
 
-  type sample_array is array (0 to 7) of signed(15 downto 0);
+  type sample_array is array(0 to 7) of signed(15 downto 0);
 
-  type pair_array is array (0 to 3) of signed(16 downto 0);
+  type pair_array is array(0 to 3) of signed(16 downto 0);
 
-  type quad_array is array (0 to 1) of signed(17 downto 0);
+  type quad_array is array(0 to 1) of signed(17 downto 0);
 
   signal a        : sample_array;
   signal b        : pair_array;
@@ -44,9 +44,13 @@ begin
   begin
 
     if rising_edge(clk) then
+
       for i in a'range loop
+
         a(i) <= signed(x(16 * i + 15 downto 16 * i));
+
       end loop;
+
     end if;
 
   end process inputs;
@@ -56,12 +60,19 @@ begin
   begin
 
     if rising_edge(clk) then
+
       for i in b'range loop
-        b(i) <= resize(a(2 * i), 17) + a(2 * i + 1); -- stage 2: four sums
+
+        b(i) <= resize(a(2 * i), 17) + a(2 * i + 1);    -- stage 2: four sums
+
       end loop;
+
       for i in c'range loop
-        c(i) <= resize(b(2 * i), 18) + b(2 * i + 1); -- stage 3: two sums
+
+        c(i) <= resize(b(2 * i), 18) + b(2 * i + 1);    -- stage 3: two sums
+
       end loop;
+
       sum <= std_logic_vector(resize(c(0), 19) + c(1)); -- stage 4: the result
     end if;
 

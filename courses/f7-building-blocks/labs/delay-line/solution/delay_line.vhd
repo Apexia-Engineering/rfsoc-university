@@ -28,7 +28,7 @@ end entity delay_line;
 
 architecture rtl of delay_line is
 
-  type pipe_t is array (1 to DELAY) of std_logic_vector(WIDTH - 1 downto 0);
+  type pipe_t is array(1 to DELAY) of std_logic_vector(WIDTH - 1 downto 0);
 
   signal data  : pipe_t;
   signal valid : std_logic_vector(1 to DELAY);
@@ -37,14 +37,16 @@ begin
 
   process (clk)
   begin
+
     if rising_edge(clk) then
-      data <= d & data(1 to DELAY - 1); -- no reset: this can be an SRL
-      if rst = '1' then                 -- valid is control, so it is reset
+      data <= d & data(1 to DELAY - 1);            -- no reset: this can be an SRL
+      if rst = '1' then                            -- valid is control, so it is reset
         valid <= (others => '0');
       else
         valid <= in_valid & valid(1 to DELAY - 1);
       end if;
     end if;
+
   end process;
 
   q         <= data(DELAY);

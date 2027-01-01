@@ -16,7 +16,7 @@ sys.path.insert(0, str(LAB))
 from designs import DESIGNS  # noqa: E402
 
 # What each architecture should take: (latency in clocks, clocks per output sample).
-EXPECTED = {"fir_serial": (36, 31.0), "fir_direct": (2, 1.0), "fir_pipe": (8, 1.0), "fir_sym": (8, 1.0), "fir_par4": (8, 0.25)}
+EXPECTED = {"fir_serial": (35, 31.0), "fir_direct": (2, 1.0), "fir_pipe": (8, 1.0), "fir_sym": (8, 1.0), "fir_par4": (8, 0.25)}
 
 
 def simulate(name: str, hdl: str = "sv") -> dict:

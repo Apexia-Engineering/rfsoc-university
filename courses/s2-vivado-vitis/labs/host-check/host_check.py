@@ -86,7 +86,7 @@ def check_arch(machine: str) -> Result:
 
 
 def check_ram(gb: float) -> Result:
-    what = f"{gb:.0f} GB of memory"
+    what = f"{gb:.1f} GB of memory"
     if gb < RAM_PEAK_GB:
         return what, CHECK, f"a full RFSoC design can need {RAM_PEAK_GB} GB, so it will swap; small designs fit"
     if gb < RAM_VITIS_GB:

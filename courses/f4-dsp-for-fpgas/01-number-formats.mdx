@@ -1,0 +1,400 @@
+---
+title: "Fixed-point number formats: word length, rounding and overflow"
+sidebar_label: "1. Number formats"
+sidebar_position: 1
+description: Read and choose Q formats, predict the noise a word length adds, drop bits without leaving an offset, and recognize wrapping from a plot.
+tools: [ghdl, iverilog, cocotb]
+weight: core
+matters: Every filter, mixer and FFT in an FPGA is a chain of these three decisions, and most wrong spectra trace back to one of them.
+engineer_review: pending
+rfsoc_book:
+  chapters: [4]
+  notebooks: [B2]
+  note: The notebook plots quantization, dynamic range and noise in Python. This page adds rounding bias, overflow and the hardware.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import truncation from './figures/fix-truncation.json';
+import overflowTime from './figures/fix-overflow-time.json';
+import overflowSpectrum from './figures/fix-overflow-spectrum.json';
+import fxSrc from '!!raw-loader!./labs/fx.py';
+import roundVhd from '!!raw-loader!./labs/fixed-point/rtl/round_sat.vhd';
+import roundSv from '!!raw-loader!./labs/fixed-point/rtl/round_sat.sv';
+
+By the end of this module you can read any Q format, say what SNR a word length should give before you measure it, drop bits without adding an offset, and tell from one plot whether a number wrapped. Those are the three decisions behind every result in this course: how many bits, how to round, and what happens when a value does not fit.
+
+**You need:** the simulators and the Python environment from [S1](../s1-free-sim-tools/04-python-and-cocotb.mdx), with SciPy installed (`pip install -r requirements.txt` from the repository root does it). Work in `courses/f4-dsp-for-fpgas/labs/fixed-point`.
+
+## An integer with an agreed point
+
+An FPGA has no fractions. It has integers, and an agreement about where the binary point sits. That is <Term>fixed point</Term>. The **Q format** names the agreement: **Q1.15** is a 16-bit signed number with 1 bit before the point, the sign, and 15 after it.
+
+$$
+\text{value} = \frac{\text{integer}}{2^{15}}, \qquad -1 \le \text{value} \le 1 - 2^{-15}
+$$
+
+The hardware never sees the point. An adder adds two Q1.15 numbers exactly as it adds two integers. The point lives in your comments, your variable names and your model, which is why mixing up two formats is such a common bug.
+
+| Format | Bits | Range | One step |
+| --- | --- | --- | --- |
+| Q1.15 | 16 | −1 to 0.99997 | 2<sup>−15</sup>, about 30.5 millionths |
+| Q2.16 | 18 | −2 to 1.99998 | 2<sup>−16</sup> |
+| Q1.13 | 14 | −1 to 0.99988 | 2<sup>−13</sup> |
+| Q0.16, unsigned | 16 | 0 to 0.99998 | 2<sup>−16</sup> |
+
+Two traps with the names. Texas Instruments leaves the sign out of the count, so it calls the same format Q0.15, or just Q15. Arm counts the sign, and so does this course. When you read "Q15", look at the word width to see which is meant. And +1.0 does not exist in Q1.15. A coefficient of exactly 1, or a cosine at angle zero, needs one more bit in front or a value of 32767 and a small error. <FieldNote>This is why FFT twiddle factors and CORDIC outputs so often come as Q2.14 or Q2.16. One bit of range buys an exact 1.0, and a multiply by 1 then really does nothing.</FieldNote>
+
+An RF-ADC in a Gen 3 RFSoC makes 14-bit samples and delivers them in 16-bit words, pushed against the top end. In Q terms the word is Q1.15, and its two lowest bits carry nothing. That is true of raw samples. Once the converter's own mixer and decimation filter have run, all 16 bits are in use, because filtering makes values between the 14-bit steps.
+
+<NumericAnswer
+  id="f4-fix-code"
+  title="From a fraction to an integer"
+  prompt="You store −0.3 in Q1.15, rounded to the nearest step. What integer is in the register?"
+  answer={-9830}
+  tolerance={0.1}
+  traps={[
+    {value: -9831, why: "-0.3 × 32768 is −9830.4. Cutting off the fraction rounds toward minus infinity and gives −9831; the nearest integer is −9830."},
+    {value: -4915, why: "That is Q2.14. Q1.15 has 15 bits after the point, so multiply by 32768."},
+    {value: 9830, why: "The sign is part of the number. In two's complement the register holds 65536 − 9830 if you read it as unsigned."},
+  ]}
+  explain="−0.3 × 2^15 = −9830.4, and the nearest integer is −9830. Read back, that is −0.29999."
+/>
+
+<GutCheck
+  id="f4-gut-every-fourth-code"
+  title="Codes that are never used"
+  call="believe"
+  callWhy={{
+    wrong: "Something is unusual, but ask what would make every code a multiple of 4. It is not noise and it is not chance.",
+    check: "You could look further, but the pattern already says what it is: two bits that never change.",
+  }}
+  reasons={[
+    "The two lowest bits are always zero, because a 14-bit sample sits at the top of a 16-bit word",
+    {text: "The converter has missing codes and should be replaced", why: "Missing codes are scattered. Three out of every four codes missing, evenly, is a shift by two bits."},
+    {text: "The driver dropped three samples out of four", why: "That would thin out time, not the list of codes. Every code would still appear."},
+  ]}
+  reason={0}
+  tell="Count the distinct step between codes first. A step of 4 is two empty bits at the bottom, which is what PG269 says a 14-bit RF-ADC sample in a 16-bit word looks like. Divide by 4 if you want converter steps, and do not claim 16-bit noise performance from it."
+>
+
+The first raw samples from a 14-bit RF-ADC, with its mixer and decimation filter bypassed, as 16-bit integers, and how often each remainder after division by 4 occurs in the whole record (simulated):
+
+```text
+samples:     132  6104  11040  13036  11912  7888  1800  -4520  -9904  -12568 ...
+remainder 0: 16384    remainder 1: 0    remainder 2: 0    remainder 3: 0
+```
+
+</GutCheck>
+
+## What arithmetic does to the width
+
+Two rules cover almost everything:
+
+- **Add** two B-bit numbers and the sum needs B + 1 bits. Add K of them and it needs $\log_2 K$ more, rounded up. This is <Term>bit growth</Term>.
+- **Multiply** an A-bit by a B-bit number and the product needs A + B bits. Its fraction bits add too: Q1.15 times Q1.15 is Q2.30.
+
+The product of two Q1.15 numbers has one bit more than it seems to need. Every product except −1 × −1 fits in Q1.30. That one case is exactly +1.0, and it is the reason the extra bit exists. Designs that throw the bit away work for years and then meet a full-scale negative sample and a coefficient of −1.
+
+<NumericAnswer
+  id="f4-fix-sum-width"
+  title="How wide must the accumulator be?"
+  prompt="You add up 64 products of 16-bit samples and 16-bit coefficients, and you know nothing about the values. How many bits does the sum need?"
+  answer={38}
+  tolerance={0.1}
+  unit="bits"
+  traps={[
+    {value: 32, why: "That holds one product. Adding 64 of them can make the result 64 times larger."},
+    {value: 96, why: "Growth goes with the logarithm of the count: 64 terms cost 6 bits, not 64."},
+    {value: 33, why: "One extra bit is for adding two numbers. Here there are 64."},
+  ]}
+  explain="16 + 16 + log2(64) = 38 bits. If you know the coefficients you can do better: the worst output is full scale times the sum of their absolute values, which is often much less. Module 3 does that."
+/>
+
+Sooner or later you must come back down. A 38-bit sum does not fit the next 16-bit input, so you choose which bits to keep. Dropping bits at the bottom is **rounding**. Dropping bits at the top is **overflow**. They go wrong in completely different ways.
+
+## The noise of a word length
+
+Round a busy signal to steps of size $\Delta$ and the error lands anywhere from $-\Delta/2$ to $+\Delta/2$ with equal chance. The average power of an error like that is
+
+$$
+\frac{1}{\Delta}\int_{-\Delta/2}^{\Delta/2} e^2\,de = \frac{\Delta^2}{12}
+$$
+
+A full-scale sine in N bits has an amplitude of $2^{N-1}\Delta$ and so a power of $2^{2N-2}\Delta^2/2$. Divide one by the other:
+
+$$
+\text{SNR} = \frac{2^{2N-2}/2}{1/12} = 1.5 \cdot 4^{N} \quad\Rightarrow\quad 6.02\,N + 1.76\ \text{dB}
+$$
+
+This is the first number to know by heart. Run the lab's script to check it against real rounding, at full scale and 20 dB below:
+
+```bash
+python3 wordlength.py --snr
+```
+
+```text
+bits  6.02N+1.76  full scale  20 dB down
+   8       49.93       49.95       29.49
+  10       61.97       62.00       42.16
+  12       74.01       74.03       53.91
+  14       86.05       86.06       66.10
+  16       98.09       98.10       78.06
+```
+
+Read the last column too. The noise stays where it is when the signal gets smaller, so a sine 20 dB down has 20 dB less SNR. People quote the full-scale number and then wonder where it went.
+
+<Limits id="f4-sqnr-12bit" />
+
+<NumericAnswer
+  id="f4-fix-snr-low"
+  title="SNR of a quiet signal"
+  prompt="A sine at −40 dBFS is stored in an ideal 14-bit word. What SNR do you expect, in dB, over the whole band?"
+  answer={46.05}
+  tolerance={0.3}
+  unit="dB"
+  traps={[
+    {value: 86.05, tolerance: 0.3, why: "That is at full scale. The noise does not shrink with the signal, so take off the 40 dB."},
+    {value: 126.05, tolerance: 0.3, why: "Wrong direction: a weaker signal has less SNR, not more."},
+    {value: 44.28, tolerance: 0.3, why: "You left out the 1.76 dB, which comes from comparing a sine with an error that is spread evenly."},
+  ]}
+  explain="6.02 × 14 + 1.76 − 40 = 46.0 dB. This is why gain staging matters: bits you do not use are lost for good."
+/>
+
+Try it by hand. Start from **12 bits, done right**, then lower the level until the sine is only a few steps tall, and watch the noise turn into lines. The formula assumes a busy signal. A tiny one repeats the same few errors, and a repeating error is a set of spurs.
+
+<QuantizeExplorer />
+
+## Rounding, and the offset it hides
+
+There are three common ways to drop the lowest k bits:
+
+| Name | What the hardware does | Average error |
+| --- | --- | --- |
+| Truncate | Keep the upper bits | $-(1-2^{-k})/2$ of a step, close to −½ |
+| Round half up | Add half a step, then keep the upper bits | $+2^{-k}/2$ of a step |
+| Round half to even | The same, but an exact half goes to the even neighbour | 0 |
+
+Truncation is free and always rounds down. Cutting k bits loses 0, 1, 2 up to $2^k-1$ parts of a step, and the average of those is $(1-2^{-k})/2$. So every result is low by about half a step. Adding half a step first fixes nearly all of it. What is left comes from the exact halves, which half-up always sends upward. <Term>Convergent rounding</Term> sends them to the even neighbour instead, so they go up as often as down.
+
+Is half a step worth worrying about? Ask the script, which cuts 20-bit data to 16 bits:
+
+```bash
+python3 wordlength.py --bias
+```
+
+```text
+mode       mean error    as a DC line     SNR
+trunc      -0.4689 LSB     -96.9 dBFS   91.57 dB
+half_up    +0.0324 LSB    -120.1 dBFS   97.12 dB
+half_even  +0.0000 LSB           none   97.12 dB
+```
+
+The offset is a constant, and a constant is a line at 0 Hz. At −97 dBFS it looks harmless. But the noise floor of a long FFT sits far below −97 dBFS per bin (module 6), so the line stands up clearly, and if an accumulator follows, it adds up half a step every time while the noise averages out. <FieldNote>An offset of half a step is the same size in every result, so a chain of five stages that each truncate moves a signal by about two and a half steps of the last word. Nothing warns you: every stage looks fine on its own.</FieldNote>
+
+<Plot data={truncation} alt="Spectrum of a sine after 12-bit data is cut to 8 bits. Truncated data has a line at 0 Hz near minus 49 dBFS; data rounded to even has none. The rest of the two spectra is the same." caption="The same 12-bit sine, cut to 8 bits in two ways. The noise floors lie on top of each other. Only the truncated data has a line at 0 Hz. Simulated." />
+
+<NumericAnswer
+  id="f4-fix-bias-dbfs"
+  title="Predict the line at 0 Hz"
+  prompt="A design takes 16-bit samples and keeps the top 12 bits by truncation. At what level, in dBFS of the 12-bit word, do you expect the line at 0 Hz? Count 0 dBFS as 2048 steps."
+  answer={-72.8}
+  tolerance={0.3}
+  unit="dBFS"
+  hint="Find the average loss in output steps first: 4 bits are cut. Then compare it with 2048."
+  traps={[
+    {value: -66.2, tolerance: 0.3, why: "That is a whole step. Truncation loses half a step on average, and slightly less here."},
+    {value: -96.9, tolerance: 0.3, why: "That is for a 16-bit output. Here one step is 16 times larger."},
+    {value: -74, tolerance: 0.5, why: "That is the 12-bit noise over the whole band. The offset is a separate, fixed number."},
+  ]}
+  explain="Cutting 4 bits loses (1 − 1/16)/2 = 0.469 of a step on average. 20 log10(0.469 / 2048) = −72.8 dBFS."
+/>
+
+<Limits id="f4-rounding-offset" />
+
+<GutCheck
+  id="f4-gut-dc-line"
+  title="A small line at 0 Hz"
+  call="check"
+  callWhy={{
+    believe: "The tone and the floor are fine, but a line at 0 Hz that the input did not have needs a cause before you build on it.",
+    wrong: "Nothing here is impossible. The floor is exactly where 12 bits put it. One line needs explaining.",
+  }}
+  reasons={[
+    "The line is at the level that truncating to 12 bits predicts, so check how the bits were dropped",
+    {text: "A line at 0 Hz always means the ADC has an offset", why: "That is one cause, and the input here is a simulated sine with none. Compare the level with half a step before you blame the analog side."},
+    {text: "The FFT leaks, because there is no such line in the input", why: "Leakage spreads from the tone and falls away from it. It does not make a narrow line at 0 Hz, 700 bins away."},
+  ]}
+  reason={0}
+  tell="Convert the line to steps of the output word. −72.7 dBFS in 12 bits is 0.47 of a step, and that number means truncation the way a fingerprint means a person. Add half a step before the cut and look again: if the line goes, you are done."
+>
+
+A simulated sine goes through a gain stage and comes out as 12 bits. A 4096-point FFT of the output prints:
+
+```text
+tone     bin 611   -3.1 dBFS
+floor    -105.2 dBFS per bin
+largest other line:  bin 0   -72.7 dBFS
+```
+
+</GutCheck>
+
+<Ask id="f4-ask-rounding" />
+
+### Rounding to even, in code
+
+Half-up rounding needs one adder. Rounding to even needs one more decision: was it exactly half? Then clear the lowest bit of the result. That works because half-up has just rounded up, so an odd result was even before.
+
+<Parsons
+  id="f4-fix-round-even"
+  title="Drop `bits` bits, rounding to even"
+  prompt="Put the lines in order. They work on a Python integer `n` of any sign. Two lines do not belong."
+  lines={[
+    "def round_even(n, bits):",
+    "    half = 1 << (bits - 1)",
+    "    dropped = n & ((1 << bits) - 1)",
+    "    q = (n + half) >> bits",
+    "    if dropped == half:",
+    "        q = q & ~1",
+    "    return q",
+  ]}
+  distractors={[
+    {text: "    q = int(n / 2**bits)", why: "int() rounds toward zero, which the shift in hardware never does, and the division is not exact for large n."},
+    {text: "    if dropped >= half:", why: "That clears the last bit for every value that rounds up, not just for the exact halves."},
+  ]}
+  swappable={[[1, 2], [2, 3]]}
+/>
+
+## Overflow: wrap or saturate
+
+When a result is too big, a plain adder drops the top bits and the value **wraps**: one more than +2047 in 12 bits is −2048. <Term>Saturation</Term> holds the largest value instead. It costs a comparison and a multiplexer.
+
+<Plot data={overflowTime} alt="A 12-bit sine 1 dB above full scale. The saturated version is flat at the top and bottom. The wrapped version jumps from the largest positive code to the most negative one at each peak." caption="A sine 1 dB over full scale, in 12 bits. Saturating flattens the peaks. Wrapping throws them to the other end of the range. Simulated." />
+
+```bash
+python3 wordlength.py --clip
+```
+
+```text
+peak       wraps   saturates   (12 bits, SNR in dB)
+-0.1 dBFS   73.9        73.9
++0.1 dBFS    1.2        48.5
++0.5 dBFS   -1.8        31.4
++1.0 dBFS   -2.8        24.2
++3.0 dBFS   -3.0        13.5
+```
+
+A tenth of a decibel over full scale costs a saturating design 25 dB and a wrapping design everything. That is the signature of wrapping: **perfect until it is not, then useless at once.** Saturation degrades step by step.
+
+In a spectrum, both make odd harmonics of the tone, because both distort the top and the bottom in the same way. The difference is the size:
+
+<Plot data={overflowSpectrum} alt="Spectra of the same sine when it saturates and when it wraps. Saturating gives a third harmonic at minus 28 dBFS. Wrapping gives a third harmonic at minus 1.5 dBFS, far above the tone itself, and a raised floor." caption="The same two signals in the frequency domain. Saturated: a third harmonic at −28 dBFS. Wrapped: the third harmonic is at −1.5 dBFS and the tone itself has dropped to −30. Simulated." />
+
+Look at the wrapped spectrum again. At +1 dBFS the flipped peaks cancel the tone almost completely, and the largest line is at three times the frequency you sent. If a tone reads at the wrong frequency by a factor of exactly three, look at the time samples before you look at the clock.
+
+<GutCheck
+  id="f4-gut-wrong-by-three"
+  title="The generator is off by a factor of three"
+  call="wrong"
+  callWhy={{
+    believe: "Both numbers on the instrument panel were set by hand, and the FFT shows something else. They cannot both be right.",
+    check: "There is enough here to decide. Compare the two strongest lines with the frequency that was sent, and the crest with full scale.",
+  }}
+  reasons={[
+    "The samples jump between the largest and the smallest code, so the signal wraps and the third harmonic has replaced the tone",
+    {text: "The sample clock is three times slower than assumed", why: "Then every line would move by the same factor, and there would be one clean tone. Here the original frequency is still there, weak, next to its odd multiples."},
+    {text: "A 303 kHz signal is leaking in", why: "It would not sit at exactly three times the tone, with more lines at exactly five and nine times."},
+  ]}
+  reason={0}
+  tell="Look for neighbours that differ by almost the whole range. 2021 next to −1931 is not a signal, it is a sign bit. Lower the input by 6 dB: wrapping disappears completely, and the tone comes back where it belongs."
+>
+
+A 101 kHz sine from a generator goes through a 12-bit digital gain stage. The FFT lists its strongest lines, and the samples around one peak are printed below (simulated):
+
+```text
+strongest lines:  303 kHz  -1.5 dBFS    505 kHz  -8.8 dBFS    909 kHz  -12.0 dBFS
+                  101 kHz -29.9 dBFS
+samples:  1591  1828  2021  -1931  -1838  -1799  -1816  -1887  -2011  1911 ...
+```
+
+</GutCheck>
+
+Saturate anything that carries a signal and could be too large. There are two places where you must not: the integrators of a CIC filter (module 4) and the phase accumulator of an NCO (module 5). Both rely on wrapping to work.
+
+## Python that matches the hardware
+
+Every module in this course compares hardware with a Python model bit for bit. All of them use one small file, `labs/fx.py`. It works on plain integers, and its functions do exactly what the gates do:
+
+```python
+import fx                                       # from the labs folder
+
+n = fx.to_fix([0.3, -0.3, 1.0], width=16, frac=15)   # [9830, -9830, 32767]
+p = n * n                                       # Q2.30, exact
+y = fx.saturate(fx.rshift(p, 15), 16)           # back to Q1.15: [2949, 2949, 32766]
+print(fx.to_real(y, 15))                        # [0.08999634 0.08999634 0.99993896]
+```
+
+Notice the last value. 1.0 became 32767 on the way in, and its square is a little less than that. Nothing overflowed and nothing is broken, but a test that expects exactly 1.0 fails. Compare integers with integers, never with the real number you had in mind.
+
+<details>
+<summary><code>labs/fx.py</code></summary>
+
+<CodeBlock language="python" title="labs/fx.py">{fxSrc}</CodeBlock>
+
+</details>
+
+## Lab: round to even, then saturate
+
+`round_sat` takes a wide number, drops `SHIFT` bits and delivers `OUT_W` bits. The starter cuts and wraps. Make it round to even, clamp, and raise `ovf` when it clamped.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/fixed-point/rtl/round_sat.vhd">{roundVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="verilog" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/fixed-point/rtl/round_sat.sv">{roundSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd courses/f4-dsp-for-fpgas/labs/fixed-point
+make test HDL=vhdl        # or HDL=verilog, or leave it out for both
+make solution             # the reference answer, when you are done
+```
+
+The test sends all 4096 possible 12-bit inputs and compares each output with `fx.py`, then measures the average error. Two details decide whether you pass. Adding half a step can carry into a new top bit, so the sum needs one bit more than the input. And the overflow test has to look at the rounded value, not at the input: 31.5 rounds to 32, which no longer fits in 6 bits.
+
+## Check your work
+
+- [ ] `make test` passes in the language you chose.
+- [ ] You can say, without a calculator, roughly what SNR 10, 12, 14 and 16 bits give: 62, 74, 86 and 98 dB.
+- [ ] You can look at a line at 0 Hz and turn its level into steps of the output word.
+- [ ] You can explain why lowering the input by 6 dB tells wrapping and clipping apart.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `no_offset` fails with a mean error near −0.47 | The bits are still cut, not rounded | Add half an output step before the shift |
+| `no_offset` fails with a mean error near +0.03, and only a few inputs are wrong, each by one | Exact halves go up instead of to the even neighbour | Clear the lowest result bit when the dropped bits are exactly half |
+| The largest positive inputs give negative outputs | The sum wrapped before you tested it | Extend the input by one bit before you add |
+| Large negative inputs fail in SystemVerilog only | One operand is unsigned, so the whole expression is, and `>>>` no longer copies the sign | Declare every operand `signed`, and use sized signed constants such as `17'sd1` |
+| `ModuleNotFoundError: No module named 'fx'` | You ran pytest yourself, without the Makefile | Use `make test`, which sets the path |
+
+## What to remember
+
+- A Q format is an agreement, not hardware. Write it next to every signal.
+- A full-scale sine in N bits has an SNR of 6.02 N + 1.76 dB. Each dB below full scale costs one dB.
+- Truncation subtracts half a step. It shows as a line at 0 Hz, and accumulators make it grow.
+- Wrapping is perfect until the signal is too large, then useless at once. Saturation fails gradually.
+- Products add widths, sums add log2 of the count. Decide on purpose where the bits come off again.
+
+<Sources
+  from={{}}
+  note={<>W. Kester, ed., <i>The Data Conversion Handbook</i>, Analog Devices, 2005, chapter 2 (the 6.02 N + 1.76 dB relation). IEEE Std 1241-2010, <i>Terminology and Test Methods for Analog-to-Digital Converters</i>. AMD PG269, <i>Zynq UltraScale+ RFSoC RF Data Converter</i> (14-bit samples in 16-bit words). The tables and plots come from <code>labs/fixed-point/wordlength.py</code> and <code>figures/make_figures_a.py</code>.</>}
+/>

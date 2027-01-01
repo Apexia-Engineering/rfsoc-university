@@ -10,7 +10,7 @@ from __future__ import annotations
 import cocotb
 import numpy as np
 from cocotb.clock import Clock
-from cocotb.triggers import FallingEdge, Timer
+from cocotb.triggers import FallingEdge
 
 import regs
 
@@ -139,19 +139,19 @@ class Bench:
         await self.write(regs.AVG_LOG2, k)
         await self.write(regs.CTRL, regs.CTRL_START)
 
-    async def wait_done(self, extra_clocks: int = 2000) -> int:
-        """Wait for irq and return STATUS. Fails if the run takes much longer than it should."""
-        limit = len(self.samples) + 2 * self.n + extra_clocks
-        for _ in range(limit):
-            if int(self.dut.irq.value):
-                return await self.read(regs.STATUS)
+    async def until(self, signal, limit: int) -> int:
+        """Clocks until a signal is high. A design that never gets there fails instead of hanging."""
+        for clocks in range(limit):
+            if int(signal.value):
+                return clocks
             await FallingEdge(self.dut.aclk)
-        raise AssertionError(f"no done after {limit} clocks")
+        raise AssertionError(f"{signal._name} still low after {limit} clocks")
+
+    async def wait_done(self) -> int:
+        """Wait for irq and return STATUS."""
+        await self.until(self.dut.irq, len(self.samples) + 2 * self.n + 2000)
+        return await self.read(regs.STATUS)
 
     async def power(self) -> np.ndarray:
         words = [await self.read(regs.POWER + 4 * k) for k in range(2 * self.n)]
         return regs.words_to_power(words)
-
-
-async def settle() -> None:
-    await Timer(1, unit="ps")

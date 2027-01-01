@@ -195,6 +195,11 @@ def receive(p: Plan, s: Setting, scene=SCENE, seed: int = 7) -> list[tuple[float
 
 def explain(p: Plan, rf: float) -> str:
     """Which signal and which rule could make a line that is not in the scene?"""
+    for s in p.settings:                                # is the axis drawn the wrong way round?
+        a, b = s.output(p.fs)
+        for f, _, what in SCENE:
+            if s.mirrored != (p.zone % 2 == 0) and abs(p.to_rf(a) + p.to_rf(b) - rf - f) < 0.3:
+                return f"it is {what} at {f} MHz, drawn on a mirrored axis"
     lands = rfs.fold(rf, p.fs)
     for f, _, what in SCENE:
         for name, product in (("an alias of", f), ("the second harmonic of", 2 * f), ("the third harmonic of", 3 * f)):

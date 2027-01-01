@@ -119,8 +119,9 @@ def sequential(n: int, t: Ddr4, write: bool = False, interleave: bool = True) ->
 
 
 def mixed(n: int, t: Ddr4, run: int) -> list[Request]:
-    """`run` sequential reads from one place, then `run` sequential writes to another."""
-    rd, wr = sequential(n, t), [(True, g, b, row + 5000) for _, g, b, row in sequential(n, t)]
+    """`run` sequential reads, then `run` sequential writes, in rows that are already open. So the
+    price is that of turning the bus round, and little else."""
+    rd, wr = sequential(n // 2, t), sequential(n // 2, t, write=True)
     out: list[Request] = []
     for i in range(0, n // 2, run):
         out += rd[i : i + run] + wr[i : i + run]

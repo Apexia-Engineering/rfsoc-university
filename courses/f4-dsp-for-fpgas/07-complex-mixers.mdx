@@ -1,0 +1,389 @@
+---
+title: "Complex arithmetic and mixers"
+sidebar_label: "7. Complex arithmetic and mixers"
+sidebar_position: 7
+description: Build complex mixers with four multipliers or three, get the sign right, explain a mirrored spectrum, and work out the image a given gain or phase error makes.
+tools: [ghdl, iverilog, cocotb]
+weight: core
+matters: Every receiver and transmitter has a complex mixer in it, and a wrong sign or a late rail gives a clean-looking spectrum that is simply not the signal.
+engineer_review: pending
+rfsoc_book:
+  chapters: [7]
+  notebooks: [E3]
+  note: The book builds complex exponentials from quadrature modulation, with more worked pictures of the rotating arrow.
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import cmul4sv from '!!raw-loader!./labs/mixer/rtl/cmul4.sv';
+import cmul4vhd from '!!raw-loader!./labs/mixer/rtl/cmul4.vhd';
+import iqpy from '!!raw-loader!./labs/mixer/iq.py';
+import fs4Puzzle from './exercises/fs4-mixer.wave.json';
+import mirror from './figures/m07-mirror.json';
+import rejection from './figures/m07-image-rejection.json';
+import shape from './figures/m07-rejection-shape.json';
+
+By the end of this module you can write a <Term>mixer</Term> that shifts the right way, build it with four multipliers or with three, and look at a spectrum that is mirrored, or that has a ghost of every signal on the other side of zero, and say which mistake made it.
+
+**You need:** fixed point from [module 1](./01-number-formats.mdx), the [DSP slice](./02-dsp48e2.mdx), sine and cosine generation from this course, Python with NumPy, and the free simulators from [S1](../s1-free-sim-tools).
+
+## Two numbers per sample
+
+An <Term>I/Q</Term> sample is one complex number, $x = I + jQ$. Think of an arrow: $I$ is how far it reaches to the right, $Q$ how far up. A tone is an arrow that turns at a steady rate:
+
+$$
+e^{j 2\pi f t} = \cos(2\pi f t) + j \sin(2\pi f t)
+$$
+
+If $f$ is positive the arrow turns counter-clockwise. If $f$ is negative it turns clockwise. That is all a **negative frequency** is: the same speed, the other way round. You need both $I$ and $Q$ to see which way it turns, which is why a single real signal cannot tell $+f$ from $-f$.
+
+A real cosine is two arrows, turning in opposite directions, each half as long:
+
+$$
+\cos(2\pi f t) = \tfrac{1}{2} e^{j 2\pi f t} + \tfrac{1}{2} e^{-j 2\pi f t}
+$$
+
+The $Q$ parts cancel and the $I$ parts add. Every real signal has this shape: whatever sits at $+f$ also sits at $-f$, mirrored. Remember the $\tfrac{1}{2}$. It comes back at the end of this page and in the capstone.
+
+## What a mixer does
+
+Multiplying two arrows adds their angles. So multiplying a signal by $e^{-j 2\pi f_0 t}$ turns every one of its arrows back by $2\pi f_0 t$, and every frequency moves down by $f_0$. Write it out with $x = I + jQ$:
+
+$$
+(I + jQ)(\cos\theta - j\sin\theta) = (I\cos\theta + Q\sin\theta) + j(Q\cos\theta - I\sin\theta)
+$$
+
+Shifting **up** uses $e^{+j\theta}$, and both inner signs flip: $(I\cos\theta - Q\sin\theta) + j(Q\cos\theta + I\sin\theta)$.
+
+When the input is real, $Q$ is zero and the mixer is two multipliers: $I\cos\theta$ and $-I\sin\theta$. Here is a real 70.05 MHz tone of amplitude 1, sampled at 307.2 MSPS and mixed down by 60 MHz:
+
+```python
+import numpy as np
+
+fs = 307.2e6
+n = np.arange(4096)
+x = np.cos(2 * np.pi * 70.05e6 / fs * n)              # a real tone
+lo = np.exp(-2j * np.pi * 60e6 / fs * n)              # minus: shift down
+s = np.abs(np.fft.fftshift(np.fft.fft(x * lo))) / 4096
+f = np.fft.fftshift(np.fft.fftfreq(4096, 1 / fs)) / 1e6
+for k in np.flatnonzero(s > 0.01):
+    print(f"{f[k]:+8.2f} MHz  amplitude {s[k]:.3f}  {20 * np.log10(s[k]):6.2f} dBFS")
+```
+
+```text
+ -130.05 MHz  amplitude 0.500   -6.02 dBFS
+  +10.05 MHz  amplitude 0.500   -6.02 dBFS
+```
+
+Both arrows moved down by 60 MHz: $70.05 - 60 = 10.05$ and $-70.05 - 60 = -130.05$. Each kept its amplitude of one half. A filter then removes the one you do not want.
+
+<NumericAnswer
+  id="f4-mixer-two-lines"
+  title="Where does the other half go?"
+  prompt="A real 100 MHz tone, sampled at 307.2 MSPS, is mixed down by 90 MHz. One line lands at +10 MHz. Where does the other one land, in MHz? Answer between −153.6 and +153.6, with its sign."
+  answer={117.2}
+  tolerance={0.05}
+  unit="MHz"
+  traps={[
+    {value: -190, why: "Right arithmetic, but −190 MHz is outside the band a 307.2 MSPS complex stream can show. Add 307.2."},
+    {value: -117.2, why: "Check the sign: −190 + 307.2 is positive."},
+    {value: -10, why: "That would be the mirror image of +10. The mixer moves both arrows the same way, so −100 goes further down, not towards zero."},
+  ]}
+  hint="The second arrow starts at −100 MHz. Move it down by 90, then bring it back into the band."
+  explain="−100 − 90 = −190 MHz. A complex stream at 307.2 MSPS repeats every 307.2 MHz, so that line shows at −190 + 307.2 = +117.2 MHz. Work this out before you choose the filter: it is the strongest thing the filter must remove."
+/>
+
+## Four multipliers or three
+
+A complex input times a complex local oscillator needs four products and two additions:
+
+$$
+(a + jb)(c + jd) = (ac - bd) + j(ad + bc)
+$$
+
+You can trade one multiplier for three extra additions. Compute
+
+$$
+k_1 = c(a + b), \qquad k_2 = a(d - c), \qquad k_3 = b(c + d)
+$$
+
+and then the real part is $k_1 - k_3$ and the imaginary part is $k_1 + k_2$. Check it: $k_1 - k_3 = ca + cb - bc - bd = ac - bd$, and $k_1 + k_2 = ca + cb + ad - ac = ad + bc$. The cross terms cancel exactly, in integers as well as on paper, so both forms give the same bits.
+
+| | Four multipliers | Three multipliers |
+| --- | --- | --- |
+| Multipliers | 4 | 3 |
+| Additions | 2 | 5 |
+| Widest multiplier input | as wide as the data | one bit wider, after a sum |
+| Registers deep, in this lab | 3 | 4 |
+| In a <Term>DSP48E2</Term> | the adders inside the slices do both sums | the pre-adders do three sums; the last two share $k_1$ |
+
+Where does the extra bit fit? Each slice multiplies a 27-bit number by an 18-bit one. With 18-bit data and 18-bit sine and cosine, the sums are 19 bits and go on the 27-bit side. AMD's slice guide lists 18 by 18 and 26 by 17 as the complex sizes that fit in three slices.<FieldNote>Wider than that, the sum no longer fits its port and the "three multiplier" version quietly becomes six slices or more. Check the synthesis report for the multiplier count you planned. It is the fastest sanity check in DSP design: if the number is not the one on your napkin, something in the widths is not what you think.</FieldNote>
+
+Which one should you use? Use three when multipliers are what you will run out of, for example in sixteen channels of mixers at eight samples per clock. Use four when timing is hard or the slices are free: it has fewer additions, no shared term, and one register less. AMD's FFT core offers the same choice, and calls three multipliers the resource option and four the performance option.
+
+<NumericAnswer
+  id="f4-mixer-dsp-count"
+  title="What does a bank of mixers cost?"
+  prompt="You need complex-times-complex mixers for 16 channels. Each channel delivers 8 samples per clock. With 16-bit data and an 18-bit sine and cosine, how many DSP slices do the three-multiplier versions use?"
+  answer={384}
+  tolerance={0.5}
+  unit="slices"
+  traps={[
+    {value: 48, why: "That is one sample per clock. Eight samples arrive at once, so each channel needs eight mixers."},
+    {value: 512, why: "That is the four-multiplier version: 16 × 8 × 4."},
+    {value: 256, why: "Two multipliers per mixer is enough only when the input is real."},
+  ]}
+  explain="16 channels × 8 samples × 3 = 384. The four-multiplier version takes 512. On an XCZU48DR or XCZU49DR, which have 4,272 slices, that is the difference between 9 % and 12 % of the chip."
+/>
+
+### A gain of one can still overflow
+
+The oscillator has amplitude 1, so a mixer cannot make a signal bigger. But "bigger" is about the arrow's length, and your number format limits $I$ and $Q$ separately. An input with $I$ and $Q$ both at full scale is an arrow of length $\sqrt{2} = 1.414$. Turn it by 45° and it lies along one axis, where it needs 1.414 times full scale. It does not fit.
+
+There are three honest fixes: keep one more bit at the output, scale by $1/\sqrt{2} \approx 0.707$, or make sure the input never leaves the circle of radius 1. The RFSoC's own fine mixer does the second. AMD's driver sets its scale to 0.7 by itself for complex inputs and to 1 for real ones, because a real input cannot hit this problem.
+
+## The easy mixer: a quarter of the sample rate
+
+If you shift by exactly $f_s/4$, the oscillator only ever takes the values $1, -j, -1, j$. Multiplying by those needs no multiplier at all. You swap $I$ and $Q$, or negate them, or both. Work it out once by hand and you will never mix up the signs again.
+
+<WaveDraw puzzle={fs4Puzzle} />
+
+## Mirrored, or moved the wrong way?
+
+Most mixer bugs are sign bugs, and they come in two kinds that look different. Say your signal should show up at +30 MHz.
+
+| What was done | What it is in maths | Where +30 MHz ends up |
+| --- | --- | --- |
+| $I$ and $Q$ swapped | $Q + jI = j\,\overline{x}$ | −30 MHz: mirrored |
+| $Q$ negated | $I - jQ = \overline{x}$ | −30 MHz: mirrored |
+| Signal came from an even <Term>Nyquist zone</Term> | sampling mirrors it | mirrored |
+| Oscillator sign wrong, complex input | $x\,e^{+j\theta}$ | $30 + 2 f_0$, with the LO at $f_0$: moved, not mirrored |
+| Oscillator sign wrong, **real** input | $x\,e^{+j\theta} = \overline{x\,e^{-j\theta}}$ | −30 MHz: mirrored |
+
+The bar means the complex conjugate: every arrow turns the other way. Swapping $I$ and $Q$ gives the conjugate turned by 90°, and a fixed turn does not show in a spectrum.
+
+The last row surprises people, and it is the one you will meet on an RFSoC, where the ADC's input is real. A real signal has an arrow on each side of zero. Shift it the wrong way and the filter catches the *other* arrow, which is the mirror image of the one you wanted. That leads to three useful facts:
+
+- **Two mirrors cancel.** Swap $I$ and $Q$ on a signal from the second Nyquist zone and it looks right again. A design that "works" may have two mistakes in it.
+- **One tone on its own cannot show a mirror.** You need a second signal at a known spacing, or you must know which way things should move when you change the frequency.
+- **Moving the input is the test.** Raise the generator by 1 MHz. If the line moves down, the spectrum is mirrored, whatever the axis says.
+
+<GutCheck
+  id="f4-gut-mirrored"
+  title="Two tones in, two tones out"
+  call="wrong"
+  callWhy={{
+    believe: "The levels and the spacing are right. Look at the side.",
+    check: "You can do better than check: you know what was sent, and no healthy chain puts it there.",
+  }}
+  reasons={[
+    "Both tones are on the negative side, at their own distances from zero: the spectrum is mirrored about 0 Hz",
+    {text: "The NCO is 60 MHz too high", why: "That would move both tones down by the same amount: +30 to −30, and +60 to 0. Here +60 went to −60."},
+    {text: "The gain of the two rails differs", why: "That leaves the tones where they are and adds weaker copies on the other side. There are no copies here."},
+  ]}
+  reason={0}
+  tell="Two tones, and the pair has turned over: the strong one is still the one nearer to zero. One conjugate anywhere in the chain does that. Look first at which half of the word is I, then for a minus sign on Q or on the oscillator, then ask whether the signal came from an even Nyquist zone. The ten-second check is to raise one generator by 1 MHz and watch which way its line goes."
+>
+
+You send a complex signal with +30 MHz at −10 dBFS and +60 MHz at −25 dBFS. This is what the capture shows.
+
+<Plot data={mirror} alt="Spectrum with a line of minus 10 dBFS at minus 30 MHz and a line of minus 25 dBFS at minus 60 MHz, noise below minus 90 dBFS." caption="Simulated capture, 4096 samples, peak of every four bins." />
+
+</GutCheck>
+
+## Images: when the two rails do not match
+
+Now a subtler fault. In an analog receiver, two mixers make $I$ and $Q$, and nobody can build them exactly alike. Say the $Q$ rail has gain $g$ instead of 1, and its phase is off by $\varphi$. A single tone at angle $\theta$ gives
+
+$$
+y = \cos\theta + j g \sin(\theta + \varphi)
+$$
+
+Split it into the two arrows with $\sin u = (e^{ju} - e^{-ju})/2j$:
+
+$$
+y = \tfrac{1}{2}\left(1 + g e^{j\varphi}\right) e^{j\theta} + \tfrac{1}{2}\left(1 - g e^{-j\varphi}\right) e^{-j\theta}
+$$
+
+The first term is the tone you wanted. The second turns the other way: it is the **image**, a weak copy at $-f$. Their power ratio is the <Term>image rejection</Term>:
+
+$$
+\text{IRR} = 10 \log_{10} \frac{1 + 2g\cos\varphi + g^2}{1 - 2g\cos\varphi + g^2}
+$$
+
+With no error $g = 1$ and $\varphi = 0$, the bottom is zero, and the image is gone. For small errors there is a form you can do in your head. Write $\varepsilon$ for the gain error as a fraction and $\varphi$ in radians. The image's amplitude is then about half of $\sqrt{\varepsilon^2 + \varphi^2}$, so
+
+$$
+\text{IRR} \approx -20 \log_{10}\left(\tfrac{1}{2}\sqrt{\varepsilon^2 + \varphi^2}\right)
+$$
+
+One degree is 0.01745 rad, and half of that is 0.0087, which is 41.2 dB. A gain error of 0.1 dB is 1.16 %, and half of that is 44.8 dB. Together they give 39.6 dB.
+
+<Plot data={rejection} alt="Image rejection against phase error for gain errors of 0, 0.1, 0.5 and 1 dB. With no gain error it falls 20 dB for every ten times more phase error. Each gain error puts a ceiling on it: 45 dB at 0.1 dB, 31 dB at 0.5 dB, 25 dB at 1 dB." caption="The larger of the two errors sets the result. Once phase is good enough, only gain matters, and the other way round." />
+
+<NumericAnswer
+  id="f4-image-rejection-calc"
+  title="From mismatch to decibels"
+  prompt="An analog quadrature mixer has a gain error of 0.3 dB and a phase error of 2 degrees. What image rejection do you expect, in dB?"
+  answer={32.2}
+  tolerance={0.3}
+  unit="dB"
+  traps={[
+    {value: 26.1, why: "You left out the factor of one half: half of the error goes into the image, and half into the wanted tone's own gain."},
+    {value: 35.2, why: "That counts only the 2 degrees. The 0.3 dB, 3.5 %, is as large, and the two add as squares."},
+    {value: 64.4, why: "Amplitudes use 20 log10 once. You doubled it."},
+  ]}
+  hint="0.3 dB is a gain error of 3.5 %. 2 degrees is 0.035 rad."
+  explain="√(0.0351² + 0.0349²) = 0.0495, half of it is 0.0248, and −20 log10(0.0248) = 32.1 dB. The exact formula gives 32.2 dB."
+/>
+
+<Limits id="f4-image-rejection" />
+
+### Read the cause from the shape
+
+A gain or phase error costs the same rejection at every frequency. A **time** error does not. If $Q$ arrives $\tau$ late, its phase error at frequency $f$ is $2\pi f\tau$, which grows with $f$. With equal gains the formula above becomes $\text{IRR} = 20\log_{10} \cot(\pi f \tau)$.
+
+<Plot data={shape} alt="Image rejection against tone offset. With a gain and phase error it is flat at 28 dB. With Q one sample late it falls from 34 dB near the centre to 0 dB at 76.8 MHz and is negative beyond." caption="One sample at 307.2 MSPS is 3.26 ns. At a quarter of the sample rate the image is as strong as the tone, and beyond that it is stronger." />
+
+So sweep a tone across the band and look at the image. Flat means gain or phase. Worse towards the edges means one rail is late. In an FPGA a late rail is nearly always a register that one path has and the other does not.
+
+<GutCheck
+  id="f4-gut-digital-image"
+  title="An image in a receiver with no analog mixer"
+  call="wrong"
+  callWhy={{
+    believe: "28 dB would be an ordinary result for two analog mixers. There are none here. Everything after the ADC is arithmetic.",
+    check: "Ask what could make an image at all in this receiver. Analog mismatch is not on the list.",
+  }}
+  reasons={[
+    "The I and Q rails are computed from the same numbers, so nothing but a mistake in the logic can make them differ by this much",
+    {text: "28 dB is too low for any receiver", why: "An analog quadrature mixer with half a decibel and three degrees of mismatch gives exactly this."},
+    {text: "The images are at the wrong frequencies", why: "They are where images belong: at minus the frequency of each tone."},
+  ]}
+  reason={0}
+  tell="In a direct-sampling receiver the mixer is a multiplication, and both rails use the same samples. Rounding to 16 bits or more leaves lines below −90 dBc, and a sine table with 4096 steps can raise some of them to about −72. Anything at −28 dBc is a bug: one rail scaled differently, or a sine table that is not a quarter turn from the cosine. It is the same 28 dB at both tones, so it is not a late rail. Look for a difference in gain or phase between the two paths."
+>
+
+An RF-ADC feeds a digital mixer in the fabric, with nothing analog after the converter's input. You send tones that should land at +30 and +60 MHz:
+
+```text
+  +30.00 MHz    -9.7 dBFS
+  +60.00 MHz   -24.7 dBFS
+  -30.00 MHz   -37.9 dBFS
+  -60.00 MHz   -52.9 dBFS
+```
+
+</GutCheck>
+
+<Limits id="f4-digital-image" />
+
+<GutCheck
+  id="f4-gut-real-halves"
+  title="Did the mixer lose half the signal?"
+  call="believe"
+  callWhy={{
+    check: "Check it against the first section: what are the two halves of a real tone?",
+    wrong: "The level is exactly what the mathematics gives. A result other than −6.0 dB would need an explanation.",
+  }}
+  reasons={[
+    "A real tone is two arrows of half the amplitude, and the filter keeps one of them",
+    {text: "The sine table has an amplitude of one half", why: "It has amplitude 1. A complex input would come through at its full level."},
+    {text: "Rounding in the mixer costs 6 dB", why: "Rounding adds noise far below the signal. It does not change a level by a factor of two."},
+  ]}
+  reason={0}
+  tell="6.02 dB is a factor of two, and factors of two in a level have exact causes. Here it is the ½ in the cosine. An experienced engineer would be worried by −5.1 dB or −7.3 dB, which have no neat cause, long before −6.02."
+>
+
+A bench test of a new mixer and filter in simulation. The input is a real tone at −1.00 dBFS.
+
+```text
+tone in   -1.00 dBFS (real)
+tone out  -7.02 dBFS (complex), at the expected frequency
+```
+
+</GutCheck>
+
+## Lab: three multipliers, and an I/Q doctor
+
+There are two exercises in `labs/mixer`.
+
+```bash
+cd ~/rfsoc-university/courses/f4-dsp-for-fpgas/labs/mixer
+python3 iq.py --list             # the faults it can make
+python3 iq.py --fault late-q     # what each one looks like
+```
+
+**`rtl/cmul3`**, in SystemVerilog or VHDL. The pre-adders, registers and valid bits are written. You write the three products and the two sums. `make test` compares it with Python at every corner of both ranges and at 300 random points, and runs the finished `cmul4` through the same test. Add `HDL=verilog` or `HDL=vhdl` to run only your language.
+
+<Tabs groupId="hdl">
+<TabItem value="verilog" label="SystemVerilog" default>
+
+<CodeBlock language="verilog" title="rtl/cmul4.sv, the four-multiplier version">{cmul4sv}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="rtl/cmul4.vhd, the four-multiplier version">{cmul4vhd}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+**`doctor.py`**. You get a capture and the two frequencies that were sent, and you return the name of the fault: `healthy`, `mirrored`, `imbalance`, `timing` or `real-only`. Write it from the tables and shapes on this page, not from the test. It is worth keeping: the same twenty lines work on a capture from a board.
+
+`make dsp` runs the open-source Yosys synthesizer on both multipliers and counts the slices: 4 and 3.
+
+<Parsons
+  id="f4-mixer-down-order"
+  title="One rail, rounded once"
+  prompt="Build the Q output of a down-converting mixer for a real input x in Q1.15 and a sine in Q1.17, with a Q1.17 result. Three lines do not belong."
+  lines={[
+    "p     <= x * sine;              // 32 fraction bits",
+    "sum    = HALF - p;              // minus: shift down",
+    "q     <= sum >>> 15;            // 17 fraction bits left",
+  ]}
+  distractors={[
+    {text: "sum    = HALF + p;", why: "That is plus sine, which shifts up instead of down."},
+    {text: "q     <= sum >>> 17;", why: "15 + 17 = 32 fraction bits, and you want to keep 17, so drop 15."},
+    {text: "q     <= -(p >>> 15);", why: "Cutting the bits first and negating after rounds the wrong way: this rail would get an offset of its own."},
+  ]}
+  explain="Count fraction bits, take the sign from e^(−jθ), and round once, at the end, with the half added before the shift."
+/>
+
+<Ask id="f4-ask-mirrored" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/mixer`, in the language you chose.
+- [ ] You can write the down-converting mixer's two equations without looking, and say what changes for up.
+- [ ] You ran `iq.py` with every fault and could name each one from its lines alone.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `cmul3` is right for small inputs and wrong for large ones | The sum `a + b` was kept in as many bits as `a` | Widen each pre-adder by one bit before you add |
+| `cmul3` is right for some inputs and wrong after gaps | A factor reaches the multiplier one clock before its sum | Every path from the input to one multiplier needs the same number of registers |
+| The real part is right and the imaginary part is not | `d − c` was written as `c − d` | Compare with $k_2$ above |
+| `doctor.py` calls a healthy capture `real-only` | It compares levels of bins that hold only noise | Use the two tones you were given, not the strongest lines |
+
+## What to remember
+
+- A mixer adds angles. $e^{-j\theta}$ moves everything down, $e^{+j\theta}$ moves everything up.
+- A conjugate mirrors: swapped rails, a negated $Q$, an even Nyquist zone, or the wrong oscillator sign on a real input. Two of them cancel.
+- A real tone is two halves. Keep one and the level is 6.02 dB lower, exactly.
+- Image rejection is about $-20\log_{10}$ of half the mismatch. 1 degree alone gives 41 dB, 0.1 dB alone gives 45 dB.
+- An image that is the same everywhere is gain or phase. One that gets worse towards the edges is time. In all-digital logic, either one is a bug.
+- Three multipliers save a quarter of the slices and cost additions and a register. The answer is the same to the last bit.
+
+<details>
+<summary>The fault generator: <code>labs/mixer/iq.py</code></summary>
+
+<CodeBlock language="python" title="labs/mixer/iq.py">{iqpy}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>R. G. Lyons, <i>Understanding Digital Signal Processing</i>, 3rd ed., chapter 8 (quadrature signals) and chapter 13 (the three-multiplier complex product). AMD UG579 (DSP48E2 port widths, and the complex sizes that fit three slices). AMD PG109 (the FFT core's three and four multiplier options). AMD PG269 (coarse mixer frequencies). AMD's RF data converter driver, <code>xrfdc_mixer.c</code> in <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a> (the automatic 0.7 mixer scale). AMD DS889 (DSP slice counts).</>}
+/>

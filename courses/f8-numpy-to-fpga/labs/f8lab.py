@@ -113,6 +113,8 @@ def run(
         test_dir=lab / "tests",
         build_dir=build_dir,
         test_args=["--std=08", f"--workdir={build_dir}"] if ghdl else [],
+        # numeric_std warns about every unknown value before the reset has flushed the pipeline.
+        plusargs=["--ieee-asserts=disable"] if ghdl else [],
         parameters=(parameters or {}) if ghdl else {},
         testcase=testcase,
         results_xml=str(results),

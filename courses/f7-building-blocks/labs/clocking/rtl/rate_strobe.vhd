@@ -35,6 +35,7 @@ begin
 
   process (clk)
   begin
+
     if rising_edge(clk) then
       strobe <= '0';
       if rst = '1' then
@@ -48,6 +49,7 @@ begin
         end if;
       end if;
     end if;
+
   end process;
 
 end architecture rtl;

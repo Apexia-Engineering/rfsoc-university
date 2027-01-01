@@ -32,7 +32,7 @@ end entity delay_line;
 
 architecture rtl of delay_line is
 
-  type pipe_t is array (1 to DELAY) of std_logic_vector(WIDTH - 1 downto 0);
+  type pipe_t is array(1 to DELAY) of std_logic_vector(WIDTH - 1 downto 0);
 
   signal data  : pipe_t;
   signal valid : std_logic_vector(1 to DELAY);
@@ -41,11 +41,13 @@ begin
 
   process (clk)
   begin
+
     if rising_edge(clk) then
       -- your turn
       data(1)  <= d;
       valid(1) <= in_valid;
     end if;
+
   end process;
 
   q         <= data(DELAY);

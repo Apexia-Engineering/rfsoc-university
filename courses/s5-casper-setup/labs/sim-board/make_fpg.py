@@ -4,6 +4,7 @@
 """Write a practice .fpg for the simulated board: the layout of a real one, an empty bitstream.
 
     python3 make_fpg.py build/sim_platform.fpg
+    python3 make_fpg.py build/sim_zcu208_numbers.fpg --clk 250 --pl 125
 
 An .fpg is a text header (registers, then facts about the design), the line ?quit, and the
 gzip-compressed configuration data. The registers and addresses here are the ones the CASPER
@@ -12,9 +13,9 @@ and the chip's ID, so this file can never configure a real FPGA.
 """
 from __future__ import annotations
 
+import argparse
 import gzip
 import hashlib
-import sys
 from pathlib import Path
 
 BIN_BYTES = 34_437_356          # configuration data of every CASPER RFSoC design we measured
@@ -76,7 +77,11 @@ def build(clk_mhz: float = 245.76, pl_mhz: float = 122.88) -> bytes:
 
 
 if __name__ == "__main__":
-    out = Path(sys.argv[1] if len(sys.argv) > 1 else "build/sim_platform.fpg")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(build())
-    print(f"wrote {out}, {out.stat().st_size} bytes")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("out", type=Path, nargs="?", default=Path("build/sim_platform.fpg"))
+    ap.add_argument("--clk", type=float, default=245.76, help="User IP Clock Rate in the platform block, MHz")
+    ap.add_argument("--pl", type=float, default=122.88, help="RFPLL PL Clock Rate in the platform block, MHz")
+    args = ap.parse_args()
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_bytes(build(args.clk, args.pl))
+    print(f"wrote {args.out}, {args.out.stat().st_size} bytes")

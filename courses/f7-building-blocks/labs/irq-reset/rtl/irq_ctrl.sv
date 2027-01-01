@@ -39,7 +39,7 @@ module irq_ctrl (
 
     axil_bus #(.ADDR_W(8)) bus (.*);
 
-    wire unused = &{1'b0, wr_strb, rd_en, wr_data[31:4]};
+    wire unused = &{1'b0, wr_strb, rd_en, wr_data[31:4], rd_addr[1:0]};
 
     assign wr_err  = |wr_addr[7:3];            // only 0x00 and 0x04 exist
     assign rd_err  = |rd_addr[7:3];

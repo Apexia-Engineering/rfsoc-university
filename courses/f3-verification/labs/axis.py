@@ -45,6 +45,10 @@ class AxisBus:
         return int(self.tdata.value), int(self.tlast.value) if self.tlast is not None else 0
 
 
+def show(beat: tuple[int, int]) -> str:
+    return f"0x{beat[0]:X}{' (last)' if beat[1] else ''}"
+
+
 class AxisSource:
     """Offers beats and keeps offering each one until it is taken. `gap` is the chance of an idle clock."""
 
@@ -107,7 +111,7 @@ class AxisMonitor:
             if offered is not None:
                 assert valid, f"{self.bus.name}: tvalid dropped before the beat was taken"
                 now = self.bus.beat()
-                assert now == offered, f"{self.bus.name}: the beat changed while it waited, from {offered} to {now}"
+                assert now == offered, f"{self.bus.name}: the beat changed while it waited, from {show(offered)} to {show(now)}"
             if self.bus.moved():
                 self.beats.append(self.bus.beat())
                 self.clocks.append(clock)

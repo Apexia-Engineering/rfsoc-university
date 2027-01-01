@@ -18,17 +18,17 @@ module rate_strobe #(
 );
 
   // how far into the next enable, in units of 1/DEN; one bit to spare for the sum
-  logic [$clog2(DEN):0] phase = '0;
+  localparam int W = $clog2(DEN) + 1;
+  logic [W-1:0] phase = '0;
+  wire  [W-1:0] next = phase + W'(NUM);
 
   always_ff @(posedge clk) begin
     strobe <= 1'b0;
     if (rst) phase <= '0;
-    else begin
-      if (phase + NUM >= DEN) begin
-        phase  <= ($clog2(DEN) + 1)'(phase + NUM - DEN);  // keep what is left over, or the rate drifts
-        strobe <= 1'b1;
-      end else phase <= ($clog2(DEN) + 1)'(phase + NUM);
-    end
+    else if (next >= W'(DEN)) begin
+      phase  <= next - W'(DEN);  // keep what is left over, or the rate drifts
+      strobe <= 1'b1;
+    end else phase <= next;
   end
 
 endmodule

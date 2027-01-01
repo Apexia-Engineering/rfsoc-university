@@ -1,0 +1,335 @@
+---
+title: "High-speed digital and the RTL paradigm"
+sidebar_label: "4. The RTL paradigm"
+sidebar_position: 4
+description: Think of a design as registers with a little logic between them, work out how much logic fits in a clock period, and make a slow block fast by pipelining it without breaking it.
+tools: [ghdl, iverilog, cocotb]
+weight: core
+matters: RFSoC designs run at hundreds of megahertz, so how much logic you allow between two registers decides whether a design can work at all, and it is decided when you write the code.
+engineer_review: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import sumVhd from '!!raw-loader!./labs/pipeline/rtl/sum8.vhd';
+import sumSv from '!!raw-loader!./labs/pipeline/rtl/sum8.sv';
+import levelsFig from './figures/levels-fmax.json';
+import pipePuzzle from './exercises/pipe-valid.wave.json';
+
+By the end of this module you can look at a block of HDL and say roughly how fast it can run, before any tool sees it. You will be able to split slow logic with registers, keep the valid bit in step with the data, and recognize the one kind of logic that cannot be split.
+
+**You need:** [module 1](./01-tool-flow.mdx) and the lab `labs/pipeline`. No Vivado needed.
+
+## Registers, and a little logic between them
+
+All the digital logic in an FPGA is one of two things. **<Term>combinational logic</Term>** has no memory: change an input and, a moment later, the output changes. **Registers** have memory and obey one rule: copy the input to the output at the clock edge, and do nothing in between.
+
+<Term>RTL</Term>, register transfer level, is the habit of building everything out of one repeated pattern: a register, some combinational logic, a register. All the registers use the same clock.
+
+```mermaid
+flowchart LR
+  A[Register] --> B[Logic] --> C[Register] --> D[Logic] --> E[Register]
+  K((clock)) -.-> A
+  K -.-> C
+  K -.-> E
+```
+
+Why so strict? Because of what combinational logic does in the middle of a clock period. Its inputs do not all arrive at the same instant, so its output can flick back and forth several times before it settles. Those flicks are called **glitches**, and they are normal. A register makes them harmless: it only looks at the clock edge, when everything has settled. The whole method rests on one promise:
+
+> Everything between two registers settles before the next clock edge.
+
+If the promise holds for every path, the design behaves exactly like its RTL simulation. If it fails for one path, that register can store anything. So "how fast can this run?" has a simple answer: as fast as the slowest path allows.
+
+It also explains some rules that sound arbitrary at first. Never use the output of logic as a clock: a glitch would then be an extra clock edge. Never use it as an asynchronous reset, for the same reason. And register the outputs of every block you write, so that the next person's logic starts from a clean, known moment.
+
+## The budget of one clock period
+
+Follow one piece of data from register to register:
+
+$$
+T \ge t_\text{clk-to-Q} + t_\text{logic} + t_\text{wires} + t_\text{setup} + t_\text{uncertainty} - t_\text{skew}
+$$
+
+The data leaves the first register a little after the clock edge (clock-to-Q), passes through LUTs and wires, and must be steady at the second register a little before its edge (<Term>setup time</Term>). Uncertainty is a safety margin for the clock's own jitter, and skew is the difference in when the two registers see the same edge. [Module 5](./05-fpga-clocks.mdx) explains both.
+
+What is left over is the <Term>slack</Term>. Move the knobs until it makes sense:
+
+<SlackExplorer />
+
+Try this: start with the 307.2 MHz preset and add logic levels until the slack turns negative. Then go back, and raise the delay of one wire instead. In a modern FPGA the wires cost at least as much as the logic. That is why a design's speed depends on where things are placed, and why two levels of logic with long wires can be slower than five with short ones.
+
+### How many logic levels fit?
+
+A **<Term>logic level</Term>** is one LUT in the path, together with the wire that leads to it. Levels are the unit experienced engineers think in, because you can count them in your head.
+
+What does one cost? AMD's methodology guide gives a handle: it says that 500 ps, 15 % of a 300 MHz period, is worth one or two logic levels. So **a level costs 0.25 to 0.5 ns**, wire included, on UltraScale-class parts. The timing tool in this course uses 0.32 ns plus a little for each extra load, near the middle.
+
+Take away the fixed part, about 0.4 ns for clock-to-Q, the first wire, setup, uncertainty and skew, and divide:
+
+| Clock | Period | Levels at 0.5 ns | At 0.35 ns | At 0.25 ns |
+| --- | --- | --- | --- | --- |
+| 100 MHz | 10.000 ns | 19 | 27 | 38 |
+| 200 MHz | 5.000 ns | 9 | 13 | 18 |
+| 307.2 MHz | 3.255 ns | 5 | 8 | 11 |
+| 491.52 MHz | 2.034 ns | 3 | 4 | 6 |
+| 614.4 MHz | 1.627 ns | 2 | 3 | 4 |
+
+Remember one row, the one for your clock. At 307.2 MHz: **five levels is comfortable, eight needs luck, more than eleven will not happen.**
+
+<Plot data={levelsFig} alt="Highest clock against number of logic levels for three costs per level, with the clock buffer limit at 667 MHz" caption="Computed from the budget above, not measured. With no logic at all, the arithmetic promises more than 2 GHz. The clock network stops you long before that." />
+
+<Limits id="f6-logic-levels" />
+
+<NumericAnswer
+  id="f6-levels-count"
+  title="Count the levels"
+  prompt="A 64-bit register is compared with a constant, using 6-input LUTs. The result is one bit. How many logic levels does the comparison need, at least?"
+  answer={3}
+  tolerance={0.1}
+  unit="levels"
+  traps={[
+    {value: 64, why: "The bits are compared in parallel, not one after another."},
+    {value: 2, why: "Two levels of 6-input LUTs can only look at 6 × 6 = 36 bits. You have 64."},
+    {value: 11, why: "That is the number of LUTs in the first level: 64 / 6, rounded up. They all work at the same time, so they count as one level."},
+  ]}
+  explain="Each 6-input LUT checks 6 bits, so one level reduces 64 bits to 11 partial results. A second level reduces 11 to 2, and a third combines those. In general n levels can look at 6^n bits: 6, 36, 216. Carry chains can do it with fewer, which is why tools often use them for wide compares."
+/>
+
+That answer contains the trick for estimating any logic: **how many input bits does this one output bit depend on?** Up to 6 is one level, up to 36 is two, up to 216 is three. Adders are the exception. They have a dedicated carry chain that is far faster than LUTs, so an addition costs about one level plus a very small amount for each extra bit.
+
+## Pipelining: more registers, same work
+
+When logic does not fit, split it. Put a register in the middle, do half the work in one clock and half in the next. That is <Term>pipelining</Term>.
+
+| | Before | After one split |
+| --- | --- | --- |
+| Logic between registers | All of it | Half, if you split it well |
+| Highest clock | f | Up to nearly 2f |
+| <Term>Latency</Term> | 1 clock | 2 clocks |
+| <Term>Throughput</Term> | One result per clock | One result per clock |
+
+The last row is the important one. A new input still goes in on every clock, and a new result still comes out on every clock. Each result is just a little older. For sample streams that is free: nobody notices whether a spectrum is 13 ns late.
+
+Two rules make it work.
+
+**1. Everything that belongs together must be delayed together.** If the data takes two more clocks, its valid bit, its channel number and its end-of-frame marker must take two more clocks as well. Forgetting this is the most common pipelining bug there is. Draw it once by hand:
+
+<WaveDraw puzzle={pipePuzzle} />
+
+**2. A register moved is a register to check.** Splitting between two layers of an adder tree is safe. Splitting *inside* a loop is not, as you will see below.
+
+<GutCheck
+  id="f6-gut-shifted-results"
+  title="All the right numbers"
+  ask="You pipelined a block and its test now fails. Is the arithmetic wrong?"
+  call="wrong"
+  callWhy={{
+    believe: "Results 0 to 6 all differ from what was expected, so something is broken. The question is what.",
+    check: "You can already see the cause in the table. Look down the two columns for the same numbers.",
+  }}
+  reasonPrompt="What is actually wrong?"
+  reasons={[
+    {text: "The adders overflow", why: "Overflow gives numbers that are off by a power of two. These are exactly right, in the wrong rows."},
+    "The results are correct but two rows late: the valid bit has two registers fewer than the data",
+    {text: "The reset is released too early", why: "That would spoil the first results and then recover. This offset stays for ever."},
+  ]}
+  reason={1}
+  tell="Before you debug the math, slide one column against the other. If the same numbers appear shifted, the math is fine and the delay is wrong. Count: two rows late means two missing registers on the valid path."
+>
+
+```text
+  result    got     expected
+     0         0     43810
+     1         0    -13063
+     2     43810    -35796
+     3    -13063    107461
+     4    -35796     23280
+     5    107461    105225
+     6     23280     25756
+```
+
+Output of the lab's pipelined design with its `LATENCY` setting left at the old value.
+
+</GutCheck>
+
+### The loop you cannot split
+
+Some logic feeds its own result back in:
+
+```systemverilog
+always_ff @(posedge clk) acc <= acc + x;     // an accumulator
+```
+
+The next addition needs the result of this one. Put a register in the middle of the adder and the result is not ready in time, so the accumulator adds to an old value and computes something else. **A feedback loop has to finish in one clock.** Retiming tools cannot help, because moving registers around a loop never changes how many are in it.
+
+So loops set the speed limit of a design: counters, accumulators, state machines, and anything of the form "the next value depends on this value". Keep them small. The usual ways out are to make the loop simpler, such as a shorter counter or a decision made one clock earlier; or to let several independent streams take turns in the same loop, so that each has more than one clock to finish.
+
+<Quiz
+  id="f6-pipeline-which"
+  title="Can it be pipelined?"
+  questions={[
+    {
+      prompt: "Which of these can be split with a register without changing the results, apart from their delay?",
+      choices: [
+        "A 16-tap filter that computes each output from the last 16 inputs",
+        {text: "`count <= count + step` with a 48-bit count", why: "The next count needs this count. That is a loop."},
+        "A multiply followed by a rounding step",
+        {text: "A state machine whose next state depends on a 200-input condition on the current state", why: "The path through the condition back to the state register is a loop. You can pipeline the inputs of the condition, but not the loop itself."},
+      ],
+      answer: [0, 2],
+      explain: "The filter and the multiplier only look at inputs, so data flows one way and can be registered anywhere, as long as everything beside it is delayed too. The other two feed their result back.",
+    },
+  ]}
+/>
+
+## Lab: an eight-input adder at 491.52 MHz
+
+`sum8` adds eight samples on every clock, which is what the first step of a decimator does when a converter delivers eight samples at a time. The starter is correct and has one big flaw: all seven additions sit between two registers.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/pipeline/rtl/sum8.vhd">{sumVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/pipeline/rtl/sum8.sv">{sumSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd ~/rfsoc-university/courses/f6-fpga-engineering/labs/pipeline
+make report          # slack and worst path (add HDL=sv for SystemVerilog)
+```
+
+The worst path of the starter reads:
+
+```text
+Slack (VIOLATED): -0.211 ns
+  Source:       a_reg[5][12]/C  (clock clk)
+  Destination:  sum_reg[16]/D  (clock clk)
+  Requirement:  2.034 ns
+  Data path:    2.130 ns  (logic 0.840 ns, 39%; route 1.290 ns, 61%)
+  Logic levels: 7  (CARRY4=2 LUT3=2 LUT4=2 LUT5=1)
+```
+
+Seven levels where the table above allows three to six. The data path alone is longer than the clock period, so no amount of luck in placement can save it.
+
+Your job: build a **tree**. Add the inputs in pairs and register the four sums. Add those in pairs and register the two sums. Add the last two. Update `LATENCY` so that the valid bit keeps step. Before you run it, predict what it costs:
+
+<NumericAnswer
+  id="f6-sum8-regs"
+  title="What will it cost?"
+  prompt="The tree has four register stages: 8 inputs of 16 bits, 4 sums of 17 bits, 2 sums of 18 bits, and the 19-bit result, plus 4 valid bits. How many flip-flops is that?"
+  answer={255}
+  tolerance={0.1}
+  unit="flip-flops"
+  traps={[
+    {value: 251, why: "You left out the four valid bits."},
+    {value: 149, why: "That is the starter: 128 for the inputs, 19 for the result, 2 valid bits. Add the two middle layers."},
+    {value: 247, why: "You gave every sum 16 or 17 bits. Each layer grows by one bit, because adding two numbers of n bits can need n + 1."},
+  ]}
+  explain="128 + 4 × 17 + 2 × 18 + 19 + 4 = 128 + 68 + 36 + 19 + 4 = 255. The starter had 149."
+/>
+
+Then make it pass:
+
+```bash
+make test
+```
+
+Two tests run. The first checks every sum against Python, with and without gaps, and accepts any latency as long as the valid bit is honest. The second wants a slack of zero or more at 491.52 MHz. Both starters fail the second.
+
+<GutCheck
+  id="f6-gut-fewer-luts"
+  title="More registers, fewer LUTs"
+  ask="You only added registers, and the LUT count went down by a third. Did synthesis drop something?"
+  call="believe"
+  callWhy={{
+    wrong: "Every sum was compared with the Python model and passed, and the register count is exactly what you predicted.",
+    check: "You have two checks already: the tests pass and the register count matches your estimate to the last flip-flop.",
+  }}
+  reasons={[
+    "Without registers in the way, the tool built one wide structure to save time and paid for it in LUTs; the tree is a handful of plain adders",
+    {text: "Registers can replace LUTs", why: "A register stores. It cannot add. The logic changed shape because the problem changed shape."},
+    {text: "LUT counts are estimates and vary by this much from run to run", why: "Run it again and you get the same number. Synthesis is repeatable."},
+  ]}
+  reason={0}
+  tell="When a count surprises you, compare it with what the function needs. Four additions of 16 bits, two of 17 and one of 18, at one LUT per bit, is 116 LUTs. So 116 is exactly what the job costs, and 167 was the price of doing it all in one clock."
+>
+
+| `sum8` | Registers | LUTs | Highest clock by this tool |
+| --- | --- | --- | --- |
+| Starter, SystemVerilog | 149 | 167 | 445 MHz |
+| Tree, SystemVerilog | 255 | 116 | 1036 MHz |
+
+From `make report`, before and after.
+
+</GutCheck>
+
+That last column needs a comment before you put it in a presentation:
+
+<GutCheck
+  id="f6-gut-1036-mhz"
+  title="A gigahertz"
+  ask="The tree's worst path allows 1036 MHz. Can you tell your team that the block runs at 1 GHz?"
+  call="wrong"
+  callWhy={{
+    believe: "The path between the registers might be that fast. The clock network that feeds them is not.",
+    check: "There is nothing to measure: the data sheet gives a hard limit, and this is far above it.",
+  }}
+  reasons={[
+    {text: "The tool's delays are not exact", why: "True, but even perfect delays would not change the answer. The limit is not in the logic."},
+    "No clock buffer in the chip can carry it: 667 MHz in the -1 grade, 775 MHz in the -2 grade",
+    {text: "Such a small block cannot be fast", why: "Small blocks are the fast ones. That is why this number is so high."},
+  ]}
+  reason={1}
+  tell="Know the ceiling of your chip by heart. In an RFSoC's -1 grade, the global clock buffers stop at 667 MHz, and block RAM and DSP slices at 645 MHz with all their registers on. Any Fmax above that describes the logic, not the design."
+>
+
+```text
+  Clock            Period(ns)  Freq(MHz)   WNS(ns)  Fmax(MHz)
+  clk                   3.255    307.220     2.290     1036.3
+```
+
+</GutCheck>
+
+## Registers are cheap. Use them early
+
+An UltraScale+ <Term>CLB</Term> has eight LUTs and sixteen registers, so there are two registers for every LUT, and most designs never use them all. Add pipeline stages where data crosses from one block to another, at the input and output of every memory and multiplier, and after any wide decision. It costs little while you write the code. Later, when other blocks depend on your latency, it costs a redesign.
+
+There is a limit on the other side. AMD's guide warns that a design with far more registers than LUTs gets harder to pack and route. A path with zero levels of logic is fine as a bridge across the chip, and wasteful as a habit.<FieldNote>Ask "what is the latency of this block?" in a design review. If the author answers with a number, the pipelining was planned. If the answer is "it depends", look for the valid bit, because that is what will break.</FieldNote>
+
+<Ask id="f6-ask-pipeline" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/pipeline`, and you predicted 255 registers.
+- [ ] You can say how many logic levels fit at 307.2 MHz without looking it up.
+- [ ] You can explain why an accumulator cannot be pipelined the way an adder tree can.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `the data and its valid bit are not in step` | `LATENCY` does not match the number of register stages | Count the registers from `x` to `sum`, and set `LATENCY` to that |
+| Large negative inputs give wrong sums | A sum was made unsigned, or extended with zeros | Keep everything `signed`, and grow each layer by one bit |
+| Timing still fails after the split | Two additions are left in one stage | `make report` and look at the source and destination of the worst path |
+| `in_valid` and `out_valid` counts differ | A stage only moves when the input is valid | Let the data registers run on every clock. Only the valid bit decides what counts |
+
+## What to remember
+
+- Registers with a little logic between them, all on one clock. That is RTL.
+- A level costs 0.25 to 0.5 ns with its wire. At 307.2 MHz, five is comfortable and eight is risky.
+- Count the input bits of one output bit: 6 per level, 36 in two, 216 in three. Adders use carry chains and do better.
+- Pipelining adds latency and keeps throughput. Delay the valid bit by the same number of clocks.
+- Right numbers in the wrong rows mean a delay mistake, not a math mistake.
+- Feedback loops must finish in one clock, so keep them small.
+
+<Sources
+  from={{}}
+  note={<>AMD UG949, <i>UltraFast Design Methodology Guide</i> (500 ps as one or two logic levels, register slices at hierarchy boundaries, pipelining advice, the LUT to register ratio); DS926 (clock buffer, block RAM and DSP maximum frequencies); UG574, <i>CLB User Guide</i> (eight LUTs and sixteen registers in a CLB).</>}
+/>

@@ -16,7 +16,7 @@ entity peak_meter is
   );
   port (
     clk        : in    std_logic;
-    rst        : in    std_logic; -- synchronous, active high
+    rst        : in    std_logic;                            -- synchronous, active high
     valid      : in    std_logic;
     x          : in    std_logic_vector(WIDTH - 1 downto 0); -- signed
     peak       : out   std_logic_vector(WIDTH - 1 downto 0); -- unsigned

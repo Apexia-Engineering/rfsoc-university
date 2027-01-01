@@ -143,7 +143,7 @@ def open_overlay(bitfile: str = "capture.bit", nco_mhz: float = 1228.8):
     ol = BaseOverlay(bitfile)                   # the capture overlay is the base overlay with one channel changed
     ol.init_rf_clks()                           # before anything that runs on a converter clock
     path = ol.radio.receiver.capture            # the first touch of `radio` restarts and sets up the tiles
-    block = ol.radio.rfdc.adc_tiles[2].blocks[1]
+    block = ol.radio.rfdc.adc_tiles[2].blocks[1]    # ADC_A: tile 226 block 1, receiver channel 3
     block.NyquistZone = 1
     block.MixerSettings = {
         "CoarseMixFreq": xrfdc.COARSE_MIX_BYPASS,

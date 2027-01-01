@@ -1,0 +1,248 @@
+---
+title: "Ubuntu fixes before installing"
+sidebar_label: "2. Ubuntu fixes"
+sidebar_position: 2
+description: Give Ubuntu the one old library AMD's tools need, run AMD's own dependency script, and learn to read the loader errors that a missing library causes.
+tools: [vivado, vitis]
+weight: useful
+matters: The most common first-day failure on Ubuntu is an installer that hangs at the end, and this page is how you avoid it and how you recognise it.
+engineer_review: pending
+tool_check: pending
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import demo from '!!raw-loader!./labs/host-check/loader-demo/demo.sh';
+
+By the end of this module Ubuntu has the libraries Vivado and Vitis need, and you can read a "shared libraries" error and know what it wants. That second skill outlives this course: every engineer who runs licensed tools on Linux meets these messages.
+
+**You need:** Ubuntu from the list in [module 1](./01-host-requirements.mdx) and `sudo` rights. On Red Hat, AlmaLinux or Rocky, do only step 2. On Windows, go to [module 3](./03-unified-installer.mdx).
+
+## Why a new Ubuntu needs an old library
+
+A Linux program does not contain everything it uses. It holds a list of **shared libraries**, each with a name that ends in a version, and the **loader** finds them when the program starts. The number is a promise: everything built for `libtinfo.so.5` keeps working with any file of that name. When the library changes in a way that could break programs, its number goes up.
+
+AMD's tools ask for `libtinfo.so.5`, a small library for controlling text terminals. Ubuntu moved on to `libtinfo.so.6` years ago. AMD's installation guide says so in one line: Ubuntu needs `libtinfo.so.5`. If it is missing, the loader refuses to start the program that wants it:
+
+```text
+error while loading shared libraries: libtinfo.so.5: cannot open shared object file: No such file or directory
+```
+
+Read that line from the middle outwards. The name is what is missing. What comes before it is the program that asked. Everything else is always the same.
+
+<Quiz
+  id="s2-soname"
+  title="What the number means"
+  questions={[
+    {
+      prompt: "Your system has `libtinfo.so.6.4`. A program wants `libtinfo.so.5`. Why does the loader not simply use the newer one?",
+      choices: [
+        {text: "Because the file is in the wrong folder", why: "The loader did search the right folders. It looks for the exact name, and there is no file with it."},
+        "Because the 5 in the name promises one set of functions and the 6 another, and the loader cannot know whether this program would survive the change",
+        {text: "Because version 6 is 64-bit and version 5 was 32-bit", why: "Both exist for 64-bit systems. The number is about the library's interface."},
+      ],
+      answer: 1,
+      explain: "The number in `lib….so.N` only changes when old programs might break. Refusing is the safe choice: a clear error now is better than a strange crash later.",
+    },
+  ]}
+/>
+
+## Step 1. Install the old library
+
+<Tabs groupId="ubuntu">
+<TabItem value="2404" label="Ubuntu 24.04" default>
+
+Ubuntu 24.04 no longer carries the package. `sudo apt install libtinfo5` says `E: Unable to locate package libtinfo5`. Ubuntu 22.04 still has it, and the package depends only on the C library, so the 22.04 file installs cleanly on 24.04:
+
+1. Open [packages.ubuntu.com/jammy/amd64/libtinfo5/download](https://packages.ubuntu.com/jammy/amd64/libtinfo5/download) and download the `.deb` file for amd64.
+2. Install it. The `./` matters: it tells `apt` that this is a file and not a package name.
+
+```bash
+cd ~/Downloads
+sudo apt install ./libtinfo5_*_amd64.deb
+```
+
+</TabItem>
+<TabItem value="2204" label="Ubuntu 22.04">
+
+```bash
+sudo apt update
+sudo apt install libtinfo5
+```
+
+</TabItem>
+</Tabs>
+
+Then ask the loader, not the package manager:
+
+```bash
+ldconfig -p | grep libtinfo
+```
+
+You want one line for `libtinfo.so.5` beside the one for `libtinfo.so.6`. `python3 host_check.py` from module 1 now says OK for it too.
+
+### The shortcut people will tell you about
+
+Many guides link the new file to the old name instead: `sudo ln -s libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5`. It often works. It is worth knowing why it sometimes does not, because it teaches you how the loader thinks.
+
+`labs/host-check/loader-demo/demo.sh` builds two tiny programs that want `libtinfo.so.5`. They differ in one thing: the second was built against a library that labels its functions with a version, as Ubuntu's own `libtinfo5` does. Then it tries each program with no library and with a link:
+
+```text
+no libtinfo.so.5, plain program: ./plain: error while loading shared libraries: libtinfo.so.5: cannot open shared object file: No such file or directory
+a link to version 6, plain program: runs
+no libtinfo.so.5, versioned program: ./versioned: error while loading shared libraries: libtinfo.so.5: cannot open shared object file: No such file or directory
+a link to version 6, versioned program: ./versioned: link/libtinfo.so.5: version `NCURSES_TINFO_5.0.19991023' not found (required by ./versioned)
+```
+
+So a link helps a program that asks for no particular version, and fails for one that does. With the real 22.04 package, both programs run. Which kind is a given AMD program? You would have to look inside each one, so install the real library and stop wondering.<FieldNote>The same reasoning applies to every "just symlink it" answer you find in a forum. Ask two questions: does the program name a symbol version, and did any function it uses change? If you cannot answer, use the real file.</FieldNote>
+
+<GutCheck
+  id="s2-gut-link-and-still-fails"
+  title="The link is there and it still fails"
+  ask="A colleague reads this and says: 'The library is still missing, so the link did not work.' Is that right?"
+  call="wrong"
+  callWhy={{believe: "Look again at what the loader could not find. It names a file it has already opened.", check: "The line says everything you need. Compare it with the 'cannot open shared object file' message above."}}
+  reasonPrompt="What does the message really say?"
+  reasons={[
+    "The loader opened the file, then looked inside it for a labelled version of a function and did not find that label",
+    {text: "The link points to a folder that does not exist", why: "Then the message would be 'cannot open shared object file'."},
+    {text: "The program is 32-bit", why: "The loader skips libraries of the wrong size and reports the file as missing."},
+  ]}
+  reason={0}
+  tell="Two messages, two different problems. 'Cannot open' means no such file. 'Version … not found' means the file is there and is the wrong one. Reinstalling or relinking will not help the second: you need the library the program was built for."
+>
+
+```text
+./versioned: link/libtinfo.so.5: version `NCURSES_TINFO_5.0.19991023' not found (required by ./versioned)
+```
+
+</GutCheck>
+
+## Step 2. Run AMD's own script
+
+`libtinfo` is only the famous one. AMD ships a script, **`installLibs.sh`**, that installs the packages its tools use on your distribution. It sits in the top folder of the unpacked installer, so run it **before** the installation if you can:
+
+```bash
+cd <the unpacked installer folder>
+sudo ./installLibs.sh
+```
+
+If you use the <Term>web installer</Term>, unpack it first instead of running it. The options below come from AMD's guide: keep the files, run nothing, and put them in a folder you name.
+
+```bash
+./FPGAs_AdaptiveSoCs_Unified_<version>_Lin64.bin --keep --noexec --target ~/amd/webinstaller
+cd ~/amd/webinstaller
+sudo ./installLibs.sh
+```
+
+After an installation there is a copy in `<install folder>/<version>/Vivado/scripts` or `<install folder>/<version>/Vitis/scripts`.
+
+Read what it prints. AMD's own instructions say to install anything it reports as missing by hand, and give `zip` as an example: some Vitis tools need it and the script does not install it. So:
+
+```bash
+sudo apt install zip unzip
+```
+
+One reported problem with the 2026.1 installer is worth a line: its `installLibs.sh` had Windows line endings, and `bash` stopped with `$'\r': command not found`. If you see that, `sed -i 's/\r$//' installLibs.sh` removes them.
+
+<Parsons
+  id="s2-ubuntu-order"
+  title="Put the work in order"
+  prompt="Ubuntu 24.04, single-file download. Put the steps in order. One of them does not belong."
+  lines={[
+    "python3 host_check.py",
+    "tar -xf FPGAs_AdaptiveSoCs_*.tar",
+    "sudo apt install ./libtinfo5_*.deb",
+    "sudo ./installLibs.sh",
+    "./xsetup",
+  ]}
+  distractors={[{text: "export LD_LIBRARY_PATH=/tools/Xilinx", why: "The tools set their own library path when you source settings64.sh. Setting one for your whole account makes other programs load AMD's libraries by mistake."}]}
+  swappable={[[1, 2]]}
+  explain="Check first, because it is free. Unpack, get the old library, let AMD's script add the rest, and only then start the installer. The two in the middle can swap."
+/>
+
+## Step 3. Know the frozen installer
+
+When the library is missing, the installer itself often does not say so. It copies everything, reaches its last step, shows **Generating installed device list**, and stays there. Nothing fails. It waits for a helper program that died with the loader error above, where you could not see it.
+
+<GutCheck
+  id="s2-gut-frozen-installer"
+  title="Forty minutes at the last step"
+  ask="Is this installer still working?"
+  call="wrong"
+  callWhy={{believe: "Work leaves traces. A process that uses no processor and writes nothing to disk for forty minutes is not working.", check: "You have checked already: the table is the check. Now act on it."}}
+  reasons={[
+    "It uses no processor time and writes nothing, so it is waiting for something that will not come",
+    {text: "Forty minutes is always too long", why: "A slow disk can make an honest step that long. Time alone proves nothing; activity does."},
+    {text: "The progress bar has not moved", why: "Progress bars are guesses. Many honest installers sit at 99% while they work."},
+  ]}
+  reason={0}
+  tell="Never judge a long step by its progress bar. Open a second terminal and run top. Busy means wait. Idle means it is stuck, and for this installer on Ubuntu the first suspect is libtinfo.so.5."
+>
+
+| What you look at | What it shows (an example) |
+| --- | --- |
+| The installer window | Final Processing: Generating installed device list |
+| Time at this step | 40 minutes |
+| `top`, the installer's `java` process | 0.0 % CPU |
+| `iostat` or the disk light | No writes |
+
+</GutCheck>
+
+To recover: stop the installer, delete the half-made folder for that version (for example `/tools/Xilinx/2026.1`), do steps 1 and 2, and install again. A half-finished installation is not worth repairing.
+
+<Quiz
+  id="s2-ldlibrarypath"
+  title="A tempting fix"
+  questions={[
+    {
+      prompt: "A forum answer says to add `export LD_LIBRARY_PATH=/tools/Xilinx/…/lib/lnx64.o` to `~/.bashrc`. The error goes away. What is the cost?",
+      choices: [
+        {text: "None, the loader only uses it when a library is missing", why: "It is the other way round: these folders are searched before the system's own."},
+        "Every other program you start also loads AMD's copies of common libraries first, and some of them will fail in odd ways weeks later",
+        {text: "Vivado starts more slowly", why: "You would not notice. The trouble is with the programs that are not Vivado."},
+      ],
+      answer: 1,
+      explain: "AMD's tools bring their own copies of many libraries. Inside their own start scripts that is fine. In your login shell it is a trap. If you ever see git or Python complain about a library under /tools/Xilinx, look for exactly this line.",
+    },
+  ]}
+/>
+
+<Ask id="s2-ask-missing-library" />
+
+## Check your work
+
+- [ ] `ldconfig -p | grep libtinfo.so.5` prints a line.
+- [ ] `host_check.py` has no FAIL left except, perhaps, the disk.
+- [ ] You ran the loader demo and can say which of its four lines surprised you.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `E: Unable to locate package libtinfo5` | Ubuntu 24.04 has no such package | Use the 22.04 `.deb`, step 1 |
+| `E: Unsupported file libtinfo5_...deb given on commandline` | The `./` in front of the file name is missing | `sudo apt install ./libtinfo5_...deb` |
+| `$'\r': command not found` from `installLibs.sh` | The script has Windows line endings | `sed -i 's/\r$//' installLibs.sh`, then run it again |
+| The installer hangs at **Generating installed device list** | A helper program could not load `libtinfo.so.5` | Stop it, delete the unfinished folder, do steps 1 and 2, install again |
+| `version ... not found (required by ...)` | A link to a newer library stands in for the old one | Remove the link and install the real package |
+
+<details>
+<summary>The demo: <code>labs/host-check/loader-demo/demo.sh</code></summary>
+
+<CodeBlock language="bash" title="labs/host-check/loader-demo/demo.sh">{demo}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Ubuntu needs `libtinfo.so.5` for AMD's tools. Install the real package, and prefer it to a link.
+- Run `installLibs.sh` from the unpacked installer before you install, and read what it prints.
+- "Cannot open" means the file is missing. "Version not found" means it is the wrong file.
+- Judge a long step by what the process is doing, not by its progress bar.
+- Never put a tool's library folder in `LD_LIBRARY_PATH` for your whole account.
+
+<Sources
+  from={{}}
+  note={<>AMD UG973, <a href="https://docs.amd.com/r/2026.1-English/ug973-vivado-release-notes-install-license/Supported-Operating-Systems">Supported Operating Systems</a> (the libtinfo.so.5 note, answer record 76616) and <a href="https://docs.amd.com/r/2026.1-English/ug973-vivado-release-notes-install-license/Checking-Required-Libraries">Checking Required Libraries</a>. AMD UG1742, <a href="https://docs.amd.com/r/2026.1-English/ug1742-vitis-release-notes/Installing-the-Vitis-Software-Platform">Installing the Vitis Software Platform</a> (the script and the zip note). The stuck installer and its cure: <a href="https://toulouse-embedded-accel.github.io/HEAT/notes/vitis-installer-freeze">HEAT project notes</a>. The line-ending problem: Whitney Knitter, <a href="https://www.hackster.io/whitney-knitter/amd-fpga-tools-2026-1-install-on-ubuntu-56de98">AMD FPGA Tools 2026.1 Install on Ubuntu</a>. The package checks and the loader demo were run on Ubuntu 24.04.</>}
+/>

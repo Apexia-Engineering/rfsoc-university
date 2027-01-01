@@ -1,0 +1,372 @@
+---
+title: "Filter design and bit-true models in Python"
+sidebar_label: "8. Filter design and bit-true models"
+sidebar_position: 8
+description: Turn a requirement into an FIR filter, find out how many coefficient bits it needs, write a model that matches the hardware to the last bit, and freeze test vectors that catch real mistakes.
+tools: [ghdl, iverilog, cocotb]
+weight: core
+matters: The gap between a filter that works in SciPy and one that works in an FPGA is word length and rounding, and a bit-true model is how teams close it.
+engineer_review: pending
+rfsoc_book:
+  chapters: [4]
+  notebooks: [B4]
+  note: The book's notebook B4 designs filters interactively and shows pole-zero and impulse response views this page skips.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import designpy from '!!raw-loader!./labs/filter-model/design_fir.py';
+import firsv from '!!raw-loader!./labs/filter-model/rtl/fir_sym.sv';
+import words from './figures/m08-word-lengths.json';
+
+By the end of this module you can take a sentence such as "keep 120 MHz and lose the rest", turn it into coefficients, say how many bits those coefficients need, and write a Python model whose every output equals the hardware's, bit for bit. Then you freeze a small set of test vectors that the model and the hardware must both pass from then on.
+
+**You need:** rounding and saturation from [module 1](./01-number-formats.mdx), the FIR structures of this course, and Python with NumPy and SciPy.
+
+## From a sentence to four numbers
+
+A filter specification is four numbers plus the sample rate:
+
+- the **<Term>passband</Term> edge**: the highest frequency you must keep,
+- the **<Term>stopband</Term> edge**: where the filter must have done its job,
+- the **ripple**: how much the gain may vary in the passband, in dB,
+- the **attenuation**: how far down the stopband must be, in dB.
+
+They come from the signal and from what happens next, not from habit. Take the example we use all through this page. A complex stream at 307.2 MSPS will be decimated by 2, to 153.6 MSPS. You want to keep the middle 80 % of the new band, ±61.44 MHz. After <Term>decimation</Term>, a frequency $f$ lands on $f - 153.6$ MHz, so:
+
+- Anything above 76.8 MHz, half the new rate, folds back into the output. If the stopband starts at 76.8, nothing folds anywhere.
+- If you only care about the ±61.44 MHz you keep, you can wait longer. The band that folds onto it starts at $153.6 - 61.44 = 92.16$ MHz.
+
+Our spec takes the strict choice: **pass 0 to 61.44 MHz within ±0.05 dB, stop from 76.8 MHz by at least 70 dB.** The 70 dB says that a signal as strong as yours, sitting just outside, is allowed to leak in 70 dB down.
+
+### How many taps?
+
+The cost of a filter is set by how sharp its corner is. fred harris gives a rule good enough to plan with:
+
+$$
+N \approx \frac{A}{22\,\Delta f / f_s}
+$$
+
+$A$ is the attenuation in dB and $\Delta f$ is the gap between the two edges, the **<Term>transition band</Term>**. Here $\Delta f = 15.36$ MHz, which is 0.05 of the sample rate, so $N \approx 70 / 1.1 = 64$ <Term>taps</Term>.
+
+Two things follow from this formula and both matter at design reviews. Attenuation is cheap: 10 dB more costs 9 taps here. Sharpness is expensive: halve the gap and the taps double. The passband width does not appear at all.
+
+<NumericAnswer
+  id="f4-filter-taps-relaxed"
+  title="What does the strict choice cost?"
+  prompt="Let the stopband start at 92.16 MHz instead of 76.8 MHz, and keep everything else. About how many taps does the rule give?"
+  answer={31.8}
+  tolerance={1.5}
+  unit="taps"
+  traps={[
+    {value: 64, why: "That is the strict version. The gap is now 92.16 − 61.44 = 30.72 MHz, twice as wide."},
+    {value: 53, why: "You used 92.16 over 76.8. Only the gap between the edges matters, not where the edges are."},
+  ]}
+  explain="30.72 / 307.2 = 0.1, and 70 / (22 × 0.1) = 31.8. A 33-tap design does meet −70 dB from 92.16 MHz. Half the multipliers, for letting signals fold into the 20 % of the output band that you throw away anyway. Ask that question before you build the sharp one."
+/>
+
+## Design it, then measure it
+
+The **Parks-McClellan** method, `remez` in SciPy, spreads the error evenly over both bands, which gives the fewest taps for a given spec:
+
+```python
+from scipy import signal
+h = signal.remez(65, [0, 61.44, 76.8, 153.6], [1, 0], weight=[1, 20], fs=307.2)
+```
+
+The `weight` says how to split the error between the bands. `[1, 20]` makes the stopband error 20 times smaller than the passband error. Without it both bands get the same error, and you would pay for a passband far flatter than you need.
+
+Now measure what you got. `remez` does not promise to meet your spec. It gives the best filter of that length, and the best may not be good enough:
+
+```bash
+cd ~/rfsoc-university/courses/f4-dsp-for-fpgas/labs/filter-model
+python3 design_fir.py
+```
+
+```text
+65 taps, largest 0.442, sum of magnitudes 1.985
+floating point           passband -0.040 to +0.040 dB   stopband  -72.8 dB   meets the spec
+12 bits, 11 fraction     passband -0.054 to +0.045 dB   stopband  -48.9 dB   FAILS
+12 bits, 12 fraction     passband -0.052 to +0.044 dB   stopband  -57.8 dB   FAILS
+14 bits, 14 fraction     passband -0.041 to +0.041 dB   stopband  -64.3 dB   FAILS
+16 bits, 15 fraction     passband -0.040 to +0.041 dB   stopband  -67.4 dB   FAILS
+16 bits, 16 fraction     passband -0.040 to +0.040 dB   stopband  -70.6 dB   meets the spec
+18 bits, 18 fraction     passband -0.040 to +0.040 dB   stopband  -72.2 dB   meets the spec
+```
+
+The rule said 64 and we needed 65. The other common way, a windowed sinc (`firwin` with a Kaiser window), needs 89 taps for the same spec, because it makes the passband and stopband errors equal whether you want that or not.<FieldNote>Filters with an odd number of taps and mirror symmetry delay every frequency by the same whole number of samples, (N − 1) / 2. That makes them easy to line up with other paths, so many engineers round up to an odd length without thinking about it. For a half-band filter the length should also be 3 more than a multiple of 4, or the two end taps are zero.</FieldNote>
+
+The rest of that table is the subject of the next section.
+
+## Coefficient bits set the stopband
+
+Rounding a coefficient moves it by up to half a step. Call the step $2^{-F}$, where $F$ is the number of fraction bits. The rounded filter is the perfect filter plus a second filter made only of the errors, and the two outputs add. So the stopband cannot be lower than the response of the error filter.
+
+How big is that? Each error is like noise with an RMS of $2^{-F}/\sqrt{12}$, and $N$ of them add in power:
+
+$$
+E_\text{rms} \approx \sqrt{\frac{N}{12}}\; 2^{-F}
+$$
+
+For 65 taps and $F = 12$ that is $2.33 \times 2^{-12}$, or −65 dB on average over frequency. Peaks stand 5 to 10 dB above the average. In this design the rounding error peaks at −56.5 dB, and the finished stopband reads −57.8 dB where the spec wants −70.
+
+<Plot data={words} alt="Gain of the 65-tap filter against frequency. In floating point the stopband ripples evenly at minus 73 dB. With 12-bit coefficients it is uneven and reaches minus 58 dB, above the minus 70 dB line." caption="The same filter before and after rounding. The passband hardly changes. The stopband is where small errors show, because there they are compared with nothing." />
+
+### Use the whole word
+
+Look at the two 12-bit rows in the table: −48.9 and −57.8 dB. The word length is the same. The difference is where the binary point sits. The largest coefficient is 0.442. In a format with 11 fraction bits, 0.442 becomes 905, and a 12-bit word reaches 2047. The top bit is never used. Put the point one place to the left, and the same coefficient becomes 1811. Every error is halved, for free. The only thing that changes in the hardware is that you shift the result by 12 instead of 11.
+
+The same thing happens with 16 bits, and there it decides the matter: the habit of writing coefficients as Q1.15 fails this spec, and the right scaling passes it.
+
+### How many bits do I need?
+
+Turn the error formula round. Ask for the peak error to be 10 dB below the stopband you want, so it costs you at most a couple of dB, and allow 8 dB for peak over RMS:
+
+$$
+F \approx \frac{A + 18 + 10\log_{10}(N/12)}{6.02}
+$$
+
+For 70 dB and 65 taps, $F \approx (70 + 18 + 7.3)/6.02 = 15.8$, so 16 fraction bits. The table agrees. Then take as many bits as you need on top so the largest coefficient fits. This is a planning rule. The measurement is what counts, and it takes a second.
+
+<NumericAnswer
+  id="f4-filter-coef-bits"
+  title="Bits for a deeper filter"
+  prompt="A 100-tap filter must reach 90 dB. Its largest coefficient is 0.2. Roughly how many fraction bits do the coefficients need?"
+  answer={19.5}
+  tolerance={0.6}
+  unit="bits"
+  traps={[
+    {value: 15, why: "90 / 6.02 is the noise of one rounded number. A hundred of them add up, and peaks stand above the average."},
+    {value: 18, why: "You left out 10 log10(100/12) = 9.2 dB for the number of taps."},
+  ]}
+  explain="(90 + 18 + 9.2) / 6.02 = 19.5, so 20 fraction bits. With the largest coefficient at 0.2, the top two bits after the sign are unused: 0.2 × 2²⁰ = 209,715 needs 19 bits with its sign. That is one more than the 18-bit port of a DSP48E2, so put the coefficient on the 27-bit side and the data on the 18-bit side."
+/>
+
+<GutCheck
+  id="f4-gut-more-taps"
+  title="The fix that did not fix it"
+  call="believe"
+  callWhy={{
+    check: "Work out the error floor for 12 fraction bits and 129 taps with the formula above, then look at the last row again.",
+    wrong: "It looks wrong, because more taps make a better filter. They do on paper. What is rounded to 12 bits is not that filter.",
+  }}
+  reasons={[
+    "The stopband is set by the coefficient bits, and more taps add more rounding errors",
+    {text: "`remez` did not converge at 129 taps", why: "The floating-point column shows it did: −118 dB."},
+    {text: "The transition band got narrower", why: "The band edges are the same in every row."},
+  ]}
+  reason={0}
+  tell="Floating point improves by 45 dB and the 12-bit filter does not improve at all. When one knob stops working, something else is in charge. Here it is the word length: 12 fraction bits give about −62 dB RMS for 129 taps, before peaks. An experienced engineer sees −55 dB, thinks 'that is a 12-bit number', and asks about the coefficients."
+>
+
+A colleague's 12-bit filter misses its 70 dB spec, so they add taps:
+
+```text
+taps   floating point   12 bits, 12 fraction
+  65       -72.8 dB           -57.8 dB
+  81       -83.0 dB           -60.2 dB
+  97       -95.7 dB           -52.2 dB
+ 129      -118.1 dB           -55.1 dB
+```
+
+</GutCheck>
+
+Try it yourself. Start with many taps and few bits, then the other way round, and find the point where neither is wasted:
+
+<FirExplorer />
+
+## How big can the output get?
+
+Three sums of the coefficients answer three different questions. Know which one you need:
+
+| Sum | For this filter | What it tells you |
+| --- | --- | --- |
+| $\sum h$ | 1.0045, +0.04 dB | The gain for a steady input. Check it after every rounding. |
+| $\sum \lvert h \rvert$ | 1.985, +5.95 dB | The largest output any input can cause: every product with the same sign. |
+| $\sum h^2$ | 0.431, −3.66 dB | The gain for white noise power. |
+
+A filter with a gain of 1 can put out almost twice its input. The input that does it is easy to write down: full scale, with the sign of each sample chosen to match its coefficient. Real signals rarely do it. Square-ish signals, overdriven converters and someone's test pattern do. So the sum inside the filter gets the full width, and the output must <Term>saturate</Term>: hold at the largest value instead of wrapping round.
+
+How wide is the full width? In integers $\sum \lvert h \rvert$ is 520,252 here, just under $2^{19}$, so a 16-bit input needs 16 + 19 = 35 bits. The accumulator of a DSP48E2 has 48.
+
+## The bit-true model
+
+A <Term>golden model</Term> is the definition of what the hardware must do. It is <Term>bit-true</Term> when it gives the same integers, not nearly the same numbers. To write one, answer five questions in writing:
+
+1. What is the format of the input, the coefficients and the output?
+2. Where are bits dropped? Here: once, at the end.
+3. How are they dropped? Here: add half an output step, then cut. This is called **round half up**.
+4. What happens when the result does not fit? Here: saturate.
+5. What comes before the first sample? Here: zeros.
+
+Then work in `int64` and do exactly that. NumPy can be trusted with integers and needs watching everywhere else:
+
+| In NumPy | What it does | In hardware that is |
+| --- | --- | --- |
+| `a >> k` | Rounds towards minus infinity | Dropping the low bits |
+| `(a + (1 << (k-1))) >> k` | Nearest, halves go up | One constant added, then dropping bits |
+| `np.round(x)` | Nearest, halves go to the **even** neighbour | A different circuit |
+| `int(x)`, `x.astype(np.int64)` on a float | Cuts towards zero | Neither of the above |
+| `x.astype(np.int16)` on a too-large integer | Wraps, silently | An adder without saturation |
+| `a * b` on `int16` arrays | Wraps at 16 bits, silently | A bug |
+
+The floating-point version of this filter looks right, and its plot is right. Against the real hardware it fails. These are the usual mistakes, run against the same 1021 test samples:
+
+| The model | Outputs that differ | By at most |
+| --- | --- | --- |
+| Cuts instead of rounding | 468 | 1 |
+| Uses `np.round` | 4 | 1 |
+| Forgets to saturate | 73 | 65,521 |
+| `int64`, half up, saturated | 0 | 0 |
+
+The second row is the dangerous one. Four differences of one last bit look like nothing worth chasing. They are proof that the model describes a different circuit, and next month they will hide a real bug in the noise of "the usual few mismatches".
+
+<Parsons
+  id="f4-filter-model-order"
+  title="Write the model"
+  prompt="Build a bit-true FIR: integers in, one rounding, saturated 16-bit output. Two lines do not belong."
+  lines={[
+    "def fir(x, h, shift):",
+    "    acc = np.convolve(x.astype(np.int64), h)[:len(x)]",
+    "    y = (acc + (1 << (shift - 1))) >> shift",
+    "    return np.clip(y, -32768, 32767)",
+  ]}
+  distractors={[
+    {text: "    y = np.round(acc / 2**shift)", why: "np.round sends exact halves to the even neighbour. The hardware sends them up."},
+    {text: "    return y.astype(np.int16)", why: "This wraps a result that is too large. The hardware saturates."},
+  ]}
+  explain="Exact sum, one rounding, one clip, in that order. If you clipped first and rounded after, 32767.6 could still round up to a number that does not fit."
+/>
+
+### How much error is normal?
+
+Compare the bit-true output with the exact sum before rounding. Rounding to the nearest step makes an error spread evenly between −½ and +½ of the last bit, so its RMS is $1/\sqrt{12} = 0.289$ of a step, its mean is zero, and it is never larger than one half. Those three numbers are a fingerprint.
+
+<Limits id="f4-rounding-rms" />
+
+<GutCheck
+  id="f4-gut-error-stats"
+  title="Error statistics from a new filter model"
+  call="believe"
+  callWhy={{
+    check: "Which of the three numbers bothers you? Compare each with the fingerprint above.",
+    wrong: "An error is not a fault. This one has the size, the mean and the limit that one rounding gives.",
+  }}
+  reasons={[
+    "RMS just under 0.29, mean zero and no error above one half is what one correct rounding looks like",
+    {text: "The errors are all smaller than one last bit", why: "That is also true of a model that cuts bits off: its errors run from −1 to 0. The mean gives it away."},
+    {text: "The SNR must be high enough", why: "No SNR is given, and a high SNR would not prove that the rounding is the right kind."},
+  ]}
+  reason={0}
+  tell="Read the mean first. Zero means rounding, −0.5 means somebody cut the bits off. Then the maximum: above 0.5 means bits were dropped in more than one place. Then the RMS, near 0.29. The value 0.277 is a little low because the tone repeats and visits only some of the possible errors."
+>
+
+The output of the filter for a 40 MHz tone at 90 % of full scale, compared with the exact sum, in units of the output's last bit:
+
+```text
+samples 18800   error rms 0.277   mean 0.000   largest 0.498
+```
+
+</GutCheck>
+
+## Freeze the vectors
+
+Once the model is right, save what it was given and what it answered. These **<Term>frozen vectors</Term>** are plain files in version control: coefficients, stimulus, expected output. The model must pass them. The <Term>RTL</Term> must pass them. If either changes, the test says so on the next push, and nobody has to remember what "right" was.
+
+Good vectors are short and aimed. Each part of ours is there to catch something the others miss:
+
+| Part | Samples | What it catches |
+| --- | --- | --- |
+| A single full-scale sample | 1 + 65 | Every coefficient, its order and its sign. The output *is* the filter. |
+| The worst case, both signs | 2 × 130 | Accumulator width and saturation |
+| A full-scale step | 65 + 65 | Gain at DC, and overflow in the running sum |
+| Random, full range | 300 | Everything you did not think of |
+| A tone near the band edge | 200 + 65 | The thing the filter is for |
+
+<GutCheck
+  id="f4-gut-quiet-vectors"
+  title="Ten thousand vectors, no mismatches"
+  call="check"
+  callWhy={{
+    believe: "No mismatches in what was tested. Look at the size of what was tested.",
+    wrong: "Nothing printed here is wrong. The question is what it proves.",
+  }}
+  reasons={[
+    "The output never came near ±32768, so saturation was never tested",
+    {text: "10,000 samples are too few", why: "A million more like these would not help. One well-chosen sample would."},
+    {text: "Random data cannot test a filter", why: "It tests most of it well. What it rarely does is reach the corners."},
+  ]}
+  reason={0}
+  tell="Before reading the number of mismatches, read the range of the output. This model forgets to saturate, and it passes, because the largest output is 3949. Run the same model with full-range input and 25 of the 10,000 samples differ. Ask of every passing test: what would have to be broken for this to fail?"
+>
+
+A new model is compared with the reference on random input:
+
+```text
+10000 random samples, largest input 3276, largest output 3949: 0 mismatches
+```
+
+</GutCheck>
+
+Commit the coefficients too, and do not recompute them in the test. A design tool is allowed to change: another version of SciPy may round one coefficient the other way, and both answers are fine filters. Your hardware has only one of them.<FieldNote>The same goes for anything a tool generates: sine tables, window functions, coefficient files from MATLAB. Treat them as source code. A build that quietly regenerates them can ship hardware that no longer matches its own test results, and the difference is too small to see on a plot.</FieldNote>
+
+## Lab: write the model
+
+In `labs/filter-model` the filter is designed, the vectors are frozen, and the RTL is finished in both languages. `fir_model.py` holds the floating-point filter that most people write first. Run the tests and read what they say:
+
+```bash
+make test
+```
+
+```text
+77 of 1021 outputs differ, the largest by 65521; the first is output 16: got 74, expected 75
+```
+
+Two different mistakes are in that one line. Most of the 77 are overflows that wrapped, and that is where 65521 comes from. The first one is a tie that `np.round` sent to the even side: 74 instead of 75. Fix `fir()` until the test passes. Then run `make solution` to see that the reference model and the RTL agree on the same files.
+
+This is the reverse of most labs, and it is a common job: the hardware exists, perhaps as a vendor's core, and you have to write the model that matches it.
+
+<details>
+<summary>The RTL your model must match: <code>rtl/fir_sym.sv</code></summary>
+
+<CodeBlock language="verilog" title="rtl/fir_sym.sv">{firsv}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The design script: <code>design_fir.py</code></summary>
+
+<CodeBlock language="python" title="design_fir.py">{designpy}</CodeBlock>
+
+</details>
+
+<Ask id="f4-ask-coef-bits" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/filter-model` with your `fir_model.py`.
+- [ ] You can say where the 64 in "about 64 taps" comes from.
+- [ ] You changed `COEF_W` and `COEF_FRAC` in `design_fir.py`, predicted the stopband, ran `make table`, and put them back.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `largest by 65521` or a similar number near 65,536 | The output wrapped | Clip to −32768 to 32767 before you convert to 16 bits |
+| About half the outputs differ by 1, always lower | Bits are cut, not rounded | Add `1 << (shift - 1)` before the shift |
+| A handful of outputs differ by 1 | Exact halves go to the even side | Do not use `np.round`; use the integer form |
+| The stopband is far worse than expected, the passband is fine | Too few fraction bits, or unused top bits | Scale so that the largest coefficient uses the whole word |
+| The quantized filter looks nothing like the original | A coefficient was clipped | Use one fraction bit less, or one more bit of width |
+
+## What to remember
+
+- Taps buy a sharp corner: about $A / (22\,\Delta f/f_s)$. Coefficient bits buy a deep stopband: about 6 dB each. Neither can pay for the other.
+- Scale the coefficients so the largest one fills its word. An unused top bit cost 3 to 9 dB of stopband here.
+- A filter with a gain of 1 can still put out $\sum \lvert h \rvert$ times its input. Keep the full sum, then saturate.
+- Bit-true means equal integers. One mismatch of one bit means the model and the hardware are different circuits.
+- One rounding leaves an error with a mean of 0, an RMS of 0.29 and a maximum of 0.5 of the last bit.
+- Vectors are only as good as the corners they reach. Look at the range of the output before the number of mismatches.
+
+<Sources
+  from={{}}
+  note={<>f. j. harris, <i>Multirate Signal Processing for Communication Systems</i>, Prentice Hall, 2004 (the filter length estimate and coefficient scaling). T. W. Parks and J. H. McClellan, "Chebyshev approximation for nonrecursive digital filters with linear phase", IEEE Trans. Circuit Theory 19(2), 1972. R. G. Lyons, <i>Understanding Digital Signal Processing</i>, 3rd ed., chapters 5 and 12 (FIR filters and quantized coefficients). The SciPy documentation for <code>signal.remez</code> and <code>signal.firwin</code>, and the NumPy documentation for <code>round</code>. AMD UG579 (DSP48E2 port and accumulator widths).</>}
+/>

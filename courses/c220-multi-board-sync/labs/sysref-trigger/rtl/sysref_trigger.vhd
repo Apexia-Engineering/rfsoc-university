@@ -1,0 +1,42 @@
+-- SPDX-FileCopyrightText: 2026 Apexia LLC
+-- SPDX-License-Identifier: MIT
+-- 220 module 2, starter. This starts as soon as it sees the trigger, which is what most first
+-- designs do. It works on one board. Change it to wait for the next rising edge of sysref.
+
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+entity sysref_trigger is
+  port (
+    clk        : in    std_logic;
+    rst        : in    std_logic;
+    sysref     : in    std_logic;                   -- already captured in this clock domain
+    trig_async : in    std_logic;                   -- from a cable, unrelated to clk
+    start      : out   std_logic;                   -- high for one clock
+    waited     : out   std_logic_vector(7 downto 0) -- clocks from the trigger to the SYSREF edge, stops at 255
+  );
+end entity sysref_trigger;
+
+architecture rtl of sysref_trigger is
+
+  signal trig_sync : std_logic_vector(2 downto 0);
+
+begin
+
+  process (clk)
+  begin
+
+    if rising_edge(clk) then
+      trig_sync <= trig_sync(1 downto 0) & trig_async;
+      start     <= trig_sync(1) and not trig_sync(2);
+      waited    <= (others => '0');
+      if rst = '1' then
+        trig_sync <= (others => '0');
+        start     <= '0';
+      end if;
+    end if;
+
+  end process;
+
+end architecture rtl;

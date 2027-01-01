@@ -1,0 +1,366 @@
+---
+title: "Clocking resources"
+sidebar_label: "6. Clocking resources"
+sidebar_position: 6
+description: Where clocks come from on an RFSoC, how to work out MMCM settings by hand, which clock resources run out, and how to run logic slowly without a slow clock.
+tools: [ghdl, iverilog, cocotb]
+weight: core
+matters: A wrong clock does not look wrong. Everything runs, and every frequency you measure is off by the same small amount.
+engineer_review: pending
+tool_check: pending
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import strobeVhd from '!!raw-loader!./labs/clocking/rtl/rate_strobe.vhd';
+import strobeSv from '!!raw-loader!./labs/clocking/rtl/rate_strobe.sv';
+import mmcmPy from '!!raw-loader!./labs/clocking/mmcm.py';
+import strobePuzzle from './exercises/strobe.wave.json';
+
+By the end of this lesson you can name every source of a clock on an RFSoC and say what it is good for, work out the settings of a clock generator by hand, count the clock resources of a design, and run part of a design at a lower rate without adding a clock.
+
+**You need:** lessons [2](./02-luts-flip-flops-and-carry.mdx) to [5](./05-dsp48e2-in-practice.mdx) and their tools. The board's own clock tree is in [101, module 5](../c101-first-light/05-clock-tree.mdx).
+
+## A clock is not an ordinary signal
+
+A clock has to reach tens of thousands of flip-flops at very nearly the same moment. Ordinary routing cannot do that, so the chip has a second set of wires for clocks only, and every clock enters it through a **<Term>global clock buffer</Term>**.
+
+The chip is cut into <Term>clock region</Term> tiles. Each one has **24 tracks** for clocks. That is the number to remember: at most 24 different clocks can reach the logic in any one region.
+
+Around the edge, beside the I/O banks, are the clock management tiles. An XCZU48DR has eight, and each contains:
+
+| In each clock management tile | How many | On the chip |
+| --- | --- | --- |
+| <Term>MMCM</Term>, the flexible clock generator | 1 | 8 |
+| <Term>PLL</Term>, a simpler one | 2 | 16 |
+| `BUFGCE`, a buffer that can be switched off cleanly | 24 | 192 |
+| `BUFGCTRL`, a buffer that switches between two clocks | 8 | 64 |
+| `BUFGCE_DIV`, a buffer that divides by 1 to 8 | 4 | 32 |
+
+Of the 36 buffers in a tile, only 24 can be in use, because they share 24 tracks.
+
+Eight MMCMs is not many. Each Clocking Wizard you drop into a block design takes one, and so do some IP cores that you might not suspect. This is the clock resource people run out of first.
+
+<Quiz
+  id="f7-clock-runs-out"
+  title="What runs out?"
+  questions={[
+    {
+      prompt: "A 16-channel design gives every channel its own Clocking Wizard, all making the same 245.76 MHz from the same input. What happens on an XCZU48DR?",
+      choices: [
+        "It cannot be built: there are eight MMCMs, and one of them could feed all sixteen channels",
+        {text: "It works, because each MMCM has seven outputs", why: "The design asks for sixteen MMCMs, each with one output in use. The tool does not merge them for you."},
+        {text: "It works, but the channels drift apart", why: "MMCMs on the same input are locked to it and cannot drift. The problem is that there are not enough of them."},
+      ],
+      answer: 0,
+      explain: "One MMCM makes up to seven clocks, and one buffer drives a clock to the whole chip. Make a clock once, at the top of the design, and pass it down.",
+    },
+    {
+      prompt: "You need 307.2 MHz and 153.6 MHz, and data passes between the two. Which is the best way to make the slower one?",
+      choices: [
+        {text: "A flip-flop that toggles on every 307.2 MHz edge", why: "A flip-flop's output is not on the clock network. It arrives late, and by a different amount in every build."},
+        "Two BUFGCE_DIV buffers on the same source, dividing by 1 and by 2",
+        {text: "A second MMCM", why: "It works and it costs one of eight. Its output also has its own phase error, which eats into the time for paths between the two clocks."},
+      ],
+      answer: 1,
+      explain: "Both buffers sit side by side on the same source, so their edges line up closely and the tools can time paths between them. AMD's timing closure guide recommends exactly this arrangement.",
+    },
+  ]}
+/>
+
+## Where clocks come from
+
+| Source | Typical use | Watch out for |
+| --- | --- | --- |
+| **Converter tile**, through a `BUFG_GT` buffer | The clock of the sample path. It is made from the sample clock, so it can never drift from the samples | One per tile. It cannot be divided in that buffer |
+| **PS**, four `pl_clk` outputs | Registers, control logic, DMA | Made from the processor's crystal. It has **no fixed relation** to the sample clock |
+| **Global clock pins** | A reference from the board, such as 122.88 MHz | Needs the right pins |
+| **Transceivers**, through a `BUFG_GT` buffer | Logic beside an Ethernet or serial link | It follows the other end of the cable |
+| **MMCM or PLL** | Any other frequency, made from one of the above | Inherits the error and some of the jitter of its input |
+
+The first two lines cause most of the trouble on an RFSoC. Samples arrive on the tile's clock. Software and memory live on the PS clock. The data has to cross from one to the other, and [lesson 7](./07-fifos.mdx) is about how.
+
+**Never go the other way.** An MMCM inside the fabric is far too noisy to clock an RF converter. <Term>jitter</Term> on a sample clock becomes noise in the samples, so the board has separate clock chips for that job.
+
+## Work out an MMCM
+
+An <Term>MMCM</Term> has one fast oscillator, the <Term>VCO</Term>. The input is divided by $D$, the VCO is locked to $M$ times that, and each output divides the VCO by its own $O$:
+
+$$
+f_\text{VCO} = f_\text{in} \times \frac{M}{D}, \qquad f_\text{out} = \frac{f_\text{VCO}}{O}
+$$
+
+Any numbers will not do. On a -1 part:
+
+| Quantity | Allowed |
+| --- | --- |
+| VCO | 800 to 1,600 MHz |
+| $f_\text{in} / D$, where the phase is compared | 10 to 450 MHz |
+| $M$ | 2 to 128, in steps of 1/8 |
+| $D$ | 1 to 106 |
+| $O$ | 1 to 128, in steps of 1/8 on the first output, whole numbers on the others |
+| Output | 6.25 to 667 MHz |
+
+The VCO range is the one that catches people. To make 307.2 MHz from 122.88 MHz, the ratio is 2.5. But $M$ = 2.5 would put the VCO at 307.2 MHz, far too low. Multiply top and bottom until the VCO is in range: $M$ = 12.5 and $O$ = 5 give a VCO of 1,536 MHz and an output of 307.2 MHz.
+
+<NumericAnswer
+  id="f7-mmcm-vco"
+  title="Where is the VCO?"
+  prompt="An MMCM has a 245.76 MHz input, D = 1, M = 5 and O = 2.5. At what frequency does its VCO run?"
+  answer={1228.8}
+  tolerance={0.1}
+  unit="MHz"
+  traps={[
+    {value: 491.52, why: "That is the output. The VCO is before the output divider."},
+    {value: 3072, why: "Multiplying by O is the wrong way: the output divides the VCO."},
+  ]}
+  explain="245.76 x 5 = 1,228.8 MHz, inside 800 to 1,600. The output is 1,228.8 / 2.5 = 491.52 MHz. The 2.5 is only possible on the first output."
+/>
+
+`mmcm.py` searches all the settings, and checks some that you give it:
+
+```bash
+cd courses/f7-building-blocks/labs/clocking
+python3 mmcm.py 122.88 307.2
+python3 mmcm.py 100 245.76
+```
+
+```text
+D = 1, M = 12.5, O = 5: phase detector 122.88 MHz, VCO 1536 MHz, output 307.200000 MHz, error 0.0 ppm
+D = 1, M = 11.875, O = 4.75: phase detector 122.88 MHz, VCO 1459.2 MHz, output 307.200000 MHz, error 0.0 ppm
+D = 1, M = 11.25, O = 4.5: phase detector 122.88 MHz, VCO 1382.4 MHz, output 307.200000 MHz, error 0.0 ppm
+```
+
+```text
+D = 10, M = 101.375, O = 4.125: phase detector 10 MHz, VCO 1013.75 MHz, output 245.757576 MHz, error 9.9 ppm
+D = 9, M = 116.125, O = 5.25: phase detector 11.1111 MHz, VCO 1290.28 MHz, output 245.767196 MHz, error 29.3 ppm
+D = 3, M = 47, O = 6.375: phase detector 33.3333 MHz, VCO 1566.67 MHz, output 245.751634 MHz, error 34.0 ppm
+```
+
+Look at the second result. **No setting makes 245.76 MHz from 100 MHz.** The best one misses by 9.9 parts per million. Radio sample rates are multiples of 7.68 or 30.72 MHz for a reason, and a round 100 MHz does not divide into them.
+
+<NumericAnswer
+  id="f7-ppm-samples"
+  title="What is 9.9 ppm?"
+  prompt="Samples arrive at exactly 245.76 million a second, and the logic that reads them runs on the 245.757576 MHz clock from the table. How many samples a second too many arrive? Use the two frequencies."
+  answer={2424}
+  tolerance={2}
+  unit="samples/s"
+  traps={[
+    {value: 2.424, why: "The difference is 0.002424 MHz. That is 2,424 Hz."},
+    {value: 9.9, why: "That is the error in parts per million. Multiply it by the rate."},
+  ]}
+  explain="245,760,000 - 245,757,576 = 2,424 samples every second. They have to go somewhere. A FIFO with room for 4,096 is full after 1.7 seconds, and then samples are lost, for ever, at a rate that looks small in any plot."
+/>
+
+<GutCheck
+  id="f7-gut-mmcm-120"
+  title="A multiplier of 120.125"
+  ask="Somebody reads these settings in the RFSoC 4x2's base overlay and says they must be a mistake: nobody would multiply by 120.125. Do you believe the settings are right?"
+  call="believe"
+  callWhy={{
+    check: "You have the formulas and the limits. It takes a minute to do the check yourself.",
+    wrong: "Work out the VCO and the output before you decide. Odd settings are not wrong settings.",
+  }}
+  reasons={[
+    "300 / 30 x 120.125 = 1,201.25 MHz is inside the VCO range, and divided by 3.875 it is exactly 310 MHz",
+    {text: "It comes from AMD, so it must be right", why: "It is a good start, and it does not teach you to judge the next one. The sum does."},
+    {text: "The Clocking Wizard always finds the best settings", why: "It finds settings that meet the limits. These are not the only ones, and the phase detector here runs at its slowest."},
+  ]}
+  reason={0}
+  tell="Only four things can be wrong with MMCM settings: the phase detector, the VCO, the output and the ratio. All four are fine. I would notice one thing: the phase detector runs at 10 MHz, the lowest allowed. That costs jitter, and the wizard itself predicts 178 ps for this clock against 93 ps for the overlay's 200 MHz one. Logic does not care about that. Something more sensitive would, and then D = 1, M = 3.875, O = 3.75 makes the same 310 MHz with a phase detector at 300 MHz."
+>
+
+```text
+$ python3 mmcm.py 300 310 --check 120.125 30 3.875
+D = 30, M = 120.125, O = 3.875: phase detector 10 MHz, VCO 1201.25 MHz, output 310.000000 MHz
+  every limit is met
+```
+
+The settings are those of `clk_wiz_0` in the public source of the overlay.
+
+</GutCheck>
+
+<Limits id="f7-mmcm-vco-range" />
+
+### Why 310 and not 307.2?
+
+That clock drives the memory side of the overlay's DMA engines. The sample side runs at 307.2 MHz. With a memory side that is slightly **faster**, a FIFO between the two always drains. If both were "307.2 MHz" from different sources, one of them would be slower by a few parts per million, and you could not say which.<FieldNote>When two clocks meet, ask where each one comes from, back to the crystal. Two clocks with the same number on them are the same clock only if they start at the same oscillator. "They are both 100 MHz" is the sentence that comes before a long debugging session.</FieldNote>
+
+<Limits id="f7-clock-mismatch" />
+
+## Slower logic without a slower clock
+
+Much of a design has nothing to do on most clocks. After decimation by 8, a sample arrives on one clock in eight. The tempting answer is a slower clock. The better answer is nearly always a **<Term>clock enable</Term>**: keep the fast clock, and let the registers load only when there is something to load.
+
+| | Slower clock | Clock enable |
+| --- | --- | --- |
+| Clock resources | A buffer, perhaps an MMCM | None |
+| Crossing to the fast part | Needs care, or a FIFO | There is no crossing |
+| Logic between registers | Has the longer period | Has the fast period, unless you add a timing exception |
+| Ratios | Whole numbers, or whatever an MMCM can do | Any |
+
+The third line is the price. At 491.52 MHz with an enable on every eighth clock, the tools still try to make every path fit into 2 ns. A multicycle constraint tells them the truth. It is also a good way to be wrong, so write one only when timing needs it.
+
+Enables do not have to be evenly spaced. To run at two fifths of the clock, count in steps of 2 and take away 5:
+
+<WaveDraw puzzle={strobePuzzle} />
+
+## Lab: a rate that is exact
+
+The starter divides the clock by a whole number, so it cannot make 2 out of 5. Rewrite it so that it keeps the remainder.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/clocking/rtl/rate_strobe.vhd">{strobeVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/clocking/rtl/rate_strobe.sv">{strobeSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+make test HDL=vhdl      # or HDL=sv
+```
+
+<NumericAnswer
+  id="f7-strobe-ratio"
+  title="Choose NUM and DEN"
+  prompt="The fabric runs at 491.52 MHz and a block must work at 184.32 million samples a second. What is the smallest DEN that gives the exact rate?"
+  answer={8}
+  tolerance={0.01}
+  traps={[
+    {value: 2.67, why: "That is the ratio of the two rates. NUM and DEN have to be whole numbers: 491.52 / 184.32 = 8 / 3."},
+    {value: 3, why: "That is NUM. In every DEN clocks there are NUM enables."},
+    {value: 49152, why: "It works, and it can be reduced: both numbers divide by 6,144."},
+  ]}
+  explain="184.32 / 491.52 = 3 / 8. Three enables in every eight clocks, with gaps of 3, 3 and 2. The rate is exact because both numbers are multiples of 61.44."
+/>
+
+## Get one in a design
+
+**Clocking Wizard.** The IP core asks for the input and the outputs you want, finds the settings and adds the buffers. Read its summary page and check two things: the *actual* output frequency, which is not always the requested one, and the number of MMCMs you have left.
+
+**The primitive.** When you want the clock generator in your own source, or need to know exactly what is in it. This makes 307.2 MHz from 122.88 MHz:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+```vhdl
+library unisim;
+use unisim.vcomponents.all;
+...
+gen : mmcme4_base
+  generic map (
+    CLKIN1_PERIOD    => 8.138,   -- ns; the tools derive the other clocks from it
+    DIVCLK_DIVIDE    => 1,
+    CLKFBOUT_MULT_F  => 12.5,    -- VCO at 1536 MHz
+    CLKOUT0_DIVIDE_F => 5.0
+  )
+  port map (
+    clkin1   => clk_122, rst => '0', pwrdwn => '0',
+    clkfbout => feedback, clkfbin => feedback,
+    clkout0  => clk_307_raw, locked => locked
+  );
+
+buf : bufgce
+  port map (i => clk_307_raw, ce => '1', o => clk_307);
+```
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+```systemverilog
+MMCME4_BASE #(
+    .CLKIN1_PERIOD   (8.138),   // ns; the tools derive the other clocks from it
+    .DIVCLK_DIVIDE   (1),
+    .CLKFBOUT_MULT_F (12.5),    // VCO at 1536 MHz
+    .CLKOUT0_DIVIDE_F(5.0)
+) gen (
+    .CLKIN1(clk_122), .RST(1'b0), .PWRDWN(1'b0),
+    .CLKFBOUT(feedback), .CLKFBIN(feedback),
+    .CLKOUT0(clk_307_raw), .LOCKED(locked)
+);
+
+BUFGCE buf_307 (.I(clk_307_raw), .CE(1'b1), .O(clk_307));
+```
+
+</TabItem>
+</Tabs>
+
+These are written from AMD's libraries guide and have not been run here, since the models come with Vivado.
+
+Hold everything on the new clock in reset until `LOCKED` is high. Before that, the output can have any frequency at all. If `LOCKED` ever drops while the design runs, the input clock was disturbed, and the MMCM needs a reset before you trust it again.
+
+In Vivado, `report_clocks` lists every clock with its period, and `report_clock_utilization` counts the buffers and generators and shows how many clocks reach each region. Read the first one with the same suspicion as a utilization report: a clock with the wrong period makes every timing result in the design meaningless.
+
+<GutCheck
+  id="f7-gut-all-off"
+  title="Everything is off by the same amount"
+  ask="You measure four tones with a new capture design. The signal generator is calibrated and locked to a good reference. Would you trust the frequencies the design reports?"
+  call="wrong"
+  callWhy={{
+    believe: "The errors are far larger than a calibrated generator makes, and they have a pattern.",
+    check: "The pattern already tells you where to look. Divide each error by its frequency.",
+  }}
+  reasons={[
+    "The error grows in proportion to the frequency, 24.4 ppm each time, so the sample clock is not what the software thinks it is",
+    {text: "The FFT bins are too wide", why: "That gives an error of up to half a bin, whatever the frequency. It would not grow with it."},
+    {text: "The signal path has a gain error", why: "Gain changes the height of a line, never its position."},
+  ]}
+  reason={0}
+  tell="I divide. A constant number of hertz means a mixer setting, and a constant ratio means a clock. 24.4 parts per million, four times out of four, is a clock: a board running from its own crystal instead of the lab's reference is off by about that much. I would look for the reference cable, then for the clock chip's setting, and not touch the FFT."
+>
+
+| Generator | Measured | Difference |
+| --- | --- | --- |
+| 100 MHz | 100.0024 MHz | 2.4 kHz |
+| 400 MHz | 400.0098 MHz | 9.8 kHz |
+| 900 MHz | 900.0220 MHz | 22.0 kHz |
+| 1500 MHz | 1500.0366 MHz | 36.6 kHz |
+
+Computed for a sample clock that runs 24.4 ppm slow.
+
+</GutCheck>
+
+<Ask id="f7-ask-clock-plan" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/clocking`.
+- [ ] You can make 491.52 MHz from 122.88 MHz on paper and name the VCO frequency.
+- [ ] You can list the clocks in a design you know, each with the crystal it starts from.
+- [ ] You can say why a toggling flip-flop is not a clock.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `50 enables in 100 clocks, expected 40` | The starter's division: 5 / 2 becomes 2 | Add `NUM` every clock and keep the remainder |
+| The count is right and `uneven: gaps of ...` appears | The remainder is thrown away or added twice | `phase + NUM - DEN` when it overflows, `phase + NUM` otherwise |
+| `mmcm.py` prints an error above 0 ppm | No setting reaches the frequency exactly | Use a reference that is related to it, such as 122.88 MHz |
+
+## What to remember
+
+- 24 clocks can reach a region. Eight MMCMs on an XCZU48DR, and every Clocking Wizard takes one.
+- VCO between 800 and 1,600 MHz. Work it out first, and the rest follows.
+- A converter tile's clock and a PS clock never agree exactly, even if their names do.
+- Use a clock enable for slower logic. Use `BUFGCE_DIV` if it must be a clock.
+- An error that grows with frequency is a clock. An error that stays the same is a mixer.
+
+<Sources
+  from={{}}
+  note={<>AMD UG572, <i>UltraScale Architecture Clocking Resources</i> (buffers in each clock management tile, tracks, BUFG_GT for converters). AMD DS926 (MMCM and buffer limits at 0.85 V). AMD UG974, <i>UltraScale Architecture Libraries Guide</i> (MMCME4_BASE). AMD UG1292, <i>Timing Closure Quick Reference Guide</i> (parallel BUFGCE_DIV). AMD DS889 (tile count, PS clocks). The overlay's settings: <code>base.tcl</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>.</>}
+/>
+
+<details>
+<summary>The settings finder: <code>labs/clocking/mmcm.py</code></summary>
+
+<CodeBlock language="python" title="labs/clocking/mmcm.py">{mmcmPy}</CodeBlock>
+
+</details>

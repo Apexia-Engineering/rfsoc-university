@@ -38,7 +38,7 @@ module mac #(
 
     // your turn: these use the control signals of the wrong clock
     out_valid <= in_valid && last;
-    if (in_valid) acc3 <= (first ? 48'sd0 : acc3) + m2;  // one adder: first only hides the old sum
+    if (in_valid) acc3 <= (first ? 48'sd0 : acc3) + 48'(m2);  // one adder: first only hides the old sum
   end
 
   assign p = acc3;

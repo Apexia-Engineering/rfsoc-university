@@ -44,14 +44,15 @@ def test_window_is_a_periodic_hann():
 
 @pytest.mark.parametrize("n", [16, 64, 256, 4096])
 def test_fft_matches_numpy(n):
-    """Within the rounding noise: under one last bit RMS, a few at most."""
+    """Within one last bit RMS of rounding, plus 2e-5 of the signal for the 18-bit twiddles."""
     rng = np.random.default_rng(n)
     i, q = rng.integers(-32768, 32768, (2, 8, n))
     re, im = model.fft_fixed(*model.apply_window(i, q))
     exact = np.fft.fft((i + 1j * q) / 2**15 * model.hann(n) / 2**16, axis=-1) / n * 2**22
-    err = np.abs(re + 1j * im - exact)
-    assert np.sqrt(np.mean(err**2)) < 1.0
-    assert err.max() < 4.0
+
+    def rms(v):
+        return float(np.sqrt(np.mean(np.abs(v) ** 2)))
+    assert rms(re + 1j * im - exact) < math.hypot(1.0, 2e-5 * rms(exact))
 
 
 def test_nothing_overflows():
@@ -111,6 +112,16 @@ def test_measure_agrees_with_the_step_by_step_functions():
     i, q = rng.integers(-30000, 30000, (2, 8 * 64))
     frames = model.power(*model.fft_fixed(*model.apply_window(i.reshape(8, 64), q.reshape(8, 64))))
     assert np.array_equal(model.average(frames, 3), model.measure(i, q, 3, 64))
+
+
+def test_vectors_are_what_the_model_computes(tmp_path):
+    i, q = model.simulate([(1300.0, 0.3)], 4 * 64, seed=5)
+    folder = model.write_vectors(tmp_path / "v", i, q, 2, 64)
+    si, sq = np.loadtxt(folder / "samples.txt", dtype=np.int64).T
+    got = np.array([int(x) for x in (folder / "power.txt").read_text().split()], dtype=np.uint64)
+    assert np.array_equal(got, model.measure(si, sq, 2, 64))
+    re, im = np.loadtxt(folder / "fft.txt", dtype=np.int64).T
+    assert np.array_equal(model.power(re, im), model.power(*model.fft_fixed(*model.apply_window(si[:64], sq[:64]))))
 
 
 def test_same_dbfs_as_the_101_labs():

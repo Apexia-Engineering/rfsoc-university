@@ -7,8 +7,8 @@
 
 set here   [file dirname [file normalize [info script]]]
 set fir    [file join [file dirname $here] fir]
-set part   [expr {[info exists ::env(PART)] ? $::env(PART) : "xczu48dr-ffvg1517-1-e"}]
-set period [expr {[info exists ::env(PERIOD_NS)] ? $::env(PERIOD_NS) : 1.9}]
+set part   [expr {[info exists ::env(PART)] ? $::env(PART) : "xczu48dr-ffvg1517-2-e"}]
+set period [expr {[info exists ::env(PERIOD_NS)] ? $::env(PERIOD_NS) : 1.6}]
 set hdl    [expr {[info exists ::env(HDL)] ? $::env(HDL) : "verilog"}]
 set sym    [expr {[info exists ::env(SYM)] ? $::env(SYM) : "solution"}]
 

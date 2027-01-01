@@ -69,6 +69,9 @@ export function judgeChain(s: ChainState): Call {
   if (c.headroom < 10) return {verdict: 'suspicious', why: `Only ${num(c.headroom, 1)} dB of headroom. A single tone fits, but a wideband signal peaks some 10 to 12 dB above its average and will clip.`};
   if (tight && tight.room < 20) return {verdict: 'suspicious', why: `Stage ${tight.i} (${tight.name}) runs ${num(tight.room, 0)} dB below its IIP3. Two such tones make products only ${num(2 * tight.room, 0)} dB down. Check it before you blame the ADC.`};
   if (c.lift < 3) return {verdict: 'suspicious', why: `The ADC's own noise is ${c.lift < 0 ? 'above' : 'close to'} the chain's. The system noise figure is ${num(c.system, 1)} dB, not the ${num(c.nf, 1)} dB of the front end. Add gain.`};
+  const firstGain = s.stages.findIndex((v) => v.gain > 0);
+  const front = -(c.nodes[firstGain - 1]?.gain ?? 0);
+  if (front >= 5) return {verdict: 'suspicious', why: `${num(front, 1)} dB is lost before the first amplifier, and every one of them adds to the noise figure, now ${num(c.nf, 1)} dB. Right for a strong input, costly for a weak one.`};
   if (c.snr < 0) return {verdict: 'suspicious', why: `The signal is ${num(-c.snr, 0)} dB below the noise in this bandwidth. That can be fine if you integrate later, but you will not see it on a spectrum with bins this wide.`};
   if (c.lift > 25) return {verdict: 'suspicious', why: `The chain's noise is already ${num(c.lift, 0)} dB above the ADC's. More gain no longer improves the noise figure; it only takes headroom away.`};
   return {verdict: 'right', why: `${num(c.headroom, 0)} dB of headroom, and the chain's noise is ${num(c.lift, 0)} dB above the ADC's, so the ADC adds only ${num(c.system - c.nf, 1)} dB to the noise figure. Gain is in the right place.`};

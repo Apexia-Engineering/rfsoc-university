@@ -25,6 +25,13 @@ def test_positions_of_a_1500_mhz_tone():
     assert pos["offset spur, 2 fs/8"] == pytest.approx(1228.8)
 
 
+def test_positions_of_a_tone_in_the_second_zone():
+    pos = {name: p for name, _, _, p in sh.spur_positions(3500.0)}
+    assert pos["HD2"] == pytest.approx(7000 - 4915.2)
+    assert pos["HD3"] == pytest.approx(10500 - 2 * 4915.2)
+    assert pos["gain or time spur, f + 4 fs/8"] == pytest.approx(1042.4)
+
+
 def test_the_half_rate_spur_is_the_mirror_of_the_tone():
     # f + fs/2 folds to fs/2 - f: the tone's reflection about fs/4, where the base overlay's NCO sits.
     for f in (300.0, 1100.0, 2000.0):

@@ -27,17 +27,30 @@ BOARD_ID = 166                 # 0xA6, the RFSoC 4x2 in casperfpga's table
 REV = 2 << 16                  # the platform block sets revision 2.0
 REV_RCS = 1
 MASK = 0xFFFFFFFF
-FAULTS = ("none", "no-clock", "double-clock", "half-clock", "wrong-plan", "all-zero", "all-ones", "slow-link")
-MYSTERIES = {1: "no-clock", 2: "slow-link", 3: "wrong-plan", 4: "all-zero", 5: "none", 6: "double-clock", 7: "all-ones"}
+PL_MHZ = 122.88                # what the 4x2's clock chip sends the fabric
+FAULTS = {
+    "none": "a healthy board",
+    "no-clock": "nobody programmed the clock chip, so the fabric gets no clock",
+    "half-clock": "the clock chip sends half the frequency the design was built for",
+    "slow-link": "a healthy board behind a slow network: 20 ms more for each read",
+    "all-zero": "every read returns zeros",
+    "all-ones": "every read returns ones",
+}
+MYSTERIES = {1: "no-clock", 2: "slow-link", 3: "half-clock", 4: "all-zero", 5: "none", 6: "all-ones"}
 
 
 class Board:
-    """The design's behaviour. `clock` can be replaced, so tests need not wait for real time."""
+    """The design's behaviour. `clock` can be replaced, so tests need not wait for real time.
 
-    def __init__(self, fault: str = "none", fabric_mhz: float = 245.76, latency: float = 0.0, clock=time.monotonic):
-        scale = {"no-clock": 0.0, "double-clock": 2.0, "half-clock": 0.5, "wrong-plan": 245.76 / 250.0}.get(fault, 1.0)
+    The fabric clock is the clock the board supplies times a ratio fixed when the .fpg was built
+    (the MMCM's settings). So a design built for other clocks runs at the wrong speed, as it would
+    on a real board. One thing is simpler here: a real MMCM only locks inside its frequency range.
+    """
+
+    def __init__(self, fault: str = "none", pl_mhz: float = PL_MHZ, latency: float = 0.0, clock=time.monotonic):
         self.fault = fault
-        self.hz = fabric_mhz * 1e6 * scale
+        self.pl_hz = pl_mhz * 1e6 * {"no-clock": 0.0, "half-clock": 0.5}.get(fault, 1.0)
+        self.hz = 0.0                                                 # the fabric clock, set by program()
         self.latency = 0.02 if fault == "slow-link" else latency      # seconds added to each read
         self.clock = clock
         self.map: dict[str, tuple[int, int]] = {}
@@ -59,6 +72,8 @@ class Board:
         self.map = {ln[1]: (int(ln[2], 16), int(ln[3], 16)) for ln in lines if ln[0] == "?register"}
         self.meta = [ln[1:] for ln in lines if ln[0] == "?meta"]
         self.regs = {name: 0 for name in self.map}
+        rate = {m[2]: float(m[3]) for m in self.meta if m[1] == "xps:xsg" and m[2] in ("clk_rate", "pl_clk_rate")}
+        self.hz = self.pl_hz * rate["clk_rate"] / rate["pl_clk_rate"]
         self.t0 = self.clock()
         self.count, self.count_from = 0, self.t0
 
@@ -112,7 +127,7 @@ class Board:
 
 # ---- KATCP: ?request args, then any number of #inform lines, then !reply ok|fail args ----
 ESC = {b"\\": b"\\\\", b" ": b"\\_", b"\0": b"\\0", b"\n": b"\\n", b"\r": b"\\r", b"\x1b": b"\\e", b"\t": b"\\t"}
-UNESC = {v[1:]: k for k, v in ESC.items()} | {b"@": b""}
+UNESC = {**{v[1:]: k for k, v in ESC.items()}, b"@": b""}
 
 
 def escape(arg) -> bytes:
@@ -215,14 +230,14 @@ class Server(socketserver.ThreadingTCPServer):
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--fault", choices=FAULTS, default="none")
+    ap.add_argument("--fault", choices=FAULTS, default="none", help="; ".join(f"{k}: {v}" for k, v in FAULTS.items()))
     ap.add_argument("--mystery", type=int, choices=sorted(MYSTERIES), help="a fault chosen for you and not named")
-    ap.add_argument("--fabric-mhz", type=float, default=245.76, help="the true fabric clock")
+    ap.add_argument("--pl-mhz", type=float, default=PL_MHZ, help="the clock the board supplies to the fabric")
     ap.add_argument("--port", type=int, default=7147)
     args = ap.parse_args()
     fault = MYSTERIES[args.mystery] if args.mystery else args.fault
     try:
-        server = Server(Board(fault, args.fabric_mhz), port=args.port)
+        server = Server(Board(fault, args.pl_mhz), port=args.port)
     except OSError as e:
         raise SystemExit(f"cannot open port {args.port}: {e.strerror}. Is another simulated board running?")
     with server:

@@ -40,7 +40,7 @@ module mac #(
     {valid2, first2, last2} <= {valid1, first1, last1};
 
     out_valid <= valid2 && last2;
-    if (valid2) acc3 <= (first2 ? 48'sd0 : acc3) + m2;  // one adder: first only hides the old sum
+    if (valid2) acc3 <= (first2 ? 48'sd0 : acc3) + 48'(m2);  // one adder: first only hides the old sum
   end
 
   assign p = acc3;

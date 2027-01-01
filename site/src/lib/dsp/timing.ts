@@ -23,7 +23,7 @@ export function judgeSlack(s: SlackState): Call {
   const r = slack(s);
   const share = Math.round(r.routeShare * 100);
   if (r.clock > BUFG_MAX['-2']) return {verdict: 'wrong', why: `No path can save this: a global clock tree in this family stops at ${BUFG_MAX['-2']} MHz (-2) or ${BUFG_MAX['-1']} MHz (-1). Process more samples per clock instead.`};
-  if (r.slack < 0) return {verdict: 'wrong', why: `Fails by ${num(-r.slack, 3)} ns. ${share > 65 ? `Routing is ${share} % of the delay, so look at placement and fanout before you rewrite logic.` : `Logic is ${100 - share} % of the delay. Cut the path in two with a register.`}`};
+  if (r.slack < 0) return {verdict: 'wrong', why: `Fails by ${num(-r.slack, 3)} ns. ${share > 65 ? `Routing is ${share} % of the delay, so look at placement and fanout before you rewrite logic.` : `The path is too long: ${100 - share} % logic, ${share} % routing. Cut it in two with a register.`}`};
   if (s.skew > s.tcq + s.net) return {verdict: 'suspicious', why: `Setup passes only with help from ${num(s.skew, 2)} ns of positive skew. The same skew works against hold: the next value can arrive before the capture edge has taken this one.`};
   if (r.slack < 0.05 * s.period) return {verdict: 'suspicious', why: `Meets timing, by ${num(r.slack, 3)} ns. A pass is a pass, but the next small change can move the placement and break it. Pipeline this path while you remember it.`};
   return {verdict: 'right', why: `${num(r.slack, 3)} ns to spare. Believe it if the clock is constrained: a path without a constraint also never fails.${r.fmax > BUFG_MAX['-1'] ? ` The ${Math.round(r.fmax)} MHz is this path only; the clock tree stops at ${BUFG_MAX['-1']} to ${BUFG_MAX['-2']} MHz.` : ''}`};
@@ -61,9 +61,10 @@ export function timeWords(log: number): string {
 export function judgeMtbf(s: MtbfState): Call {
   const log = mtbfLog10(s);
   const years = log - LOG_YEAR;
+  const advice = s.lost > 500 / s.fclk ? 'Most of the clock period is lost between the flip-flops. Place them side by side first, which is what ASYNC_REG is for.' : '';
   if (s.stages < 2) return {verdict: 'wrong', why: 'One flip-flop is not a synchronizer. Its output can still be undecided when the logic behind it looks, and two places can read two different values.'};
   if (settleNs(s) === 0) return {verdict: 'wrong', why: 'The clock period is all used up by clock-to-q, routing and setup. There is no time left to settle, so more stages do not help. Keep the flip-flops close together.'};
-  if (years < 2) return {verdict: 'wrong', why: `One failure every ${timeWords(log)}, for a single crossing. Ship a hundred boards with a hundred crossings each and that is ten thousand times as often. Add a stage.`};
-  if (years < 7) return {verdict: 'suspicious', why: `${timeWords(log)} sounds like plenty. But a thousand boards with a hundred crossings each divide it by 100,000. Add a stage: it costs one flip-flop and one clock of delay.`};
+  if (years < 2) return {verdict: 'wrong', why: `One failure every ${timeWords(log)}, for a single crossing. ${advice || 'Ship a hundred boards with a hundred crossings each and that is ten thousand times as often. Add a stage.'}`};
+  if (years < 7) return {verdict: 'suspicious', why: `${timeWords(log)} sounds like plenty. But a thousand boards with a hundred crossings each divide it by 100,000. ${advice || 'Add a stage: it costs one flip-flop and one clock of delay.'}`};
   return {verdict: 'right', why: `${timeWords(log)} for one crossing. Even a large fleet will not see it. This covers one bit only: a bus still needs a handshake, Gray code or a FIFO.`};
 }

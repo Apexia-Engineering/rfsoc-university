@@ -77,6 +77,28 @@ def hardware(x, in_bits: int, rate: int, stages: int, acc_bits: int | None = Non
     return c, i
 
 
+def corrector(stages: int, band: float, taps: int = 7) -> np.ndarray:
+    """A short symmetric FIR at the output rate that puts back what the CIC takes from 0 to `band`.
+
+    Its response is c0 + 2 c1 cos(2 pi f) + 2 c2 cos(4 pi f) ..., so the best coefficients
+    are a least-squares fit of that sum to the inverse of the droop.
+    """
+    f = np.linspace(0, band, 101)
+    want = 10 ** (-response_db(f, 10**6, stages) / 20)   # the droop hardly depends on the rate change
+    half = taps // 2
+    basis = np.cos(2 * np.pi * np.outer(f, np.arange(half + 1))) * np.where(np.arange(half + 1) == 0, 1, 2)
+    c = np.linalg.lstsq(basis, want, rcond=None)[0]
+    return np.concatenate([c[:0:-1], c])
+
+
+def corrected_ripple_db(rate: int, stages: int, band: float, taps: int = 7) -> float:
+    """Highest minus lowest gain from 0 to `band`, for the CIC and its corrector together."""
+    f = np.linspace(0, band, 401)
+    h = corrector(stages, band, taps)
+    total = response_db(f, rate, stages) + 20 * np.log10(np.abs(np.exp(-2j * np.pi * np.outer(f, np.arange(taps))) @ h))
+    return float(total.max() - total.min())
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rate", type=int, default=16)
@@ -88,6 +110,7 @@ def main() -> None:
     print(f"gain at 0 Hz      {gain(a.rate, a.stages)} ({20 * math.log10(gain(a.rate, a.stages)):.1f} dB)")
     print(f"register width    {width(a.bits, a.rate, a.stages)} bits")
     print(f"droop at the edge {float(response_db(a.band, a.rate, a.stages)):.2f} dB at {a.band} of the output rate")
+    print(f"after correction  {corrected_ripple_db(a.rate, a.stages, a.band):.3f} dB from highest to lowest, with a 7-tap FIR at the output rate")
     print(f"worst alias       {float(response_db(1 - a.band, a.rate, a.stages)):.1f} dB, from {1 - a.band:g} of the output rate")
 
 

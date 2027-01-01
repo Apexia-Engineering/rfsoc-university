@@ -229,8 +229,7 @@ async def small_runs_back_to_back(dut):
     tb.idle = 0x12345678                     # the stream keeps running between the runs
     for seed in range(4):
         await tb.write(regs.CTRL, regs.CTRL_START)
-        while not int(dut.irq.value):
-            await tb.clocks(1)
+        await tb.until(dut.irq, 4 * N + 1000)
     assert await tb.read(regs.STATUS) == DONE
     tb.idle = None
     await tb.clocks(2)
@@ -238,6 +237,26 @@ async def small_runs_back_to_back(dut):
     await run_and_compare(tb, i, q, 0, "after four runs in a row")
     await run_and_compare(tb, *noise(4 * N, 41), 2, "more averages than before")
     await run_and_compare(tb, *noise(N, 42), 0, "and fewer")
+
+
+@cocotb.test()
+async def any_run_length_in_clocks(dut):
+    """From the first sample to done: N * 2^k samples, N - 1 more to push the last frame out, and the
+    registers in between. The README works its run times out from this."""
+    tb = Bench(dut, N)
+    await tb.start()
+    stages = N.bit_length() - 1
+    # input 2, window 6, FFT 8 per multiplying stage and 3 for each of the last two, power 5, average
+    # and peak 6, done 1
+    registers = 2 + 6 + 8 * (stages - 2) + 2 * 3 + 5 + 6 + 1
+    for k in (0, 2):
+        await tb.start_run(k)
+        tb.send(*noise(N << k, 55))
+        await tb.until(dut.s_axis_tvalid, 10)
+        # A write shows one clock later, so by now the first sample is already in.
+        clocks = 1 + await tb.until(dut.irq, (N << k) + 2 * N + 1000)
+        want = (N << k) + N - 1 + registers - 1
+        assert clocks == want, f"{clocks} clocks, expected {want}"
 
 
 @cocotb.test()
@@ -254,7 +273,9 @@ async def small_busy_rules(dut):
     assert await tb.read(regs.STATUS) == BUSY
     assert await tb.read(regs.POWER) == 0
     seen = []
-    while not int(dut.irq.value):
+    for _ in range(10 * N):
+        if int(dut.irq.value):
+            break
         seen.append(await tb.read(regs.FRAMES))
     assert seen == sorted(seen) and set(range(1, 8)) <= set(seen), f"FRAMES went {sorted(set(seen))}"
     same(await tb.power(), model.measure(i, q, 3, N), "the run that was interfered with")

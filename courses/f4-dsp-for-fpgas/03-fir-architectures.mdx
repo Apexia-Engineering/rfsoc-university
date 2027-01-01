@@ -1,0 +1,410 @@
+---
+title: "FIR filter architectures: direct, transposed, systolic, symmetric"
+sidebar_label: "3. FIR architectures"
+sidebar_position: 3
+description: Four structures that compute the same FIR filter to the last bit, what each one costs in multipliers, registers and delay, and how to tell a wrong filter from a good one.
+tools: [ghdl, iverilog, cocotb]
+weight: core
+matters: The structure decides whether a filter closes timing and how many DSP slices it takes, and choosing one is a standard interview question for FPGA work in signal processing.
+engineer_review: pending
+tool_check: pending
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import response from './figures/fir-response.json';
+import symVhd from '!!raw-loader!./labs/fir/rtl/fir_symmetric.vhd';
+import symSv from '!!raw-loader!./labs/fir/rtl/fir_symmetric.sv';
+import directSv from '!!raw-loader!./labs/fir/rtl/fir_direct.sv';
+import transposedSv from '!!raw-loader!./labs/fir/rtl/fir_transposed.sv';
+import systolicSv from '!!raw-loader!./labs/fir/rtl/fir_systolic.sv';
+import buildTcl from '!!raw-loader!./labs/fir-vivado/build.tcl';
+
+By the end of this module you can draw four structures for the same <Term>FIR filter</Term>, say how many multipliers, registers and clocks of delay each one needs, build the one that fits the DSP48E2 best, and check a filter with two tests that take a minute. Designing the coefficients is a separate skill with its own module later in the course. Here they are given.
+
+**You need:** modules [1](./01-number-formats.mdx) and [2](./02-dsp48e2.mdx). Work in `labs/fir`.
+
+## One equation
+
+An FIR filter with N <Term>taps</Term> gives a weighted sum of the last N samples:
+
+$$
+y[n] = \sum_{k=0}^{N-1} h[k]\, x[n-k]
+$$
+
+Put in a single 1 with zeros around it and the output is $h[0], h[1], h[2] \dots$: the <Term>impulse response</Term> of the filter is its list of coefficients. That makes the best first test there is. If the coefficients come out in order and nothing else does, the filter is right.
+
+The lab's filter has 16 taps, a <Term>pass band</Term> to 0.1 of the sample rate and a <Term>stop band</Term> from 0.25. Print it:
+
+```bash
+python3 coeffs.py
+```
+
+```text
+H = [300, 406, -230, -1400, -1439, 1411, 6592, 10813, 10813, 6592, 1411, -1439, -1400, -230, 406, 300]
+sum of H = 32906 (1.0042), sum of |H| = 45182 (1.3788)
+output width: 32 bits
+stop band: -47.7 dB in double precision, -47.7 dB with 16-bit coefficients
+```
+
+Two sums tell you a lot. The **sum of H** is the gain at 0 Hz, here 1.0042. The **sum of |H|** is the largest gain any input can find: full scale with every sign chosen to add up. Module 1's rule would ask for 16 + 16 + 4 = 36 bits at the output. The coefficients say that 32 are enough, because the worst output is $45182 \times 32768 = 1.48 \times 10^9$, which fits in 32 bits.
+
+<NumericAnswer
+  id="f4-fir-worst-gain"
+  title="The worst input"
+  prompt="A filter has the coefficients −0.25, 0.5, 0.5, −0.25. What is the largest output it can make, as a multiple of full scale?"
+  answer={1.5}
+  tolerance={0.001}
+  traps={[
+    {value: 0.5, why: "That is the sum of the coefficients, the gain at 0 Hz. An input that changes sign with the coefficients gets more."},
+    {value: 1, why: "That adds only the positive ones. Negative samples make the negative coefficients add too."},
+  ]}
+  explain="0.25 + 0.5 + 0.5 + 0.25 = 1.5, for the input −1, +1, +1, −1 (times full scale). A filter with a gain of 0.5 at 0 Hz still needs a bit of headroom above full scale."
+/>
+
+## Four structures
+
+All four compute exactly the equation above. They differ in where the registers sit.
+
+### Direct form
+
+The <Term>direct form</Term> follows the equation: a delay line holds the last N samples, N multipliers work at once, and one adder sums the products.
+
+```mermaid
+flowchart LR
+  X["x"] --> D0["z⁻¹"] --> D1["z⁻¹"] --> D2["z⁻¹"] --> D3["z⁻¹"]
+  D0 --> M0(("× h0")) --> S["add all N products in one clock"]
+  D1 --> M1(("× h1")) --> S
+  D2 --> M2(("× h2")) --> S
+  D3 --> M3(("× h3")) --> S
+  S --> R["register"] --> Y["y"]
+```
+
+The adder is the problem. Written as a loop it is N − 1 additions in a row. A good tool balances it into a tree, which still has $\log_2 N$ levels, rounded up: 7 levels for 100 taps, all between two registers, and usually built from <Term>LUTs</Term> and general wiring instead of the cascade inside the DSP column. You can put registers between the levels. That works, and it costs fabric.
+
+### Transposed form
+
+The <Term>transposed form</Term> moves the delays from the samples to the sums:
+
+```mermaid
+flowchart LR
+  X["x"] --> M3(("× h3")) --> R3["z⁻¹"] --> A2(("+")) --> R2["z⁻¹"] --> A1(("+")) --> R1["z⁻¹"] --> A0(("+")) --> R0["z⁻¹"] --> Y["y"]
+  X --> M2(("× h2")) --> A2
+  X --> M1(("× h1")) --> A1
+  X --> M0(("× h0")) --> A0
+```
+
+Now there is one addition between registers, whatever N is, and each multiplier with its adder is one DSP slice with its P register and its cascade. The output appears after only a few clocks. The price is at the input: one sample drives every multiplier. That is <Term>fan-out</Term>, and with a few hundred taps those wires cross the chip.
+
+### Systolic form
+
+The <Term>systolic</Term> form moves the samples as well as the sums, one slice per clock. Each tap delays the sample by **two** registers and the sum by **one**:
+
+```mermaid
+flowchart LR
+  X["x"] --> A0["z⁻²"] --> A1["z⁻²"] --> A2["z⁻²"]
+  A0 --> M0(("× h0")) --> P0["+ z⁻¹"]
+  A1 --> M1(("× h1")) --> P1["+ z⁻¹"]
+  A2 --> M2(("× h2")) --> P2["+ z⁻¹"]
+  P0 -->|PCOUT| P1 -->|PCOUT| P2 --> Y["y"]
+```
+
+Why two and one? The sum waits one clock in every slice, so the sample has to fall back by one *more* than that for the next coefficient to meet an older sample. Two minus one is the one sample of delay the equation asks for.
+
+Every wire now ends at the neighbour: the samples on the A cascade, the sums on the P cascade. This is the structure the slice was designed for, and the one that reaches the highest clock rate. The price is delay. The first product has to travel through all N slices.
+
+### Symmetric systolic form
+
+Most FIR filters are symmetric: $h[k] = h[N-1-k]$. Then two samples share each coefficient, and you can add them first:
+
+$$
+y[n] = \sum_{k=0}^{N/2-1} h[k]\,\bigl(x[n-k] + x[n-(N-1-k)]\bigr)
+$$
+
+The <Term>pre-adder</Term> does that addition, so N taps need N/2 slices. The only question is how the older sample of each pair reaches its slice. The answer is the neat part, and it is the lab.
+
+<Quiz
+  id="f4-fir-choose"
+  title="Pick a structure"
+  questions={[
+    {
+      prompt: "A control loop needs the output as soon as possible after the input. 40 taps, 250 MHz. Which structure do you try first?",
+      choices: [
+        {text: "Systolic", why: "It is the fastest in clock rate and the slowest in delay: about 43 clocks for 40 taps."},
+        "Transposed",
+        {text: "Direct, with the adder in one clock", why: "Short delay too, but 39 additions between two registers will not run at 250 MHz."},
+      ],
+      answer: 1,
+      explain: "Transposed: one addition per clock and the first output after three clocks. 40 loads on the input is manageable, and a second copy of the input register halves it.",
+    },
+    {
+      prompt: "A 200-tap symmetric filter must run at 500 MHz on an RFSoC. Delay does not matter. Which one?",
+      choices: [
+        "Symmetric systolic, 100 slices in a cascade",
+        {text: "Transposed, 200 slices", why: "One register would drive 200 multipliers at 500 MHz, and without the pre-adder you plan for twice the slices."},
+        {text: "Direct, with a pipelined adder tree", why: "It can be made to work, but the tree is built from LUTs and wide buses that have to cross the fabric at 500 MHz."},
+      ],
+      answer: 0,
+      explain: "Short wires, half the multipliers, and only the delay suffers. Check that the DSP column is tall enough: if the cascade has to jump to another column, it needs registers in the fabric on the way.",
+    },
+  ]}
+/>
+
+<GutCheck
+  id="f4-gut-fir-too-good"
+  title="A very deep stop band"
+  call="wrong"
+  callWhy={{
+    believe: "The design is real, but ask which numbers this curve was computed from. 64 coefficients of 16 bits cannot do −150 dB.",
+    check: "The level alone decides it. Work out what an error of half a step in each of 64 coefficients does.",
+  }}
+  reasons={[
+    "Rounding 64 coefficients to 16 bits leaves an error near −83 dB at every frequency, so −152 dB is the response before rounding",
+    {text: "A 64-tap filter cannot reach −150 dB in any arithmetic", why: "With this wide transition and double-precision coefficients it does. The taps are not the limit here, the word length is."},
+    {text: "The output has only 16 bits, which is 98 dB", why: "That limits what you measure at the output. The response itself is set by the coefficients, and they already stop at −74 dB."},
+  ]}
+  reason={0}
+  tell="Roughly 6 dB per coefficient bit, less a few dB for many taps. 16 bits means the stop band ends somewhere around −75 to −85 dB, whatever the designer asked for. When a plot shows more, it was made from the floating-point design. Compute the response from the integers in the RTL."
+>
+
+A 64-tap low-pass filter with 16-bit coefficients is about to be released. Its documentation shows:
+
+```text
+taps               64
+coefficient width  16 bits
+stop band          -152.5 dB, from 0.25 fs
+```
+
+</GutCheck>
+
+Here are both curves, and a third one with 10-bit coefficients. The design is the same in all three.
+
+<Plot data={response} alt="Frequency response of a 64-tap filter with double precision, 16-bit and 10-bit coefficients. The stop bands end at minus 152, minus 74 and minus 41 dB." caption="One design, three word lengths. The stop band of the real filter is set by its coefficients: −152 dB in double precision, −74 dB in 16 bits, −41 dB in 10 bits. Arithmetic, not a measurement." />
+
+Each rounded coefficient is off by up to half a step, with an average square of 1/12. The errors of N taps add in power, so the response is off by about
+
+$$
+\sqrt{N/12}\;\text{steps} = \sqrt{64/12}\,/\,32768 \;\rightarrow\; -83\ \text{dB}
+$$
+
+on average, at every frequency, with peaks around 10 dB higher. Play with it: set **8-bit coefficients** and then add taps. They do not help.
+
+<FirExplorer />
+
+<Limits id="f4-fir-stopband-16bit" />
+
+## What each one is made of
+
+`resources.py` reads the lab's SystemVerilog and counts the arithmetic, before any mapping to a chip:
+
+```bash
+python3 resources.py 16 32      # needs Yosys: pip install yowasp-yosys
+```
+
+```text
+taps  structure       multipliers  adders  register bits  adders in a row
+  16  fir_direct              16      15            800               15
+  16  fir_transposed           8      15           1040                1
+  16  fir_systolic            16      15           1536                1
+  16  fir_symmetric            8      15           1296                1
+  32  fir_direct              28      31           1568               31
+  32  fir_transposed          14      31           2064                1
+  32  fir_systolic            28      31           3072                1
+  32  fir_symmetric           14      31           2592                1
+```
+
+The last column is why timing closes or does not. The register bits look expensive for the systolic forms, but on a DSP48E2 most of them are registers inside the slices, which you have paid for already.
+
+Two numbers in the table need an explanation, and they are the kind you should always ask for.
+
+- **The transposed filter has 8 multipliers, not 16.** Every multiplier sees the same sample, and the coefficients are symmetric. So `x * h[0]` and `x * h[15]` are the same product, and the tool builds it once. In the direct and systolic forms the two meet different samples, and only a pre-adder can share the multiplier. <FieldNote>Sharing products this way is free in LUTs, but it breaks the neat pairing of one multiplier and one adder per slice: the second adder now needs a slice of its own or fabric. A tool that wants the cascade may keep all 16. Both answers are reasonable, which is why you read the report.</FieldNote>
+- **32 taps need 28 multipliers, not 32.** That one is for you.
+
+<GutCheck
+  id="f4-gut-missing-multipliers"
+  title="Four multipliers are missing"
+  call="believe"
+  callWhy={{
+    wrong: "Nothing was lost: the impulse response proves that all 32 coefficients work. Look at the coefficients themselves.",
+    check: "You can settle it from what is printed. Which of these coefficients does not need a multiplier?",
+  }}
+  reasons={[
+    "Four coefficients are −8, and a multiplication by a power of two is a shift",
+    {text: "The tool removed taps that are too small to matter", why: "A synthesis tool never changes the result. Every tap is still there, and the impulse response shows it."},
+    {text: "Symmetric coefficients share multipliers", why: "Not in the direct form: the two samples of a pair are different. And it would save half of them, not four."},
+  ]}
+  reason={0}
+  tell="Before you suspect the tool, list the coefficients that are zero, one or a power of two. Zero needs nothing, a power of two needs wires, and a sum of two powers needs one adder. Half-band filters take this to the limit: nearly half their coefficients are exactly zero."
+>
+
+A direct-form filter with 32 taps. The impulse response is correct. The count before mapping says 28 multipliers. The coefficients are:
+
+```text
+-8 -8 28 71 19 -162 -266 15 582 704 -263 -1712 -1675 1432 6727 10901
+10901 6727 1432 -1675 -1712 -263 704 582 15 -266 -162 19 71 28 -8 -8
+```
+
+</GutCheck>
+
+<Limits id="f4-dsp-count-fir64" />
+
+<NumericAnswer
+  id="f4-fir-slices"
+  title="Predict the slice count"
+  prompt="A symmetric 96-tap FIR filters complex samples (I and Q, each with the same real coefficients) at 307.2 MSPS, and the logic runs at 307.2 MHz. How many DSP slices do you expect?"
+  answer={96}
+  tolerance={0.1}
+  unit="slices"
+  traps={[
+    {value: 48, why: "That is one real filter. I and Q each need their own."},
+    {value: 192, why: "That leaves out the symmetry. The pre-adder halves it."},
+    {value: 384, why: "Real coefficients do not mix I and Q, so this is two real filters, not a complex multiplication per tap."},
+  ]}
+  explain="96 / 2 = 48 slices for each real filter, times 2 for I and Q. One clock per sample, so nothing can be shared in time. That is 2.2% of the 4,272 slices in an XCZU48DR."
+/>
+
+## Delay: two numbers people mix up
+
+**Latency** is how many clocks pass before the first product reaches the output. It depends on the structure: 3 clocks for the direct and transposed versions in the lab, N + 3 for the systolic one, N/2 + 4 for the symmetric one.
+
+**Group delay** is how late the filter makes the signal itself, and it depends only on the coefficients. For a symmetric FIR it is $(N-1)/2$ samples at every frequency. No structure can remove it.
+
+A step that enters the 16-tap symmetric filter shows up at the output centred $12 + 7.5 = 19.5$ clocks later. If you line up two paths, count both.
+
+<NumericAnswer
+  id="f4-fir-latency"
+  title="Latency of the systolic form"
+  prompt="A systolic FIR with 64 taps, built like the one in the lab, runs at 307.2 MHz. How long after a sample enters does h[0] times that sample reach the output, in nanoseconds?"
+  answer={218.1}
+  tolerance={0.7}
+  unit="ns"
+  traps={[
+    {value: 208.3, tolerance: 0.7, why: "That is 64 clocks. Add the two input registers and the M register: N + 3."},
+    {value: 102.5, tolerance: 0.7, why: "31.5 clocks is the group delay, which comes from the coefficients. The question is about the structure's latency."},
+    {value: 117.2, tolerance: 0.7, why: "That is N/2 + 4 clocks, the symmetric version."},
+  ]}
+  explain="64 + 3 = 67 clocks of 3.255 ns each is 218.1 ns. The signal itself comes out a further 31.5 samples later, its group delay."
+/>
+
+## Two tests that find almost everything
+
+1. **Impulse.** One 1 between zeros. The output must be the coefficients, in order, and then nothing.
+2. **Full scale.** The worst input: each sample at full scale with the sign of the coefficient it will meet. If any node inside is a bit too narrow, this is where it breaks.
+
+Gain at 0 Hz is *not* on the list. A filter with its coefficients shuffled, or with a pair misaligned by a clock, has exactly the right gain at 0 Hz, because a constant input looks the same at every delay.
+
+<GutCheck
+  id="f4-gut-fir-split-peak"
+  title="The gain is exactly right"
+  call="wrong"
+  callWhy={{
+    believe: "The gain is right, and it would be right for any order of these coefficients. Look at the impulse response.",
+    check: "The evidence is complete. Count the values in the impulse response of a 16-tap filter.",
+  }}
+  reasons={[
+    "The impulse response has 17 values, with a 0 in the middle: one half of the taps is a clock late",
+    {text: "The values should not be symmetric", why: "They should. The filter is symmetric on purpose, and that is what lets the pre-adder work."},
+    {text: "The two largest values should be one single peak", why: "An even number of taps always has two equal values in the middle. They should be next to each other."},
+  ]}
+  reason={0}
+  tell="Count first, then look for the centre. 16 taps, 17 values, a hole in the middle: the mirrored half arrives one clock late, so a delay line is one register too long. The 0 Hz gain cannot see it, which is why nobody trusts a filter that was only tested with a constant."
+>
+
+A new build of the 16-tap symmetric filter is tested with a constant and with an impulse (simulated):
+
+```text
+constant 32767 in:  1078230902 out, expected 32767 x 32906 = 1078230902
+impulse in:         300 406 -230 -1400 -1439 1411 6592 10813 0 10813 6592 1411 -1439 -1400 -230 406 300
+```
+
+</GutCheck>
+
+<Ask id="f4-ask-fir-structures" />
+
+## Lab: finish the symmetric filter
+
+The direct, transposed and systolic versions are given, in both languages. Read one of them next to its drawing first.
+
+<Tabs groupId="fir-arch">
+<TabItem value="direct" label="Direct">
+
+<CodeBlock language="systemverilog" title="labs/fir/rtl/fir_direct.sv">{directSv}</CodeBlock>
+
+</TabItem>
+<TabItem value="transposed" label="Transposed">
+
+<CodeBlock language="systemverilog" title="labs/fir/rtl/fir_transposed.sv">{transposedSv}</CodeBlock>
+
+</TabItem>
+<TabItem value="systolic" label="Systolic">
+
+<CodeBlock language="systemverilog" title="labs/fir/rtl/fir_systolic.sv">{systolicSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+In `fir_symmetric`, slice k holds the young sample of its pair in `a2[k]`. It got there through $2k+2$ registers. Its partner must be $N-1-2k$ samples older. Add the two and the $k$ cancels: **every slice needs the same old sample at the same moment.** So one delay line feeds all the D ports. Your job is to work out its length, counting the D register that comes after it, and to give the pre-adder the width it needs.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/fir/rtl/fir_symmetric.vhd">{symVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="verilog" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/fir/rtl/fir_symmetric.sv">{symSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd courses/f4-dsp-for-fpgas/labs/fir
+make test HDL=vhdl        # all four structures, against np.convolve
+```
+
+The impulse test tells you about the delay line, and the full-scale test about the width. Fix them in that order.
+
+<FieldNote>In the finished filter the register d1 holds the same value in every slice, and tools merge registers that are equal. Here they are meant to be separate, one inside each DSP slice. If Vivado's report shows the D registers in fabric, look for that merge first. AMD's synthesis guide also asks for the pre-adder's result to be one bit wider than its inputs, so that it can be packed into the slice.</FieldNote>
+
+### On an RFSoC part
+
+`labs/fir-vivado` builds all four for the XCZU48DR, one at a time and without pins, and prints slices, LUTs, flip-flops and slack side by side. It needs a Vivado license that covers RFSoC, or a smaller Zynq UltraScale+ part from the free tier, which has the same slices: `make test PART=xczu7ev-ffvc1156-2-e`.
+
+Before you run it, write down what you expect: 16, 8 or 16, 16 and 8 slices, and which structure has the worst slack. This build has not been run yet. If you run it, [send us the table](https://github.com/Apexia-Engineering/rfsoc-university/issues/new).
+
+<details>
+<summary><code>labs/fir-vivado/build.tcl</code></summary>
+
+<CodeBlock language="tcl" title="labs/fir-vivado/build.tcl">{buildTcl}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes for all four structures in your language.
+- [ ] You can explain why the mirror delay line has the same length for every slice.
+- [ ] You can predict the multiplier count of a filter from its taps, its symmetry and the samples per clock, and explain a count that differs.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The impulse response shows the two halves of the coefficients overlapping, or with a gap | The mirror delay line has the wrong length | Count registers from x to the pre-adder on both paths for slice 0. They must differ by N − 1 |
+| The impulse response is right, and the full-scale test fails | The pre-adder is 16 bits wide and wraps when both samples are large | Make its result 17 bits, and the product 33 |
+| The whole impulse response is there, one clock early or late | A register was added or removed in the sum path | The latency must be N/2 + 4, and the test checks it |
+| An output differs by one from `np.convolve` | Something rounds or cuts | Nothing should: every width in this lab keeps all bits |
+
+## What to remember
+
+- The impulse response of an FIR is its coefficients. Test that first, and full scale second. A constant proves almost nothing.
+- Direct: simple, slow. Transposed: short delay, high fan-out. Systolic: fastest, longest delay. Symmetric: half the multipliers.
+- Two registers on the data and one on the sum, per slice, make a systolic filter.
+- Coefficient bits set the depth of the stop band, about 6 dB each. Taps set how sharp the edge is.
+- Multipliers = taps × samples per clock, halved by symmetry, less the trivial coefficients. Explain any other number before you go on.
+
+<Sources
+  from={{}}
+  note={<>AMD UG579, <i>UltraScale Architecture DSP Slice User Guide</i> (adder trees and cascades, the symmetric systolic FIR). AMD UG901, <i>Vivado Design Suite User Guide: Synthesis</i> (pre-adder width, FIR coding examples). A. V. Oppenheim and R. W. Schafer, <i>Discrete-Time Signal Processing</i> (FIR structures, transposition, coefficient rounding). The counts come from Yosys through <code>labs/fir/resources.py</code>, the curves from <code>figures/make_figures_a.py</code>.</>}
+/>

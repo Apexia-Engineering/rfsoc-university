@@ -5,7 +5,7 @@ import os
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import FallingEdge, RisingEdge
+from cocotb.triggers import FallingEdge, RisingEdge, with_timeout
 
 N = int(os.environ["CAP_N"])
 LARGEST = 2 * (2**23) ** 2                  # both parts at the end of their 24 bits: 2^47
@@ -28,7 +28,8 @@ async def sixty_five_thousand_frames(dut):
     dut.in_sof.value = 1
     await FallingEdge(dut.clk)
     dut.in_sof.value = 0
-    await RisingEdge(dut.run_done)          # a million clocks with no Python in them
+    clocks = N * 2**16                      # half a million, with no Python in them
+    await with_timeout(RisingEdge(dut.run_done), 10 * (clocks + 100), "ns")
     await FallingEdge(dut.clk)
     dut.in_valid.value = 0
     dut.busy.value = 0

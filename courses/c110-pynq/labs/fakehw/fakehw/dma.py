@@ -88,7 +88,8 @@ class AxiDma(Block):
     - TLAST before LENGTH bytes: done early, and LENGTH then reads the shorter count.
     - TLAST exactly at LENGTH bytes: done.
     - No TLAST and the stream stops: never done. Busy, no error, no interrupt.
-    - More than LENGTH bytes before TLAST: DMAIntErr, and the channel halts.
+    - More than LENGTH bytes before TLAST: DMAIntErr, and the channel halts. This model drops the
+      whole packet; on a board part of it can still be waiting in the stream.
     """
 
     def __init__(self, dram: Dram, data_width: int = 128, length_width: int = 26, loopback: bool = False):
@@ -96,13 +97,12 @@ class AxiDma(Block):
         self.beat = data_width // 8
         self.max_bytes = (1 << length_width) - 1
         self.loopback = loopback
-        self.reset()
-
-    def reset(self) -> None:
         self.stream: deque[tuple[bytes, bool]] = deque()
         self.sent: list[bytes] = []
-        if not hasattr(self, "mm2s"):
-            self.mm2s, self.s2mm = Channel(self), Channel(self)
+        self.mm2s, self.s2mm = Channel(self), Channel(self)
+
+    def reset(self) -> None:
+        """Both channels go back to their power-up state. Packets still upstream are not affected."""
         self.mm2s.reset()
         self.s2mm.reset()
 

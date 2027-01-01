@@ -13,7 +13,7 @@ const PRESETS: Preset<ThroughputState>[] = [
   {name: 'The same through one PS port', set: {...BASE, path: 'ps'}},
   {name: 'Four channels to DDR', set: {...BASE, channels: 4, width: 1024}},
   {name: 'Four channels, decimate by 8', set: {...BASE, channels: 4, decim: 8}},
-  {name: 'Fill a 100G link', set: {...BASE, decim: 8, channels: 5, path: 'eth'}},
+  {name: 'Fill a 100G link', set: {...BASE, decim: 8, channels: 5, width: 512, path: 'eth'}},
 ];
 const PATH_OPTIONS = (Object.keys(PATHS) as Path[]).map((k) => [k, PATHS[k]] as const);
 const WIDTHS = [32, 64, 128, 256, 512, 1024, 2048];

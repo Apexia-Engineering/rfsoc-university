@@ -86,3 +86,14 @@ def test_cli(capsys):
     assert "peak at 1000.2 MHz, -12.4 dBFS; floor -93.3 dBFS per bin" in out
     with pytest.raises(SystemExit):
         fc.main(["--simulate", "--n", "8"])
+
+
+def test_board_defaults_loop_dac_a_into_adc_a(monkeypatch):
+    # On the 4x2, transmitter 1 is DAC_A and receiver 3 is ADC_A (module 1's map).
+    seen = {}
+    def fake(tx, rx, rf, nco, gain, n):
+        seen.update(tx=tx, rx=rx)
+        return fc.simulate(rf, n=n, nco=nco)
+    monkeypatch.setattr(fc, "capture_board", fake)
+    assert fc.main(["--board"]) == 0
+    assert seen == {"tx": 1, "rx": 3}

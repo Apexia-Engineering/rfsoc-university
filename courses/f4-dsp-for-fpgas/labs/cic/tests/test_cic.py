@@ -86,6 +86,9 @@ def test_numbers_in_the_lesson() -> None:
     assert cic.width(16, 10, 5) == 33
     assert float(cic.response_db(0.25, 16, 4)) == pytest.approx(-3.63, abs=0.02)
     assert float(cic.response_db(0.75, 16, 4)) == pytest.approx(-41.7, abs=0.1)
+    assert cic.corrected_ripple_db(16, 4, 0.25) < 0.1
+    # Decimate by 10 with 5 stages: 10**5 fills 17 bits to 76%, so the top bits read 2.35 dB low.
+    assert 20 * np.log10(cic.gain(10, 5) / 2**17) == pytest.approx(-2.35, abs=0.01)
 
 
 @pytest.mark.parametrize("hdl", f4lab.hdls())

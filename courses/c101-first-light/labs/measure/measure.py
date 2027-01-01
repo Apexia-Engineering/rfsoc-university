@@ -192,7 +192,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gain", type=float, default=0.25)
     ap.add_argument("--n", type=int, default=16384)
     ap.add_argument("--tx", type=int, default=1)
-    ap.add_argument("--rx", type=int, default=2)
+    ap.add_argument("--rx", type=int, default=3)     # ADC_A
     args = ap.parse_args(argv)
     if args.calibrate:
         off = calibrate(*args.calibrate, cable_loss_db=args.cable_loss)

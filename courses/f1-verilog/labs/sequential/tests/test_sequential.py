@@ -107,9 +107,9 @@ def test_period_meter_6_bits() -> None:
 
 def test_flip_flops() -> None:
     """3 for shift3, and 2 x 16 + 3 for period_meter: count, period, sig_q, running and valid."""
-    shift = f1lab.cost([f1lab.source(LAB, "shift3.sv")], "shift3")
-    if shift is None:
+    names = ["shift3", "period_meter"]
+    c = f1lab.costs([f1lab.source(LAB, f"{n}.sv") for n in names], names)
+    if c is None:
         pytest.skip("Yosys is not installed: pip install yowasp-yosys")
-    meter = f1lab.cost([f1lab.source(LAB, "period_meter.sv")], "period_meter")
-    assert shift["ffs"] == 3, f"shift3: {f1lab.describe(shift)}"
-    assert meter["ffs"] == 35, f"period_meter: {f1lab.describe(meter)}"
+    assert c["shift3"]["ffs"] == 3, f"shift3: {f1lab.describe(c['shift3'])}"
+    assert c["period_meter"]["ffs"] == 35, f"period_meter: {f1lab.describe(c['period_meter'])}"

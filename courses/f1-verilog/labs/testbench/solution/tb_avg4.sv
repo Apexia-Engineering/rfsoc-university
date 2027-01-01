@@ -55,13 +55,13 @@ module tb_avg4;
     checks++;
     if (out_valid !== want_valid) begin
       errors++;
-      $display("FAIL %0t: out_valid is %b, expected %b", $time, out_valid, want_valid);
+      $display("FAIL at %0d ns: out_valid is %b, expected %b", $time, out_valid, want_valid);
     end
     if (want_valid) begin
       averages++;
       if (int'(y) !== want_y) begin
         errors++;
-        $display("FAIL %0t: y is %0d, expected %0d", $time, y, want_y);
+        $display("FAIL at %0d ns: y is %0d, expected %0d", $time, y, want_y);
       end
     end
   endtask

@@ -41,6 +41,7 @@ begin
 
   process (clk)
   begin
+
     if rising_edge(clk) then
       -- stage 1: add the low halves
       lo1 <= resize(unsigned(a(HALF - 1 downto 0)), HALF + 1) + unsigned(b(HALF - 1 downto 0));
@@ -49,9 +50,10 @@ begin
       v1  <= in_valid;
 
       -- stage 2: your turn
-      s <= (others => '0');
+      s         <= (others => '0');
       out_valid <= v1;
     end if;
+
   end process;
 
 end architecture rtl;

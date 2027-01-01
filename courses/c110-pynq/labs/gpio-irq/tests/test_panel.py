@@ -87,3 +87,11 @@ def test_the_source_is_cleared_and_not_set_by_accident():
         assert not m.btn.irq
 
     asyncio.run(go())
+
+
+def test_the_four_symptoms():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from four_ways import run
+
+    assert [len(run(edge, clears)) for edge in (False, True) for clears in (True, False)] == [6, 6, 4, 2]
+    assert "button=1" in run(False, False)[-1] and "for ever" in run(True, False)[-1]

@@ -82,3 +82,14 @@ def test_cli(capsys):
     assert ft.main(["--simulate"]) == 0
     out = capsys.readouterr().out
     assert "up to gain 0.80" in out and "spread 0.0 deg" in out
+
+
+def test_board_defaults_loop_dac_a_into_adc_a(monkeypatch):
+    # On the 4x2, transmitter 1 is DAC_A and receiver 3 is ADC_A (module 1's map).
+    seen = {}
+    def fake(tx, rx, freq):
+        seen.update(tx=tx, rx=rx)
+        return {g: ft.simulated_level(g) for g in ft.GAINS}
+    monkeypatch.setattr(ft, "board_sweep", fake)
+    assert ft.main(["--board"]) == 0
+    assert seen == {"tx": 1, "rx": 3}

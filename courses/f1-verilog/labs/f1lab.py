@@ -204,45 +204,51 @@ FLOPS = re.compile(r"^FD[RSCP]E$")
 LATCHES = re.compile(r"^LD[CP]E$")
 
 
-def cost(files: list[Path], top: str, parameters: dict | None = None) -> dict[str, int] | None:
-    """Synthesize `top` for UltraScale+ with Yosys and count what it became.
-
-    Keys: luts, ffs, latches, carry (blocks of 4 bits), srl, lutram, bram, uram, dsp, muxf.
-    Returns None when Yosys is not installed (pip install yowasp-yosys). Yosys is not Vivado:
-    expect the same flip-flops and the same kind of hardware, and a LUT count that differs a little.
-    """
-    all_costs = costs(files, [top], parameters)
-    return all_costs[top] if all_costs else None
-
-
-def costs(files: list[Path], tops: list[str], parameters: dict | None = None) -> dict[str, dict[str, int]] | None:
-    """cost() for several modules in one Yosys run, which is much quicker than one run each."""
+def _yosys(script: str, what: str) -> dict | None:
+    """Run a script that leaves a `stat -json` report in STAT, and return the report."""
     tool = shutil.which("yowasp-yosys") or shutil.which("yosys")
     beside = Path(sys.executable).with_name("yowasp-yosys")
     if not tool and beside.exists():
         tool = str(beside)
     if not tool:
         return None
-    sets = " ".join(f"-set {k} {v}" for k, v in (parameters or {}).items())
-    found = {}
     with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix=".yosys-") as tmp:
-        here = Path(tmp).relative_to(Path.cwd())
-        script = f"read_verilog -sv {' '.join(os.path.relpath(f) for f in files)}; design -save read; "
-        for top in tops:
-            script += f"design -load read; chparam {sets} {top}; " if sets else "design -load read; "
-            script += f"synth_xilinx -family xcup -flatten -noiopad -top {top}; "
-            script += f"tee -q -o {(here / top).as_posix()}.json stat -json; "
-        r = subprocess.run([tool, "-q", "-p", script], capture_output=True, text=True)
+        report = Path(tmp).relative_to(Path.cwd()) / "stat.json"
+        r = subprocess.run([tool, "-q", "-p", script.replace("STAT", report.as_posix())], capture_output=True, text=True)
         if r.returncode != 0:
             said = [line for line in (r.stdout + r.stderr).splitlines() if line.strip() and "Warning" not in line]
-            raise RuntimeError(f"Yosys could not synthesize {' '.join(tops)}: " + " ".join(said[-2:]))
-        for top in tops:
-            report = json.loads((here / f"{top}.json").read_text(encoding="utf-8"))
-            found[top] = _tally(report["design"].get("num_cells_by_type", {}))
-    return found
+            raise RuntimeError(f"Yosys could not synthesize {what}: " + " ".join(said[-2:]))
+        return json.loads(report.read_text(encoding="utf-8"))
 
 
-def _tally(cells: dict[str, int]) -> dict[str, int]:
+def cost(files: list[Path], top: str, parameters: dict | None = None) -> dict[str, int] | None:
+    """Synthesize `top`, with everything inside it, for UltraScale+ and count what it became.
+
+    Keys: luts, ffs, latches, carry (blocks of 4 bits), srl, lutram, bram, uram, dsp, muxf.
+    Returns None when Yosys is not installed (pip install yowasp-yosys). Yosys is not Vivado:
+    expect the same flip-flops and the same kind of hardware, and a LUT count that differs a little.
+    """
+    sets = " ".join(f"-set {k} {v}" for k, v in (parameters or {}).items())
+    script = f"read_verilog -sv {' '.join(os.path.relpath(f) for f in files)}; "
+    script += f"chparam {sets} {top}; " if sets else ""
+    script += f"synth_xilinx -family xcup -flatten -noiopad -top {top}; tee -q -o STAT stat -json"
+    report = _yosys(script, top)
+    return _tally(report["design"]) if report else None
+
+
+def costs(files: list[Path], tops: list[str]) -> dict[str, dict[str, int]] | None:
+    """cost() for several modules in one Yosys run, much quicker than one run each.
+    Only for modules with no instances inside them, and with their parameters at the defaults."""
+    script = f"read_verilog -sv {' '.join(os.path.relpath(f) for f in files)}; "
+    script += "read_verilog -lib -specify -DTIMING=1 +/xilinx/cells_sim.v; read_verilog -lib +/xilinx/cells_xtra.v; "
+    script += "hierarchy -check; synth_xilinx -family xcup -noiopad -run prepare:; tee -q -o STAT stat -json"
+    report = _yosys(script, " ".join(tops))
+    return {t: _tally(report["modules"]["\\" + t]) for t in tops} if report else None
+
+
+def _tally(stat: dict) -> dict[str, int]:
+    cells = stat.get("num_cells_by_type", {})
+
     def count(match) -> int:
         return sum(n for name, n in cells.items() if match(name))
 

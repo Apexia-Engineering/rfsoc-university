@@ -31,15 +31,16 @@ end entity ram_sdp;
 
 architecture rtl of ram_sdp is
 
-  type mem_t is array (0 to 2 ** ADDR_WIDTH - 1) of std_logic_vector(WIDTH - 1 downto 0);
+  type mem_t is array(0 to 2 ** ADDR_WIDTH - 1) of std_logic_vector(WIDTH - 1 downto 0);
 
-  signal mem : mem_t := (others => (others => '0'));
+  signal mem     : mem_t := (others => (others => '0'));
   signal ram_out : std_logic_vector(WIDTH - 1 downto 0);
 
 begin
 
   process (clk)
   begin
+
     if rising_edge(clk) then
       if we = '1' then
         mem(to_integer(unsigned(waddr))) <= wdata;
@@ -52,6 +53,7 @@ begin
         rdata <= ram_out;
       end if;
     end if;
+
   end process;
 
 end architecture rtl;

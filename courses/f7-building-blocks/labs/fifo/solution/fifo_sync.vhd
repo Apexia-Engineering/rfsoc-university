@@ -32,7 +32,7 @@ end entity fifo_sync;
 
 architecture rtl of fifo_sync is
 
-  type mem_t is array (0 to 2 ** ADDR_WIDTH - 1) of std_logic_vector(WIDTH - 1 downto 0);
+  type mem_t is array(0 to 2 ** ADDR_WIDTH - 1) of std_logic_vector(WIDTH - 1 downto 0);
 
   signal mem : mem_t;
 
@@ -49,10 +49,12 @@ begin
 
   used    <= wptr - rptr; -- right even after the pointers wrap, because both wrap the same way
   full_i  <= used(ADDR_WIDTH);
-  empty_i <= '1' when used = 0 else '0';
+  empty_i <= '1' when used = 0 else
+             '0';
 
   process (clk)
   begin
+
     if rising_edge(clk) then
       if wr_en = '1' and full_i = '0' then
         mem(to_integer(wptr(ADDR_WIDTH - 1 downto 0))) <= din;
@@ -66,6 +68,7 @@ begin
         rptr <= (others => '0');
       end if;
     end if;
+
   end process;
 
   dout  <= mem(to_integer(rptr(ADDR_WIDTH - 1 downto 0)));

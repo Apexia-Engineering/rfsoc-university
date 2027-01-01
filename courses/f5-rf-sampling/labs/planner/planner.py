@@ -90,7 +90,8 @@ def spurs(lo: float, hi: float, fs: float = FS, ref: float | None = REF, m: int 
         else:
             lands = fold_span(*span, fs)
             hits = [o for s in lands for w in wanted if (o := overlap(s, w))]
-            if any(s.unit == unit and s.level == level and s.lands == tuple(lands) for s in out):
+            same = [(round(a, 3), round(b, 3)) for a, b in lands]
+            if any(s.level == level and [(round(a, 3), round(b, 3)) for a, b in s.lands] == same for s in out):
                 continue                                # two steps, up and down, that fold to the same place
         out.append(Spur(name, level, unit, tuple(lands), tuple(hits)))
     return out

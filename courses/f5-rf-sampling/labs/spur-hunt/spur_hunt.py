@@ -137,7 +137,7 @@ def table(rows: list[Row], answers: bool = False) -> str:
         drop = "too weak" if r.drops is None else f"{r.drops:+.0f} dB"
         at2 = "" if r.at_fs2 is None else f"{r.at_fs2:.1f}"
         line = f"{r.mhz:8.1f}  {r.dbfs:6.1f}   {moves:>12}   {drop:>10}   {'still there' if r.tone_off else 'gone':>11}   {at2:>7}"
-        out.append(line + (f"   {r.answer}" if answers else ""))
+        out.append((line + (f"   {r.answer}" if answers else "")).rstrip())
     return "\n".join(out)
 
 

@@ -1,0 +1,281 @@
+---
+title: "Capstone: a frequency plan for a wideband receiver"
+sidebar_label: "10. Capstone"
+sidebar_position: 10
+description: Turn a set of requirements into a complete receiver plan, sample rate, filters, gain and DDC settings, and get it past a design review that includes a simulation of the whole receiver.
+weight: core
+matters: This is what an RF systems engineer hands over before hardware starts. Everything in the course goes into one page, and the review finds what you forgot.
+engineer_review: pending
+rfsoc_book:
+  chapters: [12]
+  notebooks: [F2]
+  note: Put this plan into the interactive planner of notebook F2 as a second opinion on where the spurs land.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import draft from '!!raw-loader!./labs/receiver-plan/work/plan.json';
+import review from '!!raw-loader!./labs/receiver-plan/check_plan.py';
+import ghost from './figures/capstone-ghost.json';
+
+At the end of this module you have a plan for a receiver that watches 3300 to 4200 MHz with a single RF-ADC, and it has passed a review. The review checks the arithmetic, and then it puts a scene of real signals through a model of your receiver and looks at what comes out. Every line the receiver reports must be a signal that is really on the air.
+
+**You need:** the whole course, especially modules [5](./05-spurs.mdx), [6](./06-frequency-planning.mdx) and [8](./08-gain-staging.mdx). Python 3 with NumPy, and the lab in `labs/receiver-plan`. No board.
+
+## The job
+
+A spectrum monitor for the band from **3300 to 4200 MHz**, which carries 5G in many countries. It has one RF-ADC of a dual tile, clocked by the tile's own PLL from 491.52 MHz, as on the RFSoC 4x2. It may have several settings and step through them, as long as together they cover the band. Each setting has its own <Term>preselector</Term>, the analog filter in front. These are the requirements, and where each number comes from:
+
+| | Requirement | Why |
+| --- | --- | --- |
+| 1 | Cover 3300 to 4200 MHz with no gaps | The purpose |
+| 2 | Report every signal above −100 dBm, and nothing else | A monitor that invents signals is worse than none |
+| 3 | At least 65 dB of rejection wherever a signal would fold in | The strongest <Term>blocker</Term> outside the band is −35 dBm, and −35 − 65 = −100 |
+| 4 | Noise figure of 4 dB or less at high gain | −174 + 60 + 4 = −110 dBm of noise in 1 MHz, 10 dB below the weakest report |
+| 5 | A −30 dBm signal stays 3 dB below full scale at high gain | Peaks and surprises: that is <Term>headroom</Term> |
+| 6 | A −15 dBm signal stays 3 dB below full scale with the DSA switched in | The day somebody parks a transmitter next door |
+| 7 | No analog filter with more than 6 resonators | Size, loss and price |
+| 8 | No more than 1228.8 MSPS of complex samples per setting | What the logic behind it accepts |
+
+And this is what is on the air at the test site:
+
+| Signal | Frequency | At the connector |
+| --- | --- | --- |
+| A weak carrier in the band | 3412.5 MHz | −92 dBm |
+| Another one | 4012.5 MHz | −95 dBm |
+| A strong carrier in the band | 4150.0 MHz | −32 dBm |
+| A cellular carrier | 942.5 MHz | −35 dBm |
+| A Wi-Fi carrier | 5785.0 MHz | −40 dBm |
+
+Before you touch a file, use [module 1](./01-nyquist-zones.mdx) on the last two rows. At 4915.2 MSPS, 942.5 MHz stays where it is, and 5785 folds to 869.8. Turned back into the second zone, those two would show up as signals at 3972.7 and 4045.4 MHz, in the middle of your band and more than fifty decibels stronger than what you are looking for. That is requirement 3.
+
+<NumericAnswer
+  id="f5-capstone-gain-limit"
+  title="The ceiling for the gain"
+  prompt="Requirement 5 says that −30 dBm at the connector must arrive at least 3 dB below full scale, with the DSA at 0 dB. The RF-ADC's full scale is +1 dBm. What is the largest net gain you may put in front of it, in dB?"
+  answer={28}
+  tolerance={0.05}
+  unit="dB"
+  traps={[
+    {value: 31, why: "That puts −30 dBm exactly at full scale. Leave 3 dB."},
+    {value: 34, why: "The 3 dB of headroom lowers the gain. Subtract it."},
+    {value: 29, why: "Full scale is at +1 dBm, not at +2."},
+  ]}
+  explain="−30 + G ≤ 1 − 3, so G ≤ 28 dB. From the other side, module 8's table says that a 4 dB noise figure needs about 24 dB in front of this converter. So the window is 24 to 28 dB. It is good practice to find both ends before choosing parts."
+/>
+
+## The first draft
+
+`work/plan.json` is a first draft. It is the kind of plan that looks fine in a meeting:
+
+<CodeBlock language="json" title="labs/receiver-plan/work/plan.json">{draft}</CodeBlock>
+
+One filter for the whole band, one DDC setting, a low-noise amplifier, and the sample rate from module 6. Send it to review:
+
+```bash
+cd courses/f5-rf-sampling/labs/receiver-plan
+make review
+```
+
+```text
+On paper
+  pass  sample clock: 491.52 x 20 = 9830.4 MHz VCO, / 2 = 4915.20 MSPS
+  pass  one Nyquist zone: 3300 to 4200 MHz is in zone 2, the plan says 2
+  pass  coverage: no gaps
+  pass  whole band: output rate: 1228.8 MSPS complex
+  pass  whole band: filter: 5 resonators
+  pass  whole band: alias rejection: 68 dB at the worst folding frequency
+  FAIL  whole band: orientation: zone 2 is mirrored
+  FAIL  noise figure: 8.08 dB, at most 4
+  pass  headroom, high gain: -30 dBm arrives 16.5 dB below full scale
+  pass  headroom, strong signals: -15 dBm arrives 11.5 dB below full scale with the DSA at 10 dB
+  pass  RF-ADC input limit: -0.5 dBm at the pins; above +1 dBm the data sheet asks for a DSA of 15 dB or more, and +14.6 dBm at most
+Simulated receiver
+  FAIL  finds a weak carrier in the band: nothing within 1.5 dB of -92 dBm at 3412.5 MHz
+  FAIL  finds another weak carrier in the band: nothing within 1.5 dB of -95 dBm at 4012.5 MHz
+  FAIL  finds a strong carrier in the band: nothing within 1.5 dB of -32 dBm at 4150.0 MHz
+  FAIL  no ghosts: 3349.9 MHz at -32.1 dBm in whole band: it is a strong carrier in the band at 4150.0 MHz, drawn on a mirrored axis; 3841.5 MHz at -89.6 dBm in whole band: no signal in the scene explains it; 4087.5 MHz at -91.9 dBm in whole band: it is a weak carrier in the band at 3412.5 MHz, drawn on a mirrored axis
+6 point(s) to fix
+```
+
+Six points, and they are not independent. Work through them one at a time and run the review after each change. That is how real reviews go: fixing one thing uncovers the next.
+
+### Point 1: which way is up?
+
+All three carriers are missing and three strangers have appeared at the right levels. 3349.9 is as far above 3300 as 4150.1 is below 4200. The plan forgot the mirror. In the real receiver this is the sign of the NCO, as in [module 6](./06-frequency-planning.mdx). In `plan.json` it is `"mirrored": true`.
+
+### Point 2: the noise figure
+
+8.1 dB, with 14.5 dB of net gain. The draft trusted the LNA alone. You know the window: 24 to 28 dB. Add an amplifier behind the LNA and choose its gain. Where you put it matters less than you might think, because the LNA hides its noise.
+
+Then watch what the review says about the strong signals. You have just moved full scale at the connector.
+
+<NumericAnswer
+  id="f5-capstone-dsa"
+  title="The strong-signal setting"
+  prompt="You settle on 27 dB of net gain. In the strong-signal setting, −15 dBm at the connector must stay 3 dB below full scale, and DS926's rule for the RF-ADC's pins must be met. What is the smallest whole-number DSA setting that satisfies both, in dB?"
+  answer={15}
+  tolerance={0}
+  unit="dB"
+  traps={[
+    {value: 14, why: "That gives the 3 dB of headroom. But +12 dBm at the pins is above full scale, and the data sheet allows that only with the DSA at 15 dB or more."},
+    {value: 11, why: "That puts the signal exactly at full scale, with no headroom."},
+    {value: 12, why: "12 dBm is the level at the pins, not the attenuation."},
+  ]}
+  explain="−15 + 27 = +12 dBm at the pins. Headroom asks for 12 − DSA ≤ 1 − 3, so at least 14 dB. The pins ask for at least 15 dB, because +12 dBm is above full scale, and for no more than +14.6 dBm, which is met. The stricter rule wins: 15 dB. One dB apart, and only one of the two settings is safe."
+/>
+
+### Point 3: the ghosts
+
+With the mirror fixed, the gain raised and the DSA set, one point is left. This is the receiver's output:
+
+<GutCheck
+  id="f5-gut-five-carriers"
+  title="Five carriers"
+  ask="The operator reports five carriers in the band and asks you to confirm. You know that one of them, at 4150 MHz, is very strong. Do you confirm?"
+  call="check"
+  callWhy={{believe: "One very strong signal is in the picture. Before you count the small lines, work out what the strong one can make.", wrong: "Some of these are real signals. The question is which, and you can find out with a pencil."}}
+  reasons={[
+    "Two of the small lines sit exactly where the strong carrier's second harmonic and its PLL reference spur land: 3384.8 and 3658.5 MHz",
+    {text: "Small lines near −90 dBm are noise", why: "They stand 15 to 20 dB above the noise, after averaging. They are lines. The question is whose."},
+    {text: "A real band would have more signals", why: "It might have any number. Count what you can prove."},
+  ]}
+  reason={0}
+  tell="Whenever one signal towers over the rest, list its products first. 2 × 4150 = 8300, which folds to 1530.4 and reads as 3384.8 MHz. 4150 − 491.52 = 3658.5 MHz. Two of the five are the receiver talking to itself. On a live system the quick test is to attenuate the input by 3 dB: the harmonic falls by 6."
+>
+
+<Plot data={ghost} alt="Receiver output from 3300 to 4200 MHz. A strong line at 4150 MHz at minus 32 dBm, and four small ones at 3384.8, 3412.5, 3658.5 and 4012.5 MHz between minus 90 and minus 95 dBm, above a floor near minus 111" caption="Simulated: the one-filter plan with 27 dB of gain. Levels are referred to the connector." />
+
+</GutCheck>
+
+You cannot fix these with gain or with averaging. They are made inside the RF-ADC from a signal that has every right to be there. Look at the options:
+
+- **Another sample rate?** The band is 900 MHz wide. Its second harmonic is 1800 MHz wide, in a zone of 2458. Something will overlap. `planner.py --band 3300 4200` lists fourteen products in the band at this rate. Try others.
+- **Less level?** The harmonic falls 2 dB for each dB. But requirement 4 fixes the gain.
+- **Keep the strong signal away from the converter while you look at the weak ones.** The requirements allow more than one setting.
+
+Think about the last one. If the analog filter passes only part of the band at a time, then a carrier in one part cannot make ghosts in the other. How wide may a part be? The reference spur sits 491.52 MHz from its carrier, so in a part **narrower than that** it always falls outside. And the second harmonic of a carrier in the upper part lands on the lower part, which is then switched off. Plan two settings, each with its own filter, NCO and decimation.
+
+A few things to check as you do it:
+
+1. Two filters side by side do not stop dead at their edges. Let the two parts overlap by 10 or 20 MHz.
+2. Put each NCO at the middle of the **folded** part. Mirrored means that the upper part of the band is the lower part of the zone.
+3. Decimation leaves 80% of the output band. 450 MHz needs at least 562.5 MSPS.
+4. Neither part may leave a gap. The review will tell you.
+
+<Quiz
+  id="f5-capstone-split"
+  title="Why does the split work?"
+  questions={[
+    {
+      prompt: "In the two-filter plan, the receiver looks at the lower half while the −32 dBm carrier is at 4150 MHz. The lower half's filter takes 49 dB off that carrier. By how much does its second harmonic, made in the RF-ADC, fall?",
+      choices: [
+        {text: "49 dB", why: "That is how much the carrier falls. A second-order product falls twice as fast."},
+        "About 98 dB",
+        {text: "0 dB: the harmonic lands in the passband", why: "It lands there, but it is made after the filter, from a carrier that is now much weaker."},
+      ],
+      answer: 1,
+      explain: "2 dB per dB. A filter in front of a nonlinear part works twice for the second order and three times for the third. That is why a modest filter can do what no sample rate can.",
+    },
+    {
+      prompt: "What does the split cost?",
+      choices: [
+        {text: "Nothing, the receiver is simply better", why: "Something is always paid. Think about what the receiver cannot see while it looks at the other half."},
+        "A switch and a second filter, and the receiver is blind to one half of the band at any moment",
+        {text: "Half the sensitivity", why: "The gain and the noise figure are the same in both settings, apart from the small loss of the switch."},
+      ],
+      answer: 1,
+      explain: "The filters' loss includes the switch in this plan, 1.5 dB. The blindness is the real price: a short burst in the wrong half is missed. If the customer needs both halves at once, use two RF-ADCs. The RFSoC has them.",
+    },
+  ]}
+/>
+
+## When the review passes
+
+```text
+Simulated receiver
+  pass  finds a weak carrier in the band: 3412.5 MHz, -92.0 dBm, in low half
+  pass  finds another weak carrier in the band: 4012.5 MHz, -94.9 dBm, in high half
+  pass  finds a strong carrier in the band: 4150.1 MHz, -32.1 dBm, in high half
+  pass  no ghosts: every line is a real signal
+the plan passes review
+```
+
+Then run `make test`. It tests your plan, and it tests the review itself: it breaks the reference plan in seven ways and checks that each break is caught.
+
+<details>
+<summary>The reference answer, and why it is what it is. Open it after yours passes.</summary>
+
+`solution/plan.json` keeps 4915.2 MSPS, because the band then sits almost in the middle of zone 2 and the filters are easy. It has two switched filters with five resonators each, 3290 to 3760 and 3740 to 4210 MHz, which overlap by 20 MHz. Each part is 470 MHz wide, less than the 491.52 MHz reference. The NCOs are at 1390.2 and 940.2 MHz in the first zone, and decimation by 8 gives 614.4 MSPS complex with 491.52 MHz of clean bandwidth. The net gain is 27 dB, for a noise figure of 3.55 dB. The strong-signal DSA setting is 16 dB, one more than the minimum.
+
+Your plan may differ. If it passes and you can defend each number, it is as good.
+
+</details>
+
+<Limits id="f5-plan-rejection" />
+
+## Write it on one page
+
+A plan that lives in a JSON file helps nobody who has to buy filters. Put it in a table that fits on one page. Every row has a number, and every number has a source:
+
+| Item | Value | From |
+| --- | --- | --- |
+| Sample rate, reference, N, M | | The search, and the clock hardware |
+| Nyquist zone, folded band, mirrored or not | | Folding |
+| Filters: passband, rejection, where | | The nearest folding frequency and the strongest outside signal |
+| NCO and decimation for each setting | | The folded centres and the 80% rule |
+| Net gain, noise figure, full scale at the connector | | The cascade |
+| DSA settings and when each is used | | The strongest signal, the pin limit |
+| Spurs left in the band, with level | | The planner |
+| Typical or guaranteed? | | The data sheet column you used |
+| What is not known yet | | You |
+
+The last row is the one that earns trust. Here is ours for this exercise.
+
+### What the simulation leaves out
+
+- **Typical values.** The model uses DS926's typical noise and spurs. A particular part can be worse. The guaranteed values are in the data sheet, where there are any.
+- **Smaller products.** The fourth and higher harmonics, the reference spurs beyond the first pair and the amplifiers' own intermodulation are not in it. Run `planner.py` on each half and you will see that some reference harmonics do land in the band, near −68 dBc. With a −32 dBm carrier that is −100 dBm: right at the reporting level. It is worth a measurement.
+- **Real filters.** The model's filter keeps falling for ever. A real one has a floor, and it passes again at some higher frequency.
+- **Everything about the board:** supply noise, clock lines from other chips, coupling between channels.
+
+None of that makes the plan wrong. It tells you what to test first when the board arrives.<FieldNote>A good first test plan falls out of this list by itself. Terminate the input and look for lines that no plan predicted. Then put in one strong tone and compare every line with the planner's list. What is left over is what you did not know about your board.</FieldNote>
+
+<Ask id="f5-ask-review" />
+
+## Check your work
+
+- [ ] `make review` ends with *the plan passes review*, and `make test` passes.
+- [ ] You can say, for each of the eight requirements, which number in the plan answers it.
+- [ ] You can explain the 15 dB in the DSA setting to somebody who has never read DS926.
+- [ ] Your page has a last row, and it is not empty.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `coverage: nothing receives ...` | A filter or a DDC stops short, or an NCO was computed for the unfolded frequency | Fold the part first, then take its centre. Check 0.8 × rate ÷ 2 on both sides |
+| `alias rejection` fails | Too few resonators, or a filter wider than it needs to be | The ratio from module 6, for each filter by itself |
+| A ghost that *no signal in the scene explains* | A product of two effects, such as a spur on a mirrored axis | Fix the other points first and run it again |
+| A carrier is found at the wrong level | It is on the slope of a filter or outside the DDC's passband | Move the edge of the part, or overlap the parts a little more |
+
+<details>
+<summary>The review: <code>labs/receiver-plan/check_plan.py</code></summary>
+
+<CodeBlock language="python" title="labs/receiver-plan/check_plan.py">{review}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Write down what is on the air before you choose anything. Most bad plans have right arithmetic and a missing signal.
+- Gain has a window: noise sets the lower end, the strongest signal the upper. Find both before choosing parts.
+- One strong signal makes a family of false ones. List its products first.
+- When no sample rate avoids a product, filter its cause. A filter in front works twice for the second order.
+- A plan says what it does not know.
+
+That is the end of F5. The same receiver comes back with real samples in [course 101](../c101-first-light/01-board-tour.mdx), and its hardware in [course 250](../c250-rf-hardware).
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a> (noise, harmonics, PLL reference spurs, input limits with the DSA) and <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269</a> (PLL and decimation ranges, NCO in even zones). The requirements, the scene and the front-end parts are an exercise written for this course. They do not describe a real customer or product. All results are simulated by the lab.</>}
+/>

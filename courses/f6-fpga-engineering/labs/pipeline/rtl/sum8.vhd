@@ -16,7 +16,7 @@ entity sum8 is
   );
   port (
     clk       : in    std_logic;
-    rst       : in    std_logic; -- synchronous, resets the valid bits only
+    rst       : in    std_logic;                      -- synchronous, resets the valid bits only
     in_valid  : in    std_logic;
     x         : in    std_logic_vector(127 downto 0); -- eight signed 16-bit samples, x0 in the low bits
     out_valid : out   std_logic;
@@ -26,7 +26,7 @@ end entity sum8;
 
 architecture rtl of sum8 is
 
-  type sample_array is array (0 to 7) of signed(15 downto 0);
+  type sample_array is array(0 to 7) of signed(15 downto 0);
 
   signal a        : sample_array;
   signal valid_sr : std_logic_vector(LATENCY - 1 downto 0);
@@ -38,9 +38,13 @@ begin
   begin
 
     if rising_edge(clk) then
+
       for i in a'range loop
+
         a(i) <= signed(x(16 * i + 15 downto 16 * i));
+
       end loop;
+
     end if;
 
   end process inputs;
@@ -54,9 +58,13 @@ begin
 
     if rising_edge(clk) then
       total := (others => '0');
+
       for i in a'range loop
+
         total := total + a(i);
+
       end loop;
+
       sum <= std_logic_vector(total);
     end if;
 

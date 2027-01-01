@@ -8,7 +8,8 @@
 #   docker build --build-context installer=$HOME/amd/unpacked -t vivado:2026.1 .
 #   docker run --rm -it -e XILINXD_LICENSE_FILE=2100@lic-server -v "$PWD":/work -w /work vivado:2026.1
 
-FROM ubuntu:24.04
+# 22.04 is on AMD's list, and it still has the real libtinfo5 that the tools ask for (module 2).
+FROM ubuntu:22.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG VERSION=2026.1
@@ -17,11 +18,9 @@ ARG VERSION=2026.1
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates git locales make python3 zip unzip \
-      libfontconfig1 libfreetype6 libncurses6 libtinfo6 \
+      libfontconfig1 libfreetype6 libncurses5 libtinfo5 \
       libx11-6 libxext6 libxi6 libxrender1 libxtst6 \
  && locale-gen en_US.UTF-8 \
- && ln -s libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5 \
- && ldconfig \
  && rm -rf /var/lib/apt/lists/*
 ENV LANG=en_US.UTF-8
 

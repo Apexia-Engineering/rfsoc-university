@@ -9,7 +9,7 @@ import {Explorer, Knob, styles, useSettings, useWidth, type Preset} from './ui';
 const BASE: SlackState = {period: 3.255, tcq: 0.08, levels: 4, lut: 0.1, net: 0.35, setup: 0.03, skew: 0, uncertainty: 0.035};
 const PRESETS: Preset<SlackState>[] = [
   {name: '307.2 MHz, 4 levels', set: BASE},
-  {name: 'Too much logic', set: {...BASE, levels: 13, lut: 0.15, net: 0.15}},
+  {name: 'Too much logic', set: {...BASE, levels: 13, lut: 0.2, net: 0.1}},
   {name: 'Bad placement', set: {...BASE, levels: 2, net: 1.2}},
   {name: 'One register more', set: {...BASE, levels: 1}},
   {name: '800 MHz', set: {...BASE, period: 1.25, levels: 0}},

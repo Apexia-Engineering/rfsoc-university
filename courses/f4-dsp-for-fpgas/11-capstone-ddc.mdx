@@ -1,0 +1,398 @@
+---
+title: "Capstone: a bit-true digital down-converter"
+sidebar_label: "11. Capstone: a bit-true DDC"
+sidebar_position: 11
+description: Design a digital down-converter from a specification, write it as a bit-true Python model and as HDL, match the two bit for bit, and measure its level, noise, spurs and aliases.
+tools: [ghdl, iverilog, cocotb]
+weight: core
+matters: A tuner is the first real block of almost every receiver, and taking one from a specification to matched bits uses everything in this course.
+engineer_review: pending
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import model from '!!raw-loader!./labs/ddc/ddc_model.py';
+import topsv from '!!raw-loader!./labs/ddc/rtl/ddc.sv';
+import topvhd from '!!raw-loader!./labs/ddc/rtl/ddc.vhd';
+import reportpy from '!!raw-loader!./labs/ddc/report.py';
+import chain from './figures/m11-chain.json';
+import spectrum from './figures/m11-output.json';
+
+By the end of this module you have a <Term>DDC</Term>: a block that takes a real 307.2 MSPS stream, tunes to any frequency in it, and delivers that piece of spectrum as a complex 19.2 MSPS stream. You have it twice, as a <Term>bit-true</Term> Python model and as hardware in VHDL or SystemVerilog, and the two agree on every bit. And you can look at its output and say whether the level, the noise and every line in it are as they should be.
+
+**You need:** all of this course so far. The lab runs in the free simulators. Allow yourself several sittings.
+
+## The specification
+
+| | Value | Where it comes from |
+| --- | --- | --- |
+| Input | real, 16 bits, 307.2 MSPS, one sample per clock | the fabric clock of the RFSoC courses |
+| Tuning | 0 to 153.6 MHz, steps under 1 Hz | 307.2 MHz / 2³² is 0.07 Hz |
+| Output | complex, 16 bits, 19.2 MSPS | decimation by 16 |
+| Passband | ±7.68 MHz within ±0.1 dB | the middle 80 % of the output |
+| Everything that could fold into the passband | at least 70 dB down | a design choice: it sets the cost of every stage |
+| Multipliers | as few as the clock allows | |
+
+The 70 dB is the number that shapes the design. **Every part is sized for the same 70 dB.** A part that is much better is wasted money, because the worst one decides. This is how experienced engineers budget, and it is what to look for when you review someone else's chain.
+
+```mermaid
+flowchart LR
+  x["x, real<br/>16 bits, 307.2 MSPS"] --> M["mixer<br/>2 multipliers"]
+  N["NCO<br/>32-bit phase, 4096 steps"] --> M
+  M -->|"I, Q: 18 bits<br/>307.2 MSPS"| C["CIC, 6 stages<br/>decimate by 8"]
+  C -->|"18 bits<br/>38.4 MSPS"| F["FIR, 31 taps<br/>decimate by 2"]
+  F -->|"16 bits<br/>19.2 MSPS"| o["I, Q out"]
+```
+
+## Stage by stage
+
+### The NCO: 12 bits of phase
+
+The <Term>phase accumulator</Term> of the <Term>NCO</Term> has 32 bits, for fine tuning. The sine table cannot have 2³² entries, so only the top bits of the phase reach it. This <Term>phase truncation</Term> makes small errors that repeat, and errors that repeat are <Term>spurs</Term>. The strongest is about **6 dB down for every phase bit you keep**. For 70 dB that means 12 bits: 72 dB.
+
+Twelve bits is 4096 steps per turn. A sine wave is the same quarter repeated four times, so the table holds only 1024 values of 18 bits. Sine and cosine read it at the same time through two ports. The whole table fits in one 18 Kb block RAM.
+
+One detail makes the quarter trick clean. The table stores the sine at the *middle* of each step, $\sin(2\pi (i + \tfrac{1}{2}) / 4096)$. Reading it backwards then gives exactly the mirrored quarter, with no special case at 0 or 90°.
+
+### The mixer: two multipliers and one rounding
+
+The input is real, so there are two products: $I = x\cos\theta$ and $Q = -x\sin\theta$. Q1.15 times Q1.17 has 32 fraction bits. We keep 17 and round once. The table never reaches −1, so the result always fits in 18 bits.
+
+### The CIC: how many stages?
+
+A <Term>CIC filter</Term> decimates by 8 with no multiplier. Its weakness is at the edges: the frequencies that fold onto the edge of your band are only so far down. Here the input to the second filter runs at 38.4 MSPS, so what folds onto 7.68 MHz comes from $38.4 - 7.68 = 30.72$ MHz. Put that into the CIC's response, for different numbers of stages:
+
+| Stages | Gain at 7.68 MHz | Gain at 30.72 MHz | Alias, relative to the signal | Word growth |
+| --- | --- | --- | --- | --- |
+| 4 | −2.3 dB | −49.9 dB | −47.6 dB | 12 bits |
+| 5 | −2.9 dB | −62.4 dB | −59.5 dB | 15 bits |
+| 6 | −3.4 dB | −74.9 dB | −71.4 dB | 18 bits |
+
+Six stages meet 70 dB. The registers are 18 + 18 = 36 bits wide, and the gain of $8^6 = 2^{18}$ comes out again as a plain shift.
+
+Open the explorer, which starts at this design. Take a stage away, then widen the band, and watch the alias figure. It gives the alias relative to 0 Hz, so add the droop to compare it with the table.
+
+<CicExplorer start={{r: 8, n: 6, band: 0.2}} />
+
+### The FIR: three jobs in 31 taps
+
+The last filter has three things to do: cut off what would fold in the final decimation by 2, undo the CIC's 3.4 dB <Term>droop</Term>, and do both with one multiplier per rail. Module 9 worked out the third: 16 clocks per result and 31 symmetric taps leave exactly 16 products.
+
+Its coefficients come from `make_mem.py`, which fits the *whole chain* to the spec and not the FIR alone. In the passband the target is $1 / \text{CIC}(f)$. In the stopband, an error counts less where the CIC already helps.
+
+<Plot data={chain} alt="Gain of the CIC, of the FIR and of both together, from 0 to 57.6 MHz away from the tuned frequency. Together they are flat to 7.68 MHz and below minus 70 dB in both bands that fold in." caption="The wanted band is flat only in the product of the two. Between the shaded bands the response may be high: what is there folds outside the part you keep." />
+
+<GutCheck
+  id="f4-gut-fir-alone"
+  title="This filter does not meet the spec. Or does it?"
+  call="believe"
+  callWhy={{
+    check: "Check it against the plot above: what does the CIC do at 19.2 MHz?",
+    wrong: "Alone, it would fail. Is it ever used alone?",
+  }}
+  reasons={[
+    "The CIC in front is already 23 dB down at 19.2 MHz, so the chain reaches −72.8 dB there, and the rising passband undoes the CIC's droop",
+    {text: "50 dB is enough for most receivers", why: "The spec says 70. The reason must be somewhere in the design, not in lowering the bar."},
+    {text: "Rounding the coefficients to 18 bits made it look worse than it is", why: "18 bits are good for far more than 50 dB. The shape is intended."},
+  ]}
+  reason={0}
+  tell="Judge a chain by its product, never a stage by itself. +3.3 dB at the band edge and a stopband that gives up at the far end are the fingerprints of a filter designed to follow a CIC. The ten-second check is to add the two curves in dB at the worst frequency: −49.6 − 23.2 = −72.8."
+>
+
+Someone measures the capstone's FIR on its own, at its 38.4 MSPS input rate, before it is built in:
+
+```text
+passband   +0.08 dB at 0 MHz, +3.34 dB at 7.68 MHz
+stopband   worst -49.6 dB, at 19.2 MHz
+```
+
+</GutCheck>
+
+### New samples arrive while the FIR works
+
+Here is a trap that no block diagram shows. The FIR needs 16 clocks for one result. A new sample arrives every 8. So halfway through the sum, the history changes.
+
+If the samples sit in a shift register, everything moves one place when the new one arrives. From then on each coefficient meets its neighbour's sample. The output is almost right, for every signal, always.
+
+The cure is a **ring**: a small memory in which samples never move. Only the position of the newest one changes, and the filter remembers that position when it starts. Ours has 32 places for 31 taps. Two new samples arrive during one result. The first goes into the spare place. The second overwrites the oldest tap just as the sum ends, and that tap was read first. Work through that once with a pencil. It is the kind of argument you will have to make in a review.
+
+## What should come out?
+
+Predict before you measure. There are three numbers to know by heart.
+
+**The level.** A real tone is two halves, and the filter keeps one ([module 7](./07-complex-mixers.mdx)). So the output reads **6.02 dB below** the input. A tone at −1 dBFS comes out at −7.02 dBFS. Some designs, and some data sheets, add a gain of 2 to hide this. That is allowed, but then it must be written down.
+
+**The noise.** White noise is spread over the whole input, and the filter passes only a slice. The output noise is down by the ratio of the two widths. The filter's noise bandwidth is 17.64 MHz, a little more than the 15.36 MHz passband because of the slopes, and the complex stream it cuts from is 307.2 MHz wide: $10\log_{10}(307.2 / 17.64) = 12.4$ dB less noise power.
+
+**The SNR.** Here is the one people get wrong. Decimating by 16 should gain 12 dB, they say, because $10\log_{10} 16 = 12$. But the tone lost half its power too: one of its two arrows is gone, 3.01 dB. So the improvement is $12.4 - 3.0 = 9.4$ dB. There is a cleaner way to see it. A real 307.2 MSPS signal only has 153.6 MHz of spectrum. You kept 17.64 of it: $10\log_{10}(153.6/17.64) = 9.4$ dB.
+
+<NumericAnswer
+  id="f4-ddc-snr-out"
+  title="SNR after the DDC"
+  prompt="A real tone has an SNR of 52 dB over the whole first Nyquist zone of a 307.2 MSPS stream, with white noise. What SNR do you expect at the output of this DDC, in dB?"
+  answer={61.4}
+  tolerance={0.3}
+  unit="dB"
+  traps={[
+    {value: 64, why: "10 log10(16) is 12 dB, but half of a real tone's power is thrown away with its other arrow. That costs 3 dB."},
+    {value: 64.4, why: "That is the drop in noise power alone. The tone lost 3 dB as well."},
+    {value: 42.6, why: "Filtering removes noise, so SNR rises."},
+    {value: 58.4, why: "You took off 6 dB. In power the tone loses 3.01 dB: half of it. The 6.02 dB is the level of one line against the amplitude of the cosine."},
+  ]}
+  explain="The noise drops 12.4 dB, the tone's power 3.0 dB. 52 + 9.4 = 61.4 dB. Or directly: 153.6 MHz of noise becomes 17.64 MHz."
+/>
+
+<Limits id="f4-ddc-tone-level" />
+
+<Limits id="f4-ddc-snr-gain" />
+
+The model measures all of this. Run it before you write any HDL:
+
+```bash
+cd ~/rfsoc-university/courses/f4-dsp-for-fpgas/labs/ddc
+python3 report.py
+```
+
+```text
+output 19.2 MSPS, 4096 samples, bins 4.6875 kHz, LO 70.123 MHz
+tone in   -1.0 dBFS  out   -7.01 dBFS at +2.0016 MHz  (-6.01 dB)  next line   -79.8 dBFS,  -72.8 dBc, at -6.192 MHz
+tone in  -20.0 dBFS  out  -26.01 dBFS at +2.0016 MHz  (-6.01 dB)  next line   -98.8 dBFS,  -72.8 dBc, at -6.192 MHz
+tone in  -60.0 dBFS  out  -66.04 dBFS at +2.0016 MHz  (-6.04 dB)  next line  -111.2 dBFS,  -45.2 dBc, at -9.342 MHz
+white noise in -20.00 dB, out -32.41 dB: 12.41 dB less
+a real tone loses 3.01 dB of power, so SNR improves by 9.40 dB
+passband -0.081 to +0.080 dB
+worst alias -71.5 dB, from around +38.4 MHz away from the LO
+```
+
+<Plot data={spectrum} alt="Output spectrum with a tone of minus 7 dBFS at 2 MHz, one spur at minus 6.2 MHz and minus 80 dBFS, and everything else below minus 98 dBFS." caption="Simulated with the bit-true model. The HDL gives exactly these samples." />
+
+<GutCheck
+  id="f4-gut-nco-spur"
+  title="A spur at −72.8 dBc, twice"
+  call="believe"
+  callWhy={{
+    check: "You have three levels to compare. What does the spur do when the tone drops by 19 dB?",
+    wrong: "A spur is not always a fault. Ask whether this design can make one of this size.",
+  }}
+  reasons={[
+    "12 phase bits give spurs near −72 dBc, and it falls exactly as the tone falls, so it comes from the oscillator",
+    {text: "It is an alias that the filters let through", why: "An alias needs a second signal somewhere in the input. There is only one tone, and the filters hold aliases below −71.5 dB from other places."},
+    {text: "It is rounding noise", why: "Rounding noise does not follow the signal. When the tone dropped by 19 dB, this line dropped by 19 dB too."},
+  ]}
+  reason={0}
+  tell="Change the level and watch. A spur that stays at the same dBc is multiplied onto the signal: it comes from the LO. A spur that stays at the same dBFS comes from the arithmetic. At −60 dBFS the LO spur has sunk below the floor and only rounding is left, at −111 dBFS. Then compare with 6 dB per phase bit: 12 bits, 72 dB. It is exactly where the design put it."
+>
+
+The first two tone lines of the report above: a tone at −1 dBFS and a tone at −20 dBFS, both with their next line at −72.8 dBc and −6.192 MHz.
+
+</GutCheck>
+
+Tune the LO to 76.8 MHz, a quarter of the sample rate, and that spur disappears completely. The phase then only ever takes four values, and all four are in the table. So a spur test at a round frequency tells you nothing about the oscillator. `report.py` uses 70.123 MHz for that reason.
+
+<FloorExplorer />
+
+## Build it
+
+The lab has the model, the tests, the tables and the top level. Four blocks are yours, in VHDL or SystemVerilog. In each one the control, the registers and the valid bits are written, and the arithmetic is marked `TODO`.
+
+<Tabs groupId="hdl">
+<TabItem value="verilog" label="SystemVerilog" default>
+
+<CodeBlock language="verilog" title="rtl/ddc.sv, given">{topsv}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="rtl/ddc.vhd, given">{topvhd}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Work in this order, and do not go on until a block matches:
+
+1. **Read `ddc_model.py`.** It is the definition. Every stage is a few lines of integers, and the chain returns the output of every stage, not only the last one.
+2. **`make nco HDL=verilog`** (or `HDL=vhdl`). Put the quadrant back: swap and negate.
+3. **`make mixer`**. Two sums, the sign for shifting down, one rounding.
+4. **`make cic`**. Six combs and the final rounding. The integrators are given, and they wrap on purpose.
+5. **`make fir`**. The mirror sample, pre-adder, product, accumulator, saturation.
+6. **`make ddc`**. Now the whole chain.
+
+The CIC in the model looks nothing like the hardware. It is a plain FIR filter made of six boxes of eight ones, and it keeps every eighth output. The hardware has integrators that overflow constantly. Both give the same integers, every time. That freedom is the point of a <Term>golden model</Term>: it should be the *simplest* correct description, not a copy of the circuit.
+
+### When the bits do not match
+
+Do not stare at waveforms yet. The pattern of the mismatch nearly always names the cause. These messages come from the lab's own tests, run on designs with one deliberate mistake:
+
+| The test says | What was wrong |
+| --- | --- |
+| mixer: 330 of 345 outputs differ; got `[131071, 131071]`, the model says `[131071, -131071]` | The sign of the sine: Q is negated |
+| 71 MHz tone: 11 of 80 outputs differ, by 1 | The mixer cut the bits off instead of rounding |
+| impulse: 8 of 20 outputs differ, the first is output 8 | The mirror sample was taken one place too far back |
+| impulse: 5 of 20 outputs differ, by 1 | The rounding half was left out of the FIR's sum |
+| worst case: 12 of 33 outputs differ; got `[-11142]`, the model says `[32767]` | No saturation |
+| NCO: 75 of 300 outputs differ; got `[126188, 35442]`, the model says `[-126188, 35442]` | The cosine's sign in one quadrant: a quarter of 300 is 75 |
+
+Read the count, then the size of the difference, then where it starts.
+
+<GutCheck
+  id="f4-gut-off-by-one"
+  title="Eleven of eighty"
+  call="wrong"
+  callWhy={{
+    believe: "The plots would look the same. Bit-true is a yes or no question, and this is a no.",
+    check: "The cause is already visible: nothing is off by more than one, and most outputs agree.",
+  }}
+  reasons={[
+    "Some outputs differ by one last bit: somewhere the hardware drops bits in a different way from the model",
+    {text: "Floating-point error in the Python model", why: "The model uses integers from end to end. It has no floating-point error."},
+    {text: "The simulator rounds differently", why: "Simulators do exactly what the code says. There is no hidden rounding in integer HDL."},
+  ]}
+  reason={0}
+  tell="Small, rare and never more than one: that is a rounding difference, upstream of a filter that averages most of it away. Test the stages one at a time and the first one that differs is the culprit. Here it was the mixer, which cut instead of rounding. An engineer does not accept 'only the last bit', because the next person can no longer tell this from a new bug."
+>
+
+The whole-chain test reports:
+
+```text
+a 71 MHz tone, tuned to 70 MHz: 11 of 80 outputs differ, the first is output 23:
+got [7423, -12454], the model says [7424, -12454]
+```
+
+</GutCheck>
+
+<GutCheck
+  id="f4-gut-phase-turn"
+  title="Perfect spectrum, no matching bits"
+  call="wrong"
+  callWhy={{
+    believe: "The spectrum is right, so the signal is fine for many uses. The hardware is still not the design: something in it is out of step.",
+    check: "You can already say what it is. The angle is the same in every row, and you know the LO frequency.",
+  }}
+  reasons={[
+    "Every output is turned by the same 83°, which is how far a 70 MHz LO turns in one sample: the data and the LO are one clock apart",
+    {text: "The output is rounded differently", why: "Rounding changes the last bit. These numbers differ completely."},
+    {text: "I and Q are swapped", why: "A swap mirrors the spectrum. It does not turn every sample by the same angle."},
+  ]}
+  reason={0}
+  tell="Divide the two outputs as complex numbers before you do anything else. A ratio with magnitude 1 and a constant angle is a delay between the signal and the oscillator. One sample at 307.2 MSPS is 360° × 70/307.2 = 82.0° of the LO, plus 1.2° for the tone itself, 1 MHz off. So one register is missing on the data path, beside the NCO. On one channel nobody would notice. With two channels that must be compared in phase, it is a fault you could chase for a week."
+>
+
+You send the 71 MHz tone through the hardware and through the model. The two spectra lie exactly on top of each other. Sample by sample:
+
+```text
+output   model I, Q        hardware I, Q     |ratio|   angle of the ratio
+  20     -6231  -13092      12262   -7737     1.000        83.2 degrees
+  30      4469   13793     -13167    6070     1.000        83.2 degrees
+  40     -2630  -14258      13847   -4300     1.000        83.2 degrees
+  50       747   14480     -14290    2455     1.000        83.2 degrees
+```
+
+</GutCheck>
+
+<GutCheck
+  id="f4-gut-cic-noise"
+  title="The CIC passes on white noise"
+  call="check"
+  callWhy={{
+    believe: "Sixty outputs match. Ask which inputs could never have been among them.",
+    wrong: "Nothing printed here is wrong. The design behind it is, but you cannot see that from this test.",
+  }}
+  reasons={[
+    "White noise averages out in a CIC, so its output never comes near full scale and the top bit of the registers is never needed",
+    {text: "60 outputs are too few to trust", why: "More noise would not help: the output would stay just as small."},
+    {text: "A CIC cannot be tested at full scale because its integrators overflow", why: "They overflow by design, and the answer is still right if the registers are wide enough. Full scale is exactly the test to run."},
+  ]}
+  reason={0}
+  tell="The worst input for a CIC is the dullest one: a constant at full scale, because every running sum pulls the same way. This design has registers of 35 bits where 36 are needed. On white noise it is perfect. On full-scale DC it gives −43,485 where the answer is 87,587. The difference is 131,072, which is 2¹⁷: a wrapped number. Whenever a difference is an exact power of two, count the bits."
+>
+
+A CIC decimator is checked against the model with full-range random input:
+
+```text
+white noise, 480 samples in, 60 outputs: 0 differ
+```
+
+</GutCheck>
+
+### What did it cost?
+
+The budget in module 9 said four multipliers, and the table was sized to fit one 18 Kb block RAM. Yosys, an open-source synthesizer, agrees: run `make dsp` on the reference design, and it counts 4 DSP48E2 and 1 RAMB18E2. Check that first whenever you synthesize. If there were 5 multipliers, or 2 memories, the tool would have understood your code differently from you.
+
+<Quiz
+  id="f4-ddc-design-choices"
+  title="Change one thing"
+  questions={[
+    {
+      prompt: "The customer now needs 80 dB of spur and alias rejection. Which single change is enough?",
+      choices: [
+        {text: "A sine table with 14 phase bits", why: "That brings the oscillator's spurs to about −84 dBc, but aliases through the CIC stay at −71.5 dB."},
+        {text: "A seventh CIC stage", why: "That brings the alias to about −83 dB, but the oscillator's spurs stay near −72 dBc."},
+        "None of them: several parts were sized for 70 dB, so several must change",
+      ],
+      answer: 2,
+      explain: "The table, the CIC and the FIR were all sized for 70 dB. To get 80 you need about 14 phase bits, one more CIC stage, and a longer FIR. The FIR then no longer fits into one multiplier per rail. That is what '10 dB more' costs, and why the number belongs in the first conversation with the customer.",
+    },
+    {
+      prompt: "Reset is held for 2 clocks and not for 32. What goes wrong?",
+      choices: [
+        {text: "Nothing: two clocks are enough for any flip-flop", why: "The flip-flops are fine. The FIR's sample memory is not made of flip-flops with a reset."},
+        "After a restart, the first FIR outputs still contain samples from before the reset",
+        {text: "The NCO starts at the wrong phase", why: "The phase accumulator is an ordinary register and clears in one clock."},
+      ],
+      answer: 1,
+      explain: "A memory cannot be cleared in one clock. This design writes a zero to one place per clock while reset is high, so it needs 32 clocks for 32 places. The alternative is to leave the memory alone and throw away the first 15 outputs.",
+    },
+  ]}
+/>
+
+<Ask id="f4-ask-real-6db" />
+
+<Ask id="f4-ask-bit-true" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/ddc`: four blocks and the whole chain, bit for bit.
+- [ ] You predicted the output level and the SNR improvement before you ran `report.py`.
+- [ ] You broke your own mixer on purpose, by leaving out the rounding half, and recognized the pattern in the message.
+- [ ] You can name the part that limits this design to about 70 dB. (There are three.)
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `FileNotFoundError`, or a table full of X | The simulator runs in `tests/` and looks for `../mem/` | Run through `make`, not by hand from another folder |
+| The NCO is right in one quarter of the outputs | The quadrant logic is still the starter's | Write all four cases |
+| The CIC is right for the first outputs and then drifts | A comb updates on every clock, not only when its own `cv` bit is high | Put the whole comb stage under its enable |
+| The FIR's impulse response has the right numbers in the wrong order | The mirror index moves the wrong way | `n` steps back from the newest sample, the mirror steps forward from the oldest |
+| Every block matches and the whole chain does not | The blocks are fine, and the connection is not: look at the delay of `x` beside the NCO | Compare stage by stage with the model's dictionary |
+
+## What to remember
+
+- Size every stage for the same number. The chain is as good as its worst part, and money spent on the others is wasted.
+- Judge a chain by its product. A CIC and its FIR look wrong apart and right together.
+- A real tone comes out 6.02 dB lower. Its SNR improves by the ratio of the real bandwidth to what you kept: 9.4 dB here, not 12.
+- Spurs that follow the signal come from the oscillator. Spurs that do not come from the arithmetic.
+- The pattern of a mismatch names the bug: off by one is rounding, a power of two is a missing bit, a constant angle is a missing register.
+- A test passes only what it exercises. Full-scale DC for the CIC, the worst-case signs for the FIR, gaps for everything.
+
+Next: [F8](../f8-numpy-to-fpga) builds golden models from scratch, and [120](../c120-vivado-rtl) takes blocks like this one to a board.
+
+<details>
+<summary>The bit-true model: <code>ddc_model.py</code></summary>
+
+<CodeBlock language="python" title="ddc_model.py">{model}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The measurements: <code>report.py</code></summary>
+
+<CodeBlock language="python" title="report.py">{reportpy}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>E. B. Hogenauer, "An economical class of digital filters for decimation and interpolation", IEEE Trans. Acoustics, Speech, and Signal Processing 29(2), 1981 (CIC response, alias bands and register growth). f. j. harris, <i>Multirate Signal Processing for Communication Systems</i>, Prentice Hall, 2004 (droop compensation). AMD PG141 (DDS Compiler: phase truncation and spurs). AMD UG579 (DSP48E2) and UG573 (block RAM sizes). The levels, spurs and mismatch messages on this page were produced by the scripts and tests in the lab.</>}
+/>
