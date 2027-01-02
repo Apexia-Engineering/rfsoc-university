@@ -25,7 +25,7 @@ How RFSoC University lessons and labs are written. The goal: a learner can follo
   ---
   ```
 
-- `tools` prints the version stamp at the top of the page. **Never type a tool version in a lesson**; it goes stale. If you need a version in prose, change the pin in `toolchains/versions.yaml` and refer to the tool by name. The one exception is a version that is part of a file name, a command or an expected output, such as the PYNQ image `RFSoC4x2-4.0.0.zip` in S4. When that pin changes, search the course for the old version and update it in the same change.
+- `tools` prints the version stamp at the top of the page. **Never type a tool version in a lesson**; it goes stale. If you need a version in prose, change the pin in `toolchains/versions.yaml` and refer to the tool by name. The one exception is a version that is part of a file name, a command or an expected output, such as the PYNQ image `RFSoC4x2-4.1.0.zip` in S4. When that pin changes, search the course for the old version and update it in the same change.
 - `board_check: pending` marks a lesson whose steps on real hardware have not been run yet. The stamp then reads *Written for* instead of *Tested with* and adds *Board run pending*. Remove the line once someone has run every board step on the page and fixed what they found.
 - Section order for a lesson: what you will build, steps, check your work, if it does not work.
 - Show code from the lab with a raw import, so the page and the lab can never disagree:
@@ -135,10 +135,91 @@ import dffPuzzle from './exercises/dff-enable.wave.json';
   lines={["process (clk)", "begin", "  if rising_edge(clk) then", "..."]}
   distractors={[{text: "  if clk = '1' then", why: "That tests the level, not the edge: a latch."}]}
   swappable={[[3, 4]]}   // optional: solution lines that may come in either order
+  accept={[[0, 2, 1, 3]]}  // optional: other complete orders, when groups cannot say it (groups must not overlap)
 />
 ```
 
 Keep indentation in `lines`; the page shows it once a line is placed. Lines with identical text, such as two `end if;`, are interchangeable automatically. When any line is longer than 36 characters, the two lists stack vertically so code never wraps.
+
+## Judging results
+
+An experienced engineer knows a wrong number when they see one. A new engineer does not, because nobody told them where the left and right limits are. Every lesson teaches that on purpose, with the parts below. All of them work in any `.mdx` lesson without an import.
+
+### Left and right limits
+
+`<Limits id="f5-tone-sfdr" />` shows a bar of zones from too low to too high, each marked **Normal**, **Check it** or **Wrong**, with what the zone tells you. The learner can type the number they measured. Entries live in `courses/<course>/limits.yaml`:
+
+```yaml
+- id: f4-fft-floor-4096
+  quantity: FFT noise floor of an ideal 12-bit ADC
+  context: 4096-point FFT, full-scale sine, Hann window
+  unit: dBFS per bin
+  zones:                       # lowest first; each but the last has `upto`
+    - {upto: -115, verdict: wrong, says: "Lower than 12 bits can give. Check the FFT scaling, or whether the data is really 12-bit."}
+    - {upto: -98, verdict: normal, says: "..."}
+    - {upto: -80, verdict: check, says: "..."}
+    - {verdict: wrong, says: "..."}
+  basis: arithmetic            # physics, arithmetic, datasheet, simulated or rule-of-thumb
+  why: One or two sentences on where the limits come from, so the learner can work them out next time.
+  source: required when basis is datasheet
+  lesson: f4-dsp-for-fpgas/number-formats
+```
+
+- **Every limit can be derived or cited.** `basis` says which. Work out the boundaries; do not guess them. Use `rule-of-thumb` only when that is the truth, and say what the rule assumes.
+- **`says` names the likely cause and the next check**, not just "too high".
+- **Too good is also wrong.** Most limits need a zone on the good side where the result is impossible.
+- Give the conditions in `context`. A limit without conditions is a trap.
+
+### Gut checks
+
+`<GutCheck>` shows a result and asks for a call before any explanation: *Believe it*, *Check it first* or *It is wrong*. Then it asks what gave it away.
+
+```mdx
+<GutCheck
+  id="f4-gut-perfect-adc"
+  title="A very good converter"
+  call="wrong"
+  callWhy={{believe: "...", check: "..."}}
+  reasons={["The right reason", {text: "A tempting wrong one", why: "..."}]}
+  reason={0}
+  tell="What an experienced engineer sees first, and the ten-second check they would run."
+>
+
+Any evidence: a code block, a table, a <Plot>, a waveform.
+
+</GutCheck>
+```
+
+- Show what a tool really prints. Generate the evidence with the lab or a script; never invent a log that could not happen.
+- Mix the calls. About a third should be results you **can** believe that look odd to a beginner. If everything is broken, the learner learns to say "wrong" without looking.
+
+### Field notes, terms and interview questions
+
+- `<FieldNote>...</FieldNote>` goes inline at the end of a sentence: a footnote that opens in place. Use it for the aside a senior engineer would make at your shoulder. State it as engineering reasoning, never as an invented personal story.
+- `<Term>SYSREF</Term>` gives a word its plain definition, from `glossary/base.yaml` or the course's `glossary.yaml`. Use it the first time a lesson uses a word a new graduate may not know.
+- `<Ask id="f4-ask-rounding" />` shows an interview question from `courses/<course>/questions.yaml`: `id`, `level` (new-grad, engineer, senior), `question`, `answer`, `weak` (what a weak answer leaves out), optional `follow`, `lesson`.
+
+### Plots
+
+`<Plot data={fig} alt="..." caption="..." />` draws JSON made by a script: put `figures/make_figures.py` in the course folder, commit the script and the JSON, and keep each series to 4096 points or fewer. `data` takes `settings`, `x` and `y` (`label`, `min`, `max`, `log`), `series` (`name`, `x` or `x0` and `dx`, `y`, `style`: line, points, stem or step, `dash`), `marks`, `bands`, `lines`, and `heat` for waterfalls and maps. Say in the caption whether the data is simulated or measured.
+
+### Front matter for judgement
+
+```yaml
+weight: core               # core = Must know, useful = Good to know, reference = Look it up
+matters: One sentence on why this is worth a learner's time.
+board_check: pending       # steps on a real board not yet run
+tool_check: pending        # steps in Vivado, Vitis, MATLAB or another licensed tool not yet run
+engineer_review: pending   # no engineer has worked through the page yet; remove it once one has
+rfsoc_book:                # where "Software Defined Radio with Zynq UltraScale+ RFSoC" covers it
+  chapters: [9, 12]
+  notebooks: [B3]
+  note: What the book adds to this page.
+```
+
+Be honest with `weight`. `core` means that a first job in this field expects it, or that the rest of the course stands on it. Installers, one tool's menus and labs that combine earlier lessons are `useful` or `reference`. About a third of all lessons are `core`; if everything is must-know, nothing is.
+
+Check a course in a few seconds with `node site/scripts/check-lessons.mjs <course-id> --new`.
 
 ## Labs
 
@@ -159,7 +240,8 @@ Keep indentation in `lines`; the page shows it once a line is placed. Lines with
 ## Source texts
 
 - *Free Range VHDL* (CC BY-SA 3.0): adapt freely. Any page that adapts it carries an attribution line at its foot and stays CC BY-SA.
-- *FPGAs with VHDL: First Steps*: link and assign chapters only, until written permission to adapt is received.
+- *FPGAs with VHDL: First Steps*: adapted with the author's written permission (8 December 2026). Credit it on every page that draws on it, and send adapted pages to the author for comment.
+- *Software Defined Radio with Zynq UltraScale+ RFSoC*: free to read, but not ours to copy. Point to chapters and notebooks with `rfsoc_book`; never reuse its text or figures.
 - AMD documentation: link to it; write explanations in our own words.
 
 ## Figures

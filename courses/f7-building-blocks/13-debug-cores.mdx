@@ -1,0 +1,314 @@
+---
+title: "Debug cores: ILA, VIO, System ILA and JTAG-to-AXI"
+sidebar_label: "13. Debug cores"
+sidebar_position: 13
+description: How a logic analyzer inside the chip works, what it costs, how to set its clock and trigger, and how a capture can look perfect and still mislead you.
+tools: [python, ghdl, iverilog, cocotb, pytest]
+weight: core
+matters: On hardware you cannot print. An ILA is how you see anything at all, and an ILA set up wrongly will send you after bugs that do not exist.
+tool_check: pending
+engineer_review: pending
+image: /img/social/f7.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import ilaSv from '!!raw-loader!./labs/mini-ila/rtl/mini_ila.sv';
+import ilaVhd from '!!raw-loader!./labs/mini-ila/rtl/mini_ila.vhd';
+import wrongPy from '!!raw-loader!./labs/mini-ila/wrongclock.py';
+
+By the end of this lesson you can choose the right debug core for a question, work out what an ILA costs in block RAM, place its trigger so that you see what led up to an event, and tell a faulty design from a faulty capture.
+
+**You need:** modules [3](./03-block-ram-and-ultraram.mdx) and [8](./08-axi4-stream.mdx), and the virtual environment. Using the real cores needs Vivado and a board. Vivado Lab Edition, which needs no license, can run the captures once somebody has built the design.
+
+## Four tools, four questions
+
+| Core | The question it answers | What you do with it |
+| --- | --- | --- |
+| <Term>ILA</Term> | What did these signals do, clock by clock, around this moment? | Trigger, capture, look at waveforms |
+| <Term>System ILA</Term> | The same, for AXI interfaces in a block design | See whole transactions, and have the protocol checked |
+| <Term>VIO</Term> | What is this signal now, and what if I set that one? | Virtual LEDs and switches, by hand |
+| **JTAG-to-AXI** | Does this register answer, without any software? | Read and write AXI addresses from Vivado's Tcl console |
+
+All of them hang on a debug hub that talks to Vivado over <Term>JTAG</Term>. JTAG is slow, and that explains the whole design of an ILA: the samples cannot leave the chip live, so they go into block RAM first and are read out later.
+
+**Before you reach for any of them, simulate.** In simulation every signal is visible, for all time, for free. A debug core shows you a few hundred signals for a few microseconds, and every change of mind costs a new build. Use it for what simulation cannot show: real data, real clocks, other people's IP, and the meeting of all three.
+
+## How an ILA works
+
+Think of a tape that runs in a loop. It records all the time and overwrites its oldest part. When the <Term>trigger</Term> comes, the ILA keeps recording for a while and then stops the tape. What is on it now includes the moments **before** the trigger, and those are the ones you want: the cause comes before the effect.
+
+```mermaid
+flowchart LR
+  P[Probes] --> M[("Block RAM<br/>a ring of samples")]
+  P --> C{Trigger<br/>condition?}
+  C -- "yes: record N more, then stop" --> M
+  M -- "JTAG, later" --> V[Vivado waveform]
+```
+
+Two settings come with it. The **depth** is the number of samples, a power of two from 1,024 to 131,072. The **trigger position** says how many of them lie before the trigger. At 0 you see only the aftermath. At half the depth you see both sides, which is a good default.
+
+<NumericAnswer
+  id="f7-ila-window"
+  title="How much time fits?"
+  prompt="An ILA with 4,096 samples runs on a 307.2 MHz clock. How long a stretch of time does one capture show, in microseconds?"
+  answer={13.33}
+  tolerance={0.02}
+  unit="µs"
+  traps={[
+    {value: 3.33, why: "That is 1,024 samples, the default depth."},
+    {value: 13.65, why: "That is at 300 MHz. The clock here is 307.2 MHz."},
+  ]}
+  explain="4,096 / 307.2 MHz = 13.33 µs. An event that takes a millisecond does not fit, whatever you do. Then you need a capture condition, which stores only some of the samples."
+/>
+
+### What it costs
+
+The price is block RAM: probe width times depth. A block RAM of 36 Kb holds 4,096 words of 9 bits, so 256 probe bits at a depth of 4,096 take 256 / 9, rounded up to 29 blocks, plus a few for the core itself.
+
+<Limits id="f7-ila-brams" />
+
+<NumericAnswer
+  id="f7-ila-deep"
+  title="Deeper and wider"
+  prompt="You want to watch one 128-bit stream and its valid, ready and last, 131 bits, at a depth of 32,768. By the counting rule of module 3, one block shape tiled over the whole memory and the smallest result kept, how many 36 Kb blocks do the samples need?"
+  answer={120}
+  tolerance={0.5}
+  unit="BRAM36"
+  traps={[
+    {value: 131, why: "That is the 32,768 x 1 shape, one block for each bit. It cannot use the parity bits. Try eight rows of the 4,096 x 9 shape."},
+    {value: 117, why: "That divides the total bits by 36,864. A tool that mixes shapes may come close to it, but one shape tiled over 131 bits leaves a few bits unused."},
+    {value: 15, why: "That is for a depth of 4,096. You need eight times as many samples."},
+    {value: 128, why: "That is one block for each data bit. Valid, ready and last need memory too, and there is a better shape than one bit wide."},
+  ]}
+  explain="With 4,096 x 9 blocks you need 32,768 / 4,096 = 8 rows and 131 / 9 = 14.6, so 15 columns: 8 x 15 = 120. That is a ninth of the 1,080 blocks in an XCZU48DR, for one probe. Ask for fewer bits or fewer samples first."
+/>
+
+An ILA also changes the design it watches. The probes are extra loads on your nets, the core needs room, and place and route comes out different. A design with little timing margin may fail with the ILA and work without it, or the other way round. AMD's advice is to close timing before you add debug cores, and not to use them to hunt timing problems.<FieldNote>If a bug disappears when you add an ILA, do not celebrate and do not ship the ILA. You have learned something: the bug depends on placement, so look for a missing constraint or an unsafe clock crossing.</FieldNote>
+
+## The clock is part of the measurement
+
+An ILA takes one sample on every edge **of its own clock input.** It knows nothing about the clock of the signals. If the two are not the same clock, the capture is still a clean waveform, without any warning. It just does not show what happened.
+
+The lab has a small example. A design runs at 300 MHz. Its `valid` is high for one clock in every four, and `count` goes up by one after each. One ILA runs on the design's clock, and the other on a 100 MHz clock that somebody found more convenient:
+
+```bash
+cd ~/rfsoc-university/courses/f7-building-blocks/labs/mini-ila
+make wrongclock
+```
+
+<GutCheck
+  id="f7-gut-wrong-clock"
+  title="One pulse, three counts"
+  ask="Somebody concludes from this capture: the counter is broken, it adds three for every valid. Would you agree?"
+  call="wrong"
+  callWhy={{
+    believe: "Before you blame the counter: what does this instrument sample on, and what does the design run on?",
+    check: "You have all you need here. Look at when count changes, compared with valid.",
+  }}
+  reasons={[
+    "Count changes in clocks in which valid is 0, and it moves by the ratio of the two clocks: the ILA sees only every third clock of the design",
+    {text: "The counter adds valid three times because of a long combinational path", why: "A timing fault is not that regular. It would be right sometimes and wrong at other times."},
+    {text: "Valid is too short for the counter", why: "One clock is exactly as long as it needs to be."},
+  ]}
+  reason={0}
+  tell="Distrust a capture in which something changes with no cause in sight. The counter moves while valid is low, so either the counter is haunted or you are not seeing every clock. A factor of exactly 3 between a 300 MHz design and a 100 MHz ILA decides it. And notice that valid looks perfect, with one pulse in four, purely by accident."
+>
+
+An ILA capture with probes on a 300 MHz design:
+
+```text
+ILA clocked at 100 MHz
+  sample  0  1  2  3  4  5  6  7  8  9 10 11 12 13 14 15 16 17 18 19
+  valid   1  0  0  0  1  0  0  0  1  0  0  0  1  0  0  0  1  0  0  0
+  count   0  1  2  3  3  4  5  6  6  7  8  9  9 10 11 12 12 13 14 15
+  5 valid pulses, count went up by 15
+```
+
+</GutCheck>
+
+Here is the same design on the right clock. The `valid` line is identical, and only `count` gives the truth away:
+
+```text
+ILA clocked at 300 MHz, the design's clock
+  sample  0  1  2  3  4  5  6  7  8  9 10 11 12 13 14 15 16 17 18 19
+  valid   1  0  0  0  1  0  0  0  1  0  0  0  1  0  0  0  1  0  0  0
+  count   0  1  1  1  1  2  2  2  2  3  3  3  3  4  4  4  4  5  5  5
+  5 valid pulses, count went up by 5
+```
+
+This is aliasing, the same effect that folds a high frequency into the first Nyquist zone. A slow ILA can miss pulses altogether, show two signals as never high together although they are, or show a wide bus halfway between two values. So:
+
+- **One ILA for each clock domain**, each on the clock of the signals it watches.
+- **That clock has to be running.** An ILA on a clock that has stopped does not answer, and the debug hub needs a free-running clock too. On an RFSoC, the converter's stream clock starts only after the clock chips are set up, so an ILA on it is invisible until then.
+
+<Quiz
+  id="f7-ila-clock"
+  title="Which clock?"
+  questions={[
+    {
+      prompt: "You want to see a stream that leaves the converters on a 307.2 MHz clock and enters a DMA on a 300 MHz clock, through a FIFO. How many ILAs, and on which clocks?",
+      choices: [
+        "Two: one on each side of the FIFO, each on its side's clock",
+        {text: "One, on the faster clock, because it sees everything", why: "307.2 MHz is not a multiple of 300 MHz. It would sample the other side at random moments, and sometimes in the middle of a change."},
+        {text: "One, on the slower clock, to meet timing", why: "Then the faster side loses samples, as in the capture above."},
+      ],
+      answer: 0,
+      explain: "Each ILA belongs to one clock domain. To line the two captures up, let one trigger the other through the cross-trigger pins.",
+    },
+    {
+      prompt: "Vivado connects to the board and programs it, but the ILA does not appear. The bitstream is the right one. What is the first suspect?",
+      choices: [
+        {text: "The JTAG cable", why: "It has just programmed the device, so it works."},
+        "The ILA's clock, or the debug hub's, is not running",
+        {text: "The trigger condition is never true", why: "Then the ILA would appear and wait."},
+      ],
+      answer: 1,
+      explain: "A core without a clock cannot answer. On an RFSoC, check whether its clock comes from a converter tile whose clock chips have not been set up yet.",
+    },
+  ]}
+/>
+
+## Trigger on what should never happen
+
+A trigger on "valid is high" fires at once and shows you ordinary life. The art is to describe the failure:
+
+| You suspect | Trigger on |
+| --- | --- |
+| A beat is lost | The FIFO's full flag, together with valid |
+| The DMA hangs for lack of TLAST | TLAST. **If it never fires, that is your answer** |
+| A source breaks the protocol | Valid was high with ready low, and valid is now low |
+| A register is written by mistake | The write to that address |
+| A rare error, overnight | The error flag, with the trigger position late, so you see the history |
+
+An ILA that waits for ever is a result too. It says that the condition did not occur, as long as you have checked that the ILA triggers at all.<FieldNote>Before you leave an ILA armed overnight, trigger it once on something you can cause by hand. An armed ILA with a wrong probe looks exactly like a system without errors.</FieldNote>
+
+Besides the trigger there is the **capture condition**, which decides for each sample whether it is stored. "Store only when valid and ready are high" stretches 4,096 samples over as many transfers, however far apart they are. The price: the time axis no longer shows time.
+
+<GutCheck
+  id="f7-gut-never-triggers"
+  title="A night without errors"
+  ask="The team wants to close the bug as fixed. Would you?"
+  call="check"
+  callWhy={{
+    believe: "What would this screen look like if the probe were connected to the wrong net?",
+    wrong: "Perhaps it is fixed. Nothing here contradicts that. Is there enough evidence, though?",
+  }}
+  reasons={[
+    "Nothing shows that this ILA can trigger at all. A trigger on the wrong net or with the wrong polarity gives the same picture",
+    {text: "9 hours are too short for a bug that came once an hour", why: "For a fault that came about once an hour, nine quiet hours are good evidence, if the instrument works."},
+    {text: "An ILA cannot run for that long", why: "It can wait as long as you like. It records in a ring and only stops after the trigger."},
+  ]}
+  reason={0}
+  tell="No result is only a result if the instrument was proven. Force the overflow once, by stopping the reader for a few microseconds, and see the ILA fire. Then start the night again. Ten minutes that turn 'we saw nothing' into 'nothing happened'."
+>
+
+The situation as reported in the morning (an example):
+
+```text
+bug             FIFO overflow, about once an hour
+fix             deeper FIFO
+ILA trigger     fifo_overflow == 1
+armed           21:40
+status at 6:40  waiting for trigger
+test triggers   none
+```
+
+</GutCheck>
+
+## VIO and JTAG-to-AXI
+
+A **VIO** is a handful of virtual switches and LEDs. Use it to hold a block in reset, to change a setting that has no register yet, or to read a `locked` flag. Vivado reads it over JTAG now and then, so it says nothing about timing between signals. Its activity detectors do tell you whether an input has moved since the last reading.
+
+**JTAG-to-AXI** is an AXI master that you drive from the Tcl console. It answers the most valuable question in bring-up: is it the hardware or the software? If a register reads correctly through JTAG and wrongly from Linux, the logic is fine. Following UG908, a read looks like this:
+
+```tcl
+# read one 32-bit word from address 0xA0000000
+create_hw_axi_txn rd_id [get_hw_axis hw_axi_1] -type read -address A0000000 -len 1
+run_hw_axi [get_hw_axi_txns rd_id]
+
+# write 0x00000001 to address 0xA0000004
+create_hw_axi_txn wr_ctrl [get_hw_axis hw_axi_1] -type write -address A0000004 -len 1 -data 00000001
+run_hw_axi [get_hw_axi_txns wr_ctrl]
+```
+
+The same lesson as in [module 9](./09-interconnect.mdx) applies: an error means a hole in the map, and a command that does not return means a slave that does not answer.
+
+And so that Vivado can name the probes, it needs the `.ltx` file of **the same build** as the bitstream. Names from one build on the logic of another give waveforms that are neat and meaningless.
+
+## Lab: build one
+
+`mini_ila` is the core of an ILA in sixty lines: a memory, a counter and a comparison. The starter begins to record when the trigger comes, which is the natural first idea and the useless one. Make it show the past:
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="SystemVerilog" default>
+<CodeBlock language="verilog" title="labs/mini-ila/rtl/mini_ila.sv (the starter)">{ilaSv}</CodeBlock>
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+<CodeBlock language="vhdl" title="labs/mini-ila/rtl/mini_ila.vhd (the starter)">{ilaVhd}</CodeBlock>
+</TabItem>
+</Tabs>
+
+```bash
+make test
+```
+
+The tests probe a counter, so every sample says when it was taken, and the test sees at once whether one is missing.
+
+<Parsons
+  id="f7-ila-order"
+  title="One capture, from arming to reading"
+  prompt="Put the steps of a capture with a trigger position of 512 and a depth of 1,024 in order. One does not belong."
+  lines={[
+    "arm the ILA",
+    "record until 512 samples are in memory",
+    "go on recording in a ring, and compare each sample with the trigger condition",
+    "the condition is true: this sample becomes number 512",
+    "record another 511 samples, then stop",
+    "read the memory out over JTAG, starting at the oldest sample",
+  ]}
+  distractors={[
+    {text: "the condition is true: start to record", why: "Then the capture holds only what came after the event. The memory has to be running long before."},
+  ]}
+/>
+
+<Ask id="f7-ask-ila-clock" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/mini-ila`.
+- [ ] You can say what an ILA costs in block RAM before you add it.
+- [ ] You can explain how a capture shows a correct `valid` and a wrong `count` at the same time.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `the sample at position 16 is 317, expected the trigger, 300` | Recording starts only when the trigger comes, as in the starter | Store in every clock from arming on, in a ring |
+| The trigger sits one sample too early or too late | The sample that matched is not counted, or is counted twice | The matching sample itself is number `TRIG_POS` |
+| The capture contains samples from before the arming | A trigger was accepted before the past was full | Ignore triggers until `TRIG_POS` samples are in |
+| On a board: no ILA in the hardware manager | Its clock or the hub's clock is not running | Start the clock first, then refresh the device |
+| On a board: the probes have the wrong names | The `.ltx` file is from another build | Load the one that was written with this bitstream |
+
+<details>
+<summary>The wrong-clock example: <code>labs/mini-ila/wrongclock.py</code></summary>
+
+<CodeBlock language="python" title="labs/mini-ila/wrongclock.py">{wrongPy}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- An ILA records all the time into block RAM, and the trigger tells it when to stop. Keep part of the past.
+- Cost is width times depth. Work it out before you build.
+- The ILA's clock must be the clock of the signals. On any other, the capture is clean and false.
+- Trigger on the failure, and prove once that the trigger works.
+- If something changes with no visible cause, suspect the instrument before the design.
+
+Next: [module 14](./14-gty-and-ethernet.mdx), the fastest pins on the chip.
+
+<Sources
+  from={{}}
+  note={<>AMD UG908, <i>Programming and Debugging</i> (debug cores, timing considerations, trigger and capture modes, Tcl commands), PG172 (ILA: parameters, clocking), PG261 (System ILA), PG159 (VIO) and PG174 (JTAG to AXI Master). Block RAM counts from AMD DS889.</>}
+/>

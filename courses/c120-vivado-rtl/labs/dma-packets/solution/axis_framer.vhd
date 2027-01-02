@@ -1,0 +1,66 @@
+-- SPDX-FileCopyrightText: 2026 Apexia LLC
+-- SPDX-License-Identifier: MIT
+--
+-- axis_framer: cut an endless stream into packets by adding TLAST.
+-- RFSoC University, 120 module 7.
+--
+--   beats_minus_1   packet length minus one: 0 is one beat, 65535 is 65,536 beats
+--
+-- TLAST is high together with the last beat of each packet. Data, TVALID and TREADY
+-- pass straight through, so this adds no latency and no bubbles.
+
+library ieee;
+  use ieee.std_logic_1164.all;
+  use ieee.numeric_std.all;
+
+entity axis_framer is
+  generic (
+    WIDTH : positive := 128
+  );
+  port (
+    aclk          : in    std_logic;
+    aresetn       : in    std_logic;
+    beats_minus_1 : in    std_logic_vector(15 downto 0);
+
+    s_axis_tdata  : in    std_logic_vector(WIDTH - 1 downto 0);
+    s_axis_tvalid : in    std_logic;
+    s_axis_tready : out   std_logic;
+
+    m_axis_tdata  : out   std_logic_vector(WIDTH - 1 downto 0);
+    m_axis_tvalid : out   std_logic;
+    m_axis_tready : in    std_logic;
+    m_axis_tlast  : out   std_logic
+  );
+end entity axis_framer;
+
+architecture rtl of axis_framer is
+
+  signal count : unsigned(15 downto 0);                     -- beats of this packet already handed over
+
+begin
+
+  m_axis_tdata  <= s_axis_tdata;
+  m_axis_tvalid <= s_axis_tvalid;
+  s_axis_tready <= m_axis_tready;
+
+  m_axis_tlast <= '1' when count = unsigned(beats_minus_1) else
+                  '0';
+
+  process (aclk)
+  begin
+
+    if rising_edge(aclk) then
+      if aresetn = '0' then
+        count <= (others => '0');
+      elsif m_axis_tvalid = '1' and m_axis_tready = '1' then  -- a beat moves only when both are high
+        if m_axis_tlast = '1' then
+          count <= (others => '0');
+        else
+          count <= count + 1;
+        end if;
+      end if;
+    end if;
+
+  end process;
+
+end architecture rtl;

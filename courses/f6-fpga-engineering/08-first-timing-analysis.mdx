@@ -1,0 +1,413 @@
+---
+title: "Implementation and your first timing analysis"
+sidebar_label: "8. First timing analysis"
+sidebar_position: 8
+description: Work out slack by hand, read a timing summary in the right order, and tell from four numbers whether a failing path needs better code, a constraint, or a better floor plan.
+tools: [vivado, ghdl, iverilog, cocotb]
+weight: core
+matters: Reading a timing report and saying what kind of problem it shows is the most useful hour-by-hour skill of an FPGA engineer, and the one interviewers test first.
+engineer_review: pending
+tool_check: pending
+image: /img/social/f6.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import peakVhd from '!!raw-loader!./labs/slack/rtl/peak8.vhd';
+import peakSv from '!!raw-loader!./labs/slack/rtl/peak8.sv';
+import crossXdc from '!!raw-loader!./labs/slack/rtl/status_cross.xdc';
+import staPy from '!!raw-loader!./labs/sta.py';
+
+By the end of this module you can read a timing report and say, usually within a minute, what kind of problem it shows: too much logic, wires that are too long, or two clocks that should never have been compared. Each has its own cure, and the cure for one makes the others worse.
+
+**You need:** modules [2](./02-top-level-and-constraints.mdx), [4](./04-rtl-paradigm.mdx) and [5](./05-fpga-clocks.mdx), and the lab `labs/slack`. Module 11 goes deeper, into hold, input and output paths, and multiple clocks.
+
+## What implementation does to your timing
+
+After synthesis you have a list of cells. <Term>implementation</Term> turns it into a layout, in steps, and the worst slack changes at each one:
+
+| Step | What happens | What to expect from the slack |
+| --- | --- | --- |
+| `opt_design` | Cleans up the netlist | Same or slightly better |
+| `place_design` | Gives every cell a position | The first honest number. Often a little worse than after synthesis |
+| `phys_opt_design` | Copies busy registers, moves cells on bad paths | Better, if anything was failing |
+| `route_design` | Uses real wires, and lengthens some on purpose to fix hold | The result. Small changes either way |
+
+Print the slack after each step, as the script in [module 1](./01-tool-flow.mdx) does. When it suddenly drops, the step before tells you why. A large drop at placement means that connected things are far apart. A large drop at routing means crowding, or a lot of hold fixing.
+
+One more fact saves beginners much worry. **The tools stop trying when timing is met.** They do not look for extra margin. So a slack just above zero is what success looks like:
+
+<GutCheck
+  id="f6-gut-19-ps"
+  title="19 picoseconds"
+  ask="This is the result of a large design at 400 MHz, after routing. 19 ps of margin, on 800,980 endpoints. Too close to trust?"
+  call="believe"
+  callWhy={{
+    wrong: "Every check passes. Slack is what remains after the worst-case temperature, voltage and jitter have been subtracted already.",
+    check: "You could check that all clocks are constrained, which is always right. The small margin itself is no reason for doubt.",
+  }}
+  reasons={[
+    "The tool stops optimizing when timing is met, so a large design always ends just above zero, and the margins are already inside the number",
+    {text: "19 ps is rounding, so the real slack is zero", why: "Zero would also pass. But the reason to trust it is not rounding."},
+    {text: "With so many endpoints, a few may fail without harm", why: "No endpoint fails here. And one failing endpoint is enough to make a design unreliable."},
+  ]}
+  reason={0}
+  tell="Zero failing endpoints and a WNS between 0 and about a tenth of a nanosecond is how big, fast designs end. What I do look at is the endpoint count: 800,980 says that the constraints really cover the design."
+>
+
+```text
+    WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints      WHS(ns)      THS(ns)  THS Failing Endpoints  THS Total Endpoints
+    -------      -------  ---------------------  -------------------      -------      -------  ---------------------  -------------------
+      0.019        0.000                      0              800980        0.000        0.000                      0              791764
+```
+
+A published Vivado report: AMD's beamforming tutorial for a Versal board.
+
+</GutCheck>
+
+## Slack, by hand
+
+Timing analysis asks two questions about each path. When does the data arrive, and when must it be there? For setup:
+
+$$
+\text{slack} = \underbrace{(\text{capture edge} + \text{skew} - \text{uncertainty} - t_\text{setup})}_{\text{required}} - \underbrace{(t_\text{clk-to-Q} + t_\text{logic} + t_\text{wires})}_{\text{arrival}}
+$$
+
+The launch edge is time zero. For two registers on one clock, the capture edge is one period later, and the report calls that distance the **requirement**.
+
+<SlackExplorer start={{levels: 7, net: 0.19, lut: 0.12}} />
+
+Now do one on paper:
+
+<NumericAnswer
+  id="f6-slack-by-hand"
+  title="One path"
+  prompt="A path at 307.2 MHz has a requirement of 3.255 ns, a data path of 2.980 ns (clock-to-Q included), skew −0.080 ns, uncertainty 0.035 ns and setup 0.030 ns. What is the slack, in ns?"
+  answer={0.13}
+  tolerance={0.002}
+  unit="ns"
+  traps={[
+    {value: 0.275, why: "That is period minus data path. Skew, uncertainty and setup also take their share."},
+    {value: 0.29, why: "The skew is negative: the capture clock arrives early, which costs 0.080 ns. You added it instead."},
+    {value: -0.13, why: "Right size, wrong sign. Positive slack means that the data is early."},
+  ]}
+  explain="3.255 − 0.080 − 0.035 − 0.030 − 2.980 = 0.130 ns. The path passes, and 0.145 ns of the period went to the clock's imperfections and the register."
+/>
+
+Three numbers sum up a whole design:
+
+- **<Term>WNS</Term>**, worst negative slack: the slack of the worst path. Zero or more means that every setup check passes.
+- **<Term>TNS</Term>**, total negative slack: the sum of all failures, one for each endpoint. Zero when nothing fails.
+- **<Term>WHS</Term>**, worst hold slack: the same for hold, which asks whether new data arrives too *early*. Changing the clock period never changes it.
+
+From WNS you get the highest clock that the built design can use:
+
+$$
+f_\text{max} = \frac{1000}{T - \text{WNS}}
+$$
+
+<NumericAnswer
+  id="f6-fmax-from-wns"
+  title="How fast is it now?"
+  prompt="A design built for 307.2 MHz (3.255 ns) ends with a WNS of −0.245 ns. At what clock would it pass, in MHz?"
+  answer={285.7}
+  tolerance={0.3}
+  unit="MHz"
+  traps={[
+    {value: 332.2, why: "You made the period shorter by the slack: 3.010 ns. A failing design needs a longer period."},
+    {value: 62.2, why: "You subtracted 245 MHz. Slack is in nanoseconds, so add it to the period, then convert."},
+  ]}
+  explain="1000 / (3.255 + 0.245) = 1000 / 3.5 = 285.7 MHz. It misses by 7 % in speed. That is within reach of better code in one or two places."
+/>
+
+Remember the ceiling from [module 4](./04-rtl-paradigm.mdx): an f-max above 775 MHz in a -2 part describes the logic and not the design, because the clock network stops there, and block RAM stops at 738 MHz.
+
+## Read the summary in this order
+
+Everybody looks at WNS first. Train yourself to look at it fourth.
+
+1. **The header.** The right design, the right part and speed grade, and *routed*, not synthesized.
+2. **Coverage.** Registers with no clock: 0. Unconstrained internal endpoints: 0. Otherwise nothing below means anything ([module 2](./02-top-level-and-constraints.mdx)).
+3. **The clock table.** Every clock you know of, at the frequency on the board, and none that you do not know.
+4. **WNS, TNS and the number of failing endpoints,** together.
+5. **WHS.** After routing it must be zero or more. A hold failure cannot be cured by a slower clock, so a board with one is simply broken.
+6. **WPWS,** the pulse width line. Negative means that a clock is faster than some cell allows, for example 750 MHz into a block RAM that stops at 738.
+
+<GutCheck
+  id="f6-gut-wrong-grade"
+  title="Passed, for which chip?"
+  ask="Your design runs on an RFSoC 4x2, and its report is routed, complete and green. A partner has their own board with the same type of chip and asks for your bitstream. Here is your report and the marking on their chip. Send it?"
+  call="check"
+  callWhy={{
+    believe: "The report is right about the chip it describes, which is yours. It says nothing about theirs.",
+    wrong: "You do not know yet that it fails. With 41 ps of margin it may or may not pass in the slower grade. Build it again for the right part and see.",
+  }}
+  reasons={[
+    {text: "41 ps is too little margin", why: "It is plenty for the chip that the report describes, and yours works. The question is the other chip."},
+    "The report was made for speed grade -2, and their chip is marked -1, which is slower",
+    {text: "The package name is different", why: "Both are the FFVG1517 package. The letters around it are only written in another order."},
+  ]}
+  reason={1}
+  tell="First line of every timing report: which part? The bitstream would load, because both are an XCZU48DR. But in the data sheet the -1 grade is slower: 1.11 ns against 1.02 ns from a block RAM without its output register, 667 MHz against 775 MHz for a clock buffer. Nine percent more on a 3.2 ns path is 0.29 ns, and this design has 0.041 to give. Build it again for their part, and read that report."
+>
+
+| Where | What it says |
+| --- | --- |
+| Part in the report's header | `xczu48dr-ffvg1517-2-e` |
+| WNS, WHS | +0.041 ns, +0.012 ns |
+| Registers with no clock | 0 |
+| Marking on their chip | XCZU48DR-1FFVG1517E |
+
+Both part names are real; the slack values are made up for the exercise.
+
+</GutCheck>
+
+### What the size of WNS tells you
+
+<Limits id="f6-wns" />
+
+And WNS together with TNS tells you the *shape* of the trouble. Divide TNS by WNS. If the answer is close to the number of failing endpoints, they all fail by about the same amount: one cause, repeated. If TNS is about equal to WNS, a single path is to blame.
+
+<Quiz
+  id="f6-wns-tns"
+  title="Which design is closer to done?"
+  questions={[
+    {
+      prompt: "Design A: WNS −0.310 ns, TNS −0.310 ns, 1 failing endpoint. Design B: WNS −0.060 ns, TNS −41.2 ns, 900 failing endpoints. Which would you rather finish this afternoon?",
+      choices: [
+        "A. One path has to change, and everything else already passes",
+        {text: "B. Its WNS is much closer to zero", why: "900 paths have to get faster. Push one and another becomes the worst. This is a whole block that is slightly too slow, or a crowded region."},
+        {text: "Neither. Both fail, so both are equally far away", why: "Failing is a yes or no. How much work is left is not."},
+      ],
+      answer: 0,
+      explain: "WNS says how bad the worst path is. TNS says how much of the design is in trouble. A single bad path is a code change. 900 slightly bad ones may need a different structure.",
+    },
+    {
+      prompt: "After routing, WNS is +0.110 ns and WHS is −0.045 ns. Can you lower the clock frequency a little to get the board through tomorrow's demonstration?",
+      choices: [
+        {text: "Yes, every timing problem goes away at a lower frequency", why: "Setup does. Hold compares two things that happen at the same edge, so the period is not in the sum."},
+        "No. Hold does not depend on the period, so the failure stays at any frequency",
+        {text: "Yes, but only if WNS stays positive", why: "WNS gets better with a slower clock. WHS does not move at all."},
+      ],
+      answer: 1,
+      explain: "Hold failures after routing are rare, because the router adds wire to fix them. When one remains, look for a clock problem: a gated or divided clock, or two clocks with a large skew between them.",
+    },
+  ]}
+/>
+
+<Limits id="f6-whs" />
+
+## One path, four clues
+
+Now open the worst path. Every report, from Vivado or from the course's tool, gives the same facts:
+
+| Clue | In the course's tool | In Vivado's report | What it tells you |
+| --- | --- | --- | --- |
+| Requirement | `Requirement:` | Requirement | One full period? Or something tiny? |
+| Logic levels | `Logic levels:` | Logic Levels | Too much logic between two registers |
+| Logic and route share | `Data path:` | Data Path Delay | Who takes the time: cells or wires |
+| Skew and uncertainty | `Clock skew:` | Clock Path Skew, Clock Uncertainty | Is the clock itself the problem? |
+
+Ask them in that order:
+
+```mermaid
+flowchart TD
+  A{Requirement =<br/>one clock period?} -- no, tiny --> B[Two clocks are compared.<br/>Fix the constraint<br/>or the crossing]
+  A -- yes --> C{More levels than<br/>the clock allows?}
+  C -- yes --> D[Too much logic.<br/>Change the code]
+  C -- no --> E{Starts or ends at<br/>a memory or DSP?}
+  E -- yes --> F[Turn on its<br/>output or input registers]
+  E -- no --> G{Skew above 0.5 ns?}
+  G -- yes --> H[Clock structure.<br/>Module 5]
+  G -- no --> I[Wires: fan-out,<br/>distance or crowding]
+```
+
+For the last two questions, AMD gives a handle for UltraScale parts: if cells take more than half of the data path delay, shorten the logic. If wires take more than half, look at fan-out, distance and congestion.
+
+Memories deserve their own question, because one setting decides so much. In the -2 grade, a block RAM needs 1.02 ns to show its data without its output register, and 0.29 ns with it. At 307.2 MHz, that one register is worth more than a fifth of the period.
+
+## Lab: two failures, two cures
+
+Two designs in `labs/slack` fail timing. One needs a code change, the other a line in the constraints file. First read, then fix.
+
+```bash
+cd ~/rfsoc-university/courses/f6-fpga-engineering/labs/slack
+make report DESIGN=peak8            # add HDL=sv for SystemVerilog
+make report DESIGN=status_cross
+```
+
+### The first patient
+
+`peak8` finds the largest magnitude among eight samples that arrive together:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/slack/rtl/peak8.vhd">{peakVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/slack/rtl/peak8.sv">{peakSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```text
+  WNS(ns)  TNS(ns)  Failing  Endpoints   WHS(ns)  THS(ns)
+   -4.820  -72.300       15         17     0.026    0.000
+
+Slack (VIOLATED): -4.820 ns
+  Source:       mag_reg[0][1]/C  (clock clk)
+  Destination:  peak_reg[0]/D  (clock clk)
+  Requirement:  3.255 ns
+  Data path:    7.960 ns  (logic 3.000 ns, 38%; route 4.960 ns, 62%)
+  Logic levels: 28  (CARRY4=12 LUT2=2 LUT3=7 LUT4=2 LUT5=4 LUT6=1)
+  Clock skew:   -0.050 ns    Uncertainty: 0.035 ns    Setup: 0.030 ns
+```
+
+(SystemVerilog. The VHDL version reads −4.210 ns, also with 28 levels.)
+
+The requirement is a full period, so this is a real path. It has 28 levels. And 72.3 / 4.82 is 15, the number of failing endpoints: 15 of the 16 result bits fail in the same way, for one reason. (The top bit passes, because only an input of −32768 can set it, and that is quick to find out.)
+
+The reason is a habit from software. A loop that says "if this one is larger, take it" reads like one quick pass. In hardware, each turn of the loop needs the result of the turn before, so you get **seven comparisons in a row**, all in one clock. The data path of 7.96 ns needs more than two clock periods.
+
+Turn the chain into a tree with registers, as in module 4: eight to four, four to two, two to one. The result arrives two clocks later, so the valid bit has to wait two clocks longer.
+
+<NumericAnswer
+  id="f6-peak8-regs"
+  title="Budget for the tree"
+  prompt="The tree has 8 magnitudes, 4 and 2 intermediate results and 1 output, all 16 bits wide, and 4 valid bits. How many flip-flops?"
+  answer={244}
+  tolerance={0.1}
+  unit="flip-flops"
+  traps={[
+    {value: 240, why: "15 values of 16 bits is 240. Add the four valid bits."},
+    {value: 146, why: "That is the starter: 8 magnitudes, 1 output and 2 valid bits."},
+    {value: 228, why: "Do not forget the output register itself: 8 + 4 + 2 + 1 = 15 values."},
+  ]}
+  explain="(8 + 4 + 2 + 1) × 16 + 4 = 244. A comparison keeps the width, so unlike an adder tree it does not grow."
+/>
+
+### The second patient
+
+`status_cross` raises a flag when a sample is too large, in the 307.2 MHz clock, and counts such events in a 100 MHz clock that software can read. The two clocks come from different sources.
+
+<GutCheck
+  id="f6-gut-10-ps-requirement"
+  title="Late by 0.385 ns"
+  ask="The path has no logic at all: one register straight into another. A colleague wants to move the two registers closer together with a placement constraint. Good idea?"
+  call="wrong"
+  callWhy={{
+    believe: "The wire is 0.2 ns and already as short as this tool knows. Even with no wire at all, the path would fail.",
+    check: "One line decides it: the requirement is 0.010 ns. Nothing on this chip can leave one register and reach another in 10 ps.",
+  }}
+  reasonPrompt="What gave it away?"
+  reasons={[
+    {text: "The slack is negative, so the clock is too fast", why: "No clock speed is the problem. Both clocks are slow for a path without logic."},
+    "A requirement of 0.010 ns between two clocks that have nothing to do with each other",
+    {text: "71 % of the delay is routing", why: "With no logic in the path, the wire is always most of it. That is a percentage of almost nothing."},
+  ]}
+  reason={1}
+  tell="When the requirement is much smaller than both clock periods, stop reading the path. The tool looked for the worst pair of edges between 3.255 ns and 10 ns, and with unrelated clocks, two edges always come arbitrarily close. The flag needs a synchronizer, which this design has, and the tool needs to be told that there is no relation to check."
+>
+
+```text
+  From clock       To clock         Requirement(ns)  WNS(ns)  Failing
+  clk_rf           clk_reg                    0.010   -0.385        1
+
+Slack (VIOLATED): -0.385 ns
+  Source:       over_reg/C  (clock clk_rf)
+  Destination:  sync_reg[0]/D  (clock clk_reg)
+  Requirement:  0.010 ns
+  Data path:    0.280 ns  (logic 0.080 ns, 29%; route 0.200 ns, 71%)
+  Logic levels: 0
+```
+
+From `make report DESIGN=status_cross HDL=sv`. In VHDL the numbers are the same, and the two registers carry names that GHDL made up.
+
+</GutCheck>
+
+In a real chip the number is often far worse than −0.385 ns. Two unrelated clocks usually sit on different clock trees, so skew adds its share, and **a WNS of several nanoseconds with one or two levels of logic is nearly always this problem**. It also hurts the rest of the design. The placer and router work on the worst path first, so they spend their effort on a path that cannot be met and need not be.
+
+The cure is one line in `rtl/status_cross.xdc`:
+
+```tcl
+set_clock_groups -asynchronous -group [get_clocks clk_rf] -group [get_clocks clk_reg]
+```
+
+**This line is a promise, not a repair.** It tells the tool to stop checking every path between the two clocks, in both directions. That is only right if every signal that crosses passes through a proper synchronizer or FIFO. Here there is one signal, and it has two registers in a row on the receiving side. Modules 9 and 13 cover what "proper" means, and gentler constraints that keep more checks alive.
+
+Fill in `rtl/diagnosis.yaml`, fix both designs, and run `make test`. The test for the constraints is strict: both clocks must keep their real periods, and the paths inside each clock must still be checked. Making a report green by removing checks is easy, and it is how bad boards are born.
+
+## What to do when timing fails
+
+An order of work that saves days:
+
+1. **Believe the constraints first.** Wrong periods, missing clocks and false crossings cause more red numbers than bad code does.
+2. **Take the worst path of each clock**, not the worst ten of one clock.
+3. **Look for what they share.** The same source register, the same block, the same memory. Fix causes, not paths.
+4. **Fix it in the code**, and look at the result after synthesis, before the long run.
+5. **Leave the tool options for the end.** Other placement strategies can recover a small miss. They do not turn 28 levels into eight.
+
+And two things not to do. Do not tighten the clock far beyond what you need "to be safe": AMD warns that overly tight periods make the tools give up effort early. And do not compare two builds by WNS alone. A small change anywhere moves everything a little, so a difference of a few tens of picoseconds between builds is noise.
+
+In Vivado, these commands go with the steps:
+
+```tcl
+report_timing_summary -delay_type min_max -max_paths 10 -file timing.txt
+report_timing -from [get_cells mag_reg*] -to [get_cells peak_reg*] -max_paths 3
+report_design_analysis -logic_level_distribution -of_timing_paths [get_timing_paths -max_paths 1000]
+report_clock_interaction -delay_type min_max -file clocks.txt
+```
+
+The third one prints how many of the worst 1,000 paths have how many levels. It is the fastest way to see whether a design suits its clock, and it works right after synthesis.
+
+<Ask id="f6-ask-negative-slack" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/slack`: the diagnosis, the tree and the constraint.
+- [ ] You can compute slack from five numbers, and f-max from WNS, on paper.
+- [ ] You can say which two lines of a report you read before WNS.
+- [ ] If you have Vivado: open `timing.txt` from `labs/vivado-build` and find the requirement, the levels, the skew and the uncertainty of the worst path.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `peak8` still fails after the change | Two comparisons are left in one stage | `make report`, and count the CARRY and LUT cells between source and destination |
+| The results are right but `not in step with its valid bit` | The valid bit has fewer registers than the data | Four stages of data need four valid bits |
+| `matches no clock` in the lab's output | The group uses another name than `create_clock -name` | The names are `clk_rf` and `clk_reg` |
+| `paths inside each clock must still be checked` | The exception is too wide, for example a false path from every register | Limit it to paths between the two clocks |
+
+<details>
+<summary>The second patient's constraints</summary>
+
+<CodeBlock language="tcl" title="labs/slack/rtl/status_cross.xdc">{crossXdc}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The course's timing analyzer: <code>labs/sta.py</code></summary>
+
+About 600 lines of Python. Its delays are round teaching numbers, and nothing is placed, so its slack is not Vivado's. The arithmetic, the clock relations and the order of the report are the same. Read `_requirement` to see how the worst pair of edges between two clocks is found.
+
+<CodeBlock language="python" title="labs/sta.py">{staPy}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Order of reading: header, coverage, clocks, then WNS with TNS and the failing count, then WHS.
+- A few tens of picoseconds above zero after routing is success. The tools stop there.
+- Late by about a period with many levels: the code. Late with no logic and a tiny requirement: the clocks.
+- TNS divided by WNS tells you whether one path fails or a wall of them.
+- Hold does not care about the period. A hold failure after routing means a clock problem.
+- An exception is a promise that you checked it yourself. Never use one to make a report look better.
+
+<Sources
+  from={{}}
+  note={<>AMD UG906, <i>Design Analysis and Closure Techniques</i> (slack equations, path requirement, the 1000-cycle search for unrelated clocks, the sections of the timing summary and of a path report); UG949, <i>UltraFast Design Methodology Guide</i> (slack after each step, no extra margin after timing is met, f-max, the 50 % rule for logic and route delay, overly tight periods); UG904, <i>Implementation</i>; DS926 (block RAM clock-to-output). The Versal report is from module 4 of the beamforming tutorial in <a href="https://github.com/Xilinx/Vitis-Tutorials">Vitis-Tutorials</a>.</>}
+/>

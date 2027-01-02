@@ -1,0 +1,131 @@
+# Left and right limits for modules 8 to 16. Each can be worked out or looked up: see `why`.
+- id: f7-axil-read-clocks
+  quantity: Clocks for one AXI4-Lite register read
+  context: From the edge that first sees ARVALID to the edge that takes the data, counted as the difference, in the master's clock
+  unit: clocks
+  zones:
+    - {upto: 0, verdict: wrong, says: "A slave may raise RVALID only after it has taken the address, so address and data can never move on the same edge. Your start and stop points are wrong."}
+    - {upto: 30, verdict: normal, says: "The register block of module 8 takes 1 when nothing is in between. The lab system of module 16 takes 4 through its small decoder. A real interconnect adds a few more."}
+    - {upto: 200, verdict: check, says: "Something slow is in the way: a crossing to a slow clock, a long chain of interconnects, or a busy slave. Fine for a setting, too slow for data."}
+    - {verdict: wrong, says: "Nothing takes this long. The slave is not answering: look at its clock and its reset before you look at its code."}
+  basis: arithmetic
+  why: AXI lets a slave raise RVALID only after the address handshake, so the data comes one edge later at the earliest. The upper boundaries are a rule of thumb for an interconnect in one chip with fabric clocks of 100 MHz and up.
+  lesson: f7-building-blocks/axi4-stream
+- id: f7-reset-clocks
+  quantity: Clocks that `aresetn` is held low
+  context: Counted in the slowest clock of the connected AXI blocks
+  unit: clocks
+  zones:
+    - {upto: 1, verdict: wrong, says: "Blocks on other clocks may never see it. Some parts of the system come out of reset and others were never in it."}
+    - {upto: 15, verdict: check, says: "Enough for most RTL of your own, but less than AMD asks for its AXI blocks."}
+    - {verdict: normal, says: "AMD asks for at least 16 clocks of the slowest clock. More does no harm."}
+  basis: datasheet
+  why: Reset passes through synchronizers and pipeline stages in every block, and all connected blocks have to be in reset at the same time for a while.
+  source: AMD PG021 (AXI DMA, Resets) and PG247 (SmartConnect, Resets).
+  lesson: f7-building-blocks/interconnect
+- id: f7-axi-share
+  quantity: Share of an AXI data channel that a long transfer uses
+  context: One direction, bursts of 16 beats or more, measured from the first beat to the last
+  unit: "%"
+  zones:
+    - {upto: 40, verdict: check, says: "The bus is mostly idle. Look for one burst in flight at a time, bursts shorter than you think, or a source that has nothing to send."}
+    - {upto: 75, verdict: normal, says: "Common for writes through a default configuration. PG021 gives 74.64 % for the receive side of AXI DMA over 10,000 bytes."}
+    - {upto: 100, verdict: normal, says: "Long bursts with the next address sent ahead. PG021 gives 99.76 % for the send side."}
+    - {verdict: wrong, says: "More than one beat per clock does not exist. Check the clock frequency, the width, MB against MiB, and whether you added reads and writes together."}
+  basis: arithmetic
+  why: At most one beat moves per clock, so the peak is width times clock. Everything below that is overhead you can name.
+  source: AMD PG021, AXI DMA throughput table (100 MHz, 32 bits, 10,000 bytes).
+  lesson: f7-building-blocks/dma
+- id: f7-dma-time-1mib
+  quantity: Time for a DMA to move 1 MiB
+  context: 128-bit port at 300 MHz, one direction, a source that keeps up
+  unit: µs
+  zones:
+    - {upto: 218.4, verdict: wrong, says: "Faster than the port: 1,048,576 bytes at 4800 MB/s take 218.5 µs. The transfer had not finished when you stopped the clock, or it moved fewer bytes."}
+    - {upto: 320, verdict: normal, says: "68 to 100 % of the port. A healthy transfer."}
+    - {upto: 2000, verdict: check, says: "It works, but something holds it back: the source's own rate, short bursts, a small buffer length that splits the job, or the software around it."}
+    - {verdict: check, says: "This is the speed of single beats, or of a processor copying words. Check that the DMA is really the one moving the data."}
+  basis: arithmetic
+  why: 128 bits are 16 bytes, and 16 bytes times 300 MHz are 4800 MB/s. Divide the bytes by that before you measure.
+  lesson: f7-building-blocks/dma
+- id: f7-hp-rate
+  quantity: Data rate through one HP port
+  context: 128 bits at 300 MHz, one direction
+  unit: MB/s
+  zones:
+    - {upto: 1200, verdict: check, says: "A quarter of the port or less. Single beats, one burst at a time, or a narrow DMA behind a wide port."}
+    - {upto: 4800, verdict: normal, says: "Near the top is possible: a published measurement on a Zynq UltraScale+ reports close to 4.8 GB/s with these settings. The DDR behind the port can do about four times as much."}
+    - {verdict: wrong, says: "Above 16 bytes per clock. Check the port clock, and whether the number is for reads and writes together."}
+  basis: arithmetic
+  why: Width times clock. DS926 allows at most 333 MHz on these ports, so no HP port can pass 5328 MB/s in one direction.
+  source: AMD DS926, PS-PL interface performance.
+  lesson: f7-building-blocks/ddr-and-coherency
+- id: f7-ddr-share
+  quantity: Share of the DDR4 peak rate that really moves data
+  context: 64-bit DDR4-2400, peak 19,200 MB/s, averaged over a millisecond or more
+  unit: "%"
+  zones:
+    - {upto: 20, verdict: check, says: "Less than even random access gives. The memory is not the limit here: look at who is asking for data, and how."}
+    - {upto: 60, verdict: normal, says: "Random addresses, or short runs of reads and writes mixed. PG150 lists 24 % and 51 % for two such patterns."}
+    - {upto: 95, verdict: normal, says: "Long runs in order. PG150 lists 94 % for reads, 89 % for writes and 90 % for runs of 64 of each."}
+    - {verdict: wrong, says: "Refresh alone takes about 4.5 % with 8 Gb chips, so this cannot be an average. Most likely the data came from a cache, or the measurement was too short to contain a refresh."}
+  basis: datasheet
+  why: The DRAM stops for about 350 ns every 7.8 µs to refresh, and it loses more time opening rows and turning the bus between reads and writes.
+  source: AMD PG150, DDR bus efficiency table (x8 parts).
+  lesson: f7-building-blocks/ddr-and-coherency
+- id: f7-ila-brams
+  quantity: Block RAMs that an ILA takes
+  context: 256 probe bits, 4096 samples deep
+  unit: BRAM36
+  zones:
+    - {upto: 28, verdict: wrong, says: "Too few to hold the samples. Some probes were optimized away, or the depth is not what you think."}
+    - {upto: 36, verdict: normal, says: "29 for the samples and a few more for the core's own use."}
+    - {verdict: check, says: "More than the samples need. Look for probes you forgot, or a second ILA that Vivado added from a mark_debug attribute."}
+  basis: arithmetic
+  why: A 36 Kb block RAM holds 4096 words of 9 bits. 256 bits need 256 / 9, rounded up to 29 blocks.
+  lesson: f7-building-blocks/debug-cores
+- id: f7-udp-goodput
+  quantity: UDP payload rate on 100 Gb/s Ethernet
+  context: 1472-byte payloads, which fill a standard 1500-byte packet
+  unit: Gb/s
+  zones:
+    - {upto: 60, verdict: check, says: "The link is far from full. The sender or the receiving computer is the limit, not Ethernet."}
+    - {upto: 95.71, verdict: normal, says: "95.71 Gb/s is the ceiling with this packet size. Close to it is good work on both ends."}
+    - {verdict: wrong, says: "More payload than fits between the headers and gaps. Either the packets are larger than 1472 bytes, or the count includes headers."}
+  basis: arithmetic
+  why: Each payload travels with 66 bytes of preamble, headers, checksum and gap, so 1472 of every 1538 byte times are yours.
+  lesson: f7-building-blocks/gty-and-ethernet
+- id: f7-error-free-time
+  quantity: Error-free run time behind a claim of BER below 1e-12
+  context: One lane at 25.78125 Gb/s, not a single error seen, 95 % confidence
+  unit: s
+  zones:
+    - {upto: 116, verdict: check, says: "Too short. Ten seconds without an error only show a BER below 1.2e-11."}
+    - {verdict: normal, says: "3e12 bits without an error, or more. That is enough for 1e-12 at 95 % confidence."}
+  basis: arithmetic
+  why: After N bits with no error, the BER is below 3 / N at 95 % confidence, because (1 - BER)^N is then 5 %. 3e12 bits at 25.78 Gb/s take 116 s.
+  lesson: f7-building-blocks/gty-and-ethernet
+- id: f7-converter-clock
+  quantity: PL clock of a converter stream
+  context: RF-ADC or RF-DAC interface of a Gen 3 RFSoC
+  unit: MHz
+  zones:
+    - {upto: 100, verdict: check, says: "Allowed, but slow. Very wide words, or a much lower sample rate than you meant: check the decimation."}
+    - {upto: 400, verdict: normal, says: "Where most designs live. The RFSoC 4x2 base overlay uses 307.2 MHz."}
+    - {upto: 614, verdict: check, says: "The converter interface allows it, but the tile's own output clock stops at 512 MHz, in its BUFG_GT buffer, and all of your logic behind it has to close timing at this clock too. Take more samples per clock instead."}
+    - {verdict: wrong, says: "Above the data sheet limit of the interface. Ask for more words per clock or more decimation."}
+  basis: datasheet
+  why: Clock times words per clock has to equal the data rate, so you choose where the burden goes, into width or into speed.
+  source: AMD DS926, RF-ADC/RF-DAC to PL interface performance, 614 MHz for Gen 3 parts, and clock buffers, 512 MHz for BUFG_GT.
+  lesson: f7-building-blocks/rf-data-converter-tiles
+- id: f7-source-load
+  quantity: Source rate as a share of what the path behind it can sustain
+  context: A source that cannot wait, such as an ADC, feeding memory that other masters also use
+  unit: "%"
+  zones:
+    - {upto: 70, verdict: normal, says: "A FIFO covers the moments when the memory is busy, and has time to drain again."}
+    - {upto: 100, verdict: check, says: "It works until it does not. Near 100 % a FIFO fills almost at random, and no size is large enough for ever. Measure its peak level under load."}
+    - {verdict: wrong, says: "No FIFO can save this. It fills at the difference of the two rates and then overflows. Capture in bursts, decimate, or widen the path."}
+  basis: arithmetic
+  why: A FIFO stores a difference, it does not create bandwidth. The 70 % boundary is a rule of thumb for memory shared with other masters.
+  lesson: f7-building-blocks/closing-lab

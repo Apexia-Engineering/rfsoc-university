@@ -1,0 +1,400 @@
+---
+title: "FIR, mixer and NCO kernels"
+sidebar_label: "8. FIR, mixer and NCO"
+sidebar_position: 8
+description: Write an oscillator, a mixer and a filter in HLS C++, prove them against NumPy to the last bit, and judge them by their spurs, their image and their delay.
+tools: [python, vitis]
+weight: useful
+matters: These three kernels are in nearly every receiver, and the way you test them here works for every kernel you will write.
+engineer_review: pending
+tool_check: pending
+rfsoc_book:
+  chapters: [7]
+  notebooks: [B4]
+  note: Complex mixing from the signal side, and how a filter is designed. This page is about the code and its bits.
+image: /img/social/c140.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import spurFig from './figures/m08-spurs.json';
+import imageFig from './figures/m08-image.json';
+import ncoSrc from '!!raw-loader!./labs/tuner-kernels/src/nco.h';
+import mixerSrc from '!!raw-loader!./labs/tuner-kernels/src/mixer.h';
+import firSrc from '!!raw-loader!./labs/tuner-kernels/src/fir.h';
+import tunerSrc from '!!raw-loader!./labs/tuner-kernels/src/tuner.cpp';
+import measureSrc from '!!raw-loader!./labs/tuner-kernels/measure.py';
+
+By the end of this module you have a tuner in C++: an oscillator, a mixer and a filter that take one sample and give one sample on every clock. It agrees with NumPy in every bit. You can also tell, from one look at its output, whether a kernel is wrong or only late.
+
+**You need:** modules 1 to 7 of this course, above all [interfaces](./03-interfaces.mdx), [pragmas](./04-pragmas.mdx) and [fixed-point types](./05-fixed-point-and-streams.mdx), and the idea of an <Term>NCO</Term> and a <Term>FIR filter</Term> from [F4](../f4-dsp-for-fpgas/index.md). Work in `labs/tuner-kernels`. Everything except the last section runs with `g++`, without Vitis.
+
+## One call is one clock
+
+A kernel that lives in a stream of samples has the simplest shape there is in HLS. The function handles one sample. `PIPELINE II=1` lets the next call start one clock later. Whatever must survive until the next call is `static`:
+
+<CodeBlock language="cpp" title="labs/tuner-kernels/src/tuner.cpp">{tunerSrc}</CodeBlock>
+
+There is no loop and no `start`. With `ap_ctrl_none` the hardware calls the function again and again, as long as samples arrive.<FieldNote>When they stop, the last results stay inside. The default pipeline style, `stp`, stands still with its input, and what is already computed waits in there too. Behind a converter nobody notices. Feed this kernel one packet from a DMA, and the last few outputs do not come until another packet pushes them out, while the DMA behind it waits. `style=flp` on the pipeline pragma lets it empty itself. C simulation shows nothing of this.</FieldNote> The part between `#ifdef` and `#else` is a fault that you will switch on later.
+
+Two things in this design need memory, and each has one `static`: the phase of the oscillator and the delay line of the filter. In hardware they become registers. Everything else, such as `x` and `lo`, only exists on its way through the <Term>pipeline</Term>. Vitis HLS still adds registers for those, as many as the clock asks for, but they are not state, and you never see them in C++.
+
+<Quiz
+  id="c140-static-state"
+  title="What remembers?"
+  questions={[
+    {
+      prompt: "You delete the word `static` in front of the filter's delay line `line[TAPS]`. What does the kernel do in C simulation?",
+      choices: [
+        "Each call starts with an empty or random delay line, so the output is no longer a filtered signal",
+        {text: "Nothing changes, because Vitis HLS finds out that the array needs registers", why: "It needs them only if the program says that values survive a call. Without `static`, C++ says they do not."},
+        {text: "It does not compile", why: "A local array is legal C++. That is the danger: nothing complains."},
+      ],
+      answer: 0,
+      explain: "A local variable that is not `static` begins its life again at every call. The filter would see one sample and 32 values of nothing.",
+    },
+  ]}
+/>
+
+## The oscillator
+
+<CodeBlock language="cpp" title="labs/tuner-kernels/src/nco.h">{ncoSrc}</CodeBlock>
+
+Four decisions are in these lines.
+
+**The phase wraps.** One turn is $2^{32}$, so an `ap_uint<32>` starts over exactly when the sine does. This is the one place in the design where you want an overflow.
+
+**The output is Q2.16, not Q1.17.** A cosine reaches +1.0. In a signed format with one integer bit, +1.0 does not exist, and with the default `AP_WRAP` it becomes −1.0. One more integer bit costs nothing here and removes the trap.
+
+**One table, two reads.** The sine is the cosine a quarter turn earlier. A <Term>block RAM</Term> has two ports, so one table serves both. It takes 4096 words of 18 bits: two block RAMs of 36 Kb.
+
+**The table is filled by a loop.** No call of `cos` reaches the hardware. The loop depends on nothing but constants, so Vitis HLS runs it at compile time and keeps the result as a ROM. In C simulation the same loop would run again for every sample, which is why the other half of the `#ifdef` fills the table only once.<FieldNote>Any code between `#ifdef __SYNTHESIS__` and `#else` is never simulated in C++. Keep such places as small as this one, and let co-simulation look at them. A fault there shows up for the first time in hardware.</FieldNote>
+
+AMD also has a library for this, `hls_dds.h`. Read its limits first: in HLS the phase increment is fixed when you build, so a tuner that software can retune cannot use it.
+
+### Where the spurs come from
+
+Only the top $P$ bits of the phase reach the table. The rest is cut off, and that makes a phase error between 0 and one table step:
+
+$$
+\Delta = \frac{2\pi}{2^{P}}
+$$
+
+The error grows with the phase and then falls back to zero. It is a sawtooth of height $\Delta$. An oscillator with a small phase error $e$ gives $e^{j\theta}(1 + je)$, so every line in the spectrum of $e$ appears next to the tone at the same relative level. The first line of a sawtooth of height $\Delta$ has the size $\Delta / 2\pi$. Put $\Delta$ in, and $2\pi$ cancels:
+
+$$
+\text{largest spur} = \frac{\Delta}{2\pi} = 2^{-P} \quad\Rightarrow\quad -6.02\,P\ \text{dBc}
+$$
+
+One more phase bit halves the step, and half is 6 dB. That is all there is to the rule.
+
+The sawtooth is sampled, though, and sometimes it repeats after only $q$ samples. Then its harmonics fold onto each other, and the same sum over $q$ steps gives a line that is larger by $\pi / (q \sin(\pi/q))$. For large $q$ that is 1. For $q = 3$ it is 1.65 dB, and for $q = 2$, the worst case, 3.92 dB.
+
+```bash
+cd courses/c140-hls/labs/tuner-kernels
+make spurs
+```
+
+```text
+phase bits   -6.02 P   13.37 MHz   12.5 MHz   worst word   largest spur, dBc
+         8     -48.2       -48.1      -48.0        -44.2
+        10     -60.2       -60.2      -58.5        -56.3
+        12     -72.2       -72.2      -70.6        -68.3
+        14     -84.3       -84.2      -82.6        -80.4
+```
+
+These numbers are measured on the output of the C++ kernel, compiled with `g++`. The formula gave the same ones on paper.
+
+<Plot data={spurFig} alt="Spectrum of the oscillator at 13.37 MHz with 12 phase bits. The tone is at 0 dBc. Spurs are spread over the whole band, the largest at minus 72 dBc, and the floor between them is below minus 110." caption="12 phase bits. The largest spurs touch the line at −72.2 dBc. Simulated." />
+
+<Limits id="c140-nco-spur-12bit" />
+
+<GutCheck
+  id="c140-gut-third-channel"
+  title="Every third channel is perfect"
+  ask="You step the oscillator through six channels, 100 kHz apart, and write down the largest spur of each. Two channels are more than 45 dB better than the others. Is the kernel, or the measurement, broken?"
+  call="believe"
+  callWhy={{
+    check: "You can settle it now, without another measurement. Look at the last column and remember which bits are cut off.",
+    wrong: "What would have to be broken to make exactly every third channel better? Look for something that divides by three.",
+  }}
+  reasons={[
+    "At 12.3 and 12.6 MHz the bits that are cut off are all zero, so there is no phase error and no spur",
+    {text: "The analyzer missed the spurs in those two channels", why: "It is the same measurement for all six. And the tuning words explain the result without it."},
+    {text: "Those two frequencies are too low for spurs", why: "12.3 and 12.6 lie in the middle of the others. Their height has nothing to do with it."},
+  ]}
+  reason={0}
+  tell="307.2 MHz is 1024 times 300 kHz. So every third channel of a 100 kHz grid is an exact fraction with 10 bits, and nothing is cut. All others leave a third over, and that is the 1.65 dB: −70.6 in place of −72.2. I like this table, because it is a complete explanation. But if someone had measured only 12.6 MHz, the data sheet would now say −117 dBc."
+>
+
+12 phase bits, 307.2 MSPS, the largest spur from the model that the kernel matches bit for bit:
+
+```text
+   MHz     spur, dBc     tuning word     the 20 bits that are cut off
+  12.2        -70.6      0x0A2AAAAB      AAAAB
+  12.3       -118.5      0x0A400000      00000
+  12.4        -70.6      0x0A555555      55555
+  12.5        -70.6      0x0A6AAAAB      AAAAB
+  12.6       -116.9      0x0A800000      00000
+  12.7        -70.6      0x0A955555      55555
+```
+
+</GutCheck>
+
+<NumericAnswer
+  id="c140-spur-11bit"
+  title="Predict the spur"
+  prompt="You shorten the table to 11 phase bits, to save a block RAM. The oscillator runs at 12.5 MHz with a sample rate of 307.2 MHz. How high is the largest spur, in dBc?"
+  answer={-64.6}
+  tolerance={0.15}
+  unit="dBc"
+  hint="Start with 6.02 dB per bit. Then ask after how many samples the part that is cut off repeats at this frequency: see the table above."
+  traps={[
+    {value: -66.2, why: "That is the rule for a frequency without a pattern. At 12.5 MHz the rest that is cut off repeats after three samples, which adds 1.65 dB."},
+    {value: -62.3, why: "That is the worst case, q = 2. At 12.5 MHz the pattern has three steps."},
+    {value: -70.6, why: "That is the spur with 12 bits. One bit less is 6 dB worse."},
+  ]}
+  explain="−6.02 × 11 + 1.65 = −64.6 dBc. 12.5 / 307.2 is 125 / 3072, and 3072 is three times 1024. So 10 or more phase bits leave a rest of one or two thirds of a step."
+/>
+
+## The mixer
+
+<CodeBlock language="cpp" title="labs/tuner-kernels/src/mixer.h">{mixerSrc}</CodeBlock>
+
+The sum of two products is exact, because `ap_fixed` makes the result of `*` and `+` as wide as it has to be. It is rounded once, in the assignment to `y.i`, by the type of `y.i`. That is the whole art of fixed point in HLS: choose the types of the variables that you store, and let the expressions grow.
+
+Why two integer bits again? A sample with I and Q both near full scale has a length of 1.41. Turn it by 45° and all of it lands in one rail.
+
+The signs decide the direction. Multiplying by $e^{-j\theta}$, as here, moves a signal down by the oscillator's frequency. With the other signs, everything moves up. Both versions work in a loopback and only one works on an antenna, so test with a tone whose place you know.
+
+### The image tells you how good the pair is
+
+A complex mixer is only complex if its sine is exactly a quarter turn behind its cosine. Say the sine is late by an angle $\varphi$. Then the pair is no longer one rotation. It splits into two, one in each direction, and their ratio is
+
+$$
+\text{image} = \tan\!\left(\frac{\varphi}{2}\right)
+$$
+
+The part that turns the wrong way puts a weak copy of the signal at the wrong frequency: its image. 30 dB of rejection, which sounds respectable, is an error of 3.6 degrees.
+
+In a radio with analog mixers, 30 to 40 dB is normal. In a kernel the two values come from one table, and the only honest errors are rounding. `make image` measures both cases, the kernel as it is and the one with `FAULT_LATE_SINE` switched on:
+
+<GutCheck
+  id="c140-gut-image"
+  title="Thirty decibels"
+  ask="This is the spectrum behind a mixer kernel. The tone is where it should be. The line at −2.9 MHz is its image, 30 dB lower. A colleague says that 30 dB is fine for a mixer. Accept it?"
+  call="wrong"
+  callWhy={{
+    believe: "30 dB is fine for a mixer made of transistors. What could make a mixer made of numbers so bad?",
+    check: "The table under the plot is the check: the image at four oscillator frequencies. What happens when the frequency doubles?",
+  }}
+  reasons={[
+    "The image grows by 6 dB each time the oscillator frequency doubles: the sine is late by a fixed time, one sample",
+    {text: "The table of the oscillator is too short", why: "A short table makes spurs at a level that does not depend on the frequency. This grows with it."},
+    {text: "I and Q have different gains", why: "A gain error gives the same image at every frequency. So does a fixed angle."},
+  ]}
+  reason={0}
+  tell="A digital mixer has no excuse for an image above −85. So something is wrong, and the only question is what. Change the oscillator frequency and watch. An image that stays is a gain or an angle. An image that rises 6 dB per octave is a delay, because a fixed delay is an angle that grows with frequency. 3.6 degrees at 3.072 MHz is a hundredth of a turn, and 3.072 MHz is a hundredth of the sample rate: one sample, exactly."
+>
+
+<Plot data={imageFig} alt="Two spectra behind the mixer. Both have the tone at minus 9 MHz and minus 3 dBFS. The design with the late sine has a second line at minus 2.9 MHz, 30 dB lower. The healthy one has nothing there." caption="Oscillator at 3.072 MHz, seen after the filter. The tone lands at −9 MHz. Simulated." />
+
+```text
+oscillator   image, sine one sample late
+  1.536 MHz             -36.0 dBc
+  3.072 MHz             -30.0 dBc
+  6.144 MHz             -24.0 dBc
+ 12.288 MHz             -17.9 dBc
+```
+
+</GutCheck>
+
+The healthy kernel reads between −91 and −124 dBc in the same test. Where does a late sine come from? In C++, from a `static` that is read before it is written. In RTL, from one forgotten register. Both are easy to make and impossible to see in a plot of I and Q against time.
+
+## The filter, and your part of the lab
+
+The filter has 33 taps and passes ±20 MHz. Its taps are symmetric: the first equals the last, the second the last but one. So the two samples that share a tap can be added first, and the pair needs one multiplication. The <Term>DSP48E2</Term> has an adder in front of its multiplier for exactly this.
+
+How wide must the sum be? Follow the bits:
+
+1. A baseband sample is Q2.16, 18 bits. The sum of two needs 19.
+2. Times a tap of 18 bits: 37 bits.
+3. 17 such products. $\log_2 17$ is a little over 4, so 5 more bits: 42.
+
+A DSP slice accumulates 48 bits, so nothing has to be thrown away on the way. There is one rounding, at the very end.
+
+<NumericAnswer
+  id="c140-fir-sum-bits"
+  title="How wide is the sum?"
+  prompt="A longer filter has 129 symmetric taps of 18 bits. The samples have 18 bits. Pairs are added first. How many bits does an exact sum need, without using what you know about the values of the taps?"
+  answer={44}
+  tolerance={0.1}
+  unit="bits"
+  traps={[
+    {value: 43, why: "There are 64 pairs and one middle tap, which is 65 products. 65 is more than 2^6, so you need 7 more bits."},
+    {value: 45, why: "That counts 129 products. After the pairs are added there are only 65."},
+    {value: 42, why: "That is the lab's filter, with 17 products."},
+  ]}
+  explain="19 + 18 = 37 bits per product, and 65 products need 7 more: 44. With the real taps you could save some of them, because most are small. The slice has 48 bits anyway, so nobody is paid for saving them."
+/>
+
+Now write it. `src/fir.h` has the types and the outline. Three steps are missing, and the comment at the top lists them.
+
+<Parsons
+  id="c140-fir-order"
+  title="The body of a FIR kernel"
+  prompt="Put the body of the filter in order. Two lines do not belong."
+  lines={[
+    "for (int k = TAPS - 1; k > 0; k--)",
+    "  line[k] = line[k - 1];",
+    "line[0] = x;",
+    "sum_t sum = tap[HALF] * line[HALF];",
+    "for (int k = 0; k < HALF; k++) {",
+    "  const pair_t pair = line[k] + line[TAPS - 1 - k];",
+    "  sum += tap[k] * pair;",
+    "}",
+    "return sum;",
+  ]}
+  distractors={[
+    {text: "for (int k = 1; k < TAPS; k++)", why: "Counting up, line[1] takes the new value of line[0], line[2] takes that one, and so on. One sample fills the whole line."},
+    {text: "  sum += base_t(tap[k] * pair);", why: "That rounds every product. Sixteen roundings are worse than one, and the slice carries the full product for free."},
+  ]}
+/>
+
+```bash
+make test
+```
+
+The first test sends an <Term>impulse response</Term> through your filter and prints what comes out. An impulse is the best question you can ask a filter: the answer must be its taps, one after the other, and any mistake in the order is visible with the naked eye.
+
+What will it cost? At an <Term>initiation interval</Term> of 1, every product needs its own multiplier. The mixer has four products. Each rail of the filter has 17. That makes $4 + 2 \times 17 = 38$ DSP slices, and you know it before any tool has run. The report may say a few less: the taps are constants, and a tap such as −126, which is −128 + 2, needs one subtraction and no multiplier.
+
+<Limits id="c140-tuner-dsp" />
+
+If the next block keeps only every fourth output, you are paying for three that are thrown away. Then give the output loop four clocks (`II=4`) and share the multipliers: 17 products in four clocks need five slices per rail and not 17. Module 10 takes this idea to its end.
+
+<details>
+<summary><code>src/fir.h</code>, where you start</summary>
+
+<CodeBlock language="cpp" title="labs/tuner-kernels/src/fir.h">{firSrc}</CodeBlock>
+
+</details>
+
+## Right, but late
+
+The bit-exact test compares your kernel with a model that was written for it. More often you will compare with what you have: a SciPy filter, a MATLAB plot, last year's recording. Then this happens:
+
+<GutCheck
+  id="c140-gut-delayed"
+  title="Everything differs"
+  ask="A new test bench compares the filter kernel with np.convolve(x, taps, mode='same'). It reports FAIL: practically no sample agrees, and the error is almost as large as the signal. Somebody then compared at other shifts as well. Is the kernel broken?"
+  call="believe"
+  callWhy={{
+    wrong: "Look at the whole table, not at its first line. Could a broken filter come so close to the reference at any shift?",
+    check: "One line of the table already is the check you want to make. Which one?",
+  }}
+  reasons={[
+    "At a shift of 16 the error drops to −100.6 dB, which is one rounding: the kernel is right, and the reference is centred",
+    {text: "An error of −0.8 dB is small", why: "It is relative to the signal. −0.8 dB means that the error is as strong as the signal itself."},
+    {text: "Every shift with a smaller error is a hint, so the truth is somewhere near 16", why: "The step matters. −24.5 on both sides and −100.6 in between is not a hint, it is an answer."},
+  ]}
+  reason={0}
+  tell="An error as large as the signal nearly never means bad arithmetic. It means that you are comparing two different moments. Slide one against the other. If the error falls off a cliff at one shift, you are done, and the depth of the cliff tells you how many bits agree. 33 symmetric taps delay by 16, and mode='same' takes those 16 off again. In hardware the pipeline adds more, always the same number. If the best shift changes from run to run, then worry."
+>
+
+```text
+shift   error, dB relative to the signal
+    0      -0.8
+    1      -1.3
+   15     -24.5
+   16    -100.6
+   17     -24.5
+```
+
+From `make delay`, which runs the C++ kernel.
+
+</GutCheck>
+
+There are two kinds of delay here, and it pays to keep them apart:
+
+- The **<Term>group delay</Term>** of the filter, 16 samples. It is part of the mathematics. You see it in C simulation.
+- The **latency** of the pipeline, some number of clocks that Vitis HLS chooses. It does not exist in C simulation, because there is no clock. The data takes its `TVALID` along, so nothing goes wrong inside the stream. But a second path around the kernel, such as a trigger, does not know about it.
+
+<Quiz
+  id="c140-delay-kinds"
+  title="Which delay is it?"
+  questions={[
+    {
+      prompt: "You raise the clock target from 200 to 307.2 MHz and synthesize the tuner again. C simulation still passes. In co-simulation the output now comes 4 clocks later than before. What happened?",
+      choices: [
+        "The tool split long paths with more pipeline registers. The values are the same and only the latency grew",
+        {text: "The filter's group delay became longer", why: "The group delay follows from the taps, and they did not change."},
+        {text: "The kernel lost 4 samples", why: "Lost samples would be missing in the middle. Here everything comes, 4 clocks later."},
+      ],
+      answer: 0,
+      explain: "More registers are the price of a faster clock. Write no test that expects a fixed number of clocks, unless the system around the kernel depends on it.",
+    },
+  ]}
+/>
+
+## Then, in Vitis HLS
+
+The lab folder has a settings file with the part and the clock of the RFSoC 4x2. These steps follow AMD's user guide. We have not run them.
+
+```bash
+make vectors
+vitis-run --mode hls --csim --config hls_config.cfg --work_dir build/tuner
+v++ -c --mode hls --config hls_config.cfg --work_dir build/tuner
+vitis-run --mode hls --cosim --config hls_config.cfg --work_dir build/tuner
+```
+
+Write your expectations down first. Then open the synthesis summary and compare:
+
+| Look at | Expect | If it is different |
+| --- | --- | --- |
+| II of `tuner` | 1 | Read the message about the dependence or the port that limits it ([module 4](./04-pragmas.mdx)) |
+| DSP | About 38 | The Limits card above |
+| BRAM | About 2 (36 Kb), which a report in 18 Kb units shows as 4 | 0 means that the table went into LUTs |
+| The cosine table, in the storage report | A ROM | If it is a RAM, the tool did not compute the table in advance. Then the loop that fills it runs in hardware, in every call |
+| Latency | A fixed number of clocks | It must not be `?`: nothing here depends on data |
+| Slack | Not negative | The longest path is the adder tree of the filter |
+
+AMD's FIR library, `hls_fir.h`, wraps the FIR Compiler core. Use it when you need what the core offers: reloadable taps, many channels, rates that are not whole numbers. For a short fixed filter the twenty lines above are easier to test and to read.
+
+<details>
+<summary>How the measurements are made: <code>measure.py</code></summary>
+
+<CodeBlock language="python" title="labs/tuner-kernels/measure.py">{measureSrc}</CodeBlock>
+
+</details>
+
+<Ask id="c140-ask-not-equal" />
+
+## Check your work
+
+- [ ] `make test` passes: eight tests, all against your `src/fir.h`.
+- [ ] You can say without looking where the largest spur of a 14-bit table is, and why it is 1.65 dB higher at 12.5 MHz.
+- [ ] You switched on `FAULT_LATE_SINE` once with `make image` and saw the image move by 6 dB per octave.
+- [ ] You can name the two delays of a filter kernel, and you know which one C simulation shows.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The impulse comes out as one value, 33 times | The shift loop counts up | Start at the oldest sample and count down |
+| The impulse comes out right, but the noise test fails by one step | A second rounding | Keep `sum_t` until the end. Do not store products in a `base_t` |
+| The output is right for small signals and turns over for large ones | A type without `AP_SAT`, or too few integer bits | `base_t` saturates. Let only that type touch the result |
+| `g++` reports a missing `ap_fixed.h` | The headers were not fetched | `make headers` once, with a connection to the internet |
+| C simulation takes minutes | The sine table is computed on every call | Keep the `static` branch in `nco.h` |
+
+## What to remember
+
+- One sample per call, `PIPELINE II=1`, and `static` for what must survive. That is a streaming kernel.
+- The largest spur is $2^{-P}$: 6.02 dB per phase bit, and up to 3.92 dB worse for unlucky frequencies.
+- A digital mixer has no image above about −85 dBc. If it has one, change the oscillator frequency to see whether it is a gain or a delay.
+- Let expressions grow and round once, in the type of the variable that you keep.
+- An error as large as the signal is usually a delay. Slide, and look for the cliff.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1399, <i>Vitis High-Level Synthesis User Guide</i> (static variables, ROM inference from an initialization function, pipeline styles, quantization and overflow modes, DDS and FIR libraries, command line). AMD UG579, <i>UltraScale Architecture DSP Slice User Guide</i> (27 by 18 multiplier, pre-adder, 48-bit accumulator). The <code>ap_fixed</code> headers for simulation are AMD's <a href="https://github.com/Xilinx/HLS_arbitrary_Precision_Types">HLS arbitrary precision types</a>, Apache License 2.0. The spur levels and the image formula are derived on this page and measured on the kernels of the lab.</>}
+/>

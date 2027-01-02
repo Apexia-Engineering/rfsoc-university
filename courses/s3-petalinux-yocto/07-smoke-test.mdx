@@ -1,0 +1,313 @@
+---
+title: "Smoke test: boot Linux on the RFSoC 4x2"
+sidebar_label: "7. Smoke test"
+sidebar_position: 7
+description: Boot your Linux on the RFSoC 4x2, or on a model of a Zynq UltraScale+ board if you have none, and read the log well enough to say where it stopped and which warnings to ignore.
+tools: [petalinux, python]
+weight: useful
+matters: Reading a boot log in two minutes is a skill people notice on the first day of a job, and it is learned by reading good logs and not only broken ones.
+engineer_review: pending
+board_check: pending
+tool_check: pending
+image: /img/social/s3.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import bootTimes from './figures/boot-times.json';
+import bootlog from '!!raw-loader!./labs/boot-log/bootlog.py';
+import smoke from '!!raw-loader!./labs/smoke-test/smoke.sh';
+import uartFix from '!!raw-loader!./labs/qemu-zynqmp/uart-fix.dtsi';
+
+By the end of this module you have booted Linux on your RFSoC 4x2, or on a software model of a Zynq UltraScale+ board, and you can take any boot log and answer three questions: how far did it get, what stopped it, and which of the alarming lines can you ignore.
+
+**You need:** the card from [module 5](./05-boot-bin-and-sd-card.mdx) and the serial console from [module 6](./06-serial-network-nfs.mdx). Without a board: a Linux machine and `sudo apt install qemu-system-arm device-tree-compiler`.
+
+## Each stage signs its name
+
+Every program in the boot chain, from the <Term>FSBL</Term> and <Term>TF-A</Term> through <Term>U-Boot</Term> to the kernel, prints a banner when it starts. So **the last banner you see is the last program that ran**, and the next one is where to look. These lines are from a ZCU102 boot log in AMD's documentation:
+
+```text
+Zynq MP First Stage Boot Loader
+Release 2025.2   Oct 24 2025  -  13:29:14
+PMU Firmware 2025.2     Oct 24 2025   13:29:14
+NOTICE:  BL31: v2.12.0(release):xlnx_rebase_v2.12_2025.1-165-g894ecd073-dirty
+U-Boot 2025.01-g91d06b67db04 (Oct 17 2025 - 09:09:58 +0000)
+DRAM:  2 GiB (effective 4 GiB)
+Hit any key to stop autoboot:  0
+32780800 bytes read in 2126 ms (14.7 MiB/s)
+```
+
+| Last thing you see | What it proves | Suspect next |
+| --- | --- | --- |
+| Nothing | Almost nothing. The boot ROM prints nothing, and the FSBL is silent until the clocks and the DDR are up | Power, the boot switch, the card's format, BOOT.BIN missing, the wrong serial port. If you have just rebuilt the hardware: its clock and DDR settings |
+| `First Stage Boot Loader` | The card, BOOT.BIN and the console work, and the DDR has passed its training | A damaged or missing part of BOOT.BIN, then DDR that trains and still makes mistakes |
+| `NOTICE: BL31` | The FSBL has loaded every part and finished. TF-A usually runs from on-chip memory, so this is not yet proof of good DDR | PMU firmware, then U-Boot, the first program that runs from DDR |
+| `U-Boot 20…` | Everything in BOOT.BIN works | The kernel file, `boot.scr`, the first partition |
+| `Booting Linux on physical CPU` | The kernel was loaded and started | The device tree, a driver, the root file system |
+| `Run /init` or `Run /sbin/init as init process` | There is a root file system | The console, then the programs on the card |
+| `login:` | It works | Nothing. Save the log |
+
+An ordinary FSBL prints its banner and keeps its errors to itself.<FieldNote>When you suspect the FSBL, build it once with the symbol `FSBL_DEBUG_INFO` defined. It then reports each step, and ends with a line `Fsbl Error Status:` and a code that you can look up in its source. Use it for bring-up only: the prints make the file larger and the boot slower.</FieldNote>
+
+One line above worries people: *2 GiB (effective 4 GiB)*. It is right. This chip has 2 GB of address space for DDR low down, and the rest sits far higher, at 32 GB. U-Boot itself uses only the low part and reports both numbers.
+
+<Quiz
+  id="s3-last-banner"
+  title="Where did it stop?"
+  questions={[
+    {
+      prompt: "You rebuilt the hardware this morning, and the console stays completely silent. With yesterday's BOOT.BIN on the same card, the same board boots. Where do you look first?",
+      choices: [
+        {text: "The root file system", why: "The kernel has not even been loaded. It is five steps too early to blame that."},
+        "The processor settings in the new hardware export, DDR above all",
+        {text: "The serial cable", why: "Yesterday's file prints through the same cable."},
+      ],
+      answer: 1,
+      explain: "The FSBL runs first and prints last: it sets the clocks, trains the DDR, and only then sets up the serial port and prints its banner. With wrong settings the training waits for ever or gives up, and an ordinary FSBL says nothing in either case. This is also why you keep a BOOT.BIN that works.",
+    },
+    {
+      prompt: "The console is completely silent. Which of these have you ruled out?",
+      choices: [
+        {text: "A card that is not FAT32", why: "Then the boot ROM finds no BOOT.BIN, and prints nothing about it."},
+        {text: "The boot switch", why: "In JTAG mode the chip waits silently."},
+        "None of them yet",
+      ],
+      answer: 2,
+      explain: "Silence rules out nothing. That is why you check in order of cost: port, power, switch, card, and only then your build.",
+    },
+  ]}
+/>
+
+<GutCheck
+  id="s3-gut-no-pmufw"
+  title="Four good lines and two bad ones"
+  call="wrong"
+  callWhy={{
+    believe: "Two lines say ERROR, and U-Boot's banner never comes.",
+    check: "The log already names the fault. Nothing else needs measuring.",
+  }}
+  reasons={[
+    {text: "U-Boot is broken", why: "It may be fine. TF-A hands over to it, and TF-A is the one complaining."},
+    "TF-A asked the PMU firmware for its version and got zero, so no PMU firmware is running",
+    {text: "TF-A is the wrong version", why: "The message compares versions, and that misleads. An old firmware would report a small number. Version 0.0 means that nobody answered."},
+  ]}
+  reason={1}
+  tell="Zero is a suspicious answer. A version of 0.0, a serial number of 0, a temperature of exactly 0: each usually means that nothing replied and the program read empty registers. Here the fix is to put pmufw.elf into BOOT.BIN."
+>
+
+We ran AMD's published TF-A and U-Boot on a model of the chip that has no PMU firmware. This is everything it printed in four minutes:
+
+```text
+NOTICE:  BL31: Secure code at 0x60000000
+NOTICE:  BL31: Non secure code at 0x8000000
+NOTICE:  BL31: v2.14.0(release):xlnx-rebase-v2.14_2026.1-66-ga4da0a92d
+NOTICE:  BL31: Built : 16:40:16, Oct 14 2026
+ERROR:   BL31: Platform Management API version error. Expected: v1.1 - Found: v0.0
+ERROR:   Error initializing runtime service sip_svc
+```
+
+</GutCheck>
+
+## The lines that frighten people
+
+A healthy kernel prints dozens of lines with *error*, *failed* or *disabled* in them. Most are about things your board does not have. These are from our own logs and AMD's:
+
+| Line | Verdict | Why |
+| --- | --- | --- |
+| `printk: legacy bootconsole [cdns0] disabled` | Ignore | The early console hands over to the real driver. You often see it twice, once on each |
+| `KASLR disabled due to lack of seed` | Ignore | A security feature with no random number to start from |
+| `efi: UEFI not found`, `DMI not present`, `ACPI: Interpreter disabled` | Ignore | Features of a PC |
+| `nwl-pcie …: probe … failed with error -110` | Ignore, unless you use PCIe | No card, no link, so it timed out |
+| `GPT:Primary header thinks Alt. header is not at the end of the disk` | Ignore on the first boot | The image was smaller than the card. AMD's guide says it goes once the partition has grown |
+| `Warning: … using random MAC address` | Ignore, or fix for comfort | Module 6 |
+| `deferred probe pending` | **Look up the address** | A <Term>deferred probe</Term>: a driver is still waiting. It matters only if you need that device |
+| `Warning: unable to open an initial console` | **Act** | Your programs have nowhere to print |
+| `VFS: Cannot open root device` | **Act** | `root=` names something that does not exist |
+| `Kernel panic` | **Act** | A <Term>kernel panic</Term>: it has stopped. Read this line, then the ones just above |
+
+The number after *error* is worth knowing. `-110` is a timeout, `-19` is *no such device*, `-22` is *invalid argument* and `-517` means *try again later*.
+
+<FieldNote>Nobody judges a log on its own. They compare it with yesterday's. Keep one good log for each board and release, and run `diff` with the timestamps cut off. A new line in a log you know is worth more than forty alarming ones you have always had.</FieldNote>
+
+## The lab: three questions, five logs
+
+`labs/boot-log` has five logs and a program that answers the three questions. Read each log yourself first, then ask it:
+
+```bash
+cd courses/s3-petalinux-yocto/labs/boot-log
+less logs/no-root.txt
+make read LOG=logs/no-root.txt
+```
+
+```text
+reached: kernel  (kernel)
+  The kernel started. The last lines say which driver it was in, or why it panicked.
+serious: 2
+  VFS: Cannot open root device "/dev/mmcblk0p2" or unknown-block(0,0): error -19
+      The disk named in root= does not exist. The list that follows is what does.
+  Kernel panic - not syncing: VFS: Unable to mount root fs on unknown-block(0,0)
+      No root file system: root= is wrong, the card's second partition is empty, or the driver for it is missing.
+```
+
+Three of the logs are from QEMU's model of a ZCU102 and were captured for this course. `logs/README.txt` says where each came from. Run it on your own logs too. Its tables are short on purpose, and anything it does not know it lists as *unknown*: look those up, and add them.
+
+<GutCheck
+  id="s3-gut-good-log"
+  title="Failed, pending, failed"
+  call="believe"
+  callWhy={{
+    check: "Look up the one address and you are done: ff010000 is the second UART, and this model uses the first.",
+    wrong: "It reached user space, found its memory and its four processors, and shut down cleanly when it was told to.",
+  }}
+  reasons={[
+    {text: "Errors in a kernel log never matter", why: "In the next exercise one of these same messages is the whole problem."},
+    "It reached user space, and the devices that gave up are ones this system does not use",
+    {text: "It printed the board's model name", why: "That only shows that a device tree was loaded. Reaching the end is what counts."},
+  ]}
+  reason={1}
+  tell="Read a log from the end. If it got to the login or to your own program, everything above is history, and you go back only to ask of each driver that gave up: do I need this one?"
+>
+
+The end of a boot on the model (`logs/good.txt`):
+
+```text
+[   55.200934] Run /init as init process
+[   59.825449] nwl-pcie fd0e0000.pcie: deferred probe timeout, ignoring dependency
+[   59.825853] nwl-pcie fd0e0000.pcie: probe with driver nwl-pcie failed with error -110
+[   59.954545] platform ff010000.serial: deferred probe pending: (reason unknown)
+init: hello from PID 1
+init: model: ZynqMP ZCU102 Rev1.0
+init: MemTotal:        2018876 kB
+init: 4 CPUs
+init: console: ttyPS0
+[   66.869970] reboot: Power down
+```
+
+</GutCheck>
+
+How long may a boot be silent before you worry? Longer than you would think. Here is when each line of two logs was printed:
+
+<Plot data={bootTimes} alt="Lines printed against kernel time for two boots. Both rise in steps to about 230 lines over 55 to 67 seconds, with flat stretches. The longest in the good boot runs from 38.6 to 49.5 seconds." caption="From the captured logs in labs/boot-log: Linux on QEMU's ZCU102 model, on a busy two-core computer. The good boot was silent for 11 seconds in the middle. A real board runs the same steps in a few seconds." />
+
+A pause is not a hang. Know how long the pauses are in your good log, and wait twice that.
+
+## No board? Boot a model of one
+
+`labs/qemu-zynqmp` boots a real kernel on QEMU's model of a ZCU102: the same processor family, the same UART, the same card controller as your RFSoC. It builds a root file system of one program and one script, in the `cpio` format the kernel expects, with no root rights needed:
+
+```bash
+cd courses/s3-petalinux-yocto/labs/qemu-zynqmp
+make fetch          # a kernel, a device tree and BusyBox from Debian's archive, 39 MB
+make run            # one to two minutes
+```
+
+Here is how it ends (`logs/no-console.txt` in the other lab; your times will differ):
+
+```text
+[   82.149432] platform ff000000.serial: deferred probe pending: (reason unknown)
+[   82.149816] platform ff010000.serial: deferred probe pending: (reason unknown)
+[   95.090180] reboot: Power down
+```
+
+<GutCheck
+  id="s3-gut-silent-init"
+  title="It powered down by itself"
+  call="check"
+  callWhy={{
+    believe: "The script prints five lines, and none of them is here.",
+    wrong: "The kernel did its job, and the script did too: it is the script that asks for the power-off. Only its voice is missing.",
+  }}
+  reasons={[
+    {text: "init crashed", why: "If process 1 dies, the kernel panics and says so. This one ended with an orderly power-off."},
+    "init ran and nobody heard it: the driver for the console's UART never started",
+    {text: "The root file system is missing", why: "Then there would be a panic about the root device, and no power-off."},
+  ]}
+  reason={1}
+  tell="Ask what the last line proves. Only our script calls for a power-off, so the script ran to its end. Now read the line above about ff000000.serial: this time the driver that gave up is the one you need. Same message as before, different address, and the verdict turns round."
+>
+
+The script's first line is `echo "init: hello from PID $$"`, and it is nowhere in the log. Higher up there is this:
+
+```text
+[   71.647336] Warning: unable to open an initial console.
+[   78.133040] Run /init as init process
+```
+
+</GutCheck>
+
+**Your task:** bring the console back. On a board, the UART gets its clock, its reset and its pins from the PMU firmware. The model has none, so the driver waits for ever. Give it a fixed clock in the device tree instead, and take away what it cannot have:
+
+<CodeBlock language="dts" title="labs/qemu-zynqmp/uart-fix.dtsi">{uartFix}</CodeBlock>
+
+Then `make run` again. You are done when the script says hello. `make solution` has an answer, and `make noroot` shows you a real panic. This is the same work as a bring-up at a real bench: a log, an address, a device tree node and one guess at a time.
+
+## On the RFSoC 4x2
+
+1. Card in the slot, **BOOT** switch to **SD**, USB cable in **PROG UART**.
+2. Open the console with a log file: `picocom -b 115200 --logfile boot.txt /dev/ttyUSB1`.
+3. Switch on. Watch the banners go by in order. **DONE** lights after the FSBL's banner if BOOT.BIN has a bitstream.
+4. At `login:`, log in and set the password.
+5. From your computer, run the health check:
+
+```bash
+cd courses/s3-petalinux-yocto/labs/smoke-test
+make board HOST=petalinux@<board address>      # amd-edf@... with EDF
+```
+
+It looks at the processors, the memory, where the root file system is, whether the logic is programmed and the network link, and ends with `PASS` or `FAIL`. It is plain shell, so it runs on the smallest image.
+
+6. Save `boot.txt`. That is your good log.
+
+<Limits id="s3-memtotal-4gb" />
+
+**Where are the data converters?** People expect a line about them in the boot log, and worry when there is none. There is no kernel driver for the RF data converters, so nothing prints. If your design has them, the device tree has a node whose `compatible` starts with `xlnx,usp-rf-data-converter-`, and AMD's driver, which is an ordinary program, finds it from there:
+
+```bash
+grep -rl rf-data-converter /proc/device-tree --include=compatible
+```
+
+The small design in this course has no converters in it, so here the search finds nothing. Course [130](../c130-vitis-linux/index.md) adds them.
+
+<Ask id="s3-ask-scary-log" />
+
+## Check your work
+
+- [ ] You can name the boot stages in order and the first words each one prints.
+- [ ] `make test` passes in `labs/boot-log` and `labs/qemu-zynqmp`.
+- [ ] In QEMU: `init: hello from PID 1` appears after your fix.
+- [ ] On the board: `smoke.sh` ends with `PASS`, and you have a saved log of a good boot.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The board is silent | See the first row of the table at the top | Port, power, switch, card, in that order |
+| `smoke.sh`: memory is more than the board has | The high DDR bank was not trimmed | [Module 3](./03-project-from-xsa.mdx), then rebuild the device tree and BOOT.BIN |
+| `smoke.sh`: `no bitstream loaded yet` | BOOT.BIN has none | [Module 5](./05-boot-bin-and-sd-card.mdx). It is a note and not a failure |
+| `make fetch` stops at a checksum | A proxy or a broken download | `make distclean`, then again |
+| QEMU is silent for half a minute | It is slow to start on a loaded computer | Wait. Check `build/qemu-messages.txt` if nothing comes at all |
+| You gave QEMU `-m 4G`, and it prints nothing at all | The model then tells Linux that it has one 4 GB block from address 0. That covers the chip's registers, and the kernel writes over them before its first message | Keep `-m 2G`, as the script does |
+
+<details>
+<summary>The labs: <code>bootlog.py</code> and <code>smoke.sh</code></summary>
+
+<CodeBlock language="python" title="labs/boot-log/bootlog.py">{bootlog}</CodeBlock>
+
+<CodeBlock language="bash" title="labs/smoke-test/smoke.sh">{smoke}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- The last banner is the last program that ran. Suspect the next one.
+- Read a log from the end. Reaching a login outweighs everything above it.
+- The same message can be harmless or fatal. The address tells you which device it is about.
+- Zero is a suspicious answer: it often means that nobody replied.
+- Save a good log on a good day.
+
+You now have a Linux of your own on the board. Next: [course 130](../c130-vitis-linux/index.md) puts software to work on it, and [course 120](../c120-vivado-rtl/index.md) builds the hardware under it.
+
+<Sources
+  from={{}}
+  note={<>The logs <code>good</code>, <code>no-console</code>, <code>no-root</code> and <code>no-pmufw</code> were captured for this course with QEMU 8.2, Debian's arm64 kernel and AMD's <a href="https://github.com/Xilinx/soc-prebuilt-firmware">published ZCU102 firmware</a>. The firmware banners are quoted from the ZCU102 log in AMD's <a href="https://edf.docs.amd.com/en/latest/petalinux-to-edf-migration-guide.html">PetaLinux to EDF Migration Guide</a>, and the GPT messages from the EDF FAQ. AMD UG1137, Boot Flow. When the FSBL prints: its source, <code>xfsbl_initialization.c</code> in <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a>, and the order of steps in <code>psu_init.c</code> from Real Digital's XSA. AMD UG1144, troubleshooting tables. The Linux kernel's <a href="https://docs.kernel.org/driver-api/early-userspace/buffer-format.html">initramfs buffer format</a>, error numbers and <code>drivers/fpga/zynqmp-fpga.c</code>. The RF data converter driver's <code>xrfdc.h</code> in <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a>.</>}
+/>

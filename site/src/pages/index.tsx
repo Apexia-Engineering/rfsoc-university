@@ -63,6 +63,12 @@ export default function Home(): React.ReactElement {
         <PathFinder />
         <LabRunner />
         <CourseMap />
+        <p className={styles.reference}>
+          <strong>Keep at hand:</strong> <Link to="/limits">left and right limits</Link> for every number in the course,{' '}
+          <Link to="/judging-results">how to judge a result</Link>, the <Link to="/glossary">glossary</Link>,{' '}
+          <Link to="/interview">interview questions</Link>, <Link to="/what-matters">what matters for a job</Link> and{' '}
+          <Link to="/without-a-board">learning without a board</Link>.
+        </p>
 
         <section className={styles.units} aria-labelledby="units-title">
           <h2 id="units-title" className={styles.unitsTitle}>
@@ -77,8 +83,8 @@ export default function Home(): React.ReactElement {
             ))}
           </ol>
           <p className={styles.unitsNote}>
-            RFSoC builds need a licensed Vivado. Every RFSoC lab ships a prebuilt bitstream, so you can run it with
-            Vivado Lab Edition or PYNQ before you can build it.
+            RFSoC builds need a licensed Vivado. Labs on PYNQ's own base overlay do not, and the logic of every design
+            runs in free simulators on your laptop. Prebuilt bitstreams for our own designs are planned.
           </p>
         </section>
       </main>

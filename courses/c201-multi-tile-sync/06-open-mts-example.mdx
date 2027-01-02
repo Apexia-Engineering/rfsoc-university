@@ -1,0 +1,422 @@
+---
+title: The open RFSoC-MTS example for the ZCU208
+sidebar_label: "6. The open MTS example"
+sidebar_position: 6
+description: Cable a ZCU208, run the open multi-tile sync design on it, read what it prints with a critical eye, and know which parts to copy into your own design and which to change.
+tools: [pynq, vivado, python]
+weight: useful
+matters: Most teams start from a reference design. The ones who read it first know what it proves, what it only assumes, and what breaks when they change the sample rate.
+board_check: pending
+tool_check: pending
+engineer_review: pending
+image: /img/social/c201.png
+---
+
+import mtsBoard from '!!raw-loader!./labs/board-mts/mts_board.py';
+import CodeBlock from '@theme/CodeBlock';
+
+By the end of this module you can run an open multi-tile sync design on a ZCU208, measure it with your own tool instead of looking at a plot, and say exactly what its result proves. You will also know the design well enough to take its clocking into a project of your own.
+
+**You need:** to read along, only Python 3 with NumPy and a C compiler, because the measurements below also run on a simulated board. For the real one: a ZCU208 that has passed [S7](../s7-zcu208-216-bringup/index.md), its CLK104 and XM655 cards, two Carlisle cables, eight DC blocks, eight female-to-female SMA adapters, and a PYNQ image of release 4.1.0 or newer. An RFSoC 4x2 works too, and its differences are marked.
+
+## Which example
+
+There are two, and a search engine will show you the wrong one first.
+
+| | `Xilinx/RFSoC-MTS` | `strath-sdr/rfsoc_mts` |
+| --- | --- | --- |
+| From | AMD | University of Strathclyde, built on AMD's |
+| State | archived, read only | maintained |
+| Boards | RFSoC 4x2, ZCU208 | RFSoC 4x2, ZCU208, ZCU216 |
+| MTS calls | patches PYNQ's driver to add them | uses the ones PYNQ now has |
+| ADC tiles synchronized on the ZCU208 | 2 | 4 |
+
+This module uses the second. What you read in modules 2 to 4 about AMD's older example still holds, and it explains some of the choices in the new one.
+
+## Read it before you run it
+
+```mermaid
+flowchart LR
+  L["LMK04828, oscillator 3000 MHz"] -- "500 MHz" --> P["PL clock"]
+  L -- "5 MHz" --> PS["PL SYSREF"]
+  L -- "5 MHz" --> AS["analog SYSREF, all tiles"]
+  R["500 MHz reference"] --> T2["tile 2: PLL makes 4000 MHz"]
+  T2 -- "4000 MHz" --> T013["tiles 0, 1, 3"]
+  P --> C["SYSREF capture and fabric clock"]
+  PS --> C
+  C --> RF["RF Data Converter IP"]
+  PL["waveform memory"] --> RF
+  RF --> CAP["one capture memory per ADC"]
+```
+
+Five facts about this picture matter later:
+
+- **One PLL makes every sample clock.** Tile 2 multiplies 500 MHz up to the sample rate and passes the result to its neighbours. Four separate PLLs would each add their own slow wander. The same goes for the DACs, with their own tile 2. So there are two PLLs in all, and what feeds them matters [further down](#the-half-that-mts-cannot-fix).
+- **SYSREF is 5 MHz and never stops.** It is the 3000 MHz oscillator divided by 600. The PL clock is the same oscillator divided by 6, so the two cannot drift apart. In the clock file you find it in registers `0x13A` and `0x13B` (`0x0258` is 600), with `0x139` at 3 for a continuous SYSREF.
+- **PL SYSREF is captured once** and then feeds both `user_sysref_adc` and `user_sysref_dac`. You met the consequence in [module 5](./05-dac-multi-tile-sync.mdx#what-a-loopback-cannot-see).
+- **One waveform memory feeds every DAC.** The streams are equal by construction.
+- **One trigger starts every capture memory.** The captures are comparable with each other. They are not tied to SYSREF, because the trigger is a register that Python writes.
+
+| | RFSoC 4x2 | ZCU208 | ZCU216 |
+| --- | --- | --- | --- |
+| Sample rate | 4000 MSPS | 4000 MSPS | 2000 MSPS |
+| Samples per fabric clock | 8 | 8 | 4 |
+| One sample | 250 ps | 250 ps | 500 ps |
+| One fabric word | 2 ns | 2 ns | 2 ns |
+| ADC tiles and channels | 2 and 4 | 4 and 8 | 4 and 16 |
+| 500 MHz reference of the ADC group | LMX2594 | LMK04828 | LMK04828 |
+| 500 MHz reference of the DAC group | another LMX2594 | LMX2594, through the clock cable | LMK04828 |
+| Captured per channel | 8192 samples | 8192 samples | 4096 samples |
+
+Check its SYSREF before you trust it, with the tool from module 2:
+
+```bash
+cd courses/c201-multi-tile-sync/labs/sysref-plan
+python3 sysref_plan.py --adc 4000 --pl 500 --sysref 5 --vco 3000 --words 8
+```
+
+```text
+ADC 4000 MSPS, DAC 4000 MSPS, PL clocks 500 MHz
+SYSREF 5 MHz: legal
+  period 200.000 ns = 800 ADC sample clocks = 100 AXI4-Stream clocks of 8
+  clock chip divider 600
+```
+
+<NumericAnswer
+  id="c201-lmk-divider"
+  title="A faster SYSREF"
+  prompt="You want SYSREF at 7.8125 MHz instead of 5 MHz, from the same 3000 MHz oscillator. What does the LMK04828's SYSREF divider have to be?"
+  answer={384}
+  tolerance={0}
+  traps={[
+    {value: 64, why: "That divides the 500 MHz PL clock. The divider works on the 3000 MHz oscillator."},
+    {value: 512, why: "That divides the 4000 MHz sample rate, which the clock chip never sees."},
+    {value: 600, why: "That is the divider for 5 MHz."},
+  ]}
+  explain="3000 / 7.8125 = 384. It is legal too: 4000 / 16 = 250 MHz is 32 periods, and the 500 MHz PL clock is 64. Always check both, because the clock chip will happily make an illegal one."
+/>
+
+## Cable it
+
+Power off. Each connector on the XM655 has guide pins. Seat them before you tighten the screws, because the gold pads do not forgive a slip.
+
+**Clocks.** The design's notebook fits two pairs of the short clock cables:
+
+| CLK104 | ZCU208 |
+| --- | --- |
+| ADC_RFCLK_A, P and N | the ADC clock pair, J8 and J98 |
+| DAC_RFCLK_A, P and N | the DAC clock pair, J99 and J100 |
+
+The ZCU208 has only one pair of each, so you cannot choose wrongly, whatever the label says. The notebook calls the DAC pair `DAC_229_CLK`. AMD's board guide calls it `DAC_CLK_230`.<FieldNote>Read the block design and the ADC pair looks idle. The design takes the ADC reference at tile 226, and AMD's description of the card says that tile is fed through the board connector, straight from the LMK04828. Only tile 225 is on the cable. Fit both pairs as the notebook says, but if the ADC tiles have no clock, suspect the clock chip's file before the cable.</FieldNote>
+
+**Signals.** The baluns on the XM655 stay out of it. Each channel goes as a differential pair, straight from a DAC to an ADC:
+
+1. One Carlisle cable on **JHC1** (DAC tiles 228 and 229), the other on **JHC5** (ADC tiles 224 and 225).
+2. For each lead: DAC lead, DC block, female-to-female adapter, ADC lead. Never leave the block out. The DAC's pins sit at a DC level that can exceed what an ADC pin survives.
+3. P to P and N to N. Both leads of a pair go to the same ADC.
+4. DAC 228 channel 0 to ADC 224 channel 0, channel 2 to channel 2. The same from 229 to 225.
+
+That covers two of the four ADC tiles. For the other two, power off and move the cables to **JHC3** and **JHC7**. With four Carlisle cables, and 16 blocks and adapters, you can do all eight channels at once.
+
+On an **RFSoC 4x2**, connect DAC_A to ADC_A and DAC_B to ADC_D with two equal SMA cables. That puts one channel in ADC tile 226 and one in tile 224. ADC_C and ADC_D are wired with P and N swapped on that board, so their signals come out upside down. AMD's older notebook corrects only ADC_D, because it never looks at ADC_C.
+
+:::warning[Loopback only]
+Never connect a DAC output of this design to an antenna. It plays a repeating pattern across more than 1 GHz of spectrum.
+:::
+
+## Run it
+
+Install the package in a JupyterLab terminal, with the board online:
+
+```bash
+pynq install git+https://github.com/strath-sdr/rfsoc_mts
+```
+
+You get a folder of notebooks. Work through `01_rfsoc_mts_bypass` first. It captures, synchronizes, captures again, and plots 128 samples of each channel. Before sync the traces are scattered, afterwards they lie on top of each other.
+
+Then do it properly. The plot can show you a slip of one sample. It cannot tell you 10 ps from 40, it is blind to a slip of one tone period, and nobody can file it. Our script uses the same overlay, plays eleven tones at once, and prints a table:
+
+```bash
+cd courses/c201-multi-tile-sync/labs/board-mts
+python3 mts_board.py --simulate --board ZCU208      # anywhere
+python3 mts_board.py --board ZCU208                 # on the board, in a root shell
+```
+
+```text
+SIMULATED BOARD: AMD's driver source, our tile model, no hardware
+before sync: skew against channel 00
+   02       +1.79 ps =  +0 samples   +1.79 ps   at 0 Hz    -0.0 deg
+   10    -1249.78 ps =  -5 samples   +0.22 ps   at 0 Hz    +0.0 deg
+   12    -1236.00 ps =  -5 samples  +14.00 ps   at 0 Hz    +0.0 deg
+   20     -496.71 ps =  -2 samples   +3.29 ps   at 0 Hz    +0.0 deg
+   22     -498.10 ps =  -2 samples   +1.90 ps   at 0 Hz    +0.0 deg
+   30    -4506.52 ps = -18 samples   -6.52 ps   at 0 Hz    +0.0 deg
+   32    -4498.52 ps = -18 samples   +1.48 ps   at 0 Hz    +0.0 deg
+  peaks -10.4 to -10.2 dBFS
+ADC sync: status 0, latency [96, 96, 96, 96], offset [8, 8, 0, 8], T1 codes [62, 59, 57, 54]
+after sync: skew against channel 00
+   02       +1.79 ps =  +0 samples   +1.79 ps   at 0 Hz    +0.0 deg
+   10       +0.19 ps =  +0 samples   +0.19 ps   at 0 Hz    +0.0 deg
+   12      +14.01 ps =  +0 samples  +14.01 ps   at 0 Hz    +0.0 deg
+   20       +3.29 ps =  +0 samples   +3.29 ps   at 0 Hz    +0.0 deg
+   22       +1.92 ps =  +0 samples   +1.92 ps   at 0 Hz    +0.0 deg
+   30       -6.58 ps =  +0 samples   -6.58 ps   at 0 Hz    -0.0 deg
+   32       +1.47 ps =  +0 samples   +1.47 ps   at 0 Hz    +0.0 deg
+  peaks -10.4 to -10.2 dBFS
+```
+
+Channel `12` is tile 1, converter 2. Read the table in this order, and make it a habit:
+
+1. **Same tile, before sync.** `00` against `02`, `10` against `12`: always the same whole number of samples. If not, the fault is not between tiles, and MTS will not help.
+2. **The status and the latencies.** Status 0 and one equal latency for every tile. The codes should lie close together too: 54 to 62 here, when the next window is about 41 codes away.
+3. **Whole samples, after sync.** All zero.
+4. **The rest.** A few picoseconds that did not change through the sync. Those are the cables, and here they are the ±15 ps of random cable length that we put into the simulation.
+5. **The value at 0 Hz.** 0, or 180 for an inverted input. Anything else is not a pure delay.
+
+On a real board the script also synchronizes the DAC tiles first, so a loopback table holds DAC and ADC skew together. Status lines appear for both.
+
+<Limits id="c201-after-sync" />
+
+<GutCheck
+  id="c201-gut-one-channel-slip"
+  title="Tile 1 is out"
+  call="wrong"
+  callWhy={{
+    believe: "Tile 1 has two channels in this table, and one of them is perfect.",
+    check: "There is nothing left to measure. The table already rules out the tile.",
+  }}
+  reasons={[
+    "Channel 10 is in the same tile and is fine, so the error is behind the FIFO, in one channel's own logic",
+    {text: "The driver returned 0, so the alignment must be right", why: "The driver cannot see your logic. And it can return 0 with a real tile error too, as module 3 showed."},
+    {text: "8 samples is 2 ns, which is 40 cm of cable", why: "It is, roughly, and nobody has added 40 cm. But that only says it is not the cable."},
+  ]}
+  reason={0}
+  tell="I look at the channel next to it in the same tile before I say the word tile. Both channels share the clock, the dividers and the SYSREF. What they do not share is the logic after the FIFO. Exactly one word, in one channel: that is a width converter or a memory writer that left reset one clock after its neighbours."
+>
+
+```text
+ADC sync: status 0, latency [96, 96, 96, 96], offset [8, 8, 0, 8], T1 codes [62, 59, 57, 54]
+after sync: skew against channel 00
+   02       +1.79 ps =  +0 samples   +1.79 ps   at 0 Hz    +0.0 deg
+   10       +0.19 ps =  +0 samples   +0.19 ps   at 0 Hz    +0.0 deg
+   12    -1985.96 ps =  -8 samples  +14.04 ps   at 0 Hz    +0.0 deg
+   20       +3.29 ps =  +0 samples   +3.29 ps   at 0 Hz    +0.0 deg
+```
+
+"Tile 1 is one fabric clock out. I will run MTS again until it catches."
+
+</GutCheck>
+
+You can make that fault yourself with `--slip 12`. It is a real hazard of this kind of design. The memories run at 250 MHz, half the fabric clock, so each channel has a converter that packs two words into one. It pairs them from the moment its reset ends. Let two converters leave reset on different clocks, and one of them pairs words 1 and 2 while the other pairs 0 and 1. The design avoids this with one reset for all channels, made on the 500 MHz clock, and the Python pulses it before every capture. When you copy the capture path, copy that reset with it.
+
+## What you have proved, and what not
+
+<Quiz
+  id="c201-what-it-proves"
+  title="Fifty good runs"
+  questions={[
+    {
+      prompt: "The script ran 50 times on your ZCU208, all channels within 10 ps every time. The reported ADC latency was 88 on some runs and 96 on others. Which claim can you make?",
+      choices: [
+        {text: "The delay from the antenna to the logic is the same on every start", why: "88 and 96 say the opposite: with the automatic target, each start picks its own common latency, and the picks differ by one fabric word."},
+        "The ADC tiles agree with each other on every start, but their common delay can still change from start to start",
+        {text: "The ADC tiles agree on some starts, when the latency is 96", why: "All channels were within 10 ps on all 50 runs. A latency that all tiles share does not show in a comparison between them."},
+      ],
+      answer: 1,
+      explain: "Relative alignment and deterministic latency are two promises. For the second one, set a target latency. This design cannot even measure it: the waveform runs freely and the trigger comes from software, so the capture starts at a random point of the pattern.",
+    },
+    {
+      prompt: "What is the smallest change to the logic that would let you measure the absolute latency?",
+      choices: [
+        "Start the waveform memory and the capture memories on the same captured PL SYSREF edge",
+        {text: "Make the capture memories larger", why: "A longer recording of a free-running pattern still starts at a random point of it."},
+        {text: "Add a register stage to the trigger", why: "That makes the trigger later, not less random."},
+      ],
+      answer: 0,
+      explain: "Then sample 0 of the pattern leaves at a known moment and sample 0 of the capture arrives at a known moment, and the shift between them is the loop's latency. Remember module 5: the loop, not each half.",
+    },
+  ]}
+/>
+
+### The half that MTS cannot fix
+
+MTS lines up everything that SYSREF can reach: tile dividers, FIFOs, mixers. It cannot reach the clock chips, and one of them starts at random too.
+
+On the ZCU208 the ADC group's 500 MHz comes straight from the LMK04828, which also makes SYSREF. The DAC group's 500 MHz comes from an LMX2594. That chip runs its oscillator at 8000 MHz here and divides it by 16, and its divider can start at any of 16 places, 125 ps apart. TI built a phase sync into the part for this. The design's clock file leaves it off: bit 14 of register R0 is 0. So each time the clock chips are programmed, the DACs' sample clock may sit at another place against SYSREF, by a fraction of a sample.
+
+Nothing inside a group shows it. All DAC tiles share that clock, and all ADC tiles share the other. The delay from a DAC to an ADC shows it, and so does anything you time against the outside world. On the RFSoC 4x2 each group hangs on its own LMX2594, so both can move. On the ZCU216 both references come from the LMK04828, and this source of trouble is absent. We worked this out from the clock files and TI's data sheets. It has not been measured.
+
+<Quiz
+  id="c201-half-sample-loop"
+  title="A fraction of a sample, and it moves"
+  questions={[
+    {
+      prompt: "You changed the design so that SYSREF starts the waveform and the capture, and now you can measure the delay from a DAC to an ADC on your ZCU208. 50 repeats of the sync agree to 1 ps. After each of 20 overlay loads the delay is a little different, by up to a fraction of a sample, and then stays put. The skews between the ADC channels never change. Who moved?",
+      choices: [
+        {text: "A cable or a connector", why: "It would not wait for an overlay load, and it would not sit still between two of them."},
+        {text: "The FIFOs: set a target latency", why: "FIFOs and word boundaries move in whole samples. A target latency cannot make or remove a fraction of one."},
+        "The DAC group's reference clock: loading the overlay programs the LMX2594 again, and its divider starts at another place",
+      ],
+      answer: 2,
+      explain: "Repeating the sync does not touch the clock chips. Loading the overlay does. Two questions from module 1 settle it: it changes at one kind of restart, and it is not a whole number of samples, so it is a clock phase. Use one reference for both groups, switch on the synthesizer's phase sync, or measure the loop after every load and correct it.",
+    },
+  ]}
+/>
+
+Three smaller traps, all found by reading the source:
+
+- **The default tile mask is `0b0101`.** Without arguments the overlay synchronizes tiles 0 and 2 only. That is right for the 4x2. On a ZCU208 pass `dac_mts_tiles=0b1111, adc_mts_tiles=0b1111`, as its notebooks do. Otherwise tiles 1 and 3 stay where they started and the report simply leaves them out.
+- **`ol.mts.mts_sync()` starts from the old result.** It hands the last configuration back to the driver, including the old delay codes, and [module 3](./03-mts-ip-and-driver.mdx) showed what stale codes can do. Call `ol.mts.configure_mts(0b1111, 0b1111, 2, 2)` first. It starts from fresh ones.
+- **`generate_chirp(window=True)` returns the chirp without a window**, and `window=False` applies one. It is harmless for alignment, and confusing if you look at the spectrum.
+
+The second notebook, `02_rfsoc_mts_mixers`, uses a second bitstream with the digital mixers on, 8 times <Term>decimation</Term>, and the NCO sequence of module 5. After the first sync its traces line up in time and still disagree in phase. After the NCO step they agree in both. Run it, and check the order of the SYSREF calls against the Parsons problem in module 5.
+
+<Parsons
+  id="c201-bring-up-order"
+  prompt="Put the bring-up of an MTS design in order, from loading the bitstream to the first capture. One line does not belong."
+  lines={[
+    "ol = Overlay('mts-bypass.xsa', ...)                     # load the logic",
+    "xrfclk.set_ref_clks(lmk_freq=500, lmx_freq=500)         # program the clock chips",
+    "tile2.DynamicPLLConfig(1, 500, 4000)                    # lock the tile PLL to them",
+    "clkwiz.mmio.write_reg(0x0000, 0x000A)                   # restart the fabric clock's MMCM",
+    "cfg = rf.MultiConverter_Init(RefTile=2)                 # fresh configuration",
+    "cfg = rf.MultiConverter_Sync(xrfdc.ADC_TILE, cfg)       # align",
+    "x = ol.signal_capture.capture_adc(iq=False)             # measure",
+  ]}
+  swappable={[[2, 3]]}
+  distractors={[{text: "xrfclk.set_ref_clks(lmk_freq=500, lmx_freq=500)         # refresh the clocks, to be safe", why: "Programming the clock chips stops every clock. Do it after the sync and the alignment is gone. Do it twice before and you gain nothing."}]}
+/>
+
+The rule behind the order: **everything that makes or restarts a clock comes before the sync, and nothing after.** The overlay's author left a comment at the clock restart: without it, the ADCs do not synchronize consistently. That fits. The MMCM was running before the clock chips were programmed, and its output had no fixed relation to what came later.
+
+## Rebuild it
+
+You need the rebuild for one reason: to own the SYSREF timing. In the design's folder, `boards/ZCU208/rfsoc-mts-bypass`, `make all` makes the block design and the bitstream. It checks for one exact Vivado release and stops with an error on any other, so read the first lines of `build_bitstream.tcl` before you install anything.
+
+The constraints hold the heart of it:
+
+```tcl
+create_clock -period 2.000 -name pl_clk [get_ports {pl_clk_clk_p[0]}]
+set_input_delay -clock [get_clocks pl_clk] -min -add_delay 2.000 [get_ports {pl_sysref_clk_p[0]}]
+set_input_delay -clock [get_clocks pl_clk] -max -add_delay 2.031 [get_ports {pl_sysref_clk_p[0]}]
+```
+
+These lines are a claim about the board: PL SYSREF changes between 0 and 31 ps after a PL clock edge at the chip's pins. Nobody but you can check it on your board, because it depends on the clock chip's outputs and the traces. What Vivado does with it is check that the capturing flip-flop is safe if the claim is true. Run [module 2](./02-sysref-and-pl-sysref.mdx)'s `check_sysref.tcl` on the routed design and keep the output with the bitstream.
+
+<Quiz
+  id="c201-missed-by-4ps"
+  title="Four picoseconds"
+  questions={[
+    {
+      prompt: "Your rebuild misses timing by 4 ps, on the PL SYSREF input path and nowhere else. A colleague says that 4 ps is nothing. What do you do?",
+      choices: [
+        {text: "Ship it: 4 ps is far below anything that matters", why: "It may well work on this board today. But it is the one path whose failure looks like a rare jump of a fabric clock, and you would have thrown away the only warning."},
+        "Treat it as a failure of this build: try another implementation strategy, or move SYSREF or the clock phase to get real margin",
+        {text: "Add `set_false_path` to the input, since SYSREF is asynchronous", why: "It is the opposite of asynchronous. Its timing against the clock is the whole point."},
+      ],
+      answer: 1,
+      explain: "The number that fails is small. What it guards is not. The ZCU216 version of this design has a comment about exactly this, and picks a stronger implementation strategy. A design with 300 ps of margin instead of 0 would be better still, and module 2 showed how to get there.",
+    },
+  ]}
+/>
+
+<GutCheck
+  id="c201-gut-same-codes"
+  title="The codes moved the wrong way"
+  call="believe"
+  callWhy={{
+    check: "A shared tone would confirm it, and it takes a minute. But the codes already say it: the spread between tiles is exactly what it was.",
+    wrong: "A later SYSREF needs less delay, so smaller codes look right. Work out where the smaller ones would be, and then which window lies nearest to 64.",
+  }}
+  reasons={[
+    "All four codes moved by the same 17 steps and their spread is still 8, so every tile uses the same window as the others",
+    {text: "Codes are random from start to start, so they say nothing", why: "They are not. With one clock file they repeat to within a step or two."},
+    {text: "The latency is still 96, and that alone proves it", why: "A tile in the wrong window can report the right latency. The spread of the codes is the better sign."},
+  ]}
+  reason={0}
+  tell="I never read one code alone. I look at the spread between tiles, 8 here before and after, against the distance to the next window, about 41. Then the direction makes sense too: 150 ps later is 25 steps less, so the old window sits at 32. The driver starts its search at 64, and the next window, at 74, is closer. All tiles followed it together, so they now catch SYSREF one sample clock later, together."
+>
+
+Simulated. You delay the analog SYSREF by 150 ps, one step of the clock chip's analog delay, and synchronize again:
+
+| | Tile 0 | Tile 1 | Tile 2 | Tile 3 | Latency | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| T1 codes before | 62 | 59 | 57 | 54 | 96 | 0 |
+| T1 codes after | 79 | 76 | 74 | 71 | 96 | 0 |
+
+"The codes went up, which I did not expect, but the four tiles are still aligned with each other."
+
+</GutCheck>
+
+## Take it into your own design
+
+Copy the clock tree, the SYSREF capture and the order of the calls. Everything else is scaffolding. Then go through this list for each change:
+
+| If you change | Then check |
+| --- | --- |
+| the sample rate | that SYSREF still divides rate / 16, that the tile PLL can reach it from the reference, and the new size of one sample |
+| decimation or samples per clock | the word size for target latencies, and that SYSREF divides the new fabric clock |
+| the number of tiles | the tile mask. Tile 0 has to be in the group |
+| the clock chip's file | setup and hold of PL SYSREF. The delay between the two outputs is now yours |
+| the capture or processing logic | one common reset, and equal pipeline lengths for every channel |
+| anything at all | the record of 30 restarts from [module 4](./04-measuring-alignment.mdx) |
+
+<Quiz
+  id="c201-new-rate"
+  title="A little faster"
+  questions={[
+    {
+      prompt: "You set the ADCs to 4800 MSPS in the IP and keep the clock files: 500 MHz reference, 5 MHz SYSREF. What stops you first? (Gen 3 ADC tile PLL: input divider 1 to 4, whole-number multiplier, oscillator from 8.5 to 13.2 GHz.)",
+      choices: [
+        {text: "SYSREF is no longer legal", why: "4800 / 16 = 300 MHz, and 300 / 5 = 60, a whole number. It is fine."},
+        "The tile PLL cannot make 4800 MHz from 500 MHz",
+        {text: "Nothing: both are round numbers", why: "Round in decimal is not the test. Try the PLL: its oscillator has to run at 9600 MHz, and 9600 / 500 = 19.2."},
+      ],
+      answer: 1,
+      explain: "Only 9600 MHz lies in the oscillator's range (14400 is too high). 9600 / 500 = 19.2, and input dividers of 2, 3 and 4 give 38.4, 57.6 and 76.8, never a whole number. A 300 MHz reference works: 9600 / 300 = 32, and the clock chip can make it, as 3000 / 10.",
+    },
+  ]}
+/>
+
+<Ask id="c201-ask-reference-design" />
+
+## Check your work
+
+- [ ] You can draw the design's clock tree from memory, with frequencies.
+- [ ] `mts_board.py --simulate --board ZCU208` prints zero whole samples after sync, and with `--slip 12` you can say why it is not the tile.
+- [ ] On a board: the status is 0, all latencies in a group are equal, and the cable rest is the same before and after.
+- [ ] You can name one thing this design cannot tell you.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `Set BOARD to RFSoC4x2, ZCU208 or ZCU216 before building.` during the install | The board did not identify itself | `export BOARD=ZCU208`, then install again |
+| `AttributeError` on `MultiConverter_Init` | The image is older than 4.1.0 and its `xrfdc` has no MTS calls | Use a newer image |
+| `RuntimeError` from the sync call, with `PL SysRef Timeout` | The clock chip is not running this design's file, or the CLK104 is not seated | Look at the CLK104's lock LED and load the overlay again |
+| A tile is not started | No reference clock | On the DAC side the cable, on the ADC side the clock chip's file |
+| The DAC-to-ADC delay moves by a fraction of a sample when you load the overlay | The LMX2594 starts at a new phase each time | See [the half that MTS cannot fix](#the-half-that-mts-cannot-fix) |
+| The latency list shows zeros for tiles 1 and 3 | The default mask `0b0101` | Pass both masks as `0b1111` |
+| A channel is missing from our table | Less than a tenth of the strongest channel's level: no cable, or only one lead of the pair | Check both leads and both DC blocks |
+| One channel is 180 degrees at 0 Hz | P and N swapped | Swap the leads. On the 4x2's ADC_C and ADC_D it is the board |
+
+<details>
+<summary>The script: <code>labs/board-mts/mts_board.py</code></summary>
+
+<CodeBlock language="python" title="labs/board-mts/mts_board.py">{mtsBoard}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Use the maintained example, and read its clocking before you run it.
+- Compare two channels of one tile first. If they disagree, the fault is in the logic, not in MTS.
+- After sync, whole samples must be zero. The picoseconds that are left are cables.
+- Everything that makes a clock comes before the sync. Nothing that touches a clock comes after.
+- This design proves relative alignment. Absolute latency needs a start that is timed by SYSREF, and reference clocks that start at the same phase every time.
+- A tiny timing failure on the SYSREF path is not a tiny problem.
+
+<Sources
+  from={{}}
+  note={<>The University of Strathclyde's <a href="https://github.com/strath-sdr/rfsoc_mts">rfsoc_mts</a> (BSD 3-Clause): block designs, constraints, build scripts, <code>overlay.py</code>, <code>mts.py</code>, <code>hierarchies.py</code>, clock files and notebooks, in the version merged for PYNQ 4.1. AMD's archived <a href="https://github.com/Xilinx/RFSoC-MTS">RFSoC-MTS</a>. AMD <a href="https://docs.amd.com/v/u/en-US/ug1410-zcu208-eval-bd">UG1410</a> (clock connectors), <a href="https://docs.amd.com/r/en-US/ug1437-clk104">UG1437</a> and AMD's wiki page on the <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/769228974/XM650+XM655+and+CLK104+Add-On+Cards+Hardware+Description">add-on cards</a> (which tiles the CLK104 feeds), <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter/PLL-Parameters">PG269</a> v2.6 (PLL parameters). Clock frequencies were decoded from the clock files with TI's data sheets for the <a href="https://www.ti.com/lit/ds/symlink/lmk04828.pdf">LMK04828</a> and the <a href="https://www.ti.com/lit/ds/symlink/lmx2594.pdf">LMX2594</a> (phase synchronization, channel divider). Real Digital's RFSoC 4x2 schematic (input polarity, clock tree). We have read this design, not run it.</>}
+/>

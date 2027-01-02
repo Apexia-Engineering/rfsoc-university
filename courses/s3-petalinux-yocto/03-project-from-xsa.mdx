@@ -1,0 +1,299 @@
+---
+title: "Create a project from an XSA; ZCU208 and ZCU216 BSPs"
+sidebar_label: "3. Project from an XSA"
+sidebar_position: 3
+description: Turn a Vivado export into a Linux project, start from AMD's board package where there is one, and write the few lines of device tree that no tool can write for you.
+tools: [vivado, petalinux]
+weight: useful
+matters: A wrong line of device tree is the most common reason a new board boots and then half works, and it is the part you write yourself.
+engineer_review: pending
+tool_check: pending
+image: /img/social/s3.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import boardDtsi from '!!raw-loader!./labs/build-4x2/board.dtsi';
+import makeXsa from '!!raw-loader!./labs/build-4x2/make_xsa.tcl';
+import starter from '!!raw-loader!./labs/device-tree/dts/system-user.dtsi';
+
+By the end of this module you have a PetaLinux project for your board, and you can read and correct the device tree that describes it. The device tree part runs on any Linux machine, with no AMD tools.
+
+**You need:** PetaLinux from [module 2](./02-install-petalinux.mdx) for the project, and `dtc` for the lab: `sudo apt install device-tree-compiler`.
+
+## What Vivado hands over
+
+An <Term>XSA</Term> is a zip file. Open one and you can see exactly what software gets to know about the hardware. This is the one in Real Digital's RFSoC 4x2 package, with the sizes unpacked:
+
+| File inside | Size | What it is for |
+| --- | --- | --- |
+| `psu_init.c`, `.h` and `.tcl` (and a GPL copy) | 0.8 to 1.6 MB each | Every register write that sets up the chip: clocks, DDR, pins. The <Term>FSBL</Term> runs it |
+| `design_1_wrapper_new.bit` | 9.2 MB | The bitstream, if you ticked **Include bitstream** |
+| `design_1.hwh` | 0.3 MB | The block design: every block, its address and its settings |
+| `xsa.json`, `xsa.xml`, `sysdef.xml` | a few KB | The part name, the tool version and a list of the rest |
+
+Now look for what is *not* there. Nothing says which Ethernet chip is on the board, how much DDR was soldered on, or which connector a pin goes to. Vivado knows the chip and your design. It does not know the board. Keep that in mind: it is where your work in this module comes from.
+
+You can look inside any XSA with the lab from module 5:
+
+```text
+$ python3 inspect_image.py design_1_wrapper.xsa
+design_1_wrapper.xsa: 1,735,337 bytes (1.7 MB)
+  an XSA: 13 files, hardware handoff design_1.hwh
+  OK     bitstream design_1_wrapper_new.bit, 9.2 MB for xczu48dr-ffvg1517-2-e
+```
+
+## From XSA to system device tree
+
+The newest tools do not read the XSA directly. A program called `sdtgen`, which comes with Vivado and Vitis, first turns it into a <Term>system device tree</Term>: a folder of text files that describe the whole chip. PetaLinux and EDF both start from that folder, so you do this step once whichever you use.
+
+```bash
+source <Vivado folder>/settings64.sh
+sdtgen -xsa design.xsa -dir sdt
+ls sdt                        # system-top.dts, pl.dtsi, pcw.dtsi, psu_init.c, the .bit, ...
+```
+
+Older tutorials pass the XSA itself to `petalinux-config`. That route used a tool called XSCT. The PetaLinux pinned for this course still accepts it with a deprecation warning, and the final release moves to the system device tree. The route through `sdtgen` works in both, so this course uses it.
+
+## Start the project
+
+<Tabs groupId="board">
+<TabItem value="4x2" label="RFSoC 4x2" default>
+
+AMD has no PetaLinux package for the RFSoC 4x2. [Real Digital's repository](https://github.com/RealDigitalOrg/RFSoC4x2-BSP) has them, named after the PetaLinux release they fit: `RFSoC4x2_2020_2.bsp`, `RFSoC4x2_2022_1.bsp` and `RFSoC4x2_2024_1.bsp`. If you have one of those releases, use the matching file as in the ZCU208 tab.
+
+For any other release, make the hardware and the project yourself. `labs/build-4x2` has the steps as scripts. They were written from the documentation and have not been run yet, as the stamp at the top says:
+
+```bash
+git clone https://github.com/RealDigitalOrg/RFSoC4x2-BSP.git ~/RFSoC4x2-BSP
+cd courses/s3-petalinux-yocto/labs/build-4x2
+make xsa          # in a shell with Vivado sourced: the processor, the board's settings, nothing else
+make sdt          # the same shell
+```
+
+Then, in a shell with PetaLinux sourced, this is what `make petalinux` runs:
+
+```bash
+petalinux-create project --template zynqMP --name rfsoc4x2-linux
+cd rfsoc4x2-linux
+petalinux-config --get-hw-description ../../sdt --silentconfig
+```
+
+`zynqMP` is the template for every Zynq UltraScale+ device, RFSoC included. `--silentconfig` takes the defaults without opening the menus.
+
+Do not run the old hardware script in Real Digital's repository with a newer Vivado. It checks the version on its first lines, and stops.
+
+</TabItem>
+<TabItem value="zcu208" label="ZCU208 and ZCU216">
+
+AMD has a board support package for each: `xilinx-zcu208-v<release>….bsp` and `xilinx-zcu216-v<release>….bsp`, on the same download page as the installer. A <Term>BSP</Term> is a finished project in one file, with the hardware, the settings and ready-built images:
+
+```bash
+petalinux-create project -s ~/Downloads/xilinx-zcu208-v2026.1-<build>.bsp
+cd xilinx-zcu208-2026.1
+ls pre-built/linux/images        # BOOT.BIN, image.ub, boot.scr, the root file system, ...
+```
+
+**Boot the ready-built images before you build anything.** If they boot, the board, the card, the cable and the switches are good, and every later problem is yours. If they do not, no build of yours would have.
+
+To use your own hardware design, give the project its system device tree:
+
+```bash
+petalinux-config --get-hw-description <folder with system-top.dts> --silentconfig
+```
+
+AMD's guide gives the device tree names for a changed design on these boards: `zcu208-reva` and `zcu216-reva`, under **DTG Settings, MACHINE_NAME** in `petalinux-config`. With the default design, leave it at `AUTO`.
+
+</TabItem>
+</Tabs>
+
+<Parsons
+  id="s3-project-order"
+  title="From Vivado to a project"
+  prompt="Put the steps for a board with no BSP in order. Two lines do not belong."
+  lines={[
+    "write_hw_platform -fixed -include_bit design.xsa",
+    "sdtgen -xsa design.xsa -dir sdt",
+    "petalinux-create project --template zynqMP --name demo",
+    "cd demo",
+    "petalinux-config --get-hw-description ../sdt --silentconfig",
+    "petalinux-build",
+  ]}
+  distractors={[
+    {text: "petalinux-create project --template rfsoc --name demo", why: "There is no such template. RFSoC devices use zynqMP."},
+    {text: "petalinux-build --get-hw-description ../sdt", why: "Importing the hardware is a configuration step. The build command only builds."},
+  ]}
+  swappable={[[1, 2]]}
+/>
+
+## Where things are in a project
+
+| Path | Yours to edit? | What it holds |
+| --- | --- | --- |
+| `project-spec/meta-user/` | **Yes** | Your layer: device tree, kernel and U-Boot options, your programs |
+| `project-spec/configs/config`, `rootfs_config` | Through the menus | The choices that `petalinux-config` and `petalinux-config -c rootfs` save |
+| `components/plnx_workspace/device-tree/` | **No** | Generated device tree. Read it, never edit it: it is overwritten |
+| `build/` | No | The build's working files, and `build/build.log` |
+| `images/linux/` | No | What you take to the board |
+
+Put the first two under version control and leave out the rest. That is the whole project, in a few kilobytes.
+
+## The lines no tool can write
+
+Your additions to the device tree go in `project-spec/meta-user/recipes-bsp/device-tree/files/system-user.dtsi`. It is added at the end, and in a device tree **the last value wins**. You do not edit the generated files: you override them.
+
+Here is the file that the lab adds for the RFSoC 4x2. It gives the board's three facts that matter most:
+
+<CodeBlock language="dts" title="labs/build-4x2/board.dtsi">{boardDtsi}</CodeBlock>
+
+`&gem1` means "the node that was labelled `gem1` somewhere above". `reg` is an address and a size, or for a PHY just an address. How many numbers it takes is set by the parent's `#address-cells` and `#size-cells`, and under this chip's buses that is two and two:
+
+```text
+reg = <0x8 0x0   0x0 0x80000000>;
+       address    size
+       0x8_0000_0000   0x8000_0000 = 2 GB
+```
+
+Each pair makes one 64-bit number, high half first.
+
+<NumericAnswer
+  id="s3-reg-cells"
+  title="Read a memory node"
+  prompt="The generator writes the high DDR bank as `reg = <0x8 0x0 0x1 0x80000000>`, with two address cells and two size cells. How many GB does that claim for this bank?"
+  answer={6}
+  tolerance={0.01}
+  unit="GB"
+  traps={[
+    {value: 2, why: "That is the last cell alone. The size is two cells: 0x1 is its high half, worth 4 GB."},
+    {value: 8, why: "0x8 is in the address. The bank starts at 0x8_0000_0000, which is 32 GB, and that says nothing about its size."},
+    {value: 32, why: "That is where the bank starts, not how large it is."},
+  ]}
+  explain="The size is 0x1_8000_0000: 4 GB from the high cell and 2 GB from the low one. With the 2 GB low bank that makes 8 GB, whatever is on your board. The RFSoC 4x2 has 4 GB, so this line must be overridden."
+/>
+
+This is not a made-up trap. The PYNQ team notes in its build for this board that the generator always writes these 8 GB, and has a step that trims the high bank to 2 GB. (8 GB is not the chip's limit: its high memory window is 32 GB wide.)
+
+<GutCheck
+  id="s3-gut-8gb"
+  title="More memory than you paid for"
+  call="wrong"
+  callWhy={{
+    believe: "Compare the total with the board. The RFSoC 4x2 has 4 GB of processor memory.",
+    check: "You can already tell: Linux can never have more memory than is soldered to the board.",
+  }}
+  reasons={[
+    {text: "`free` counts swap as memory", why: "Swap has its own line, and it is zero here."},
+    "Linux believes the device tree, and the device tree claims 8 GB",
+    {text: "The PL's 4 GB of DDR was added in", why: "That memory hangs off the programmable logic and is not part of this table unless you put a controller there and describe it."},
+  ]}
+  reason={1}
+  tell="Too much is as wrong as too little. Linux does not test memory, it believes the device tree. This board will run for a while, and then crash in a different place each time, as soon as something lands in the 4 GB that are not there."
+>
+
+An RFSoC 4x2 booted, and this is `free -m` on it. (An example we worked out from the 8 GB device tree; the board was not involved.)
+
+```text
+               total        used        free      shared  buff/cache   available
+Mem:            7951         112        7782           8          57        7712
+Swap:              0           0           0
+```
+
+</GutCheck>
+
+It can also be much worse than a late crash. While we wrote module 7, we started Linux on a model of this chip and gave it 4 GB as a single block from address 0. The top of such a block covers the chip's own registers. The kernel put its first tables there and died **without printing one character**. So when a board goes silent right after U-Boot and you have just changed the memory node, suspect the memory node.
+
+<Limits id="s3-memtotal-4gb" />
+
+## The lab: four faults
+
+`labs/device-tree` has a cut-down tree in the shape the tools generate, and a `system-user.dtsi` that someone brought over from a ZCU208 project:
+
+<CodeBlock language="dts" title="labs/device-tree/dts/system-user.dtsi">{starter}</CodeBlock>
+
+```bash
+cd courses/s3-petalinux-yocto/labs/device-tree
+make test
+```
+
+```text
+build/board.dts:93.3-30: Warning (reg_format): /pl-bus/gpio@a0000000:reg: property has invalid length (8 bytes) (#address-cells == 2, #size-cells == 2)
+...
+PROBLEM  Linux is told it has 8 GB of memory and the board has 4. It crashes, or corrupts data, the first time it uses an address with no memory behind it.
+PROBLEM  The serial port shows kernel messages, then init's messages go somewhere else: init uses /dev/console, and the last console= is tty0.
+PROBLEM  No Ethernet link: nothing answers at PHY address 12.
+PROBLEM  The driver for gpio@a0000000 never finds its registers: reg has 2 cells and this bus needs groups of 4.
+FAIL
+```
+
+Fix all four in `dts/system-user.dtsi` until it says `PASS`. `make show` prints the merged tree, which is how you see what really won. `make solution` has an answer.
+
+Look at what the compiler said. `dtc` saw one fault of the four, and only as a warning. The other three are perfectly good device tree that describes some other board. **A device tree that compiles has been checked for spelling, not for truth.**
+
+<FieldNote>When a peripheral does not work, decompile the tree the kernel is really using before you touch the source: `dtc -I fs /proc/device-tree` on the board. You will often find that your change never got there.</FieldNote>
+
+<Quiz
+  id="s3-dt-symptoms"
+  title="From symptom to line"
+  questions={[
+    {
+      prompt: "You add a node for an AXI GPIO. The build passes and Linux boots, and there is no new GPIO chip. `ls /proc/device-tree` shows your node is there. What do you check first?",
+      choices: [
+        {text: "The Ethernet PHY address", why: "That has nothing to do with this block."},
+        "That `compatible` matches a driver in the kernel, and that `reg` has the block's real address",
+        {text: "That the bitstream is compressed", why: "Compression changes the size of the file, not what it does."},
+      ],
+      answer: 1,
+      explain: "The kernel finds a driver by its compatible string, and the driver finds the block by reg. If the string has no match, nothing happens and nothing is printed.",
+    },
+    {
+      prompt: "You changed `pcw.dtsi` in `components/plnx_workspace`, rebuilt, and the change is gone. Why?",
+      choices: [
+        "That file is generated again from the hardware description. Put the change in `system-user.dtsi`",
+        {text: "You must run `petalinux-build -x mrproper` first", why: "That deletes even more generated files."},
+        {text: "Device trees are read only at the first boot", why: "The boot loader passes the tree to the kernel at every boot."},
+      ],
+      answer: 0,
+      explain: "Generated files are for reading. Your own layer is for writing, and its values come last, so they win.",
+    },
+  ]}
+/>
+
+<Ask id="s3-ask-device-tree" />
+
+## Check your work
+
+- [ ] `make test` in `labs/device-tree` says `PASS`, and you can say what each fault would have done to the board.
+- [ ] Your project has `project-spec/hw-description/` with files from your own hardware.
+- [ ] On a ZCU208 or ZCU216, the images in `pre-built/` booted.
+- [ ] `project-spec/meta-user` is in version control, and `build/` is not.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `sdtgen: command not found` | Vivado's settings are not sourced | `source <Vivado folder>/settings64.sh` |
+| `Error: … Label or path psu_ddr_1_memory not found` | `dtc` cannot find the label you override | Look in `system-top.dts` for the real name of the node. Labels differ between tool releases |
+| `Warning (reg_format): … property has invalid length` | `reg` has the wrong number of cells for its parent | Count: address cells plus size cells. Under `pl-bus`, four |
+| Vivado: `This script was generated using Vivado <2024.1> and is being run in <…>` | An old block design script in a newer Vivado | Use the matching Vivado, or `make xsa` from the lab |
+| The menu never appears | `SHELL` is not bash, or the window is too small | `SHELL=/bin/bash petalinux-config`, in a larger terminal |
+
+<details>
+<summary>The hardware script: <code>labs/build-4x2/make_xsa.tcl</code></summary>
+
+<CodeBlock language="tcl" title="labs/build-4x2/make_xsa.tcl">{makeXsa}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- The XSA knows the chip and your design. The board's facts, such as memory size and PHY addresses, are yours to write.
+- Go through `sdtgen`. Passing the XSA directly is the old route, and it is on its way out.
+- Put your changes in `system-user.dtsi`. Never edit generated files: the last value wins.
+- With an AMD board, boot the ready-built images before you build your own.
+- Linux believes the device tree. More memory than the board has is a fault, not a gift.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1144: Exporting a Hardware Platform, Creating an Empty Project, Creating a Project from a BSP, Importing a Hardware Configuration (machine names), Configuring Device Tree, and Machine Support (BSP names). The <a href="https://github.com/Xilinx/system-device-tree-xlnx">SDTGen README</a>. Real Digital, <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a>: the XSA listed above, and the hardware script's version check. The 4x2 board folder in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (PHY address, DDR banks, the trimming step). The <a href="https://www.devicetree.org/specifications/">Devicetree Specification</a>. All output from <code>dtc</code> and the labs was produced by running them.</>}
+/>

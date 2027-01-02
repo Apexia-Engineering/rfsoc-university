@@ -1,0 +1,408 @@
+---
+title: "How hardware thinks: everything at once, wires and registers, and the clock"
+sidebar_label: "1. How hardware thinks"
+sidebar_position: 1
+description: Read a few lines of SystemVerilog as a circuit, tell wires from registers, follow a design one clock cycle at a time, and count the flip-flops before the tool does.
+tools: [iverilog, verilator, cocotb, yosys]
+weight: core
+matters: Every later mistake in hardware design, from latches to races to missed timing, starts with reading the code as a program instead of a circuit.
+engineer_review: pending
+image: /img/social/f1.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/first-circuit/rtl/peak_hold.sv';
+import helloTb from '!!raw-loader!./labs/first-circuit/tb/tb_hello.sv';
+import peakPuzzle from './exercises/peak-hold.wave.json';
+
+By the end of this module you can look at a few lines of SystemVerilog and say which parts are wires and which are registers, work out what each one holds in every clock cycle, and predict how many flip-flops the design needs before any tool tells you. You will also have written, tested and measured your first circuit.
+
+**You need:** S1 finished, and the setup on the [course page](./index.md), with Yosys in the virtual environment.
+
+## Not a list of steps
+
+A Python program is a list of steps. One processor works through them, one after another, and the order of the lines is the meaning of the program.
+
+A Verilog file is an <Term>HDL</Term> description: a parts list and a wiring diagram, written as text. Every part exists from the moment the chip is switched on, and every part works all the time. Nothing "runs the next line", because nothing runs lines.
+
+Here are two versions of one circuit. It averages two 8-bit numbers:
+
+```systemverilog
+assign total = a + b;          // an adder
+assign half  = total[8:1];     // drop the lowest bit: divide by 2
+```
+
+```systemverilog
+assign half  = total[8:1];
+assign total = a + b;
+```
+
+In Python, the second version would stop with an error, because `total` is used before it exists. In SystemVerilog the two are the same circuit. `assign` means "this wire is always connected to that", and a connection has no before and after. The lab proves it by comparing the two on all 65,536 input pairs:
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/first-circuit
+make order
+```
+
+```text
+tb_order PASS: 65536 input pairs, no difference
+```
+
+<Quiz
+  id="f1-line-order"
+  title="What does line order mean?"
+  questions={[
+    {
+      prompt: "A module contains 40 `assign` statements. You sort them alphabetically. What changes?",
+      choices: [
+        {text: "The results, because values are now computed in a different order", why: "There is no computing in order. All 40 pieces of logic exist at once and are always connected."},
+        {text: "The speed, because related lines are further apart in the file", why: "Where a line sits in the file says nothing about where its logic sits on the chip."},
+        "Nothing in the circuit. Only the person reading it suffers",
+      ],
+      answer: 2,
+      explain: "Each `assign` describes a connection. The set of connections is the same in any order. Good code is still ordered so that a reader can follow the data from input to output.",
+    },
+  ]}
+/>
+
+## Two kinds of thing: wires and registers
+
+Every digital design, from a blinking LED to an RFSoC receiver, is made of two kinds of thing.
+
+| | Wire with logic behind it | Register |
+| --- | --- | --- |
+| **What it does** | Follows its inputs, always | Keeps a value, and replaces it only at a clock edge |
+| **Remembers?** | No | Yes |
+| **Proper name** | <Term>combinational logic</Term> | <Term>flip-flop</Term>s |
+| **You write** | `assign`, or an `always_comb` block | An `always_ff @(posedge clk)` block |
+| **It becomes** | <Term>LUT</Term>s | Flip-flops |
+
+The circuit for this module uses one of each. It watches a stream of samples and remembers the largest one so far. Spectrum analyzers call this **peak hold**:
+
+```systemverilog
+assign bigger = x > peak;             // a wire: is the sample on the input a new record?
+
+always_ff @(posedge clk) begin        // a register: 8 flip-flops
+  if (rst) begin
+    peak <= 8'd0;
+  end else if (bigger) begin
+    peak <= x;
+  end
+end
+```
+
+Read it as a drawing, not as steps:
+
+```mermaid
+flowchart LR
+  x["x (8 bits)"] --> cmp["x > peak<br/>comparator"]
+  cmp -->|bigger| reg
+  x --> reg["peak<br/>8 flip-flops"]
+  clk([clk]) --> reg
+  rst([rst]) --> reg
+  reg -->|peak| cmp
+  reg --> out["peak (output)"]
+```
+
+The comparator is always comparing. Its answer, `bigger`, goes to the register. At each rising edge of `clk`, the register looks at `rst`, `bigger` and `x`, once, and then ignores them until the next edge. The output `peak` also goes back to the comparator. In a program a loop like that would be a puzzle. In hardware it is normal, because the register breaks it: the comparator always sees the *old* peak.
+
+Two things in the code are worth a pause:
+
+- **The missing `else`.** If `rst` is low and `bigger` is low, no line assigns `peak`. In a clocked block that means "keep the value", and a flip-flop does that for free. In a combinational block the same omission is a serious bug, and module 3 is largely about it.
+- **`<=` and `=`.** `peak <= x` means "at this edge, take the value of `x`". It is not "less than or equal". Module 4 explains why registers use `<=`, and what goes wrong when they do not.
+
+`8'd0` is a number with its size written on it: 8 bits, decimal, value 0. You will also see `8'hFF` (hexadecimal) and `4'b1010` (binary). Get used to giving the size. Hardware has no "just a number", because every bit is a wire.
+
+## The clock makes time simple
+
+Logic takes time. When `x` changes, the comparator's output flickers for a moment while the change works its way through the LUTs. The **clock** is what lets you ignore that. It is a signal that rises at a steady rate, and the rule is: whatever happens between two rising edges does not matter, as long as everything has settled by the second one.
+
+So you can think one **cycle** at a time. Just after an edge, the registers show their new values. During the cycle, the logic between them works out what they should become. At the next edge, they all take their new values **together**, and it starts again. This way of describing hardware, as registers and the logic that computes their next values, has a name: <Term>RTL</Term>.
+
+"Together" is the word that programmers trip over. Suppose two registers swap their contents:
+
+```systemverilog
+always_ff @(posedge clk) begin
+  a <= b;
+  b <= a;
+end
+```
+
+In Python, `a = b` followed by `b = a` loses the old `a`, and you need a temporary variable. Here nothing is lost. At the edge, both flip-flops sample their inputs at the same instant, before either has changed. They really do swap, every cycle, for ever.
+
+Now follow `peak_hold` cycle by cycle yourself. This is the most useful skill on the page, because reading a waveform is the same task in the other direction.
+
+<WaveDraw puzzle={peakPuzzle} />
+
+Every puzzle in the course uses the same convention: a cycle starts at a rising edge, inputs change just after it, and a register shows its new value one cycle *after* the inputs that caused it. That last part is where most off-by-one errors come from.
+
+### How long is a cycle?
+
+The clock's frequency sets how much time the logic has. The PYNQ base design for the RFSoC 4x2 runs its programmable logic at 307.2 MHz.
+
+<NumericAnswer
+  id="f1-clock-period"
+  title="One cycle"
+  prompt="How long is one cycle of a 307.2 MHz clock, in nanoseconds?"
+  answer={3.255}
+  tolerance={0.01}
+  unit="ns"
+  traps={[
+    {value: 0.3072, why: "That is the frequency in GHz. The period is one divided by it."},
+    {value: 3.072, why: "Those are the digits of the frequency. Divide: 1000 / 307.2."},
+    {value: 1.628, why: "That is half a cycle, from a rising edge to the next falling edge. Logic has the whole cycle."},
+  ]}
+  hint="With the frequency in MHz, the period in ns is 1000 divided by it."
+  explain="1000 / 307.2 = 3.255 ns. Every path from a register, through logic and wiring, to the next register has to be quicker than that. If one is not, the design works in simulation and fails on the board. F6 shows how the tools check it."
+/>
+
+<FieldNote>Learn a few of these by heart: 100 MHz is 10 ns, 250 MHz is 4 ns, 500 MHz is 2 ns. When somebody says a path takes 6 ns, you then know at once that it cannot work at 250 MHz, without reaching for a calculator.</FieldNote>
+
+## Where the speed comes from
+
+A 3.255 ns cycle is slow. The processor in your laptop has a clock about ten times faster. So why use an FPGA at all? Because in each of those cycles, *every* part of the circuit does its work.
+
+Put numbers on it. This Python does the same job as `peak_hold`, and NumPy does it in fast compiled code:
+
+```python
+import time
+import numpy as np
+
+x = np.random.default_rng(1).integers(0, 256, 10_000_000, dtype=np.uint8)
+best = 0.0
+for _ in range(5):
+    t = time.perf_counter()
+    peak = np.maximum.accumulate(x)
+    best = max(best, len(x) / (time.perf_counter() - t) / 1e6)
+print(f"{best:.0f} million samples per second")
+```
+
+On the server that built this page it printed about 200. Run it on your machine. Now compare:
+
+- **One `peak_hold`** takes one sample per cycle: 307.2 million per second at 307.2 MHz. That is the same league as NumPy, and no reason to buy an FPGA.
+- **Eight of them side by side** take eight samples per cycle: 2,457.6 million per second. This is how RFSoC designs keep up with the converters. The base design delivers eight complex samples in every cycle.
+- **Adding a filter or a mixer next to them** slows nothing down. In Python, more work takes more time. In hardware, more work takes more *area*.
+
+<NumericAnswer
+  id="f1-parallel-rate"
+  title="How many copies?"
+  prompt="A converter delivers 4915.2 million samples per second and your logic runs at 307.2 MHz. How many samples must the logic accept in every clock cycle to keep up?"
+  answer={16}
+  tolerance={0.01}
+  unit="samples"
+  traps={[
+    {value: 8, why: "Eight is right for 2457.6 million per second, half this rate."},
+    {value: 1, why: "At one sample per cycle the logic handles 307.2 million per second and misses the other 94%."},
+  ]}
+  explain="4915.2 / 307.2 = 16. A converter cannot be asked to wait, so the logic has to be 16 samples wide. Real designs do exactly this, and course 230 is about it."
+/>
+
+So hardware is a trade that software does not offer: you pay in area and get speed. That is why "how big is it?" is a question you ask about every piece of code, starting now.
+
+## Watch it run
+
+A <Term>testbench</Term> is a second module that exists only in the simulator. It makes a clock, feeds your design inputs and looks at the outputs. This one is deliberately simple. It drives `peak_hold` with a few samples and prints a line whenever something changes:
+
+<details>
+<summary>The testbench: <code>tb/tb_hello.sv</code></summary>
+
+<CodeBlock language="systemverilog" title="labs/first-circuit/tb/tb_hello.sv">{helloTb}</CodeBlock>
+
+</details>
+
+`make hello` runs two commands you will use throughout the course. `iverilog` compiles the files into a simulation, and `vvp` runs it:
+
+```bash
+iverilog -g2012 -o build/hello.vvp rtl/peak_hold.sv tb/tb_hello.sv
+vvp -n build/hello.vvp
+```
+
+`-g2012` selects the SystemVerilog standard of 2012. Forget it and Icarus complains that `Net data type requires SystemVerilog` and gives up at `always_ff`.
+
+Here is what it prints once `peak_hold` is finished. Before you read on, decide what you make of the first three lines.
+
+<GutCheck
+  id="f1-gut-first-x"
+  title="The first three lines"
+  ask="The clock rises at 5 ns, 15 ns, 25 ns and so on. Is the design broken?"
+  call="believe"
+  callWhy={{
+    check: "There is nothing to chase. Look at what `peak` compares itself with before anyone has given it a value, and at what happens at 15 ns.",
+    wrong: "Look at when `peak` first gets a value. Nothing in the code says what it holds before the first reset, and the simulator is telling you so.",
+  }}
+  reasonPrompt="Why is x the honest answer in the first three lines?"
+  reasons={[
+    "Nothing has given `peak` a value yet, so nobody can know it, and the x is gone at the first edge with reset high",
+    {text: "The simulator needs a few nanoseconds to warm up", why: "A simulator has no warm-up. If you held reset high from the start, the x would be gone at the first edge, 5 ns."},
+    {text: "x means zero", why: "x means unknown: it could be 0 or 1. A real zero is printed as 0, as it is from 15 ns on."},
+  ]}
+  reason={0}
+  tell="An x before reset is normal and even useful: it proves that the design depends on its reset. What matters is that it disappears at the first clock edge with reset high and never comes back. So look for the last x in a waveform, not the first. An x that is still there after reset means that some register was left out of it."
+>
+
+```text
+time  rst    x  bigger  peak
+  0 ns  0    0       x     x
+  2 ns  0   20       x     x
+ 12 ns  1   20       x     x
+ 15 ns  1   20       1     0
+ 22 ns  0   20       1     0
+ 25 ns  0   20       0    20
+ 32 ns  0   50       1    20
+ 35 ns  0   50       0    50
+ 42 ns  0   30       0    50
+ 52 ns  0   90       1    50
+ 55 ns  0   90       0    90
+```
+
+</GutCheck>
+
+<Term>X</Term> is one of four values a wire can have in a simulator: `0`, `1`, `x` for unknown and `z` for not driven by anything. Real wires have only the first two. X is the simulator being honest about what your code does not say.
+
+Look at 5 ns again. There was a rising edge, `rst` was low, and `x` was 20, yet `peak` stayed unknown. That follows from the code. `bigger` is `20 > unknown`, which is unknown. An `if` whose condition is unknown counts as false, so nothing is assigned. Without a reset this design would print x for ever.
+
+<FieldNote>A real chip would not show an x here. AMD's FPGAs load every flip-flop with a starting value when they are configured, and it is 0 unless the code or the tool picks another. So a design that forgets its reset often works on the board right after power-up, and fails the first time something resets it while it is running. The x is the cheaper way to find out. Module 4 comes back to this.</FieldNote>
+
+## How big is it?
+
+Ask three questions about every block of code you read or write:
+
+1. **What does it remember?** Each bit assigned in an `always_ff` block is one flip-flop.
+2. **What is between the registers?** That is LUTs. In UltraScale+, one LUT computes any function of six bits.
+3. **Does that match what the tool says?**
+
+The first answer is exact, and you get it by counting. `peak` is 8 bits wide, so `peak_hold` has 8 flip-flops. Not about 8. The second is an estimate for now, and module 3 makes it sharper. A comparator needs somewhat less than one LUT per bit.
+
+`make cost` runs <Term>synthesis</Term> with Yosys, an open-source tool, and counts what came out. For the finished design:
+
+```text
+cost: peak_hold: 6 LUTs, 8 flip-flops, 1 carry block
+```
+
+A **carry block** is a piece of dedicated logic beside the LUTs that helps with adding and comparing. Module 3 explains it. For now, look at the first two numbers.
+
+Yosys is not Vivado. Vivado may use a LUT more or a LUT less. But the flip-flop count is a property of your code, so any tool should agree with your count, unless it can say why not.
+
+<Limits id="f1-ff-ratio" />
+
+<GutCheck
+  id="f1-gut-no-ffs"
+  title="A very small peak detector"
+  ask="A classmate's `peak_hold` compiles without a word, and `make cost` prints this. Would you accept it?"
+  call="wrong"
+  callWhy={{
+    believe: "Small is good, but this is too small. What does the circuit have to remember, and where would it keep it?",
+    check: "No need to look further. One of the two numbers already proves that it cannot be a peak hold.",
+  }}
+  reasons={[
+    "It has no flip-flops, so it cannot remember anything, and a peak hold has to remember the peak",
+    {text: "3 LUTs is too few for an 8-bit comparator", why: "3 LUTs is low, and it is a consequence of the real fault. On its own it would not convict the design, because tools do find clever logic. Zero flip-flops does."},
+    {text: "The compiler should have warned", why: "The code is legal. A compiler checks that the code makes sense, not that it does what you meant."},
+  ]}
+  reason={0}
+  tell="Count the state before you look at the report: 8 bits have to be remembered, so the answer must be 8 flip-flops. Zero means the register was optimized away, which happens when it can only ever hold one value. Here the code never loads `x`, so `peak` is always 0, and synthesis replaced it with a constant. The comparator then shrank to 'is x bigger than zero?', which is why it needs only 3 LUTs."
+>
+
+```text
+cost: peak_hold: 3 LUTs, 0 flip-flops
+```
+
+</GutCheck>
+
+That report is real. It is what the unfinished starter in the lab gives. Synthesis tools remove everything that cannot affect an output, without complaint, and "my logic disappeared" is one of the most common surprises for new engineers. A count that is too low is as loud an alarm as an error.
+
+## The older Verilog you will meet
+
+SystemVerilog is Verilog with a large set of additions, and a Verilog file is almost always also a SystemVerilog file. This course writes the newer style. At work you will read plenty of the older one:
+
+| Older Verilog | This course | What to know |
+| --- | --- | --- |
+| `wire [7:0] y;` with `assign` | `logic [7:0] y;` with `assign` | The same wire. Give a `logic` a second driver and Icarus and Verilator complain. On a `wire` it is legal, and both stay silent |
+| `reg [7:0] q;` with `always @(posedge clk)` | `logic [7:0] q;` with `always_ff @(posedge clk)` | The same flip-flops |
+| `reg y;` with `always @*` | `logic y;` with `always_comb` | Combinational logic, **not** a register |
+| `output reg [7:0] q` | `output logic [7:0] q` | The same port |
+| Files called `.v` | Files called `.sv` | Tools choose the language by the ending |
+
+The third row is the trap. In Verilog, `reg` does not mean register. It means "assigned inside an `always` block", and nothing more. Whether you get flip-flops depends on `@(posedge clk)`. SystemVerilog replaced both words with `logic` and lets the block say what it is: `always_ff` for flip-flops, `always_comb` for combinational logic. Then the tools can check that you got what you asked for.
+
+One trap waits for everybody who changes `wire` to `logic` in old code:
+
+```systemverilog
+wire  [7:0] y = a + b;      // a connection: y follows a and b for ever
+logic [7:0] y = a + b;      // a starting value: worked out once, at time zero
+```
+
+The first line is short for a `wire` and an `assign`. The second sets a variable once, and after that `y` never moves in simulation. Icarus and Verilator accept it without a warning, and Yosys builds the adder anyway, so the simulation and the gates disagree. Declare the `logic` on one line and write its `assign` on the next.
+
+<Quiz
+  id="f1-wire-or-reg"
+  title="Where are the flip-flops?"
+  questions={[
+    {
+      prompt: "Which of these describe flip-flops? Choose every one that does.",
+      choices: [
+        {text: "reg [3:0] y;\nalways @* y = a & b;", why: "`reg` only means 'assigned in an always block'. There is no clock here, so this is four AND gates."},
+        "reg [3:0] y;\nalways @(posedge clk) y <= a & b;",
+        {text: "logic [3:0] y;\nassign y = a & b;", why: "An `assign` is a connection. It has no clock and no memory."},
+        "logic [3:0] y;\nalways_ff @(posedge clk) y <= a & b;",
+      ],
+      answer: [1, 3],
+      explain: "Look for the clock edge, not for the word `reg`. Both clocked versions are four AND gates followed by four flip-flops.",
+    },
+  ]}
+/>
+
+## Lab: the peak hold
+
+The starter has the ports and the comparator. Its register is a stub that never loads anything. Write the register.
+
+<CodeBlock language="systemverilog" title="labs/first-circuit/rtl/peak_hold.sv">{starter}</CodeBlock>
+
+1. Run `make hello` on the untouched starter. `peak` goes to 0 at the first edge and stays there. That is the stub.
+2. Write the register, from the code earlier on this page or, better, from memory. Run `make hello` again and compare with the output above.
+3. Run `make test`. It feeds 3,000 random samples to your design and to a Python model, and it fails at the first difference.
+4. Before you run `make cost`, write down how many flip-flops you expect.
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/first-circuit
+make hello
+make test
+make cost
+```
+
+Then break it on purpose: change `>` to `>=` and run `make test`. It fails, and the message names the sample. Which output did it catch, and why is `peak` itself still right? <FieldNote>With `>=`, a sample equal to the peak loads the same value again, so `peak` cannot tell the difference. Only `bigger` is wrong. Bugs like this live in the corner case where two values are equal. That is why a test needs small numbers that repeat, and not only random numbers from the full range, which almost never do.</FieldNote>
+
+<Ask id="f1-ask-hardware-software" />
+
+## Check your work
+
+- [ ] `make test` passes, and `make cost` reports 8 flip-flops.
+- [ ] You can say why `peak` is x until 15 ns in the `make hello` output.
+- [ ] You can explain the swap `a <= b; b <= a;` to somebody who only knows Python.
+
+## If it does not work
+
+A failing test prints a lot. Look for the line that starts with `AssertionError:`. It names the sample and the two values that disagree.
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `peak is XXXXXXXX: X means no value was ever given to it, or an X fed it` | `peak` is never reset | Assign `peak <= 8'd0` when `rst` is high |
+| `sample 10: after x=1 peak=0, expected 1` | The register does not load, as in the starter | Add the `else if (bigger)` branch |
+| `sample 10: x=1, peak so far 0, bigger=0` | `bigger` is late, because you put it in a clocked block too | Keep `bigger` an `assign`. Only `peak` is a register |
+| `sample 0: x=0, peak so far 0, bigger=1` | `>=` instead of `>` | A new peak has to be larger, not equal |
+| `cost: Yosys is not installed` | The package is missing from this virtual environment | `pip install yowasp-yosys` |
+| `make lint` says `Signal is not used: 'rst'` | True for the starter: its stub ignores `rst` | It goes away when you finish the register |
+
+## What to remember
+
+- Verilog describes a circuit. All of it exists, and works, all the time. The order of `assign` lines means nothing.
+- A wire follows its inputs. A register changes only at a clock edge, and every register on a clock changes together.
+- Think one cycle at a time. A register shows the result one cycle after the inputs that caused it.
+- One bit assigned in `always_ff` is one flip-flop. Count before you look, and treat a low count as an alarm.
+- X before reset is honest. X after reset is a bug.
+- `reg` does not mean register.
+
+<Sources
+  from={{}}
+  note={<>IEEE Std 1800, <i>SystemVerilog: Unified Hardware Design, Specification, and Verification Language</i> (continuous assignments, procedural blocks, four-state values). AMD <a href="https://docs.amd.com/r/en-US/ug574-ultrascale-clb">UG574</a>, <i>UltraScale Architecture Configurable Logic Block</i> (the six-input LUT and the slice). AMD <a href="https://docs.amd.com/r/en-US/ug949-vivado-design-methodology/Initialization-of-All-Inferred-Registers-SRLs-and-Memories">UG949</a>, <i>UltraFast Design Methodology Guide</i> (register values after configuration). The base overlay's 307.2 MHz fabric clock and eight complex samples per clock are in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>. Resource counts on this page come from Yosys, targeting UltraScale+.</>}
+/>

@@ -1,0 +1,402 @@
+---
+title: "LUTs, flip-flops and carry chains"
+sidebar_label: "2. LUTs, flip-flops, carry"
+sidebar_position: 2
+description: What synthesis builds from ordinary code, how to count it by hand before the tool does, and what really limits the clock.
+tools: [ghdl, iverilog, cocotb, yosys]
+weight: core
+matters: The engineer who can say "that should take about 40 LUTs" finds the mistake in a utilization report in a minute. The one who cannot, trusts it.
+engineer_review: pending
+tool_check: pending
+image: /img/social/f7.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import splitVhd from '!!raw-loader!./labs/adders/rtl/split_adder.vhd';
+import splitSv from '!!raw-loader!./labs/adders/rtl/split_adder.sv';
+import carryPy from '!!raw-loader!./labs/adders/carry.py';
+import carryFig from './figures/carry-length.json';
+
+By the end of this lesson you can look at a few lines of HDL and say how many LUTs, flip-flops and carry blocks they will take, estimate how fast they can run, and spot a report that disagrees with your code.
+
+**You need:** the [S1](../s1-free-sim-tools/index.md) tools and one HDL, from [F1](../f1-verilog/index.md) or [F2](../f2-vhdl/index.md). For the resource counts, `pip install yowasp-yosys` in the course's virtual environment.
+
+## One CLB
+
+Ordinary logic lives in <Term>CLB</Term> tiles. Each one in an UltraScale+ part holds the same things:
+
+| In each CLB | How many | What it does |
+| --- | --- | --- |
+| 6-input <Term>LUT</Term> | 8 | Any logic function of six inputs, or two functions of the same five inputs |
+| <Term>flip-flop</Term> | 16 | One bit of memory, two for each LUT |
+| <Term>carry chain</Term> | 8 bits | Passes the carry of an adder straight up the column |
+| Wide multiplexers | 4 + 2 + 1 | Join 2, 4 or 8 LUTs into one wide <Term>multiplexer</Term> |
+
+A LUT is not a gate. It is a 64-bit memory, and its six inputs are the address. Synthesis works out the answer for all 64 input combinations and stores the table. Two things follow, and they surprise people who learned logic from gate diagrams:
+
+- **Only the number of inputs matters, not how complicated the function is.** An AND of six bits costs one LUT. So does the most tangled `if` you can write on six bits.
+- **The seventh input is expensive.** One more input means a second LUT, and a longer path.
+
+<Quiz
+  id="f7-lut-inputs"
+  title="How many LUTs?"
+  questions={[
+    {
+      prompt: "`y <= (a and b) xor (c or (d and not e))`. All are single bits. How many LUTs?",
+      choices: [
+        {text: "Four, one for each operator", why: "Synthesis does not build your operators. It builds a table of the result, and five inputs fit in one table."},
+        "One",
+        {text: "Two, because there are five inputs and a LUT has four", why: "Older families had 4-input LUTs. UltraScale+ has six inputs."},
+      ],
+      answer: 1,
+      explain: "Five inputs, one output: one LUT, with one input to spare. Writing it more cleverly changes nothing.",
+    },
+    {
+      prompt: "Two different functions both use the same five signals. How many LUTs could they take?",
+      choices: [
+        "One",
+        {text: "Two, since each function needs its own table", why: "A 6-input LUT can split into two 5-input tables that share their inputs. Each has its own output."},
+      ],
+      answer: 0,
+      explain: "The tools call this LUT combining. It is why a finished design often uses fewer LUTs than the synthesis estimate.",
+    },
+  ]}
+/>
+
+## Count it by hand
+
+These few rules cover most of the code you will write. $W$ is the width in bits.
+
+| Code | LUTs | Carry blocks | Why |
+| --- | --- | --- | --- |
+| Any function of up to 6 bits | 1 per output bit | | One table |
+| `sel ? a : b` | $W$/2 to $W$ | | 3 inputs a bit, and two bits share `sel`, so they can share a LUT |
+| 4-way multiplexer | $W$ | | 4 data + 2 select = 6 inputs |
+| 16-way multiplexer | 4$W$ | | Four LUTs a bit, joined by the wide multiplexers |
+| `a + b`, `a - b` | $W$ | $W$/8, rounded up | One LUT a bit feeds the carry chain |
+| `count + 1` | about 0 | $W$/8, rounded up | Nothing to compute before the carry chain |
+| `a == b` | about $W$/3 | | Three bit pairs fit in six inputs, then a few LUTs join the results |
+| A register | 0 | | Flip-flops sit beside the LUTs, already paid for |
+
+Flip-flops are easier: one for each bit your code stores on a clock edge. A LUT and the flip-flop behind it share a place on the chip, so a 32-bit registered adder is 32 LUTs and 32 flip-flops, in 4 CLBs.
+
+Check your rules against a tool. The lab counts four small designs with Yosys, an open synthesizer:
+
+```bash
+cd courses/f7-building-blocks/labs/adders
+make report HDL=sv
+```
+
+```text
+design                           by hand                     Yosys
+                       LUT    FF  CARRY8         LUT    FF  CARRY8
+add_reg 32              32    32       4          32    32       4
+mux16_reg 8             32     8       0          46     8       0
+equal_reg 32            13     1       0          21     1       0
+count_reg 32             1    32       4           0    32       4
+```
+
+Yosys is not Vivado. It makes the same kinds of choices, and its counts differ: here it built the 16-way multiplexer from LUTs alone and did not use the wide multiplexers. (With `HDL=vhdl` that line even says 64, because the same circuit reaches Yosys in another form.) That is the right attitude to any count. Agreement within a factor of 1.5 means you and the tool have the same circuit in mind. A factor of 3 means you do not, and it is worth ten minutes to find out why.
+
+<NumericAnswer
+  id="f7-adder-luts"
+  title="An adder by hand"
+  prompt="`sum <= a + b + c;` in a clocked process, all 24 bits wide. About how many LUTs, if synthesis builds two ordinary adders one after the other?"
+  answer={48}
+  tolerance={0.5}
+  unit="LUTs"
+  traps={[
+    {value: 24, why: "That is one adder. Two + signs are two carry chains, and each needs a LUT for every bit."},
+    {value: 72, why: "There are three operands but only two additions."},
+    {value: 6, why: "That is the number of carry blocks: 24 / 8 = 3 for each adder."},
+  ]}
+  explain="Two adders of 24 bits: 48 LUTs, 6 CARRY8 and 24 flip-flops. Vivado can do better with a three-input adder, which squeezes the first addition into the same LUTs. Forty-eight is what you should expect at worst."
+/>
+
+<NumericAnswer
+  id="f7-mux-luts"
+  title="Reading one register of many"
+  prompt="A control block has 16 registers of 32 bits, and software reads one of them through a 16-way multiplexer. How many LUTs is the read path, with the wide multiplexers in use?"
+  answer={128}
+  tolerance={0.5}
+  unit="LUTs"
+  traps={[
+    {value: 32, why: "That is one LUT a bit, which is enough for a 4-way choice. Sixteen ways need four LUTs a bit."},
+    {value: 512, why: "That is the number of flip-flops, 16 x 32."},
+    {value: 192, why: "Six LUTs a bit is what you pay without the wide multiplexers. The CLB has them built in."},
+  ]}
+  explain="4 LUTs x 32 bits = 128, in 4 CLBs or more. With 64 registers it would be 512 LUTs, which is more than most of the blocks such a register map controls."
+/>
+
+<GutCheck
+  id="f7-gut-free-counter"
+  title="A counter made of nothing"
+  ask="The tool says a 32-bit counter uses no LUTs at all. Do you believe it?"
+  call="believe"
+  callWhy={{
+    check: "Ask what there is to compute. In count + 1, which bits need a table before they enter the carry chain?",
+    wrong: "The addition is there: look at the last column. Ask who does the work.",
+  }}
+  reasons={[
+    "The carry chain does the whole addition, and the counter's bits only pass through on their way in",
+    {text: "The synthesizer removed the counter because nothing uses it", why: "Then the 32 flip-flops would be gone too. They are still in the report."},
+    {text: "The counter became a DSP slice", why: "The DSP column would say so, and there is none here. A tool can do that, but it did not."},
+  ]}
+  reason={0}
+  tell="An adder needs a LUT for each bit to work out a XOR b. A counter adds a constant, so there is nothing to work out. A count of 1 would be just as normal: an inverter for the lowest bit. What would worry me is the opposite: a 32-bit counter with 60 LUTs has something else attached, such as a wide comparison that decides when it wraps."
+>
+
+```text
+design                LUT    FF  CARRY8
+count_reg 32            0    32       4
+```
+
+</GutCheck>
+
+## Flip-flops, enables and resets
+
+Every flip-flop has a clock, an enable and one set or reset input. They are not free to differ. In a CLB, eight flip-flops share one clock and one reset, and each group of four shares one <Term>clock enable</Term>. The combination of clock, enable and reset is called a **<Term>control set</Term>**.
+
+This turns into a real cost when a design has many small registers that each have their own enable. A 5-bit register with its own enable takes two groups of four, and the three flip-flops left over can only be used by something with the same enable.
+
+An XCZU48DR has 850,560 / 8 = 106,320 places for a control set. AMD's advice is to stay under 7.5 % of that, which is **7,974**, and to start removing them by force above 15 %.
+
+<Limits id="f7-control-sets" />
+
+Three habits keep the count low:
+
+1. **Reset control, not data.** A sample that is only used when `valid` is high does not need a reset. Reset the `valid`.
+2. **Do not invent enables.** `if (en) q <= d; else q <= q;` is an enable. If the value is ignored when `en` is low, leave the enable out.
+3. **Use synchronous resets.** They are ordinary logic to the tools, which can move them around. An asynchronous reset is fixed to the pin, and it also keeps registers out of DSP slices and block RAMs, as [lesson 5](./05-dsp48e2-in-practice.mdx) shows.
+
+<NumericAnswer
+  id="f7-control-set-waste"
+  title="The price of an enable"
+  prompt="A design has 300 registers of 5 bits, each with its own enable, all with the same clock and reset. How many flip-flop places do they block, counting the ones that no other enable can use?"
+  answer={2400}
+  tolerance={0.5}
+  unit="places"
+  traps={[
+    {value: 1500, why: "That is how many flip-flops hold data. Each enable serves a whole group of four, so five bits take two groups."},
+    {value: 1504, why: "Groups of four cannot be shared between registers with different enables."},
+    {value: 4800, why: "A group with one enable is four flip-flops, not eight. Eight is the group that shares a clock and a reset."},
+  ]}
+  explain="Five bits need two groups of four, so 8 places for each register: 300 x 8 = 2,400 places for 1,500 bits. The other 900 are still usable by logic that has the same enable, and there is not much of that."
+/>
+
+## What limits the clock
+
+A path starts at one flip-flop, goes through wires and LUTs, and must arrive at the next flip-flop before the next clock edge. `carry.py` adds up such a path for an adder. Its cell delays are those of UltraScale+ silicon, from the timing data that AMD Research publishes with its RapidWright tool. The wire delay is an assumption, because only place and route can know it.
+
+```bash
+python3 carry.py --width 64
+```
+
+```text
+64-bit adder, speed grade -2
+   0.079 ns  flip-flop, clock to Q
+   0.300 ns  wire to the LUT (assumed)
+   0.128 ns  LUT, into the carry chain
+   0.191 ns  first CARRY8, in to carry out
+   0.090 ns  6 CARRY8 straight through
+   0.182 ns  7 hops between CARRY8
+   0.116 ns  last CARRY8, carry in to sum
+   0.001 ns  sum to the flip-flop, and its setup
+   1.087 ns  total; with 0.1 ns for uncertainty and skew, 842 MHz
+  the clock buffers stop at 775 MHz, so that is the real limit
+```
+
+Look at where the time goes. Getting **into and out of** the chain costs about 0.4 ns. After that, every further eight bits costs 0.015 + 0.026 = **0.04 ns**, or 0.05 ns on a -1 part. A 64-bit adder is hardly slower than a 32-bit one.
+
+<Plot
+  data={carryFig}
+  alt="Estimated speed limit of a registered adder against its width. On a speed grade -2 part it falls from about 1180 MHz at 8 bits to 842 MHz at 64 bits, 660 MHz at 128 bits and 354 MHz at 384 bits. The dashed line for a -1 part is 11 to 18 percent lower. A line at 775 MHz marks the clock buffers' limit on the -2 part and one at 307.2 MHz marks a typical fabric clock."
+  caption="Estimated by carry.py, with one assumed wire delay. Placement moves the whole curve up or down. Its shape stays."
+/>
+
+Compare it with plain logic. Every extra LUT level costs a LUT **and a wire**: about 0.1 + 0.3 = 0.4 ns with the same assumption. One LUT level costs as much as nearly 80 bits of carry chain. That is the most useful number in this lesson:
+
+| Fabric clock, -2 part | Period | Room for LUT levels, about | Room for an adder of |
+| --- | --- | --- | --- |
+| 245.76 MHz | 4.07 ns | 9 | 620 bits |
+| 307.2 MHz | 3.26 ns | 7 | 460 bits |
+| 491.52 MHz | 2.03 ns | 4 | 220 bits |
+
+An adder alone is almost never the reason a design fails timing. An adder **followed by** a comparison, a multiplexer and another adder in the same clock is.
+
+<FieldNote>When a path fails, read its logic delay and its route delay before you touch the code. Too much logic is fixed in the HDL, with a register. Too much route is a placement or fan-out problem, and a register in the wrong spot will not help.</FieldNote>
+
+<SlackExplorer />
+
+Try this: set the clock period to 2.035 ns, which is 491.52 MHz, and find the number of logic levels where the slack turns negative. Then keep 4 levels and shorten only the net delay until the path passes. Which of the two do you control when you write code?
+
+### The ceiling nobody mentions
+
+A short path can look faster than the chip can be clocked. The global clock buffers of a -2 part stop at 775 MHz, and at 667 MHz on a -1 part. No fabric design runs above that, however little logic it has.
+
+<GutCheck
+  id="f7-gut-fast-filter"
+  title="A very fast filter"
+  ask="A colleague estimated the blocks of a filter for the RFSoC 4x2 and wants to run the fabric at 800 MHz. Would you plan on it?"
+  call="wrong"
+  callWhy={{
+    believe: "The path delays are fine. Ask what else has to run at 800 MHz besides the logic.",
+    check: "There is a hard number that settles this without any more checking.",
+  }}
+  reasons={[
+    "The clock network of a -2 part cannot carry a clock above 775 MHz, whatever the logic can do",
+    {text: "An adder of 16 bits cannot reach 1,063 MHz", why: "As a path it can: short logic really is that fast. The path is not the limit."},
+    {text: "The estimate leaves out the routing", why: "It includes an assumed 0.3 ns wire. It may be optimistic, but that is not the reason to say no."},
+  ]}
+  reason={0}
+  tell="Any Fmax above 775 MHz on a -2 part, or 667 MHz on a -1. The estimate is about one path, and the clock tree has its own limit in the data sheet. Block RAM has one too, 738 MHz on a -2 part with its output register in use. And no design gets near those limits everywhere at once: the sample path of the board's own base overlay runs at 307.2 MHz."
+>
+
+| Block | Estimated limit, -2 part |
+| --- | --- |
+| 16-bit registered adder | 1,063 MHz |
+| 32-bit registered adder | 978 MHz |
+| One LUT between two registers | 1,664 MHz |
+
+</GutCheck>
+
+<Limits id="f7-fabric-fmax" />
+
+## Lab: split a carry chain
+
+Sometimes the adder is the problem: at 256 bits and 500 MHz, or when it comes after other logic. The cure is a <Term>pipeline</Term> register in the middle of the carry chain. Add the low halves in one clock and the high halves in the next.
+
+The difficulty is not the arithmetic. It is keeping each half with its own sample. The high halves have to wait one clock for the carry, and the low half of the sum has to wait one clock for the high half.
+
+```mermaid
+flowchart LR
+  A[a, b low halves] --> ADD1[add] --> R1[register: low sum + carry] --> R2[register: low sum]
+  B[a, b high halves] --> RH[register: wait for the carry] --> ADD2[add] --> R3[register: high sum]
+  R1 -->|carry| ADD2
+```
+
+Stage 1 is written for you. Write stage 2.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/adders/rtl/split_adder.vhd">{splitVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/adders/rtl/split_adder.sv">{splitSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+make test HDL=vhdl      # or HDL=sv
+```
+
+The test sends a new pair on almost every clock, so a design that uses `a` and `b` in stage 2 instead of their registers gets the right answer for one pair at a time and the wrong one for a stream. That is the most common mistake in pipelined code, and it is invisible in a test that waits for each result.
+
+<Parsons
+  id="f7-split-stages"
+  title="Which register holds what?"
+  prompt="One pair enters at clock n. Put the events in order. Two of the lines describe a mistake."
+  lines={[
+    "clock n      a and b are on the ports",
+    "clock n + 1  lo1 holds the low sum and its carry",
+    "clock n + 2  s holds the whole sum",
+    "clock n + 2  out_valid is high",
+  ]}
+  distractors={[
+    {text: "clock n + 1  s holds the low half", why: "s is written in stage 2, all at once. If its halves changed on different clocks, no single clock would show a correct sum."},
+    {text: "clock n + 2  the carry is added to a", why: "By clock n + 1, a already carries the next sample. The carry must be added to a1, the copy that waited."},
+  ]}
+  swappable={[[2, 3]]}
+  explain="Two registers, so two clocks of latency, and still one sum per clock."
+/>
+
+## Read a real report
+
+In Vivado, `report_utilization` prints the count, and `report_utilization -hierarchical` gives a line for each block. `report_control_sets` lists the control sets. The report has the same layout on every project:
+
+<GutCheck
+  id="f7-gut-wrong-device"
+  title="Somebody else's report"
+  ask="A supplier sends this to show that a transceiver wrapper will take 0.11 % of your XCZU48DR. Do you accept the percentage?"
+  call="check"
+  callWhy={{
+    believe: "Read the two lines above the table before the table.",
+    wrong: "The report itself is genuine and its counts are useful. Ask what the percentage is a percentage of.",
+  }}
+  reasons={[
+    "It was made for an xcvu37p, which has three times as many LUTs, and before place and route",
+    {text: "A block cannot have more flip-flops than LUTs", why: "It can, and a well-pipelined one usually does. The CLB has two flip-flops for each LUT."},
+    {text: "There are no F7 multiplexers", why: "They only appear when the logic has wide multiplexers. Zero is normal."},
+  ]}
+  reason={0}
+  tell="The Device line, always first. Then the Design State: Synthesized means the count is an estimate, and the note under the table says it usually goes down. On an XCZU48DR, 1,430 of 425,280 LUTs is 0.34 %, so the conclusion survives. The habit matters for the day when it does not."
+>
+
+```text
+| Device       : xcvu37pfsvh2892-2L
+| Design State : Synthesized
+
++-------------------------+------+-------+-----------+-------+
+|        Site Type        | Used | Fixed | Available | Util% |
++-------------------------+------+-------+-----------+-------+
+| CLB LUTs*               | 1430 |     0 |   1303680 |  0.11 |
+|   LUT as Logic          | 1430 |     0 |   1303680 |  0.11 |
+|   LUT as Memory         |    0 |     0 |    600960 |  0.00 |
+| CLB Registers           | 1490 |     0 |   2607360 |  0.06 |
+|   Register as Flip Flop | 1490 |     0 |   2607360 |  0.06 |
+|   Register as Latch     |    0 |     0 |   2607360 |  0.00 |
+| CARRY8                  |   24 |     0 |    162960 |  0.01 |
+| F7 Muxes                |    0 |     0 |    651840 |  0.00 |
++-------------------------+------+-------+-----------+-------+
+```
+
+An excerpt of a Vivado report from the CASPER project's public repository.
+
+</GutCheck>
+
+Two lines deserve a look in every report you ever open. **Register as Latch** should be 0: anything else is a mistake in combinational code. **LUT as Memory** tells you how many small memories and shift registers you have, which is [lesson 4](./04-distributed-ram-and-srls.mdx).
+
+You get all of this by <Term>inference</Term>: you describe the behaviour and the tool picks the parts. You can also place a <Term>primitive</Term> such as `LUT6` or `CARRY8` by hand, and you will almost never have a reason to.
+
+<Ask id="f7-ask-count-luts" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/adders` with your `split_adder`.
+- [ ] You counted the four designs by hand before running `make report`, and can explain each difference.
+- [ ] You can say how many LUT levels fit at 307.2 MHz, and what assumption that rests on.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `s = 0x0, expected 0x10` | Stage 2 is still the starter's placeholder | Write the two assignments to `s` |
+| The first pairs are right and later ones are wrong | Stage 2 uses `a` or `b` | Use `a1`, `b1` and `lo1` |
+| The sum is too small by one in the upper half | The carry in `lo1`'s top bit is not added | Add `lo1(HALF)` to the high halves |
+| `Yosys is not installed` | The counts need it, the tests do not | `pip install yowasp-yosys` |
+
+## What to remember
+
+- A LUT is a 64-bit table. Six inputs cost one LUT, however complicated the function.
+- Adders and subtracters: one LUT per bit. Counters: almost none. Multiplexers: one LUT a bit for 4 ways, four for 16.
+- Eight more bits of carry cost about 0.04 ns. One more LUT level costs about 0.4 ns, mostly wire.
+- No fabric clock goes above 775 MHz on a -2 part or 667 MHz on a -1.
+- Reset control and leave data alone. Every new enable costs flip-flops nobody else can use.
+
+<Sources
+  from={{}}
+  note={<>AMD UG574, <i>UltraScale Architecture Configurable Logic Block</i> (LUT, multiplexer and carry structure, sharing of clocks, resets and enables). AMD UG949, <i>UltraFast Design Methodology Guide</i> (control set guideline). AMD DS926, <i>Zynq UltraScale+ RFSoC Data Sheet: DC and AC Switching Characteristics</i> (clock buffer, block RAM and DSP limits at 0.85 V). Cell delays: the UltraScale+ timing data of <a href="https://github.com/Xilinx/RapidWright">RapidWright</a>, AMD Research, Apache 2.0, slow corner. The sample report is from the <a href="https://github.com/casper-astro/mlib_devel">CASPER mlib_devel</a> repository.</>}
+/>
+
+<details>
+<summary>The path estimator: <code>labs/adders/carry.py</code></summary>
+
+<CodeBlock language="python" title="labs/adders/carry.py">{carryPy}</CodeBlock>
+
+</details>

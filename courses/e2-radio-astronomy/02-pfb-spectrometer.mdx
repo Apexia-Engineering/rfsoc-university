@@ -1,0 +1,411 @@
+---
+title: "Polyphase spectrometers: find a weak line and prove that it is on the sky"
+sidebar_label: "2. PFB spectrometers"
+sidebar_position: 2
+description: Follow the samples through CASPER's example spectrometer, see why four taps of filter protect a weak line from a strong carrier, recover a simulated 21 cm line, and tell a line from the sky from one that your own receiver makes.
+tools: [python, pytest, casper]
+board_check: pending
+weight: useful
+matters: The polyphase spectrometer is the most copied design in radio astronomy, and the same block sits in spectrum monitors and test equipment. Being able to say which lines in its output are real is what people pay for.
+engineer_review: pending
+rfsoc_book:
+  chapters: [5]
+  notebooks: [C4]
+  note: "Spectra, windows and leakage. The polyphase filter on top of them is this page's part."
+image: /img/social/e2.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import response from './figures/m2-response.json';
+import raw from './figures/m2-raw.json';
+import line from './figures/m2-line.json';
+import eighth from './figures/m2-eighth.json';
+import work from '!!raw-loader!./labs/spectrometer/work/spectrometer.py';
+
+By the end of this module you can read the design of a real polyphase spectrometer and check its numbers, recover a spectral line that is 24 times weaker than the noise, and show that the line comes from the sky and not from your own board.
+
+**You need:** [module 1](./01-instruments.mdx). The filter bank itself is derived in the polyphase module of [230](../c230-wideband-datapaths/index.md): weight, fold, transform. Here you use one. The lab is in `labs/spectrometer` and needs only Python with NumPy.
+
+## The chain, with real numbers
+
+CASPER's tutorials contain a spectrometer for the RFSoC 4x2, with a compiled design you can load. These are the settings in its model file, for the version with real samples:
+
+```mermaid
+flowchart LR
+  A["RF-ADC<br/>3932.16 MSPS<br/>decimate by 2"] -- "8 real samples<br/>per clock" --> P["polyphase FIR<br/>4 taps, Hamming"]
+  P --> F["4096-point FFT<br/>2048 channels"]
+  F --> Q["re² + im²"]
+  Q --> V["vector accumulators<br/>64 bits"]
+  V --> M["memory, read<br/>over Ethernet"]
+```
+
+| | Value | Where it comes from |
+| --- | --- | --- |
+| Samples into the filter bank | 1966.08 MSPS, real | 3932.16 / 2 |
+| Fabric clock | 245.76 MHz | 1966.08 / 8 |
+| Channels | 2048, each 480 kHz | 983.04 MHz / 2048 |
+| One spectrum | 2.083 µs, 512 clocks | 4096 samples |
+| Widths | 16 bits in, 18 bits in the FFT, 36 after squaring, 64 in the accumulator | the block masks |
+| FFT scaling | divide by 2 after every stage | shift word of twelve ones |
+| Accumulation | 262,144 spectra unless you change it | the script's default |
+
+The last block is a **<Term>vector accumulator</Term>**: one sum for each channel, to which every new spectrum is added. It is where the radiometer equation happens.
+
+<NumericAnswer
+  id="e2-accumulation-time"
+  title="How long is one dump?"
+  prompt="The design adds up 262,144 spectra, each from 4096 new samples at 1966.08 MSPS. How long does that take, in seconds?"
+  answer={0.546}
+  tolerance={0.002}
+  unit="s"
+  traps={[
+    {value: 2.184, why: "Each spectrum looks at 4 × 4096 samples, but it starts only 4096 after the last one. The frames overlap."},
+    {value: 0.273, why: "That is the version with complex samples, which has a 2048-point FFT and spectra twice as often."},
+    {value: 0.000133, why: "That is 262,144 samples. It is 262,144 spectra."},
+  ]}
+  explain="262,144 × 4096 / 1966.08×10⁶ = 0.546 s. With that many spectra, each channel scatters by 1/√262,144 = 1/512, or 0.2 %."
+/>
+
+0.2 % is 0.0085 dB.<FieldNote>So on a plot with 10 dB per division, a healthy half-second spectrum of noise looks like a line drawn with a pen. Every bump in it is real: the filter, the cable, a reflection. If it looks hairy, something is wrong with the accumulation.</FieldNote>
+
+## Why not just an FFT?
+
+Ask what one channel answers to a tone that is $\delta$ channels away from its centre. The FFT multiplies $N$ samples by a rotating arrow and adds them up, so its answer is the sum of $N$ arrows that turn by $\delta/N$ each:
+
+$$
+|H(\delta)| = \frac{1}{N}\left|\sum_{i=0}^{N-1} e^{j2\pi\delta i/N}\right| \approx \left|\frac{\sin \pi\delta}{\pi\delta}\right|
+$$
+
+At whole numbers it is zero. That looks fine on paper. But nobody in the sky sends on your bin centres. Halfway between, the envelope is $1/(\pi\delta)$, and it falls painfully slowly: −13 dB for the nearest one, and still −56 dB two hundred channels away. This is <Term>spectral leakage</Term>.
+
+What you want is a channel that is flat inside and zero outside: a rectangle. The weights whose response is a rectangle one channel wide are $\mathrm{sinc}(i/N)$, and that never ends. So you cut it after $T$ frames, and taper the ends with a window so that the cut does not ring. CASPER's filter is exactly this, a sinc times a Hamming window over $T = 4$ frames:
+
+```python
+def prototype(n, taps):
+    i = np.arange(n * taps)
+    return np.hamming(n * taps) * np.sinc((i + 0.5) / n - taps / 2)
+```
+
+<Plot data={response} alt="Response of one channel against distance in channels. The FFT alone has lobes from −13 dB falling slowly to −31 dB at 12 channels. With a Hamming window the main lobe is twice as wide and the lobes stay near −45 dB. The 4-tap filter falls below −60 dB just after one channel and below −90 dB at 10 channels." caption="One channel's answer to a tone (computed from the lab's filters)." />
+
+| | At the channel's edge | One channel off | Worst, 1.5 or more away | Worst, 10 or more away |
+| --- | --- | --- | --- | --- |
+| FFT alone | −3.9 dB | a null | −13 dB | −30 dB |
+| FFT with a Hamming window | −1.7 dB | −7 dB | −19 dB | −47 dB |
+| 4 taps, sinc and Hamming | −6.1 dB | −50 dB | −68 dB | −94 dB |
+
+The window alone, without more taps, makes the lobes lower and the channel *wider*. Only a longer filter gives both. Price's review calls the extra work moderate, and it is: two multipliers per tap for each complex sample per clock, whatever the number of channels.
+
+Put this together as a program, and you have the whole instrument:
+
+<Parsons
+  id="e2-accumulate-order"
+  prompt="Order a complete polyphase spectrometer in NumPy. x holds complex samples, w the filter of n × taps weights. The result is the summed power of each channel. Two lines do not belong."
+  lines={[
+    "taps = len(w) // n",
+    "frames = len(x) // n - taps + 1",
+    "blocks = x[:(frames + taps - 1) * n].reshape(-1, n)",
+    "v = np.zeros((frames, n), complex)",
+    "for t in range(taps):",
+    "    v += blocks[t:t + frames] * w[t * n:(t + 1) * n]",
+    "power = np.abs(np.fft.fft(v, axis=1)) ** 2",
+    "total = power.sum(axis=0)",
+  ]}
+  distractors={[
+    {text: "frames = len(x) // (n * taps)", why: "The frames overlap. A new one starts every n samples, although each looks at n × taps of them. Without the overlap three quarters of the observation are thrown away."},
+    {text: "total = np.abs(np.fft.fft(v.sum(axis=0))) ** 2", why: "This adds voltages before it squares. The phases of noise in different frames are random, so nothing builds up, and the scatter never gets smaller. Square first, then add."},
+  ]}
+  swappable={[[2, 3]]}
+/>
+
+### A small print for the radiometer equation
+
+Neighbouring frames share three quarters of their samples, so their noise is not fully independent. The correlation between one channel's successive values is $\sum w_i w_{i+N} / \sum w_i^2 = 0.157$. For powers it counts squared, and the scatter of an average grows by $\sqrt{1 + 2 \times 0.157^2 + \dots} = 1.026$. So a real PFB spectrometer is 2.6 % noisier than $1/\sqrt{K}$. You will see exactly that below. Nobody minds, but it is good to know where it comes from.
+
+## A line from cold hydrogen
+
+Cold hydrogen gas sends at one frequency, 1420.4058 MHz, a wavelength of 21 cm. This is the **<Term>21 cm line</Term>**, and our galaxy is full of it. Gas that moves towards us appears a little higher in frequency, gas that moves away a little lower. So the frequency axis becomes a speed:
+
+$$
+v = c\,\frac{f_0 - f}{f_0}
+$$
+
+One kilometre per second is 4.74 kHz. Most of the gas in our galaxy lies within ±200 km/s.
+
+<NumericAnswer
+  id="e2-channel-in-kms"
+  title="Is the example good enough?"
+  prompt="The example spectrometer has channels of 480 kHz. How wide is one of them at the 21 cm line, in km/s?"
+  answer={101.3}
+  tolerance={0.5}
+  unit="km/s"
+  traps={[
+    {value: 0.1013, why: "That is in thousands of km/s. c is 299,792 km/s, and 480 kHz is 0.48 MHz."},
+    {value: 50.7, why: "That would be a channel of 240 kHz. 983.04 MHz over 2048 channels is 480 kHz."},
+  ]}
+  explain="0.480 / 1420.406 × 299,792 km/s = 101 km/s. Typical features are a few to 30 km/s wide, so they fill only a fraction of one channel, and you would see one raised point and no shape. The example is for learning the tools. For hydrogen you need channels about a hundred times finer."
+/>
+
+<NumericAnswer
+  id="e2-fft-for-hydrogen"
+  title="How long an FFT?"
+  prompt="You keep the real samples at 1966.08 MSPS and want channels no wider than 1 km/s (4.74 kHz). The FFT length must be a power of two, 2ⁿ. What is the smallest n?"
+  answer={19}
+  tolerance={0}
+  traps={[
+    {value: 18, why: "2¹⁸ points give 7.5 kHz, or 1.6 km/s."},
+    {value: 12, why: "That is the example's FFT, with 480 kHz."},
+  ]}
+  explain="1966.08 MHz / 4.74 kHz = 415,000 points, so 2¹⁹ = 524,288, with 3.75 kHz. That is a lot of memory to spend on 980 MHz when the line needs 2. Real hydrogen receivers decimate first: the RF-ADC tile itself can decimate by 40, and then 2¹⁵ points are enough."
+/>
+
+The lab does the sensible thing. It takes complex samples at 2.4 MSPS around 1420.000 MHz, and uses 512 channels of 4.69 kHz, almost exactly 1 km/s each. The simulated line is 2.5 K high. The receiver has 60 K.
+
+### Look at the raw spectrum first
+
+<Plot data={raw} alt="Raw spectrum on the source from 1418.8 to 1421.2 MHz: a smooth curve with two humps between 45 and 80 that falls off at both edges, and one sharp spike near 1420.71 MHz. At the marked position of the line, 1420.31 MHz, nothing stands out." caption="On the source, 12,000 spectra added up. The line is at the mark. Simulated." />
+
+The line raises the power by 4 %, or 0.18 dB. What you see instead is the **<Term>bandpass</Term>**: the receiver amplifies some frequencies more than others, by far more than 4 %.
+
+So do not look at it. Divide it out. The same receiver looks at empty sky, and the gain $G(f)$ is the same in both:
+
+$$
+\frac{P_\text{on} - P_\text{off}}{P_\text{off}} = \frac{G\,(T_\text{sys} + T_\text{line}) - G\,T_\text{sys}}{G\,T_\text{sys}} = \frac{T_\text{line}}{T_\text{sys}}
+$$
+
+$G$ is gone, whatever its shape. Multiply by $T_\text{sys}$, and the result is in kelvin.
+
+<Plot data={line} alt="Antenna temperature against velocity from −110 to 230 km/s. Noise of about 0.8 K, and a clear bump 2.5 K high at 20 km/s that follows the smooth curve put in." caption="The same data after the division, on a velocity axis, with the line that was put in. Simulated." />
+
+Run it:
+
+```bash
+cd courses/e2-radio-astronomy/labs/spectrometer
+make solution
+E2_SRC=solution python3 telescope.py
+```
+
+```text
+LO 1420.000 MHz, 512 channels of 4.6875 kHz or 0.99 km/s, 12216 spectra on and off, 2.6 s each (simulated)
+strongest spike in the raw spectrum: channel +152 from the LO, 1420.7125 MHz
+noise per channel 0.81 K, radiometer equation 0.77 K
+best line: 2.49 +- 0.24 K at +20.0 km/s    (put in: 2.5 K at +20.0 km/s)
+```
+
+One channel has 0.8 K of noise, and the line is 2.5 K. That is only three to one. The program finds it with ten to one, because it slides a curve of the expected width along and fits about eleven channels' worth of data at once. An eye does the same, less precisely.
+
+<GutCheck
+  id="e2-gut-five-percent"
+  title="Five percent too much"
+  ask="The noise is 0.81 K, and the radiometer equation says 0.77 K. Do you accept this spectrometer as healthy?"
+  call="believe"
+  callWhy={{
+    check: "How well do you know the 0.81? It was estimated from a limited number of channels. And is the ideal value really 1/√K for this filter?",
+    wrong: "A fault that costs 5 % would be hard to build. First ask how precisely you know both numbers.",
+  }}
+  reasons={[
+    "2.6 % comes from the overlapping frames, and a scatter measured over some 250 channels is itself only known to about 4 or 5 %",
+    {text: "The line adds noise", why: "It does, in its own eleven channels, and by 4 %. They are left out of the estimate."},
+    {text: "4 bits are not enough", why: "Nothing here is rounded to 4 bits. That is a subject for correlators, in the next module."},
+  ]}
+  reason={0}
+  tell="I do not argue about 5 % until I know how many values are behind it. Over n channels a standard deviation is good to one over the square root of 2n. With 250 that is 4.5 %. Measured over expected is 1.05, the filter explains half of it, and the rest is luck. At 1.3 I would start to look."
+>
+
+```text
+noise per channel 0.81 K, radiometer equation 0.77 K
+```
+
+(From the run above. 60 K × √(2 / 12216) = 0.77 K.)
+
+</GutCheck>
+
+<Limits id="e2-hi-width" />
+
+## Is it on the sky?
+
+There was another line in that spectrum, a much stronger one: the spike at 1420.7125 MHz. Strong, narrow, and always there. Before you call somebody, move the local oscillator and look again.
+
+<GutCheck
+  id="e2-gut-lo-shift"
+  title="A strong, narrow line"
+  ask="You retune the receiver by 300 kHz and observe again. The log already says 'new source found'. Do you believe it?"
+  call="wrong"
+  callWhy={{
+    believe: "Compare the frequencies in the last column. A source in the sky does not know that you turned a knob.",
+    check: "The test has been done. Which of the two numbers in each row stayed the same?",
+  }}
+  reasons={[
+    "It stays 152 channels above the local oscillator, so its frequency on the sky moved with your knob. The receiver makes it after the mixer",
+    {text: "It is too strong for a source", why: "Transmitters and masers can be stronger than this. Strength proves nothing."},
+    {text: "It is too narrow for hydrogen", why: "True, and a good second argument. But other things in the sky are narrow. The move with the oscillator is the proof."},
+  ]}
+  reason={0}
+  tell="I move the LO before I believe any line. What stays at the same channel is mine: a clock, a power supply, the DC term, a bad bin. What stays at the same sky frequency comes in through the front. It takes a minute, and no amount of statistics can replace it. The ones we make ourselves are called birdies."
+>
+
+| Local oscillator | Strongest spike, channels from the LO | Strongest spike, MHz |
+| --- | --- | --- |
+| 1420.000 MHz | +152 | 1420.7125 |
+| 1420.300 MHz | +152 | 1421.0125 |
+
+(From the lab: `telescope.py`, then `telescope.py --lo-shift 300`. In both runs the hydrogen line is found at +20 km/s, within half a channel.)
+
+</GutCheck>
+
+Lines like this are called **<Term>birdies</Term>**. On an RFSoC the test has a catch that the older books do not mention. Your "local oscillator" is the NCO *inside* the converter, behind the ADC itself. So there are two kinds of home-made lines:
+
+- **Made after the mixer**, in the decimation filters, the FFT, or a stuck accumulator. They stay in the same channel when the NCO moves. The test catches them.
+- **Made before the mixer**, by the ADC and its clocks. These have a fixed *input* frequency, so they move through the channels exactly like the sky. The test lets them pass. Most sit at multiples of one eighth of the sample rate ([101 module 8](../c101-first-light/08-measuring.mdx)). To catch the others, change the *sample rate*, or put a 50 Ω load on the input. What is still there with a load is yours.
+
+And for a real cosmic line there is a last, beautiful test. The Earth moves around the Sun at 30 km/s. Over half a year, a line from the sky slides by up to 60 km/s, or 280 kHz. No birdie does that.
+
+## A carrier in the band
+
+Now a transmitter appears, 1 MHz below the line, 50 dB stronger than the noise of one channel. And it fades a little between "on" and "off", as transmitters do. Once with the polyphase filter, and once with a plain FFT:
+
+```bash
+E2_SRC=solution python3 telescope.py --carrier
+E2_SRC=solution python3 telescope.py --carrier --fft
+```
+
+```text
+noise per channel 0.81 K, radiometer equation 0.77 K
+best line: 2.48 +- 0.24 K at +20.0 km/s    (put in: 2.5 K at +20.0 km/s)
+
+noise per channel 1.72 K, radiometer equation 0.77 K
+best line: 0.29 +- 0.51 K at +100.0 km/s    (put in: 2.5 K at +20.0 km/s)
+```
+
+(The last two lines of each run.)
+
+The carrier is 200 channels away, and the plain FFT still loses the line completely. Leakage of −56 dB sounds small. Take it from a carrier at +50 dB, and it is only 6 dB below your noise, in every channel, and different in "on" and "off". The polyphase filter does not even notice.
+
+This is the real reason for polyphase filters in radio astronomy. Not beauty. Transmitters are loud, and with a PFB each one ruins only its own channels.<FieldNote>The filter protects you only from carriers that the ADC digitizes cleanly. If a transmitter drives the amplifier or the ADC too hard, it makes harmonics and mixing products all over the band, before the filter bank ever sees them. First an analog filter, then headroom, then the PFB.</FieldNote>
+
+## Three things that go wrong in hardware
+
+**The level.** The ADC adds its own noise, about −154 dBFS/Hz, or −64 dBFS over the 983 MHz of this design. If the noise from your telescope arrives no stronger than that, half of your system temperature is ADC. On the other side, Gaussian noise has peaks. Keep the rms about 12 dB below a full-scale sine, and clipping happens once in fifty million samples. At −6 dB, it is one in two hundred, and each clip is a small explosion across all channels.
+
+<Limits id="e2-noise-level-adc" />
+
+**The accumulator.** It must not overflow in the longest accumulation that anyone will ever set.
+
+<NumericAnswer
+  id="e2-accumulator-overflow"
+  title="When does it overflow?"
+  prompt="Real and imaginary part have 18 bits, so the power is at most 2³⁵. The accumulator has 64 bits, unsigned. With one spectrum every 2.083 µs and the largest power every time, after how many minutes does it overflow?"
+  answer={18.6}
+  tolerance={0.2}
+  unit="minutes"
+  traps={[
+    {value: 9.3, why: "That is for a signed accumulator. Power is never negative, so all 64 bits count."},
+    {value: 1118, why: "That is in seconds."},
+    {value: 4.66, why: "Each part is at most 2¹⁷ in size, not 2¹⁸: one of the 18 bits is the sign. Two squares of 2³⁴ make 2³⁵."},
+  ]}
+  explain="2⁶⁴ / 2³⁵ = 2²⁹ = 537 million spectra. Times 2.083 µs that is 1118 s, or 18.6 minutes. Noise is far weaker than full scale, so in practice it lasts very much longer. But a strong carrier sits in one channel all day, and with a 32-bit accumulator it would overflow after one spectrum."
+/>
+
+**The lanes.** An FFT that takes 8 samples per clock also delivers several channels per clock, side by side, and each lane has its own squarer and its own accumulator. CASPER's complex version has eight of them, called `q1` to `q8`. Each one holds every eighth channel. Your script shuffles them back together.
+
+<GutCheck
+  id="e2-gut-every-eighth"
+  title="A very regular spectrum"
+  ask="The telescope looks at empty sky. Somebody suggests a transmitter with many equally spaced carriers. Do you believe that?"
+  call="wrong"
+  callWhy={{
+    believe: "Combs of carriers exist. But count the channels from one to the next, and then count the lanes in the design.",
+    check: "You can settle it from the picture: the distance is exactly 8 channels, and every one is higher by the same 3 dB.",
+  }}
+  reasons={[
+    "Every eighth channel, all by the same factor of two: one of the eight parallel lanes is wrong, probably an accumulator that added everything twice",
+    {text: "It is a switching power supply", why: "Its lines would be added to the noise, with different heights that fall off towards higher frequencies. These are exactly twice the local noise wherever you look."},
+    {text: "The FFT leaks", why: "Leakage spreads from a strong line, and gets smaller with distance. There is no strong line, and no distance at which this gets smaller."},
+    {text: "The prototype filter has ripples", why: "Its shape repeats in every channel, not in every eighth."},
+  ]}
+  reason={0}
+  tell="Count before you think. Eight channels apart, in a design with eight lanes, is not a coincidence. 403, 411 and 419 all leave 3 when you divide by 8, so it is the fourth lane. Then I ask whether it is added or multiplied: 3.0 dB everywhere, on high noise and on low noise, is a factor of two. That is a bit in the wrong place or an accumulation counted twice. No antenna can do that."
+>
+
+<Plot data={eighth} alt="Power of channels 400 to 480 as stems. Most are near −0.5 to −1 dB. Channels 403, 411, 419 and every eighth after that stand at about +2.3 dB." caption="Part of a 2048-channel spectrum from a design with eight accumulators, one of them faulty. Simulated." />
+
+</GutCheck>
+
+## On a board
+
+The design and its script are in CASPER's `tutorials_devel` repository, under `rfsoc/tut_spec`. You need the CASPER setup of [S5](../s5-casper-setup/index.md) with its board image. Take an input with a 50 Ω load on it, or a noise source through an attenuator. Never more than the levels of [101 module 2](../c101-first-light/02-rf-safety.mdx).
+
+```bash
+cd tutorials_devel/rfsoc/tut_spec/rfsoc4x2
+python rfsoc4x2_tut_spec.py <hostname> real -a 3
+```
+
+`-a` picks the input. From the wiring in the model file, 0 to 3 are ADC_D, ADC_C, ADC_B and ADC_A, the same order as in PYNQ's base overlay. Confirm it with a tone before you rely on it.
+
+What to look for with the load connected:
+
+1. **A smooth curve** that falls off above about 790 MHz, where the decimation filter ends, with no hair on it. The scatter is 0.2 %.
+2. **A line in channel 1024**, at 491.52 MHz. That is one eighth of 3932.16 MSPS: the converter's own. And one near 0.
+3. **The accumulation counter** in the title goes up about twice a second.
+4. Now change `-l` to a quarter of its value, 65536. The plotted power must fall by 6.02 dB, everywhere. If a channel does anything else, it was overflowing.
+
+We have not run these steps on a board yet.
+
+## The lab
+
+Complete `labs/spectrometer/work/spectrometer.py`: the filter, the accumulator, the two axes and the calibration. Each is one to five lines.
+
+```bash
+make test
+python3 telescope.py
+python3 telescope.py --spectra 1500      # observe for 0.3 seconds only
+```
+
+Before you run the last one, predict two numbers: the noise per channel, and the error of the line.
+
+<details>
+<summary>What you should get, and why</summary>
+
+Eight times less time gives √8 = 2.8 times more noise. The lab prints 2.25 K per channel and an error of 0.67 K. The line comes out at 2.66 ± 0.67 K, at 21.5 km/s: four sigma. Would you publish that? You would observe for longer.
+
+</details>
+
+<details>
+<summary><code>labs/spectrometer/work/spectrometer.py</code> (starter)</summary>
+
+<CodeBlock language="python" title="labs/spectrometer/work/spectrometer.py">{work}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes in `labs/spectrometer`.
+- [ ] You can explain why a window without extra taps is not enough.
+- [ ] You can name two kinds of birdie that moving an RFSoC's NCO does *not* unmask, and how to find them.
+- [ ] You can look at a spectrum with a regular pattern and say how many lanes the design has.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| A tone lands in the mirror channel | The FFT's output was not put in frequency order, or I and Q are swapped | `fftshift` once, not twice. Then test with a tone on one side only |
+| The level at a quarter of a channel off centre is wrong, at the centre it is right | The taps are used in the wrong order | Frame $k$ uses weights 0 to $n-1$ on its oldest samples |
+| Averaging longer does not lower the scatter | You added voltages and squared at the end | Square every frame, then add |
+| The line comes out at −20 km/s | The sign of the velocity | Lower frequency means moving away, which is positive |
+| The line is half as high as it should be | You divided by "on" and "off" together, or averaged two polarizations of which one was dead | Look at the two parts separately |
+| The calibrated spectrum has a wavy baseline | The gain changed shape between "on" and "off" | Switch faster, and check for a reflection: waves spaced by $\Delta f$ come from a path $c/(2\Delta f)$ long in air |
+
+## What to remember
+
+- A plain FFT leaks at −56 dB even 200 channels away. Four taps of sinc and Hamming put that below −100 dB.
+- (on − off) / off removes the receiver, whatever its shape.
+- Move the local oscillator. What stays in its channel is yours, and what stays at its frequency came from outside, or from in front of the mixer.
+- A pattern with the period of your lanes comes from your lanes.
+- Hydrogen needs channels of a few kilohertz. Decimate before you build a half-million-point FFT.
+
+<Ask id="e2-ask-line-real" />
+
+<Sources
+  from={{}}
+  note={<>D. C. Price, <a href="https://arxiv.org/abs/1607.03579">Spectrometers and polyphase filterbanks in radio astronomy</a>, 2016 (leakage, filter banks, their cost). J. J. Condon and S. M. Ransom, <i>Essential Radio Astronomy</i>, 2016, chapters 3 and 7 (position switching, the 21 cm line). CASPER <a href="https://github.com/casper-astro/mlib_devel">mlib_devel</a>, <code>pfb_coeff_gen_calc.m</code> (the filter), and <a href="https://github.com/casper-astro/tutorials_devel">tutorials_devel</a>, <code>rfsoc/tut_spec</code> (model files, settings and script of the RFSoC 4x2 spectrometer). J. Hickish and others, <a href="https://arxiv.org/abs/1611.01826">A decade of developing radio-astronomy instrumentation using CASPER open-source technology</a>, 2016. AMD DS926 (RF-ADC noise density) and PG269 (decimation). Response, correlation and clipping figures were computed for this page.</>}
+/>

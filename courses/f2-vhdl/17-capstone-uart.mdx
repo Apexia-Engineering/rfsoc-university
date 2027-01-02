@@ -5,6 +5,10 @@ sidebar_position: 17
 description: Build a serial port from scratch. The 8N1 frame, a transmitter, an oversampling receiver with a synchronizer, an echo top level with a FIFO, and a Vivado build that checks timing.
 tools: [ghdl, cocotb, vivado]
 image: /img/social/f2.png
+weight: useful
+matters: "A serial port is often the first thing that works on new hardware, and building one uses almost everything in this course."
+tool_check: pending
+engineer_review: pending
 ---
 
 import CodeBlock from '@theme/CodeBlock';
@@ -12,8 +16,9 @@ import txVhd from '!!raw-loader!./labs/uart/rtl/uart_tx.vhd';
 import echoVhd from '!!raw-loader!./labs/uart/rtl/uart_echo.vhd';
 import xdc from '!!raw-loader!./labs/uart-vivado/uart_echo.xdc';
 import framePuzzle from './exercises/uart-frame.wave.json';
+import evPalin from '!!raw-loader!./labs/gut-checks/expected/palindromes.txt';
 
-A UART, a universal asynchronous receiver-transmitter, is the serial port: two wires, no clock, and the oldest way for an FPGA to talk to a computer. Almost every FPGA board has one wired to a USB bridge, and it is often the first thing you get working on new hardware, because once you can print, you can debug. This capstone uses most of the course: state machines (module 9), RTL (module 11), standard circuits (module 14), testbenches (modules 13 and 16) and a structural top level (module 10). By the end, you will have a design that simulates byte-perfect and builds in Vivado.
+A <Term>UART</Term>, a universal asynchronous receiver-transmitter, is the serial port: two wires, no clock, and the oldest way for an FPGA to talk to a computer. Almost every FPGA board has one wired to a USB bridge, and it is often the first thing you get working on new hardware, because once you can print, you can debug. This capstone uses most of the course: state machines (module 9), RTL (module 11), standard circuits (module 14), testbenches (modules 13 and 16) and a structural top level (module 10). By the end, you will have a design that simulates byte-perfect and builds in Vivado.
 
 **You need:** modules 1 to 16, the virtual environment active, and for the last part, Vivado from S2.
 
@@ -21,17 +26,19 @@ A UART, a universal asynchronous receiver-transmitter, is the serial port: two w
 
 A UART line idles high. To send a byte, the transmitter holds it low for one bit time, the **start bit**; sends the eight data bits, **least significant first**; then holds it high for at least one bit time, the **stop bit**, and the line is idle again. That is **8N1**: 8 data bits, no parity bit, 1 stop bit, the format almost everything uses. Optional parity bits and longer stop bits exist, and both ends must agree on them.
 
-There is no clock wire, which is what makes the interface **asynchronous**. Instead, both ends agree on the **baud rate**, the number of bits per second, and each times the bits with its own clock. At 115,200 baud a bit lasts about 8.68 µs; with a 100 MHz FPGA clock, that is 868 clock cycles. The designs call that number `CLKS_PER_BIT`, and it is a generic, so the same code runs at any clock and baud rate.
+There is no clock wire, which is what makes the interface **asynchronous**. Instead, both ends agree on the **<Term>baud rate</Term>**, the number of bits per second, and each times the bits with its own clock. At 115,200 baud a bit lasts about 8.68 µs; with a 100 MHz FPGA clock, that is 868 clock cycles. The designs call that number `CLKS_PER_BIT`, and it is a generic, so the same code runs at any clock and baud rate. <FieldNote>Rounding `CLKS_PER_BIT` to a whole number costs almost nothing at 868. At 3 Mbaud from the same 100 MHz clock the exact value is 33.3, and 33 is 1% off. Work it out for the fastest rate you plan to use.</FieldNote>
 
 <NumericAnswer
   id="f2-clks-per-bit"
   title="Clocks per bit"
   prompt="Your board clock is 125 MHz and the link runs at 115,200 baud. What is `CLKS_PER_BIT`, to the nearest whole number?"
   answer={1085}
-  tolerance={0.6}
+  tolerance={0.05}
   traps={[{value: 868, why: "That is for a 100 MHz clock."}, {value: 1085.07, why: "Close, but a counter counts whole cycles. Round to the nearest integer; the 0.007 % error is far inside what a UART tolerates."}]}
   explain="125,000,000 / 115,200 = 1085.07, so 1085 cycles per bit."
 />
+
+<Limits id="f2-uart-rate" />
 
 ## The transmitter
 
@@ -50,20 +57,22 @@ Receiving is the hard half, because the receiver has no clock edge that marks ea
 1. Wait in idle for the line to go low: a start bit may be beginning.
 2. Wait **half** a bit time and look again. Still low means a real start bit, and you are now in the middle of it. High means it was a glitch: go back to idle.
 3. Eight times: wait one **whole** bit time and sample a data bit. Because you started in the middle of the start bit, every sample lands in the middle of its bit, as far as possible from the edges where the line changes.
-4. Wait one more bit time and sample the stop bit. High: the byte is good, so present it with `valid`. Low: something is wrong (a baud mismatch, noise, a break), so flag `frame_err` instead.
+4. Wait one more bit time and sample the stop bit. High: the byte is good, so present it with `valid`. Low: something is wrong (a baud mismatch, noise, a break), so flag <Term id="framing-error">`frame_err`</Term> instead.
 
 Sampling in the middle is what makes the scheme tolerant. The two ends' clocks are never exactly equal, so the receiver's sampling point drifts a little each bit. By the stop bit, 9.5 bit times after the start edge, it has drifted the most, and it must still be inside the stop bit. That allows a mismatch of about 5 % between the two ends in total; the lab's test sends bytes 2 % fast and 2 % slow and expects every one to arrive.
 
+<Limits id="f2-baud-error" />
+
 ### Bringing rx into the clock domain
 
-`rx` comes from outside the chip and changes whenever it likes, with no relation to the FPGA's clock. If it changes just as a flip-flop samples it, that flip-flop can briefly settle to neither `'0'` nor `'1'`, a condition called **metastability**. Two flip-flops in a row, the **synchronizer**, give it a whole clock cycle to resolve before any logic sees the signal:
+`rx` comes from outside the chip and changes whenever it likes, with no relation to the FPGA's clock. If it changes just as a flip-flop samples it, that flip-flop can briefly settle to neither `'0'` nor `'1'`, a condition called **<Term>metastability</Term>**. Two flip-flops in a row, the **<Term>synchronizer</Term>**, give it a whole clock cycle to resolve before any logic sees the signal:
 
 ```vhdl
 rx_meta <= rx;        -- may go metastable
 rx_sync <= rx_meta;   -- has had a whole cycle to settle: use only this one
 ```
 
-The receiver reads only `rx_sync`. F6 covers synchronizers properly; for now, every input that does not come from your own clock domain goes through two flip-flops before anything uses it.
+The receiver reads only `rx_sync`. F6 covers synchronizers properly, including the `ASYNC_REG` attribute that tells Vivado to keep the two flip-flops side by side. For now, every input that does not come from your own clock domain goes through two flip-flops before anything uses it. <FieldNote>Simulation will not remind you. If you let the receiver read `rx` directly, all five tests of the lab still pass, because in this kind of simulation a flip-flop always settles at once. On a board it would work most of the time, and fail at random.</FieldNote>
 
 <Quiz
   id="f2-uart"
@@ -94,7 +103,7 @@ The receiver reads only `rx_sync`. F6 covers synchronizers properly; for now, ev
 
 ## The top level: an echo with a FIFO
 
-`uart_echo` connects a receiver to a transmitter, so everything you type comes back. Between them sits the FIFO from module 16:
+`uart_echo` connects a receiver to a transmitter, so everything you type comes back. Between them sits the <Term>FIFO</Term> from module 16:
 
 <CodeBlock language="vhdl" title="labs/uart/rtl/uart_echo.vhd">{echoVhd}</CodeBlock>
 
@@ -115,13 +124,35 @@ The tests run with `CLKS_PER_BIT = 16`, so simulation stays fast:
 | --- | --- |
 | `tx_sends_frames` | The given transmitter: start, data, stop, at the right bit times |
 | `rx_receives_bytes` | All 256 byte values, back to back, at the exact baud rate |
-| `rx_tolerates_clock_error` | 80 random bytes sent 2 % fast, then 2 % slow |
+| `rx_tolerates_clock_error` | 40 random bytes sent 2 % slow, then 40 sent 2 % fast |
 | `rx_rejects_glitches_and_bad_frames` | A quarter-bit spike is ignored; a low stop bit raises `frame_err`; the next byte arrives |
 | `echo_returns_every_byte` | The whole echo: 40 bytes in, 40 bytes out, in order |
 
+<GutCheck
+  id="f2-gut-palindromes"
+  title="Six bytes out of six"
+  ask="Somebody's `uart_rx` is given six bytes, one after the other. Is this receiver finished?"
+  call="check"
+  callWhy={{
+    believe: "Write the six bytes in binary, and then read each one from right to left.",
+    wrong: "Every byte arrived as it was sent, so nothing here is wrong. The question is what it proves.",
+  }}
+  reasons={[
+    {text: "Six bytes are too few", why: "True, but 60 more of the same kind would be no better. What do these six have in common?"},
+    {text: "`frame_err` should have been 1 at least once", why: "It reports a bad frame, and these were all good."},
+    "All six read the same forwards and backwards, so this run cannot show whether the bit order is right",
+  ]}
+  reason={2}
+  tell={"Choose test data that cannot hide a mistake. 0xA5 and 0x5A are popular because they look irregular, but 1010 0101 reads the same from both ends. So do 00, FF, 3C and 81. This receiver shifts its bits in from the wrong side: send it 0x53, and it delivers 0xCA. Before you trust a test pattern, ask what it would look like reversed, inverted, or shifted by one bit. If the answer is \"the same\", add another one. Even 0x41 is a poor choice: it gives 0x82 when it is reversed, and 0x82 when it is shifted. The lab sends all 256 values, which settles the matter."}
+>
+
+<CodeBlock language="text">{evPalin}</CodeBlock>
+
+</GutCheck>
+
 ## Build it in Vivado
 
-The last step takes the design out of simulation. `labs/uart-vivado` builds `uart_echo` with Vivado's **non-project flow**: a Tcl script that reads the sources, synthesizes, places and routes in memory, writes reports, and fails if timing is not met. Its constraints file declares the clock and tells timing analysis which inputs have no clock of their own:
+The last step takes the design out of simulation. `labs/uart-vivado` builds `uart_echo` with Vivado's **<Term>non-project flow</Term>**: a Tcl script that reads the sources, synthesizes, places and routes in memory, writes reports, and fails if timing is not met. Its constraints file declares the clock and tells timing analysis which inputs have no clock of their own:
 
 <CodeBlock language="tcl" title="labs/uart-vivado/uart_echo.xdc">{xdc}</CodeBlock>
 
@@ -132,9 +163,15 @@ make test                  # with the reference receiver
 make test RX=rtl           # with yours
 ```
 
-The default part is a Zynq UltraScale+ ZU1CG, which Vivado's free Basic tier covers; `make test PART=...` builds for another part your license includes. Read `build/utilization.txt` to see how small the whole echo is next to even the smallest Zynq UltraScale+, and `build/timing.txt` for how much slack is left at 100 MHz.
+The default part is a Zynq UltraScale+ ZU1CG, which Vivado's free Basic tier covers; `make test PART=...` builds for another part your license includes. Read `build/utilization.txt` to see how small the whole echo is next to even the smallest Zynq UltraScale+, and `build/timing.txt` for how much <Term>slack</Term> is left at 100 MHz.
+
+Estimate before you look. Add up the registers in the three blocks, and compare. For a second opinion, Yosys builds the finished design for UltraScale+ with 106 LUTs, 80 flip-flops and one block of LUT RAM for the FIFO. Vivado's numbers will differ a little. If they differ a lot, the card below says what to look for.
+
+<Limits id="f2-echo-ffs" />
 
 The build stops before the bitstream on purpose: a bitstream needs a real board's pin assignments, and the Tier 0 board is chosen in F6. When you have a board, add its pins to the XDC where the comments show, add `write_bitstream` to the script, and type at your FPGA.
+
+<Ask id="f2-ask-uart-errors" />
 
 ## What to remember
 

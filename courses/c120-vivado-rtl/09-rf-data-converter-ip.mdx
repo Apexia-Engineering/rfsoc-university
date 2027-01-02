@@ -1,0 +1,428 @@
+---
+title: "The RF Data Converter IP"
+sidebar_label: "9. RF Data Converter IP"
+sidebar_position: 9
+description: Every setting of the RF Data Converter IP that matters on the RFSoC 4x2, the arithmetic behind the stream clock, the order of samples and of I and Q in a word, and what a tile waits for when it will not start.
+tools: [vivado, ghdl, iverilog, cocotb]
+weight: core
+matters: This block is why you bought an RFSoC. Four numbers decide its clock and its bus width, and most first designs get one of them wrong by a factor of two.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+rfsoc_book:
+  chapters: [9, 11, 13]
+  note: How the converters work inside, and where the IP sits in a design flow.
+image: /img/social/c120.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import configPy from '!!raw-loader!./labs/rfdc-config/rfdc_config.py';
+import packV from '!!raw-loader!./labs/stream-words/rtl/word_pack.v';
+import packVhd from '!!raw-loader!./labs/stream-words/rtl/word_pack.vhd';
+import bdTcl from '!!raw-loader!./labs/rfdc-bd/scripts/rfdc_4x2.tcl';
+import reversedFig from './figures/words-reversed.json';
+import iqFig from './figures/words-iq.json';
+
+By the end of this module you can configure the RF Data Converter for the RFSoC 4x2 from a sample rate and a bandwidth, predict the stream clock and the bus width before the tool tells you, connect its streams with the samples in the right order, and say from one number why a tile does not start.
+
+**You need:** modules 6 to 8. What happens inside the converters is in [101 module 3](../c101-first-light/03-gen3-converters.mdx), and the clocks that feed them are in [101 module 5](../c101-first-light/05-clock-tree.mdx). The two labs run without Vivado.
+
+## Names first
+
+The <Term>RFDC</Term> block has three numbering schemes, and they do not agree. Package banks count <Term>tile</Term>s from 224. The IP and the driver count ADC tiles and DAC tiles from 0. And inside a tile, the IP numbers its converters 0 and 2 where the driver says block 0 and 1. On the RFSoC 4x2:
+
+| Connector | Tile | In the IP | Analog pins | Streams | In the base overlay |
+| --- | --- | --- | --- | --- | --- |
+| ADC_D | 224 | ADC 00 | `vin0_01` | `m00_axis` I, `m01_axis` Q | receiver 0 |
+| ADC_C | 224 | ADC 02 | `vin0_23` | `m02_axis` I, `m03_axis` Q | receiver 1 |
+| ADC_B | 226 | ADC 20 | `vin2_01` | `m20_axis` I, `m21_axis` Q | receiver 2 |
+| ADC_A | 226 | ADC 22 | `vin2_23` | `m22_axis` I, `m23_axis` Q | receiver 3 |
+| DAC_B | 228 | DAC 00 | `vout00` | `s00_axis`, I and Q | transmitter 0 |
+| DAC_A | 230 | DAC 20 | `vout20` | `s20_axis`, I and Q | transmitter 1 |
+
+Read the two digits as tile and converter. ADC 22 is tile 2, upper converter: the connector ADC_A. Tiles 225, 227, 229 and 231 exist in the chip, and nothing on this board is connected to them.
+
+<FieldNote>The two input wires of a connector can be swapped on the way to the chip. AMD's multi-tile notebook for this board multiplies ADC_D by −1 for that reason, and Strathclyde's multi-tile design turns over ADC_C as well as ADC_D. The two do not agree, so measure it on your board: send one tone to two connectors and compare. For one channel it is a phase of 180 degrees, and nobody notices. When you compare channels, you do.</FieldNote>
+
+These settings are for the chip that the board files name, `xczu48dr-ffvg1517-2-e`. Compare it with the marking on your package. Its ADC tiles are **dual** tiles: two fast converters in each. The ZCU216 has quad tiles, and two of the rules below change there.
+
+## The settings that matter
+
+The IP has hundreds of parameters, and a design sets about a dozen for each tile. In the form they are spread over the tabs **RF-ADC**, **RF-DAC** and **System Clocking**. In Tcl, `n` is a tile and `yz` is tile and converter. AMD's guide prints the names with `C_` in front. In Tcl, leave that off.
+
+| Setting in the form | Tcl name | Base overlay | This course | What it decides |
+| --- | --- | --- | --- | --- |
+| Sampling Rate (GSPS) | `ADCn_Sampling_Rate` | 4.9152 | 4.9152 | One for the whole tile |
+| PLL | `ADCn_PLL_Enable` | true | true | The tile makes the sample clock from a slow reference |
+| Reference Clock (MHz) | `ADCn_Refclk_Freq` | 491.520 | 491.520 | What the board must deliver. **The IP believes you** |
+| Clock Out (MHz) | `ADCn_Outclk_Freq` | 307.200 | 307.200 | The clock that the tile offers to your logic |
+| Enable ADC | `ADC_Sliceyz_Enable` | true | true | |
+| Digital Output Data | `ADC_Data_Typeyz` | 1 | 1 | 0 real, 1 I/Q |
+| Decimation Mode | `ADC_Decimation_Modeyz` | 2 | **16** | The rate, and with it the bandwidth |
+| Samples per AXI4-Stream Word | `ADC_Data_Widthyz` | 8 | **1** | Bus width against clock |
+| Mixer Type | `ADC_Mixer_Typeyz` | 2 | 2 | 1 coarse, 2 fine, with the NCO |
+| Mixer Mode | `ADC_Mixer_Modeyz` | 0 | 0 | 0 real to I/Q, 1 I/Q to I/Q, 2 bypass |
+| Fine Mixer Frequency | `ADC_NCO_Freqyz` | default | −1.2288 | In GHz. Negative moves the signal down |
+| Nyquist Zone | `ADC_Nyquistyz` | default | default | Odd or even zone. It informs the calibration |
+| Interpolation Mode | `DAC_Interpolation_Modeyz` | 2 | **16** | The same idea for the DAC |
+| Samples per AXI4-Stream Word | `DAC_Data_Widthyz` | 16 | **2** | See below: not the same as for the ADC |
+
+Two lines in this table cause most of the trouble.
+
+**The reference clock is a promise.** The IP works out the settings of the tile's PLL from it, and it cannot check. If the board delivers 245.76 MHz where you typed 491.52, the PLL either does not lock or the tile runs at the wrong rate.
+
+**The mixer frequency is only a starting value.** Software can change it at any time without a new bitstream, and so can the calibration mode, the gain and the Nyquist zone. Sample rate, decimation and samples per word shape the hardware around the block, so those you have to get right here. [Course 130](../c130-vitis-linux/index.md) shows the driver.
+
+## Four numbers decide the clock
+
+The data on one stream is a row of 16-bit words. Two steps lead to the clock:
+
+$$
+\text{words per second} = \frac{f_s \times k}{\text{decimation}}, \qquad
+\text{stream clock} = \frac{\text{words per second}}{\text{samples per word}}
+$$
+
+$k$ is 2 where **one stream carries I and Q together**, and 1 otherwise. This is where the factor of two hides:
+
+| | Streams for one converter | $k$ with I/Q data |
+| --- | --- | --- |
+| ADC in a dual tile (RFSoC 4x2, ZCU208) | Two: I on the even one, Q on the odd one | 1 |
+| ADC in a quad tile (ZCU216) | One, I and Q in turns | 2 |
+| DAC, any tile | One, I and Q in turns | 2 |
+
+For this course: 4915.2 / 16 = 307.2 million words a second on each of two ADC streams. With one word per beat, the clock is 307.2 MHz. A DAC stream at the same rate carries 614.4 million words, so it needs two of them in each beat for the same clock. One complex sample per clock in both directions, and the settings say 1 for the ADC and 2 for the DAC.
+
+<NumericAnswer
+  id="c120-rfdc-clock-dec8"
+  title="Decimation by 8"
+  prompt="An RF-ADC of the RFSoC 4x2 runs at 4915.2 MSPS with I/Q output, decimation 8 and 2 samples per word. Which stream clock does the IP ask for, in MHz?"
+  answer={307.2}
+  tolerance={0.1}
+  unit="MHz"
+  traps={[
+    {value: 614.4, why: "That counts I and Q on one stream. A dual tile gives them a stream each. (It is also what one sample per word would need.)"},
+    {value: 153.6, why: "That is decimation by 16 with two samples per word."},
+    {value: 1228.8, why: "You forgot to divide by the samples per word, and counted I and Q together."},
+  ]}
+  explain="4915.2 / 8 = 614.4 million complex samples a second. I has its own stream, so that stream carries 614.4 million words, two per beat: 307.2 MHz."
+/>
+
+<NumericAnswer
+  id="c120-dac-words"
+  title="The matching DAC"
+  prompt="You want a DAC stream at the same rate: 4915.2 MSPS, interpolation 8, I/Q, at a stream clock of 307.2 MHz. What do you enter for samples per word?"
+  answer={4}
+  tolerance={0.1}
+  traps={[
+    {value: 2, why: "Two words are one complex sample. At 307.2 MHz that is half the rate you need."},
+    {value: 8, why: "That gives a clock of 153.6 MHz."},
+  ]}
+  explain="4915.2 x 2 / 8 = 1228.8 million words a second on the one stream, and 1228.8 / 307.2 = 4. Two complex samples in each beat, as on the ADC side."
+/>
+
+### Let a script do it
+
+`rfdc_config.py` takes the sample rate, the rate change, the words and the mode, and returns the clock with every legal choice. Legal means: a rate change that exists, 1 to 12 words for an ADC or 16 for a DAC, an even number where I and Q share the stream, and a clock of at most 614 MHz, which is the limit of the converter's interface.
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/rfdc-config
+python3 rfdc_config.py adc 4915.2 16
+```
+
+```text
+ADC at 4915.2 MSPS, rate change 16: 307.2 MSPS complex, 245.76 MHz usable
+2 streams for each converter, 307.2 million words a second on each
+tile PLL from 491.52 MHz: R 1, N 20, M 2, VCO 9830.4 MHz
+  1 words   16 bits   307.200 MHz  1 complex a clock  the tile can make it: fs/16
+  2 words   32 bits   153.600 MHz  2 complex a clock  the tile can make it: fs/32
+  3 words   48 bits   102.400 MHz  3 complex a clock  needs an MMCM
+  4 words   64 bits    76.800 MHz  4 complex a clock  the tile can make it: fs/64
+...
+ 12 words  192 bits    25.600 MHz  12 complex a clock  needs an MMCM
+```
+
+Is the script right? Its test compares it with eleven converter settings from seven published designs, among them the base overlay, AMD's multi-tile overlay and the QICK quantum controller. For each of them it must find the clock that the design's own Tcl file records.
+
+Now choose. Every line carries the same data. **One word at 307.2 MHz** means that your filters and your FFT see one sample per clock, which is the simplest logic there is. Eight words at 38.4 MHz would be easy for timing, and eight times the logic. If you need more bandwidth than one sample per clock can carry, several samples per clock are the only way, and [course 230](../c230-wideband-datapaths/index.md) is about that.
+
+The last column tells you which clock to connect. Where the tile can make it, use `clk_adcX` of the same tile. Anywhere else, make the clock with an MMCM from a tile clock or from the board's RF reference, never from the processor ([module 8](./08-clocks-resets-and-xpm.mdx)).
+
+<Limits id="c120-stream-clock" />
+
+### The tile's PLL
+
+The third line of the output is the tile's own <Term>PLL</Term>. It divides the reference by R, multiplies by N and divides by M. For an ADC tile the <Term>VCO</Term> must be between 8.5 and 13.2 GHz. 4.9152 GHz itself is far too low, so M = 2 puts the VCO at 9.8304 GHz, and N = 9830.4 / 491.52 = 20. All three are whole numbers, or there is no lock.
+
+<NumericAnswer
+  id="c120-tile-pll-n"
+  title="Another sample rate"
+  prompt="You want 4423.68 MSPS from the same 491.52 MHz reference, with R = 1 and M = 2. What is N?"
+  answer={18}
+  tolerance={0.01}
+  traps={[
+    {value: 9, why: "That is the ratio of the sample rate to the reference. The VCO runs M times faster, and N counts up to the VCO."},
+    {value: 20, why: "That is N for 4915.2 MSPS."},
+  ]}
+  explain="The VCO runs at 2 x 4423.68 = 8847.36 MHz, inside 8.5 to 13.2 GHz, and 8847.36 / 491.52 = 18. QICK uses this rate on the 4x2. Its clock chips stay as they are: only the tile changes."
+/>
+
+## The order inside a word
+
+Eight samples arrive at once. Which one is the oldest? AMD's timing figures show it: **the oldest sample is in the lowest bits.** For the base overlay's 128-bit ADC streams and 256-bit DAC stream:
+
+| Bits | 15:0 | 31:16 | 47:32 | 63:48 | ... |
+| --- | --- | --- | --- | --- | --- |
+| `m00_axis` (ADC, I) | I0 | I1 | I2 | I3 | ... I7 |
+| `m01_axis` (ADC, Q) | Q0 | Q1 | Q2 | Q3 | ... Q7 |
+| `s00_axis` (DAC, I and Q) | I0 | Q0 | I1 | Q1 | ... Q7 |
+
+Each word is a signed 16-bit number. The converters have 14 bits, and those sit at the **top** of the word.
+
+This order is also the order of memory. Write the stream to DDR as it is, and NumPy reads `int16` values in time order. So if the order is wrong, somebody turned it around on the way, and it was probably a shift register.
+
+<Plot data={reversedFig} alt="Two spectra over 2457.6 MHz. In the right order there is one line at plus 200 MHz. With the samples reversed inside each word there are eight lines, 307.2 MHz apart, and the strongest is at minus 107 MHz." caption="Simulated: a tone 200 MHz above the NCO, 8 samples in each word, in the right order and with each word reversed." />
+
+<GutCheck
+  id="c120-gut-eight-lines"
+  title="A forest of spurs"
+  ask="You feed one clean tone and get the spectrum with eight lines. Your colleague calls them interleaving spurs of the ADC and starts to read about calibration. Is he on the right track?"
+  call="wrong"
+  callWhy={{
+    believe: "The data sheet puts the interleaving spurs of this ADC 84 to 92 dB below the tone, typically. Here the spurs are stronger than the tone itself.",
+    check: "Measure the distance between the lines first. It is the same everywhere, and it is a number from your own design.",
+  }}
+  reasons={[
+    "The lines are 307.2 MHz apart, exactly the stream clock, so the fault repeats once per word: the samples are in the wrong order inside it",
+    {text: "The ADC is overloaded and makes harmonics", why: "Harmonics of a 1428.8 MHz input fold to places that are not evenly spaced, and a tone that reads −12 dBFS in I/Q samples is at −6 dBFS in the ADC, which overloads nothing."},
+    {text: "The window function is missing", why: "Then the one line would be wider. There would still be one."},
+  ]}
+  reason={0}
+  tell="Evenly spaced lines mean that something happens at a fixed rate, and the spacing is that rate. 307.2 MHz is my stream clock, so once per beat something is out of order. No converter makes spurs at −1 dBc. I would send a counter through the path and read the first word: 7, 6, 5 ... 0 instead of 0, 1, 2."
+>
+
+```text
+none:     +200.0 MHz -12.0 dBFS
+reversed: -107.2 MHz -13.3 dBFS, -414.4 MHz -20.5 dBFS, +200.0 MHz -25.7 dBFS, -721.6 MHz -27.7 dBFS, ...
+```
+
+Simulated with `word_errors.py`. Offsets are from the NCO, and the step between the lines is fs/8 of the 2457.6 MSPS stream.
+
+</GutCheck>
+
+### I and Q are two halves of one sample
+
+On the ADC side, I and Q travel on separate streams, and your logic has to keep them together. Two mistakes are common, and each has its own picture:
+
+<Plot data={iqFig} alt="Two spectra over 2457.6 MHz of a tone at plus 200 MHz. With I and Q swapped there is one line, at minus 200 MHz. With Q one sample late there are two lines: minus 12.3 dBFS at plus 200 MHz and minus 23.9 dBFS at minus 200 MHz." caption="Simulated: the same tone with I and Q swapped, and with Q one sample behind I." />
+
+- **Swapped.** One clean line on the wrong side of the centre. The whole spectrum is mirrored: a tone that should move up moves down. Nothing else looks odd, and that is the danger.
+- **One of them late.** The line is where it should be, and a second one appears at the mirrored place. Its level relative to the tone is tan(πf / rate): −24 dB at 50 MHz from the centre, −12 dB at 200 MHz, and as strong as the tone at a quarter of the stream's sample rate, 614.4 MHz here. Farther out, the image is the stronger of the two.
+
+<GutCheck
+  id="c120-gut-late-q"
+  title="I/Q imbalance?"
+  ask="A tone 200 MHz above the NCO has an image 200 MHz below it, 11.6 dB weaker. Someone suggests a correction for gain and phase imbalance, the kind every analog I/Q receiver needs. Would you write it?"
+  call="wrong"
+  callWhy={{
+    believe: "What would be out of balance? In this receiver one ADC samples the signal, and the mixer behind it is arithmetic.",
+    check: "One more measurement tells you the cause: move the tone to 50 MHz from the centre and look at the image again.",
+  }}
+  reasons={[
+    "I and Q come out of a digital mixer, so they cannot be out of balance; but they can be paired wrongly, one sample apart",
+    {text: "11.6 dB is normal for an uncorrected receiver", why: "Even for a poor analog one, 20 dB would be a bad result. For a digital mixer there should be no image at all."},
+    {text: "The input tone is really two tones", why: "Turn the generator off and both lines go. Move it up, and the image moves down. It is made from the tone."},
+  ]}
+  reason={0}
+  tell="An image from a digital mixer is a bug, not an imperfection. I move the tone towards the centre: if the image drops, it is a delay, because a delay hurts more the faster the signal turns. At 50 MHz I expect −24 dB instead of −12. Then I look for the one register that sits in the Q path and not in the I path."
+>
+
+```text
+late q:   +200.0 MHz -12.3 dBFS, -200.0 MHz -23.9 dBFS
+```
+
+Simulated with `word_errors.py`.
+
+</GutCheck>
+
+<Limits id="c120-image-line" />
+
+### Lab: pack the samples
+
+With one complex sample per clock, a 128-bit DMA needs four of them collected into one beat. `word_pack` does that. The starter's shift goes the wrong way. Correct it:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/stream-words/rtl/word_pack.vhd (the starter)">{packVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="Verilog">
+
+<CodeBlock language="verilog" title="labs/stream-words/rtl/word_pack.v (the starter)">{packV}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/stream-words
+make test HDL=vhdl       # or HDL=v
+python3 word_errors.py   # what each mistake does to a spectrum
+```
+
+The same folder has `iq_join`, finished, which joins an I stream and a Q stream into the order that a DAC and a memory want.
+
+## A converter does not wait
+
+The streams look like AXI4-Stream, and they do not behave like it:
+
+- **An ADC stream ignores TREADY.** If your logic is not ready, the sample is gone, and the next one comes on the next clock.
+- **A DAC stream ignores TVALID.** It takes whatever is on the bus on every clock. If you have nothing to send, send zeros.
+
+So the first block behind an ADC must always be ready, and the last block in front of a DAC must always have data. Everything in this course that touches a converter is built that way.
+
+<GutCheck
+  id="c120-gut-multiples-of-four"
+  title="Every sample is a multiple of four"
+  ask="You bypass mixer and decimation to look at raw samples of one ADC. Not one of them is odd, and none is even 2 away from a multiple of 4. Is this what a working converter delivers?"
+  call="believe"
+  callWhy={{
+    wrong: "How many bits does the converter have, and how many does the word have? Where do the spare ones go?",
+    check: "Nothing to check on the board. Divide the samples by 4 and count the bits that are left.",
+  }}
+  reasons={[
+    "The converter has 14 bits and the word has 16, with the 14 at the top, so the two lowest bits are always zero",
+    {text: "The signal is too weak to reach the low bits", why: "It is the other way round: a weak signal uses the low bits. And these samples reach 3,900."},
+    {text: "The values come from two interleaved converters", why: "Interleaving changes which converter made a sample, not how many bits it has."},
+  ]}
+  reason={0}
+  tell="Sixteen minus fourteen is two, and two empty bits at the bottom make multiples of four. I would be suspicious of the opposite: raw samples of a 14-bit converter with odd values have been through something, a filter or a multiplier. With decimation on, all 16 bits are in use, and the pattern goes away."
+>
+
+```text
+3580, -452, -3896, -1816, 2768, 3432, -864, -3900,
+-1396, 3136, 3224, -1256, -3912, -980, 3332, 2956
+```
+
+Simulated: a 1000 MHz tone at 4915.2 MSPS in 14-bit steps, left-aligned in 16-bit words.
+
+</GutCheck>
+
+## Starting up
+
+Each tile runs a small state machine after configuration. It stops at the first step whose condition is not met, and it tells you which one. That number is the most useful thing to read on a new design:
+
+| State | What the tile is waiting for | What you do |
+| --- | --- | --- |
+| 0 to 5 | Its supplies | Nothing in Vivado helps here |
+| 6 to 10 | A clock at its input, then the lock of its PLL | Set up the clock chips. Compare their frequency with the IP's setting |
+| 11 to 13 | An ADC's first calibration, about 63 ms | Wait. If it stays, look at the input's common-mode voltage |
+| **14** | The end of its AXI4-Stream reset | Release `mX_axis_aresetn` or `sX_axis_aresetn` |
+| 15 | Nothing | It runs |
+
+State 14 surprises people, because everything analog already works. The tile waits for **your** logic. If the reset of its stream comes from a block whose clock does not run, or whose `dcm_locked` is low, the tile stays there for ever.
+
+```bash
+python3 tile_state.py 15 14 15 6       # in labs/rfdc-config: one number for each tile
+```
+
+```text
+tile 0: state 15, done.
+tile 1: state 14, stream reset. Waits for the AXI4-Stream reset of this tile to be released. ...
+tile 2: state 15, done.
+tile 3: state 6, clocks. Waits for a clock at the tile's input, then the lock of the tile's PLL. ...
+```
+
+The number is in register `0x000C` of each tile, and the driver reports it too. These registers run on `s_axi_aclk`, so you can read them even if no converter clock exists.
+
+Read this number, and not only the lock of the PLL. For a tile whose PLL is switched off, the driver's `XRFdc_GetPLLLockStatus` answers "locked" without looking at the lock bit.
+
+<Limits id="c120-tile-state" />
+
+<Parsons
+  id="c120-tile-bringup"
+  title="From bitstream to samples"
+  prompt="Put the bring-up of one ADC tile in order. Two steps do not belong."
+  lines={[
+    "program the LMK04828, then the LMX2594s",
+    "restart the tile",
+    "the tile finds its clock, and its PLL locks",
+    "the ADC calibrates, and clk_adcX runs",
+    "the reset block on clk_adcX releases mX_axis_aresetn",
+    "the tile reports state 15",
+  ]}
+  distractors={[
+    {text: "release mX_axis_aresetn from pl_clk0's reset block", why: "That reset ends on an edge of pl_clk0, at a random moment of the stream clock. Use a reset block on the stream's own clock."},
+    {text: "wait for TVALID before you start the tile", why: "TVALID comes from the tile. It cannot come first."},
+  ]}
+/>
+
+## Build it
+
+In Vivado, with the board files from [module 1](./01-setup.mdx) installed:
+
+1. Create a block design, add **Zynq UltraScale+ MPSoC** and apply the board preset.
+2. Add **Zynq UltraScale+ RF Data Converter**. On the **RF-ADC** tab open tile 224, set both converters to I/Q, decimation 16x, one sample per word, mixer fine, real to I/Q, −1.2288 GHz. Do the same for tile 226.
+3. On the **RF-DAC** tab enable converter 0 of tiles 228 and 230: interpolation 16x, two samples per word, fine mixer, I/Q to real, 1.2288 GHz.
+4. On the **System Clocking** tab set 4.9152 GSPS for the four tiles, turn the PLLs on, choose 491.52 MHz as the reference and 307.2 MHz as Clock Out. Read **Fabric Clock** next to it. It must say 307.2 for all four. If it does not, one of the numbers above is wrong, and this is the moment to find out.
+5. Connect `clk_adc0` to `m0_axis_aclk`, and so on for each tile, with one reset block for each.
+6. Make the analog pins, the four clocks and `sysref_in` external. They have fixed places on the chip, and need no pin constraints.
+
+The same as a script, which then asks the IP for the four clocks and stops if one is not 307.2 MHz:
+
+<details>
+<summary>The block design: <code>labs/rfdc-bd/scripts/rfdc_4x2.tcl</code></summary>
+
+<CodeBlock language="tcl" title="labs/rfdc-bd/scripts/rfdc_4x2.tcl">{bdTcl}</CodeBlock>
+
+</details>
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/rfdc-bd
+make test BOARD_FILES=/path/to/RFSoC4x2-BSP/board_files
+```
+
+This script has not been run in Vivado yet. What was checked: each parameter name appears in the Tcl of a published design, and each value is the one that `rfdc_config.py` gives.
+
+<Ask id="c120-ask-rfdc-clock" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/rfdc-config` and in `labs/stream-words`.
+- [ ] You can work out the stream clock for any rate, decimation and word count, for an ADC and for a DAC, without the script.
+- [ ] You can name the IP's parameters for the connector ADC_A.
+- [ ] In Vivado, the Fabric Clock field agrees with your number before you connect anything.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The Fabric Clock is twice or half what you expect | Samples per word, or I and Q counted wrongly | One stream or two? Work it out again |
+| The IP does not accept the reference clock | No whole-number setting of the tile's PLL | `rfdc_config.py` with `--ref` |
+| Evenly spaced lines around a tone | Samples in the wrong order in the word | The spacing is the rate of the fault |
+| The spectrum is mirrored | I and Q swapped, or the NCO has the wrong sign | Move the tone up and watch which way it goes |
+| An image that grows away from the centre | I and Q one clock apart | Compare the two paths register by register |
+| A tile stays at state 6 | No clock, or not the one you typed | [Module 10](./10-clock-chips-and-sysref.mdx) |
+| A tile stays at state 14 | Its stream reset is never released | [Module 8](./08-clocks-resets-and-xpm.mdx) |
+| The FIFO overflow interrupt comes up again and again | The stream clock is not locked to the sample clock | Use the tile's own clock |
+
+## What to remember
+
+- Stream clock = sample rate × k / decimation / samples per word. k is 2 only where I and Q share a stream.
+- On a dual ADC tile, I and Q have a stream each. On a DAC they share one.
+- The oldest sample is in the lowest bits. I comes before Q.
+- An ADC ignores TREADY, and a DAC ignores TVALID.
+- A tile that does not start says what it waits for. 6 is a clock, 14 is your reset.
+
+<Sources
+  from={{}}
+  note={<>AMD PG269 v2.6, <i>Zynq UltraScale+ RFSoC RF Data Converter</i> (IP settings and parameters, interface data formats and rates, start-up sequence, PLL, streams without TREADY and TVALID). The order of samples in a word is from the timing figures of PG269. AMD DS926 (614 MHz interface limit, tile clock inputs). Parameter names and values: <code>base.tcl</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>, and the files named in <code>labs/rfdc-config/public_designs.csv</code>. Codes of the mixer and data-type parameters: <code>rfdc.py</code> in CASPER's <a href="https://github.com/casper-astro/mlib_devel">mlib_devel</a>. Connectors: Real Digital RFSoC 4x2 Reference Manual Rev A6. Polarity: the notebook in AMD's <a href="https://github.com/Xilinx/RFSoC-MTS">RFSoC-MTS</a>, and Strathclyde's <a href="https://github.com/strath-sdr/rfsoc_mts">rfsoc_mts</a>.</>}
+/>
+
+<details>
+<summary>The calculator: <code>labs/rfdc-config/rfdc_config.py</code></summary>
+
+<CodeBlock language="python" title="labs/rfdc-config/rfdc_config.py">{configPy}</CodeBlock>
+
+</details>

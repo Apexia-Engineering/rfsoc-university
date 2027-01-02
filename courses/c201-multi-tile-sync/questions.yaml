@@ -1,0 +1,94 @@
+# Interview questions for 201. Shown in the lessons with <Ask>, and collected on the interview page.
+- id: c201-ask-why-skew
+  level: new-grad
+  question: Two ADC channels on one chip share a reference clock, yet the phase between them is different after every power-up. How can that be?
+  answer: >-
+    Sharing a reference makes them run at the same rate, not start at the same moment. Each converter tile has
+    its own clock dividers and its own FIFO into the logic. A divide-by-8 can start at any of eight places, and a
+    FIFO's read and write sides leave reset at slightly different times, so each start leaves a different whole
+    number of samples between the tiles. Within one run it is constant, which is why it looks calibrated. To fix
+    it, restart the dividers of all tiles on a common edge, SYSREF, then measure and equalize the FIFO delays.
+  weak: Says "clock skew" or "jitter". Skew is the same every time, and jitter would not hold still within a run.
+  follow: What would you see if the two channels were in the same tile?
+  lesson: c201-multi-tile-sync/why-tiles-start-unaligned
+- id: c201-ask-sysref-synchronizer
+  level: engineer
+  question: A SYSREF input sometimes violates setup at the flip-flop that captures it. A colleague adds two more synchronizer stages. Is the problem solved?
+  answer: >-
+    No. A synchronizer deals with metastability: it gives an undecided output time to settle. The problem here
+    is which clock edge counts as the one that saw SYSREF, and that is decided in the first flip-flop. After
+    any number of stages the edge still appears on one of two clocks, depending on the board, the temperature
+    and the day. Everything timed from SYSREF then moves by one fabric clock. The fix is to change when SYSREF
+    arrives, with the clock chip's delay or the PL clock's phase, until setup and hold are both met with
+    margin, then to constrain the input so that every build is checked.
+  weak: Talks about MTBF and stops there, as if a clean output were a correct one.
+  follow: Why is the same synchronizer perfectly good for a push button?
+  lesson: c201-multi-tile-sync/sysref-and-pl-sysref
+- id: c201-ask-mts-steps
+  level: senior
+  question: Multi-tile sync on an RFSoC returns success, but one channel group is still one sample off, the same after every restart. Walk me through what the driver did and where a one-sample error could survive it.
+  answer: >-
+    The driver first scans a 128-tap delay in each tile to catch SYSREF far from its edge, then restarts the
+    clock dividers on a SYSREF edge, then measures each FIFO with a tagged sample and pads the early tiles.
+    Each step trusts the one before. If one tile chose the neighbouring scan window, it catches SYSREF one
+    sample clock early or late, restarts its dividers there, and tags its sample there. Its FIFO measurement is
+    then consistent with its own wrong idea of time, so the latencies match and the code is 0. I would compare
+    the chosen codes across tiles, start from a fresh configuration, and confirm with a shared tone. If the
+    codes agree, the sample is outside the tiles, such as in the logic behind the FIFO.
+  weak: Blames the FIFO alone, or says it cannot happen because the driver reported success.
+  follow: And if the error were exactly eight samples instead of one?
+  lesson: c201-multi-tile-sync/mts-ip-and-driver
+- id: c201-ask-prove-alignment
+  level: engineer
+  question: A colleague says an eight-channel receiver is synchronized, because a sine wave looks aligned in all channels on a plot. What would you ask for before you believe it?
+  answer: >-
+    First the frequency of the sine, because a tone cannot show a slip of a whole period, and a slip of whole
+    FIFO words is the likely fault. I would ask for several tones or a wideband signal, with skew computed from
+    the slope of phase against frequency, and the intercept at 0 Hz to rule out an inverted input or an NCO
+    phase. Then an error bar: the noise limit from samples and SNR, and the change when a cable is reseated.
+    Last, repeats over power cycles, not over captures, because one run only shows one start. Thirty clean
+    starts allow a claim of fewer than ten percent bad ones, three hundred of fewer than one percent.
+  weak: Asks for a longer capture or a higher sample rate, which does not help with either problem.
+  follow: The residual skew is a constant 14 ps. Is that a sync failure?
+  lesson: c201-multi-tile-sync/measuring-alignment
+- id: c201-ask-loopback-proof
+  level: senior
+  question: The DAC-to-ADC loopback delay of your board is identical over 500 power cycles. Have you proved deterministic latency?
+  answer: >-
+    Only for the loop. If the DAC and ADC groups both take their timing from one captured PL SYSREF, an error
+    in that capture shortens one path and lengthens the other by the same amount, so the sum stays constant
+    while each half moves by a fabric clock. The loop also cannot show skew shared by a DAC tile and its ADC
+    tile with opposite signs. For a claim about either half I need a reference outside the loop: a second
+    board, a scope triggered from the clock chip's SYSREF, or a pulse that the logic sends out at a known
+    SYSREF edge. The 500 clean cycles do prove something useful: the sum jumps on fewer than about 0.6 percent
+    of starts.
+  weak: Says yes, or asks for more power cycles of the same test.
+  follow: For which systems is the loop alone good enough?
+  lesson: c201-multi-tile-sync/dac-multi-tile-sync
+- id: c201-ask-reference-design
+  level: engineer
+  question: You inherit a multi-tile sync reference design that works at 4000 MSPS. Your product needs a different sample rate and twice as much decimation. What do you check before you build?
+  answer: >-
+    First the clock plan on paper. SYSREF must divide the new sample rate over 16 and the new fabric clock, and
+    stay under 10 MHz. The tile PLL must reach the new rate from the reference with whole-number dividers, and
+    the clock chip must be able to make all of it from one oscillator. Then the size of a word, because it sets
+    the steps of the target latency. Then the PL SYSREF capture: a new fabric clock means new setup and hold, so
+    I read that path's timing by name instead of trusting the summary. Last, the repeatability test from
+    scratch, with a record. The old one says nothing about the new clocks.
+  weak: Changes the numbers in the IP, sees that timing is met and the driver returns success, and calls it done.
+  follow: Timing is met everywhere. Why do you still look at the SYSREF path?
+  lesson: c201-multi-tile-sync/open-mts-example
+- id: c201-ask-acceptance-test
+  level: senior
+  question: Write the acceptance test for channel alignment of a 16-channel receiver built on an RFSoC. What do you measure, what are the limits, and how many runs do you ask for?
+  answer: >-
+    One wideband source through a splitter to all tiles, so that only the receiver and the cables are in the
+    result. Limits come first. Zero whole samples of skew on every run, because that is what sync promises. A
+    fixed rest that fits the cable tolerance, and a run-to-run spread near the noise limit for the level used.
+    The same latency on every run, if anything downstream counts on time. Runs are counted by kind of restart,
+    with power cycles as the one that matters, and the number follows from the claim. 30 clean starts show
+    fewer than ten percent bad ones, 300 fewer than one percent. Every run logs status, latencies, codes, skew
+    and temperature, so a rare failure leaves evidence. I would end with what was not tested.
+  weak: Describes one good capture, or gives a number of runs without saying what it proves.
+  follow: One run in 200 shows a jump of one fabric clock. Does the unit pass?
+  lesson: c201-multi-tile-sync/lab-align-zcu216

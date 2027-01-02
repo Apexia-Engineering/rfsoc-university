@@ -1,0 +1,362 @@
+---
+title: "Super sample rate processing"
+sidebar_label: "10. Super sample rate"
+sidebar_position: 10
+description: Process several samples in every clock, keep their order straight, build an NCO and an FIR that do it, and recognize the spectrum of a design with its lanes mixed up.
+tools: [ghdl, iverilog, cocotb]
+weight: useful
+matters: RFSoC converters run many times faster than the fabric, so nearly every block next to them handles several samples per clock, and lane order is where those designs go wrong first.
+engineer_review: pending
+image: /img/social/f4.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import firsv from '!!raw-loader!./labs/ssr/rtl/ssr_fir.sv';
+import firvhd from '!!raw-loader!./labs/ssr/rtl/ssr_fir.vhd';
+import ssrpy from '!!raw-loader!./labs/ssr/ssr.py';
+import delayPuzzle from './exercises/ssr-delay.wave.json';
+import reversed from './figures/m10-lanes-reversed.json';
+import sensitivity from './figures/m10-lane-sensitivity.json';
+
+By the end of this module you can write an NCO and an FIR filter that take 2, 4 or 8 samples on every clock, prove they give exactly the samples a one-at-a-time version gives, and look at a spectrum full of strange lines and say "the lanes are in the wrong order", with the reason.
+
+**You need:** [module 9](./09-pipelining.mdx) for the multiplier budget, the NCO module of this course, and Python with NumPy.
+
+## Why several samples per clock
+
+The RF-ADC on an RFSoC 4x2 takes 4915.2 million samples a second. The fabric in this course runs at 307.2 MHz. Divide: **16 samples arrive in every clock.** With the mixer and decimate-by-2 in the PYNQ base overlay it is a complex stream at 2457.6 MSPS, and 8 complex samples arrive in every clock.
+
+You cannot process them one after another, because there is no faster clock to do it with. So you process all of them at once. This is called **super sample rate**, or <Term>SSR</Term>: a block with "SSR 8" takes 8 samples and gives 8 samples on every clock. Each of the 8 positions in the word is a **<Term>lane</Term>**.
+
+Nothing about the mathematics changes. The output must be the same list of numbers, in the same order, as the plain version gives. Everything hard about SSR is bookkeeping.
+
+## The word, and who is oldest
+
+Number the samples in the order they were taken: 0, 1, 2 and so on. With $L$ lanes, word $n$ holds samples $nL$ to $nL + L - 1$, and lane $k$ holds sample $nL + k$.
+
+Which bits are lane 0? On RFSoC, **the oldest sample of a word sits in the lowest bits**. With 16-bit samples:
+
+| Bits of the word | 127:112 | 111:96 | ... | 31:16 | 15:0 |
+| --- | --- | --- | --- | --- | --- |
+| Lane | 7 | 6 | ... | 1 | 0 |
+| Word 0 holds sample | 7 | 6 | ... | 1 | 0 |
+| Word 1 holds sample | 15 | 14 | ... | 9 | 8 |
+
+This order is not universal, and that is where mistakes start:
+
+- The RF data converter core puts the newest sample in the top bits.
+- CASPER's DSP blocks want the oldest sample in the top bits. CASPER designs for RFSoC therefore put a "munge" block right after the converter, which does nothing but reverse the lanes.
+- A DMA writes the lowest byte of a stream to the lowest address. So with the oldest sample in the lowest bits, the samples land in memory in time order, and `np.frombuffer` reads them correctly with no further work.
+
+$I$ and $Q$ add a second question. On the 4x2 the base overlay's converter core delivers $I$ and $Q$ of one ADC as two separate streams. A DAC takes them in one stream, with $I$ in the even positions and $Q$ in the odd ones. Look this up for every interface. Do not guess from the one you used last.
+
+<NumericAnswer
+  id="f4-ssr-which-bits"
+  title="Find sample 83"
+  prompt="A stream carries 8 samples of 16 bits per clock, oldest in the lowest bits. Sample 0 is in the first word, word 0. What is the lowest bit number of sample 83 inside its word?"
+  answer={48}
+  tolerance={0.1}
+  unit="(bit number)"
+  traps={[
+    {value: 64, why: "That is the lane with the samples numbered from the other end. 83 = 10 × 8 + 3, so it is lane 3 from the bottom."},
+    {value: 1328, why: "83 × 16 is its position in the whole stream. Take off the 10 words before it."},
+    {value: 32, why: "Count lanes from 0: sample 80 is lane 0, 81 is lane 1, 82 is lane 2, 83 is lane 3."},
+  ]}
+  explain="83 = 10 × 8 + 3: word 10, lane 3, bits 63 down to 48."
+/>
+
+## Delay by one sample
+
+Every filter is made of delays, so start there. With one sample per clock, a delay of one sample is one register. With four, a register delays by *four* samples. To delay by one, you move each sample up a lane, and the one that falls off the end goes to the next word.
+
+<WaveDraw puzzle={delayPuzzle} />
+
+Everything else in this module is that picture, used more than once.
+
+## An FIR with L lanes
+
+Start from the filter you know, $y[m] = \sum_i h[i]\,x[m-i]$, and write the output index as $m = nL + k$:
+
+$$
+y[nL + k] = \sum_{i=0}^{N-1} h[i]\; x[nL + k - i]
+$$
+
+In clock $n$ you must produce this for all $k$ from 0 to $L-1$. Look at which inputs you need. Lane $L-1$ uses samples up to the newest one, $nL + L - 1$. Lane 0 reaches furthest back, to $nL - (N-1)$. Together they use $N + L - 1$ samples in a row: this word, and the last $N - 1$ samples before it. Keep those in a window of registers that slides by $L$ on every clock:
+
+```text
+window index   0 ............ N-2 | N-1      N ............ N+L-2
+               N-1 older samples  | lane 0   lane 1 ....... lane L-1
+                                    (the newest word)
+```
+
+Lane $k$'s own sample is at index $N - 1 + k$, and the sample $i$ places older is at $N - 1 + k - i$. That single expression is the whole filter.
+
+The classic mistake is to treat each lane as a stream of its own and give it its own filter. Lane 0 would then filter samples 0, 8, 16 and so on, which are not neighbours. A filter that works on them one by one is a filter at one eighth of the rate, eight times over.
+
+### What it costs
+
+Every lane needs $N$ products, and there are $L$ lanes, so an SSR filter takes $N \times L$ multipliers. This is what the open-source Yosys synthesizer finds for the lab's 16-tap filter:
+
+```text
+1 samples per clock: 16 DSP48E2
+2 samples per clock: 32 DSP48E2
+4 samples per clock: 64 DSP48E2
+8 samples per clock: 128 DSP48E2
+```
+
+That is not waste. The budget formula of module 9 gives the same number: 16 products × 2457.6 MSPS / 307.2 MHz = 128. You pay for products per second, whatever shape they come in. Symmetry still halves it.
+
+But there is one large saving, and you should look for it first. If the filter is followed by a decimation by $L$, you keep only one output per clock, so you compute only that one: $N$ multipliers in place of $N \times L$. The result even comes out at one sample per clock, and everything after it is ordinary again. This is the <Term>polyphase</Term> decimator of [module 4](./04-multirate.mdx), seen from the SSR side. **So decimate as early as the signal allows**, and keep the SSR part of a design short.
+
+<NumericAnswer
+  id="f4-ssr-decimate-early"
+  title="The cheapest first filter"
+  prompt="A real 4915.2 MSPS stream arrives as 16 samples per clock. A 64-tap symmetric filter decimates it by 16. How many multipliers does it need if it computes only the outputs it keeps, and uses symmetry?"
+  answer={32}
+  tolerance={0.1}
+  unit="multipliers"
+  traps={[
+    {value: 1024, why: "That computes all 16 outputs of every clock and then throws 15 of them away."},
+    {value: 512, why: "That uses symmetry but still computes 16 outputs per clock. Only one of them is kept."},
+    {value: 64, why: "One output per clock, but without symmetry. Two taps share each coefficient."},
+  ]}
+  explain="One output per clock × 64 products, halved by symmetry: 32. The filter still sees every input sample, because its window slides by 16 on every clock."
+/>
+
+<GutCheck
+  id="f4-gut-ssr-128"
+  title="128 multipliers for 16 taps"
+  call="believe"
+  callWhy={{
+    check: "Do the budget: products per result, times results per second, over the clock.",
+    wrong: "It would be wrong for one sample per clock. How many samples does this filter take per clock?",
+  }}
+  reasons={[
+    "Eight outputs per clock, each a sum of 16 products, is 128 products per clock",
+    {text: "The tool added spare multipliers to meet timing", why: "Synthesis tools do not do that with whole multipliers."},
+    {text: "Each multiplier is too narrow, so the tool uses eight of them per product", why: "A 16 by 16 product fits in one slice with room to spare."},
+  ]}
+  reason={0}
+  tell="16 × 8 = 128, so the tool built what was asked for. The engineer's next question is a different one: does this filter need to put out all eight samples? If a decimation follows, it does not, and the answer is 16."
+>
+
+A synthesis report for a 16-tap FIR filter, without coefficient symmetry, at 8 samples per clock:
+
+```text
+DSP48E2    128
+```
+
+</GutCheck>
+
+## An NCO with L lanes
+
+Sample $m$ of an oscillator has phase $m \cdot \text{inc}$. With $m = nL + k$ that splits into two parts:
+
+$$
+\text{phase} = \underbrace{nL \cdot \text{inc}}_{\text{the same for the whole word}} + \underbrace{k \cdot \text{inc}}_{\text{a fixed offset per lane}}
+$$
+
+So there is one accumulator, and it steps by $L \cdot \text{inc}$ on every clock. Each lane adds its own constant, $k \cdot \text{inc}$. Everything is modulo a full turn, so the multiplications simply wrap, as they should. Then each lane reads its own sine table, or its own port of a shared one. Those tables are what an SSR oscillator costs: eight lanes of sine and cosine need sixteen read ports.
+
+<NumericAnswer
+  id="f4-ssr-nco-step"
+  title="How far does the phase move per clock?"
+  prompt="An NCO runs at 600 MHz in a 2457.6 MSPS stream with 8 samples per clock. By how many turns does the phase of lane 0 move from one clock to the next, after you drop whole turns? Give a number between 0 and 1."
+  answer={0.953125}
+  tolerance={0.001}
+  unit="turns"
+  traps={[
+    {value: 0.24414, why: "That is the step per sample. Eight samples pass in one clock."},
+    {value: 1.953125, why: "Right, but drop the whole turn. The accumulator does that by itself when it wraps."},
+    {value: 0.046875, why: "That is the distance to the next whole turn, 1 − 0.953. The phase moves forward by 0.953."},
+  ]}
+  explain="600 / 2457.6 = 0.24414 turns per sample, and 8 × 0.24414 = 1.953125 turns per clock, which is 0.953125 after the whole turn is dropped. In a 32-bit accumulator that is 8 × inc, with the top bits falling off."
+/>
+
+Forget the lane offsets, and all eight lanes get the phase of lane 0. The oscillator then stands still for 8 samples and jumps. Ask that one for 600 MHz in this stream and its strongest line comes out at −14.4 MHz, because $600 - 614.4 = -14.4$: a staircase that steps every 8 samples cannot tell the two apart.
+
+Mixers, adders, rounding and saturation have no memory, so they need no thought: build one per lane. What resists is anything with a **loop**. An accumulator that must add 8 samples per clock has to add all of them to its own last value within one clock, and hand 8 different running sums to the next stage. It can be done, but it grows quickly. This is the second reason the first decimation is done with FIR filters, in the converter's hard blocks or in the fabric, and the recursive CIC comes after it.
+
+## What mixed-up lanes look like
+
+Sooner or later you will have a design in which the lanes are in the wrong order. A word was built backwards, two lanes were swapped in a port map, one lane has an extra register. You will meet it as a spectrum. Here is how to read it.
+
+Suppose your design's lane $k$ holds what was sent on lane $p_k$. Then sample $n$ of what you process is really sample $n + d$, where $d = p_k - k$ depends only on the lane, $n \bmod L$. Send a tone $e^{j\omega n}$, and you get
+
+$$
+e^{j\omega (n + d)} = e^{j\omega n} \cdot e^{j\omega d}
+$$
+
+The second factor repeats every $L$ samples. A factor that repeats every $L$ samples is a mixer with lines at the multiples of $f_s/L$. So the tone appears at
+
+$$
+f + m\,\frac{f_s}{L}, \qquad m = 0, 1, \dots, L-1
+$$
+
+**And $f_s/L$ is the fabric clock.** Mixed-up lanes make copies of every signal, spaced by exactly the fabric clock. That is the signature, and it does not matter which lanes or how. The strengths of the lines are the Fourier coefficients of $e^{j\omega d}$, and `labs/ssr/ssr.py` computes them.
+
+```bash
+cd ~/rfsoc-university/courses/f4-dsp-for-fpgas/labs/ssr
+python3 ssr.py --order 1,0,2,3,4,5,6,7
+```
+
+```text
+tone sent at +600.0 MHz, -6.0 dBFS; lanes read in the order 1,0,2,3,4,5,6,7
+  +600.0 MHz   predicted   -8.4 dBFS   measured   -8.4 dBFS
+ +1214.4 MHz   predicted  -15.2 dBFS   measured  -15.2 dBFS
+  -936.0 MHz   predicted  -15.8 dBFS   measured  -15.8 dBFS
+  +907.2 MHz   predicted  -15.9 dBFS   measured  -16.0 dBFS
+  -628.8 MHz   predicted  -18.0 dBFS   measured  -18.0 dBFS
+  -321.6 MHz   predicted  -23.2 dBFS   measured  -23.2 dBFS
+  +292.8 MHz   predicted  -23.9 dBFS   measured  -23.9 dBFS
+   -14.4 MHz   predicted  -49.9 dBFS   measured  -49.9 dBFS
+```
+
+One pair of lanes swapped, and the tone has seven companions, the strongest only 7 dB down.
+
+<GutCheck
+  id="f4-gut-lanes-reversed"
+  title="A mirrored spectrum, nearly"
+  call="wrong"
+  callWhy={{
+    believe: "One tone was sent. Count the lines.",
+    check: "Seven extra lines at equal spacing, a few tens of decibels down, are not a measurement problem. Something in the design makes them.",
+  }}
+  reasons={[
+    "The lines are spaced by exactly the 307.2 MHz fabric clock: the lanes of each word are in the wrong order",
+    {text: "I and Q are swapped", why: "That would put a single line at exactly −600 MHz. The strongest one is at −628.8, and it has companions."},
+    {text: "The ADC's interleaving spurs are badly calibrated", why: "An 8-way interleaved ADC at 4915.2 MSPS makes images spaced by 614.4 MHz, twice this spacing, and they are far weaker."},
+  ]}
+  reason={0}
+  tell="Measure the spacing first. −628.8, −321.6, −14.4, 292.8, 600: every step is 307.2 MHz, which is the fabric clock, so the fault repeats once per word. The strongest line sits near −600 because reading each word backwards makes time run backwards inside it. But from word to word time still runs forwards, so the line can only sit on the grid, at 600 − 4 × 307.2 = −628.8. The ten-second check is to plot the first 32 samples of a slow tone: you will see a staircase of eight samples that each run the wrong way."
+>
+
+A single complex tone at +600 MHz, −6 dBFS, goes into a design that takes 8 samples per clock at 307.2 MHz. This is the spectrum of its output.
+
+<Plot data={reversed} alt="Spectrum with its strongest line at minus 628.8 MHz and minus 6 dBFS, and seven weaker lines between minus 25 and minus 35 dBFS, spaced by 307.2 MHz, one of them at the 600 MHz where the tone was sent." caption="Simulated, 4096 samples." />
+
+</GutCheck>
+
+### Low frequencies hide it
+
+If the signal hardly changes from one sample to the next, swapping two neighbours hardly matters. So the wrong lines fade as the tone goes down in frequency: 6 dB for every halving.
+
+<Plot data={sensitivity} alt="Level of the strongest wrong line against tone frequency. With two lanes swapped it rises from minus 64 dB at 1 MHz to minus 6 dB at 1000 MHz. With all lanes reversed it rises from minus 43 dB at 1 MHz to 0 dB at 150 MHz and stays within a few dB of that." caption="A test near 0 Hz does not test the lane order. Use a tone well away from the centre." />
+
+There is a second blind spot. If one lane is late by a whole word, its phase error is $8\omega$. For a tone at any multiple of the fabric clock that is a whole number of turns, and the error vanishes. So do not test at 307.2 or 614.4 MHz either. Use a frequency with no simple relation to the clock.<FieldNote>Round numbers are bad test frequencies all through DSP. They hit table entries exactly, land on FFT bins, repeat after a few samples and hide truncation, lane and overflow errors. Testing at 601.3 MHz costs nothing and finds more.</FieldNote>
+
+<GutCheck
+  id="f4-gut-slow-tone"
+  title="SFDR test: pass"
+  call="check"
+  callWhy={{
+    believe: "The number is real. Look at where the test tone was.",
+    wrong: "The report is honest: it measured what it says. Ask what this test can see.",
+  }}
+  reasons={[
+    "At 1.2 MHz the signal hardly changes between samples, so even swapped lanes give only weak lines",
+    {text: "62 dB is too good for a 16-bit design", why: "16 bits allow far better than that. 62 dB is on the poor side for pure arithmetic."},
+    {text: "SFDR must be measured at full scale", why: "The level is fine. Lines from lane errors follow the tone's level, so their distance from it does not change."},
+  ]}
+  reason={0}
+  tell="Two things bother an experienced engineer: a test tone at 0.05 % of the sample rate, and 62 dB from a block whose rounding should allow more than 90. This design has lanes 0 and 1 swapped. At 1.2 MHz the worst line is 62 dB down. At 600 MHz it is 7 dB down. Ask for the same test at 600."
+>
+
+An 8-lane block for a 2457.6 MSPS complex stream is signed off with this line:
+
+```text
+tone +1.2 MHz, -6.0 dBFS: SFDR 62.1 dB, limit 55 dB: PASS
+```
+
+</GutCheck>
+
+<Limits id="f4-lane-line" />
+
+## Lab: the phase and the filter
+
+`labs/ssr` has two blocks to finish, each in SystemVerilog and VHDL, and each with the number of lanes as a parameter.
+
+1. **`ssr_phase`**: two lines are wrong in the starter. How far does the phase move in one word, and how far ahead of lane 0 is lane $k$?
+2. **`ssr_fir`**: slide the window by a word, put the new samples in, oldest first, and pick the right entry of the window for each product.
+
+```bash
+make test HDL=verilog      # or HDL=vhdl
+```
+
+The same test runs at 2, 4 and 8 lanes. It packs a stream into words, leaves gaps, unpacks the result and compares it with the one-at-a-time filter in Python, sample by sample. When something is wrong it tells you which lanes are affected. That is the most useful thing a test for SSR code can say:
+
+```text
+159 of 160 samples differ, all in lanes [0, 1, 2, 3]; the first is sample 1 (word 0, lane 1): got 0, expected 795783621
+```
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="SystemVerilog" default>
+
+<CodeBlock language="verilog" title="rtl/ssr_fir.sv, the starter">{firsv}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="rtl/ssr_fir.vhd, the starter">{firvhd}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+<Parsons
+  id="f4-ssr-unpack-order"
+  title="From words back to samples"
+  prompt="A capture arrives as a list of 128-bit integers, 8 samples each, oldest in the lowest bits. Turn it into signed samples in time order. Two lines do not belong."
+  lines={[
+    "out = []",
+    "for w in words:",
+    "    for k in range(8):",
+    "        v = (w >> (16 * k)) & 0xFFFF",
+    "        out.append(v - 65536 if v >= 32768 else v)",
+  ]}
+  distractors={[
+    {text: "    for k in reversed(range(8)):", why: "That reads the newest sample first, so every group of 8 runs backwards."},
+    {text: "        v = (w >> k) & 0xFFFF", why: "That shifts by k bits, not by k samples."},
+  ]}
+  explain="Words in the outer loop, lanes in the inner one, lowest bits first. Then turn the 16-bit pattern into a signed number."
+/>
+
+<details>
+<summary>The lane tool: <code>labs/ssr/ssr.py</code></summary>
+
+<CodeBlock language="python" title="labs/ssr/ssr.py">{ssrpy}</CodeBlock>
+
+</details>
+
+<Ask id="f4-ask-ssr" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/ssr` at 2, 4 and 8 lanes.
+- [ ] You ran `ssr.py --order 7,6,5,4,3,2,1,0` at 600 MHz and at 1.2 MHz, and can explain why the second looks almost healthy.
+- [ ] For an interface you use, you can say which bits hold the oldest sample, and where you read it.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Lines spaced by the fabric clock | Lanes reversed, swapped, or one of them late | Send a ramp, or a single non-zero sample, and read the lanes directly |
+| Only the first lanes of each word are wrong | The samples of the word before are missing or from the wrong word | Lane 0 reaches furthest back: check what slides into the window |
+| The filter works for a slow signal and fails for noise | Each lane is filtered on its own | Use one window for all lanes |
+| An NCO gives its strongest line far from where you set it | All lanes have the same phase, or the word step is one `inc` and not `L` times `inc` | Compare lane 1 of word 0 with `inc`, and lane 0 of word 1 with `L × inc` |
+| The same design works at SSR 4 and fails at SSR 8 | A lane count is written as a number somewhere | Search for the number, and make it the parameter |
+
+## What to remember
+
+- Samples per clock = sample rate / clock. SSR changes the bookkeeping, never the answer.
+- On RFSoC the oldest sample is in the lowest bits. Other toolflows do it the other way round. Write the order down at every interface.
+- An FIR with $N$ taps and $L$ lanes needs one window of $N + L - 1$ samples and $N \times L$ multipliers. Decimate first and it is only $N$.
+- An NCO steps $L \times$ `inc` per word and adds $k \times$ `inc` in lane $k$.
+- Copies of a signal spaced by exactly the fabric clock mean mixed-up lanes.
+- Test lane order with a fast tone at an odd frequency, or with noise against a serial model. A slow tone sees nothing.
+
+<Sources
+  from={{}}
+  note={<>AMD PG269 (AXI4-Stream data interface of the RF-ADC and RF-DAC, and interleaving factors). The CASPER RFSoC spectrometer tutorial in <a href="https://github.com/casper-astro/tutorials_devel">tutorials_devel</a> (the converter's sample order, and the munge block). The PYNQ base overlay for the RFSoC 4x2 in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (separate I and Q streams from the ADCs). K. K. Parhi, <i>VLSI Digital Signal Processing Systems</i>, Wiley, 1999 (parallel FIR filters). P. P. Vaidyanathan, <i>Multirate Systems and Filter Banks</i>, Prentice Hall, 1993 (polyphase decimation).</>}
+/>

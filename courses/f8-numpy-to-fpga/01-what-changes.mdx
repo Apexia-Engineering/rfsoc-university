@@ -1,0 +1,287 @@
+---
+title: "What changes when Python becomes hardware"
+sidebar_label: "1. What changes"
+sidebar_position: 1
+description: Decide whether a filter needs an FPGA at all, turn an array operation into one that takes a sample at a time, and see why two lines that run in order in Python happen together in a circuit.
+tools: [python, pytest]
+weight: core
+matters: Most failed ports go wrong here, before any HDL is written. Someone moves code that needed the whole recording into a circuit that only ever sees one sample.
+engineer_review: pending
+image: /img/social/f8.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import delayPuzzle from './exercises/delay-line.wave.json';
+import blockEdges from './figures/block-edges.json';
+import smoothPy from '!!raw-loader!./labs/first-port/smooth_numpy.py';
+
+By the end of this module you can read a piece of NumPy signal processing and say which lines can run on a live stream, what each one has to remember, and how many multipliers it would take. You will also have rewritten a filter the way hardware sees it: one sample in, one sample out, and a small memory in between.
+
+**You need:** Python and the virtual environment from [S1 module 4](../s1-free-sim-tools/04-python-and-cocotb.mdx). No HDL yet. If you have ported Python to C on a microcontroller, you already know half of this page, and the other half is the part that surprises C programmers.
+
+## First, do you need an FPGA?
+
+An FPGA port is a good deal more work than a C port, so count before you start. A filter with $N$ <Term>taps</Term> does $N$ multiplications for every sample, and at a sample rate $f_s$ that is
+
+$$
+\text{multiplies per second} = N \cdot f_s
+$$
+
+Complex samples through real taps need two, one for I and one for Q. Now compare with what the processor could do on its best day. A good starting ceiling for a small DSP-capable microcontroller is one multiply-accumulate per clock. The lab has a calculator:
+
+```bash
+cd ~/rfsoc-university/courses/f8-numpy-to-fpga/labs/first-port
+python3 budget.py --rate 1e6 --taps 64 --cpu 168e6
+```
+
+```text
+needed           64.0 million multiplies per second
+processor       168.0 million at best, so 38 % of it; 168.0 clocks per sample
+FPGA                1 multipliers at 300 MHz, 1 sample(s) per clock
+```
+
+At 1 MSPS a 168 MHz microcontroller has a chance. At 10 MSPS it needs 381 % of a clock it does not have, and no compiler flag will find the rest. <FieldNote>Why is one per clock a fair ceiling? An Arm Cortex-M4 can do two 16-bit multiply-accumulates in a single-cycle `SMLAD`, but the samples and the taps have to be loaded first, and a load costs at least a clock. Compute one output at a time, and two loads and one `SMLAD` make 3 clocks for 2 taps: 0.67 per clock. Arm's own library does better. It computes four outputs side by side, so that each load is used several times, and its inner loop needs 8 `SMLAD`, 4 loads and 3 instructions that repack halves for 16 multiply-accumulates. That is 15 clocks at the very best, or 1.07 per clock, before any loop overhead.</FieldNote>
+
+<Limits id="f8-cpu-load" />
+
+<NumericAnswer
+  id="f8-multiplies"
+  title="Count the multiplies"
+  prompt="A spectrum monitor filters complex samples at 20 MSPS with 48 real taps. How many million real multiplies per second is that?"
+  answer={1920}
+  tolerance={1}
+  unit="million per second"
+  traps={[
+    {value: 960, why: "That counts only I. Q needs its own 48 multiplies for every sample."},
+    {value: 3840, why: "That is for complex taps with complex samples. These taps are real, so each one multiplies I once and Q once."},
+  ]}
+  explain="20 million samples × 48 taps × 2 = 1920 million. At 300 MHz that is 6.4 multipliers' worth of work, so 7 if you could share them perfectly. A microcontroller is out of the question; a desktop core is not."
+/>
+
+If the processor wins, use the processor. If it loses by a factor of ten or more, or if the samples come from a converter that will not wait, read on.
+
+## Three things that change
+
+| In NumPy | In hardware | What goes wrong if you forget |
+| --- | --- | --- |
+| The whole recording is in memory | One sample arrives per clock, and it is gone on the next | Code that looks ahead, or at everything, has no circuit |
+| Lines run one after another | All registers change at the same clock edge | Values arrive one clock early or late |
+| Numbers are 64-bit floats | Every number has a width you chose | Results wrap, or lose their small bits |
+
+This module is about the first two. Modules 2 and 3 take on the third.
+
+## From an array to a stream
+
+Here is the smallest filter that still teaches something, a three-point smoother:
+
+<CodeBlock language="python" title="smooth_numpy.py">{smoothPy}</CodeBlock>
+
+It computes $y[n] = \lfloor (x[n] + 2x[n-1] + x[n-2]) / 4 \rfloor$. To produce one output it needs the current sample and two older ones. So a version that sees one sample at a time must **remember two numbers**. That is its <Term>state</Term>, and in hardware it is two <Term>registers</Term>:
+
+```python
+class Smooth3:
+    def __init__(self):
+        self.d1 = 0      # the previous sample
+        self.d2 = 0      # the one before that
+
+    def step(self, x):   # one clock
+        y = (x + 2 * self.d1 + self.d2) // 4
+        ...              # now move the samples along
+        return y
+```
+
+The pattern works for any <Term>causal</Term> filter: **ask what each output needs from the past, and that list is your memory.** A 31-tap filter remembers 30 older samples. A running sum remembers one number, the sum.
+
+Some NumPy has no such list, because it needs the future.
+
+<Quiz
+  id="f8-can-it-stream"
+  title="Can it run on a live stream?"
+  questions={[
+    {
+      prompt: "Which of these lines could become a circuit that gives an output for every sample, forever?",
+      choices: [
+        "`np.cumsum(x)`",
+        {text: "`x - np.mean(x)`", why: "The mean needs every sample, including the last one. Hardware uses a slow low-pass filter as a running estimate of the mean instead, which is a different function."},
+        {text: "`x / np.max(np.abs(x))`", why: "You cannot know the largest sample before it arrives. A level control that looks at recent peaks is the streaming answer, and its output will differ from this line's."},
+        "`np.diff(x)`",
+        {text: "`x[::-1]`", why: "The first output would be the last sample. Reversal needs the whole block in memory first, and a live stream has no end."},
+      ],
+      answer: [0, 3],
+      explain: "`cumsum` remembers one number, the sum so far. `diff` remembers one number, the previous sample. The others each need the end of the recording before they can give the first output. One warning about `cumsum`: a sum that runs forever outgrows any width in the end, so a real accumulator wraps, leaks or gets cleared. That is a question for module 3, and it does not stop the line from streaming.",
+    },
+    {
+      prompt: "`np.convolve(x, h, mode='same')` with 31 taps centres the filter on each sample. What does a streaming version do?",
+      choices: [
+        {text: "It cannot be built", why: "It can. The 15 samples it looks ahead are a fixed number, so the circuit can wait for them."},
+        "It gives the same values 15 samples later",
+        {text: "It gives slightly different values", why: "The arithmetic is the same. Only the moment each value appears is different."},
+      ],
+      answer: 1,
+      explain: "`same` uses 15 future samples. A circuit waits until they have arrived, so output `n` appears when sample `n + 15` does. That is the filter's group delay, and it is why this course always writes `np.convolve(x, h)[:len(x)]`: the causal form, whose output `n` uses nothing after sample `n`.",
+    },
+  ]}
+/>
+
+## In order, or all at once
+
+Now move the samples along. This looks right and is wrong:
+
+```python
+self.d1 = x
+self.d2 = self.d1
+```
+
+Python runs the first line, and then the second line reads the **new** `d1`. Both registers end up holding `x`. Run it and watch:
+
+```bash
+python3 show_cycles.py --work 4 8 12 0 0 0
+```
+
+```text
+clock    x   d1   d2    y
+    0    4    0    0    1
+    1    8    4    4    5
+    2   12    8    8    9
+    3    0   12   12    9
+    4    0    0    0    0
+    5    0    0    0    0
+```
+
+`d1` and `d2` are equal on every line. In Python the cure is to move the older one first. In hardware there is nothing to cure: at a clock edge every register reads the old values and all of them change together, so `d1 <= x; d2 <= d1;` is correct, in either order. That `<=` is a <Term>nonblocking assignment</Term>, and [F1](../f1-verilog/index.md) and [F2 module 7](../f2-vhdl/07-storage-elements.mdx) are where to meet it properly. <FieldNote>When you write a Python model of a circuit, compute everything from the old state first, then assign all the new state at the end. It keeps the two worlds in step. Most model bugs that take an afternoon to find come from a line that read a value one line too late.</FieldNote>
+
+<WaveDraw puzzle={delayPuzzle} />
+
+## Cut it into blocks
+
+Real programs rarely take one sample at a time. A DMA engine or an SDR driver hands you a block, then another. The obvious code calls the array version once per block. Here is what that does to a sine of amplitude 100, sent as four blocks:
+
+<GutCheck
+  id="f8-gut-block-edges"
+  title="Mostly perfect"
+  ask="The error is zero for more than 98 % of the samples. Would you accept this filter?"
+  call="wrong"
+  callWhy={{
+    believe: "Look at where the errors are, not at how few there are. What is special about 128, 256 and 384?",
+    check: "The plot already holds the answer. Read off the sample numbers where the error is not zero.",
+  }}
+  reasons={[
+    "The errors sit at exact multiples of 128, right after each block boundary, so the filter forgets its past between blocks",
+    {text: "An error of 40 is too large for an amplitude of 100", why: "True, but size does not tell you the cause. The same bug on a quiet signal makes a tiny error in the same places."},
+    {text: "A sine should give a smooth error, and this one is spiky", why: "Spiky errors have many causes, a wrapped sum for one. The even spacing is what points at this cause."},
+  ]}
+  reason={0}
+  tell="Errors that repeat at a round number of samples point at a boundary: a buffer, a block, a packet or a memory that wraps. Here the first two outputs of every block are wrong, and two is exactly how many samples this filter has to remember. In audio you would hear a click at a steady rate. The ten-second check: run the same data as one block and as blocks of 7, and compare."
+>
+
+<Plot data={blockEdges} alt="Error against sample number. The error is zero everywhere except for two samples each at 128, 256 and 384, where it reaches 30, 5 and minus 40." caption="Output of the starter's BlockFilter minus the right answer. Computed by the lab's own code." />
+
+</GutCheck>
+
+The fix is the same idea again: keep the last two samples of each block and put them in front of the next one.
+
+<NumericAnswer
+  id="f8-block-history"
+  title="What survives a block"
+  prompt="You filter a stream in blocks of 4096 samples with a 31-tap filter. How many samples must you keep from one block to the next?"
+  answer={30}
+  tolerance={0.1}
+  unit="samples"
+  traps={[
+    {value: 31, why: "Output n uses x[n] and the 30 samples before it. x[n] itself is in the new block."},
+    {value: 15, why: "That is the filter's group delay. The first output of a block still needs 30 older samples."},
+    {value: 4096, why: "You never need the whole old block, only the part the filter can still see."},
+  ]}
+  explain="N − 1 = 30. The block length does not matter. The same rule sizes the delay line in hardware."
+/>
+
+## A loop is time in C and area in hardware
+
+In C, `for (k = 0; k < 31; k++)` runs one multiplier 31 times. Time grows, and the chip stays the same. In RTL, a loop like that is <Term>unrolled</Term>: it becomes 31 multipliers that all work in the same clock. Time stays the same, and the chip fills up.
+
+Neither is the right answer. You choose, from how many clocks there are between two samples:
+
+$$
+\text{multipliers} \ge \frac{\text{multiplies per sample}}{\text{clocks per sample}}
+$$
+
+<NumericAnswer
+  id="f8-multipliers"
+  title="Time or area"
+  prompt="Complex samples at 61.44 MSPS go through 64 real taps in a fabric clocked at 245.76 MHz. What is the smallest number of multipliers that can keep up?"
+  answer={32}
+  tolerance={0.1}
+  unit="multipliers"
+  traps={[
+    {value: 128, why: "That is one multiplier per product. There are 4 clocks between samples, so each multiplier can do 4 products."},
+    {value: 16, why: "That counts I only. Q goes through the same 64 taps."},
+    {value: 512, why: "The 4 clocks per sample let you share multipliers, so divide by 4. Do not multiply."},
+  ]}
+  explain="64 taps × 2 = 128 multiplies per sample. 245.76 / 61.44 = 4 clocks per sample. 128 / 4 = 32. Module 6 builds the two extremes and everything in between."
+/>
+
+Time and area are only two of the three numbers that matter. The third is <Term>latency</Term>: how many clocks a sample spends inside. Software people tend to divide by it, and that is a mistake worth catching early.
+
+<GutCheck
+  id="f8-gut-latency"
+  title="Eight clocks each, and still one per clock"
+  ask="The simulation ran one of the filters from module 6 for 1961 clocks. Would you trust its line?"
+  call="believe"
+  callWhy={{
+    wrong: "Latency and throughput are two separate numbers. A sample can spend 8 clocks inside while a new one enters on every clock.",
+    check: "Everything you need is in the line. Add it up: when does the last sample go in, and when does it come out?",
+  }}
+  reasons={[
+    "1954 samples take 1954 clocks to go in, and the last one comes out 7 clocks after that: 1961",
+    {text: "Simulators count clocks exactly", why: "They do, but a testbench can count the wrong clocks. The sum is what makes this line convincing."},
+    {text: "A real filter would be faster", why: "One output per clock is as fast as a filter with one sample per clock can be."},
+  ]}
+  reason={0}
+  tell="It looks as if 1954 samples at 8 clocks each should take 15,632 clocks. That is true of a processor that finishes one sample before it starts the next. A pipeline is more like a car wash with eight stations of one minute each: a car spends eight minutes inside, and one still leaves every minute. Add ten stations and each car takes longer, and there is still one a minute. Total clocks = latency + samples − 1, so the latency is a one-time fee."
+>
+
+```text
+{'samples': 1954, 'latency': 8, 'clocks_per_output': 1.0}
+```
+
+</GutCheck>
+
+## Lab: port it to a stream
+
+`work/stream.py` holds both versions, each with the bug from this page. Fix `Smooth3.step` and `BlockFilter.process`, then:
+
+```bash
+make test
+```
+
+The tests compare both with the array version, sample by sample, in blocks of 1, 2, 7, 100 and 1000. Look at which ones fail before you fix anything. The 1000-sample run passes with the block bug in place, because 1000 samples in one block have no boundary. A test that never crosses a boundary cannot find a boundary bug.
+
+<Ask id="f8-ask-port-plan" />
+
+## Check your work
+
+- [ ] `make test` ends with `7 passed`.
+- [ ] `python3 show_cycles.py --work` shows `d2` one line behind `d1`.
+- [ ] You ran `budget.py` on a filter from your own work and can say which side of the line it falls on.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `y[1] is -5, expected -3` | `d1` is updated before `d2` reads it | Move `d2 = d1` above `d1 = x` |
+| The block tests fail at `y[7]` or `y[100]`, the block size | The history is not kept between calls | Save the last two samples of the padded block in `self.history` |
+| Blocks of 1 fail after the others pass | You saved the last two samples of `block`, and a block of 1 has only one | Save them from the padded array, which always has at least two |
+| `No module named pytest` | The virtual environment is not active | `source ~/rfsoc-university/.venv/bin/activate` |
+
+## What to remember
+
+- Count first: taps times sample rate, twice for complex samples. Compare with one multiply per processor clock.
+- Ask what each output needs from the past. That list is the memory. If it needs the future, it is a different algorithm.
+- Registers all change at once, from the old values. Python and C run in order.
+- In C a loop costs time. In RTL it costs area. Clocks per sample tell you how much to unroll.
+- Latency is paid once. Throughput is paid on every sample.
+
+<Sources
+  from={{}}
+  note={<>Arm, <i>Cortex-M4 Technical Reference Manual</i>, DDI 0439B, instruction timing tables (<code>SMLAD</code> in one cycle, load timing). Arm's <a href="https://github.com/ARM-software/CMSIS-DSP/blob/main/Source/FilteringFunctions/arm_fir_fast_q15.c">CMSIS-DSP, <code>arm_fir_fast_q15.c</code></a> (the loop that computes four outputs at once; the instruction count is ours, the clocks are not measured). The <a href="https://numpy.org/doc/stable/reference/generated/numpy.convolve.html">NumPy reference for <code>convolve</code></a> (the <code>full</code> and <code>same</code> modes). Every number in the outputs comes from <code>labs/first-port</code> and <code>labs/parallel</code>.</>}
+/>

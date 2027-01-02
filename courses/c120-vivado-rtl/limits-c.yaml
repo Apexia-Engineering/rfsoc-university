@@ -1,0 +1,153 @@
+# Left and right limits for 120 modules 11 to 16. Each can be worked out from its lesson.
+- id: c120-fifo-high-water
+  quantity: Fullest the capture FIFO has ever been
+  context: One ADC, I/Q, decimate by 16, 16-byte beats, FIFO of 4096, memory side at 300 MHz
+  unit: beats
+  zones:
+    - {upto: 0.5, verdict: wrong, says: "Nothing was ever in it. The counter is not connected, or you read it on the wrong clock."}
+    - {upto: 1024, verdict: normal, says: "The longest stall so far was 13 µs or less. There is room for four times as much."}
+    - {upto: 4095, verdict: check, says: "It has held, so far. The longest stall was 13 to 53 µs: find out who holds the port, or go deeper."}
+    - {verdict: wrong, says: "It has been full, so assume that samples were lost. Read the overflow flag, and do not trust that capture."}
+  basis: arithmetic
+  why: At 1228.8 MB/s a beat of 16 bytes arrives every 13 ns, so the fill is also a clock. 1024 beats are 13.3 µs of a reader that was away, and 4096 are 53.3 µs.
+  lesson: c120-vivado-rtl/adc-to-ddr
+- id: c120-port-load
+  quantity: Rate of the samples, as a share of the memory port's peak
+  context: AXI DMA writing to PS DDR, continuous, nothing else on that port
+  unit: "%"
+  zones:
+    - {upto: 65, verdict: normal, says: "It keeps up, and the FIFO empties quickly after a stall."}
+    - {upto: 89, verdict: check, says: "It may work, with long bursts and nobody else on the port. Measure the FIFO's high-water mark under full load before you promise it."}
+    - {upto: 100, verdict: wrong, says: "Only on paper. Use a second port, decimate more, or go to PL DDR."}
+    - {verdict: wrong, says: "More than the wires can carry. Short captures will look perfect, because a FIFO hides it until it is full."}
+  basis: datasheet
+  source: AMD PG021 (74.64 % of the theory measured for S2MM), PG150 (89 % for sequential DDR4 writes)
+  why: AMD measured about 75 % of the theory for the DMA's write side as it comes, and the memory itself gives about 89 % to long runs of writes. 65 % leaves the first one some margin.
+  lesson: c120-vivado-rtl/adc-to-ddr
+- id: c120-loop-comb
+  quantity: Strongest line at the loop rate, relative to the tone
+  context: Waveform loop of 1,024 to 16,384 samples, one tone, filter narrow enough to separate the lines
+  unit: dBc
+  zones:
+    - {upto: -85, verdict: normal, says: "The loop closes. What you see is the converters and the floor of your measurement."}
+    - {upto: -55, verdict: check, says: "The size of one bad word in a loop: 84 dB down for 16,384 samples, 60 dB for 1,024. If the lines are all equally high, look for that word."}
+    - {upto: 0, verdict: wrong, says: "The phase jumps at the loop start. The tone does not fit the length, or a word is dropped or played twice."}
+    - {verdict: wrong, says: "The strongest line is not the tone. You may have the jump of half a turn, which splits it into two equal lines."}
+  basis: arithmetic
+  why: "One wrong sample out of N is 1/N of the amplitude, so it stands 20 log10(N) below the tone. A phase jump of d turns leaves lines of size sinc(d + m), which are only a few dB down next to the tone."
+  lesson: c120-vivado-rtl/dac-playback
+- id: c120-dac-peak
+  quantity: Highest peak of I or Q in the waveform table
+  context: 16-bit table for a 14-bit RF-DAC with interpolation and mixer in use
+  unit: dBFS
+  zones:
+    - {upto: -40, verdict: check, says: "You use less than 8 of the 14 bits. The signal is closer to the DAC's noise and spurs than it has to be. Turn the level up here, and down with an attenuator."}
+    - {upto: -1, verdict: normal, says: "There is room for the overshoot of the interpolation filters. For many tones, aim for the upper end."}
+    - {upto: 0, verdict: check, says: "The table is legal, but the curve between two samples can be higher than both. Read the datapath overflow flags of the DAC tile."}
+    - {verdict: wrong, says: "Not possible in 16 bits. The values have wrapped round or were clipped, and the spectrum will show it."}
+  basis: arithmetic
+  why: Each bit is 6 dB, so 40 dB down leaves 14 minus 6.6 bits. Above, two's complement ends at 32,767, and 0 dBFS is exactly there.
+  lesson: c120-vivado-rtl/dac-playback
+- id: c120-levels-491
+  quantity: Levels of logic between two registers
+  context: 491.52 MHz, UltraScale+, ordinary LUT and carry logic
+  unit: levels
+  zones:
+    - {upto: 3, verdict: normal, says: "Fits even if every level costs 0.5 ns with its wire."}
+    - {upto: 7, verdict: check, says: "Fits only if the placer keeps the cells close together. In a full chip it will often fail by a little."}
+    - {verdict: wrong, says: "Does not fit in 2.035 ns even at 0.25 ns a level. Change the RTL. No strategy will help."}
+  basis: rule-of-thumb
+  why: AMD's methodology guide calls 500 ps the budget of one or two levels, so a level costs 0.25 to 0.5 ns with its wire. Take 0.15 ns off the period for the registers and the clock, and divide.
+  lesson: c120-vivado-rtl/timing-and-cdc
+- id: c120-wns-3072
+  quantity: Worst setup slack after routing
+  context: 307.2 MHz clock, period 3.255 ns, all clocks constrained
+  unit: ns
+  zones:
+    - {upto: -1, verdict: wrong, says: "A third of the period is missing. Count the levels, and check that both ends of the path are on the clock you think."}
+    - {upto: -0.2, verdict: wrong, says: "Too much for the tools to repair. Look at ten failing paths and find what they have in common."}
+    - {upto: -0.0005, verdict: check, says: "Close. Physical optimization after routing often finds this much. Do not use the bitstream before it has."}
+    - {upto: 2, verdict: normal, says: "Met. A full design usually ends just above zero, because the tool stops when a path is good enough."}
+    - {verdict: check, says: "Hardly any logic is left in the worst path. Has the block been optimized away, or is this the report of another clock?"}
+  basis: datasheet
+  source: AMD UG1292 (physical optimization for misses smaller than 0.2 ns), UG906 (TIMING-16, more than 1 ns)
+  why: The boundaries at 0.2 and 1 ns are AMD's. At the top, a path with one LUT and two short wires already needs about a nanosecond, so a worst slack above 2 ns means that there is almost nothing there.
+  lesson: c120-vivado-rtl/timing-and-cdc
+- id: c120-fabric-khz
+  quantity: ADC_KHZ, the measured fabric clock of an ADC tile
+  context: RFSoC 4x2, 4915.2 MSPS, decimate by 16, one sample per clock, meter on a 100 MHz PS clock
+  unit: kHz
+  zones:
+    - {upto: 0.5, verdict: wrong, says: "No clock. Do not touch anything behind it. Program the clock chips, then read the tile's state."}
+    - {upto: 307168, verdict: wrong, says: "Not the clock you planned. The tile's PLL has no lock, its reference has the wrong frequency, or the bitstream was built with other converter settings."}
+    - {upto: 307195, verdict: check, says: "Close, and not close enough for two clocks from one crystal. Is an external reference connected, with a clock file that uses it? Then this is the difference between two sources."}
+    - {upto: 307205, verdict: normal, says: "Right. One count is the meter's own step, and the processor's reference may be 33.33333 or 33.333 MHz, which is another three."}
+    - {upto: 307231, verdict: check, says: "The same as on the low side: two sources that differ by up to 100 parts per million, or a meter that counts an edge twice."}
+    - {verdict: wrong, says: "Too fast even for two different crystals. Read the tile's PLL lock status, and compare its reference with the IP's settings."}
+  basis: arithmetic
+  why: 4915.2 MHz divided by 16 is 307,200 kHz, and one count is 1 kHz. On this board the PS clock and the RF clock chips both start from the Si5395, so its crystal error cancels. Two separate oscillators of 50 parts per million each could differ by 100, which is 31 kHz.
+  lesson: c120-vivado-rtl/exporting-the-xsa
+- id: c120-tone-vs-101
+  quantity: Level of the 1300 MHz tone, compared with the 101 module 8 lab
+  context: Same cable, same gain of 0.25, mixer settings of the base overlay, 256 averages
+  unit: dB
+  zones:
+    - {upto: -5, verdict: wrong, says: "About half the amplitude, or less. I or Q is missing, the mixer scale differs, or the cable is loose."}
+    - {upto: -1, verdict: check, says: "More than the window can explain at this frequency. Tighten the cable, and run the 101 lab again with it."}
+    - {upto: 1, verdict: normal, says: "Agrees. −0.3 dB is what the two different windows give for a tone at exactly 1300 MHz."}
+    - {verdict: wrong, says: "Too strong. A sum that was not divided by the number of averages reads 12 dB high for 16 averages and 24 dB for 256."}
+  basis: arithmetic
+  why: The tone is a third of a bin from bin 949. A Hann window reads it 0.63 dB low there, and the 101 lab's window about 0.4 dB low. Losing I or Q costs 6 dB.
+  lesson: c120-vivado-rtl/capstone-spectrum-analyzer
+- id: c120-one-tone-level
+  quantity: Level of the strongest single tone in the spectrum
+  context: RFSoC 4x2, one real tone into ADC_A, attenuator of the converter at 0 dB, I/Q samples behind the mixer
+  unit: dBFS
+  zones:
+    - {upto: -40, verdict: check, says: "Weak for a tone you connected yourself. Is the cable tight, and is the level what you worked out?"}
+    - {upto: -6, verdict: normal, says: "The ADC has room. Keep a tone at −7 or below, so that noise and a second signal have some too."}
+    - {upto: -3.9, verdict: wrong, says: "The ADC clips. No sample in I or Q comes near full scale, and no flag in our logic shows it. Turn the generator down by 3 dB: a healthy reading falls by 3, and this one will not."}
+    - {verdict: wrong, says: "No single real tone gets here, not even one that is clipped to a square wave. The scale is wrong, a gain sits behind the mixer, or a tone from your own logic is added."}
+  basis: arithmetic
+  why: "The mixer keeps one of the two halves of a real tone, so full scale at the ADC is half of full scale in I/Q, −6.02 dB. A square wave has a fundamental 4/π times as large, +2.1 dB, which ends at −3.92."
+  lesson: c120-vivado-rtl/capstone-spectrum-analyzer
+- id: c120-scatter-cut
+  quantity: How many times less the noise floor scatters with 256 averages
+  context: Input terminated, 1 frame against 256 frames, scatter of linear power
+  unit: times
+  zones:
+    - {upto: 4, verdict: wrong, says: "The frames are not different from each other. The same buffer is used again, or the input is a constant."}
+    - {upto: 13.6, verdict: check, says: "Some averaging is missing. Does FRAMES read 256? Is there a line or a slope in the bins you used?"}
+    - {upto: 18.4, verdict: normal, says: "The square root of 256 is 16. With some thousand bins, the measurement itself wanders by a few percent."}
+    - {verdict: wrong, says: "Better than independent noise can do. Something else smooths it, such as a sum over neighbouring bins, or the noise is not noise."}
+  basis: arithmetic
+  why: The spread of a mean of N independent values is the square root of N times smaller. 15 % either side is the tolerance of the acceptance test.
+  lesson: c120-vivado-rtl/capstone-spectrum-analyzer
+- id: c120-different-codes
+  quantity: Different I codes in a capture of 4,096 samples
+  context: RFSoC 4x2, I/Q, decimate by 16, input terminated or with a signal
+  unit: codes
+  zones:
+    - {upto: 2.5, verdict: wrong, says: "Dead. The stream is not connected, the tile sends a constant, or nearly all bits are lost on the way."}
+    - {upto: 15, verdict: check, says: "Quieter than the ADC's own noise should be. Look for a shift to the right, or read the tile's state."}
+    - {upto: 70, verdict: normal, says: "Noise only. Right for a terminated input, and wrong if you think a signal is connected."}
+    - {upto: 4096, verdict: normal, says: "A signal is there. Thousands of codes mean a strong one."}
+    - {verdict: wrong, says: "More codes than samples. Count again."}
+  basis: datasheet
+  source: AMD DS926, table 9 (noise spectral density of a dual ADC tile, −154 dBFS/Hz typical at −35 dBFS input)
+  why: "−154 dBFS/Hz is −160 in I/Q samples. Over 307.2 MHz that adds up to −75.1 dBFS, a standard deviation of 4 codes in I. 4,096 samples reach about 3.6 times as far to either side, so some thirty codes. The simulated captures of this course are 6 dB noisier and show about sixty."
+  lesson: c120-vivado-rtl/debug-and-gotchas
+- id: c120-floor-per-bin
+  quantity: Noise floor of the spectrum analyzer
+  context: RFSoC 4x2, input terminated, I/Q samples, 4,096 bins over 307.2 MHz, Hann window, 256 averages
+  unit: dBFS per bin
+  zones:
+    - {upto: -127, verdict: wrong, says: "Quieter than the arithmetic and the 16-bit words allow. The samples are a constant or only toggle their last bit."}
+    - {upto: -112, verdict: check, says: "Quieter than the ADC. Are bits lost before the core?"}
+    - {upto: -106, verdict: normal, says: "The ADC's own noise, about −109.5. The data sheet's figure gives −103.5 for real samples, and I/Q samples of a real signal read 6 dB lower."}
+    - {upto: -85, verdict: check, says: "Something adds noise. Is the transmitter off, and is that really a terminator? About −103.5 would mean that the 6 dB are missing: compare the level of a known tone."}
+    - {verdict: wrong, says: "Far too much noise for an open or a terminated input. Look at the raw samples for wraps or swapped bytes."}
+  basis: datasheet
+  source: AMD DS926, table 9 (noise spectral density of a dual ADC tile, −154 dBFS/Hz typical with a small input), PG269 (mixer equations)
+  why: A bin is 112.5 kHz wide for noise, which is 50.5 dB, and −154 + 50.5 = −103.5 dBFS in the ADC's real samples. The mixer keeps half the amplitude of a real tone, and the noise density falls by the same 6.02 dB, so I/Q samples read −109.5. The bottom limit is the sum of the core's rounding, the 16-bit words and an ideal 14-bit ADC.
+  lesson: c120-vivado-rtl/debug-and-gotchas

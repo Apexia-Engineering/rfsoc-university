@@ -1,0 +1,448 @@
+---
+title: "Pragmas that matter: PIPELINE, UNROLL, ARRAY_PARTITION, DATAFLOW"
+sidebar_label: "4. Pragmas that matter"
+sidebar_position: 4
+description: Use the four pragmas that decide the speed of an HLS kernel, put a number on what each one costs, and recognize the one that makes a warning go away and the results wrong.
+tools: [python]
+weight: core
+matters: There are about thirty pragmas. Four of them do nearly all the work, and knowing what each costs is what an interviewer asks about.
+engineer_review: pending
+image: /img/social/c140.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import partitionFig from './figures/a-partition-cost.json';
+import hazardFig from './figures/a-hazard.json';
+import sums from '!!raw-loader!./labs/pragmas/src/sums.cpp';
+
+By the end of this module you can take a loop that is too slow, choose the pragma that fixes it, and say what the fix costs in memories, registers and multipliers before you run anything. You also know the one pragma that is a promise, and what the hardware does when the promise is false.
+
+**You need:** the two bounds from [module 2](./02-cpp-to-rtl.mdx). Work in `labs/pragmas` and `labs/scheduler`.
+
+## A request, not an order
+
+A <Term>pragma</Term> asks. If the tool can do it, it does. If it cannot, it does what it can, writes a warning, and **goes on**. Your build ends without an error and the block is slower than you think. So every pragma has two halves: you write it, and then you look in the report for what you got.
+
+| You want | Pragma | You pay with |
+| --- | --- | --- |
+| a new turn of a loop more often | `PIPELINE II=n` | pipeline registers, more multipliers |
+| several turns at once | `UNROLL factor=n` | n copies of the loop's hardware |
+| more reads from an array in one clock | `ARRAY_PARTITION` | more memories, or registers and multiplexers |
+| several loops or functions at the same time | `DATAFLOW` | buffers between them |
+
+They come in that order. Pipeline first. If that is not enough, unroll. Unrolling needs data, so partition. When each part is fast enough, let the parts overlap.
+
+**PIPELINE** you know from module 2. Two habits of the tool belong to it. It pipelines a loop by itself if the loop has 64 turns or more, or an unknown number of turns, or no other loop around it. So a loop may be faster than your code suggests. And when you pipeline a loop that contains other loops, it makes copies of everything inside: an inner loop over 16 taps becomes 16 multipliers. That is often what you want. It is also how a kernel grows to fill a chip, because one pragma moved up by one line.
+
+## UNROLL needs data
+
+<Term>Unroll</Term> a loop by 4, and there are four copies of its body. Each needs its own sample in the same clock. This sum adds up four samples at a time:
+
+```cpp
+#pragma HLS ARRAY_PARTITION variable=x type=cyclic factor=2
+ADD:
+for (int n = 0; n < N; n += 4) {
+#pragma HLS PIPELINE II=1
+  ap_int<18> four = 0;
+FOUR:
+  for (int k = 0; k < 4; k++) {
+#pragma HLS UNROLL
+    four += x[n + k];
+  }
+  sum += four;
+}
+```
+
+Four reads in each clock do not fit on the two ports of one memory. So the array is split into two memories, which have four ports together. Without that line the pragma on the loop is obeyed, the hardware is four times as big, and the speed is half of what you paid for. (For an array inside the kernel, Vitis HLS may add the split by itself when a pipeline needs it. `syn.array_partition.throughput_driven` is on by default. An array that is a port of the block you split yourself.)
+
+## ARRAY_PARTITION: which way, and how far
+
+<Term>Partitioning</Term> splits an array. The type says which element goes where. For eight elements and a factor of 2:
+
+| Type | Memory 0 | Memory 1 | Good when one turn reads |
+| --- | --- | --- | --- |
+| `cyclic` | 0, 2, 4, 6 | 1, 3, 5, 7 | neighbours |
+| `block` | 0, 1, 2, 3 | 4, 5, 6, 7 | one from each half, such as an FFT stage |
+| `complete` | each element in registers of its own | | everything |
+
+With $B$ memories of $P$ ports each, spread evenly, the bound from module 2 becomes
+
+$$
+\text{II} \ge \left\lceil \frac{A}{B \cdot P} \right\rceil
+$$
+
+Let the scheduler show the price of each step. The loop is a 16-tap filter that reads 16 samples in each turn:
+
+```bash
+cd ~/rfsoc-university/courses/c140-hls/labs/scheduler
+python3 sched.py dot --sweep
+```
+
+```text
+16 taps, 2 ports for each memory, 307.2 MHz
+memories   II   Msamples/s   multipliers   clocks for one result
+       1    8         38.4             2                      12
+       2    4         76.8             4                       8
+       4    2        153.6             8                       6
+       8    1        307.2            16                       5
+      16    1        307.2            16                       5
+```
+
+Speed and multipliers go together, as they must: 16 products for each sample is the work, and someone has to do it.
+
+<GutCheck
+  id="c140-gut-no-gain"
+  title="Twice the memories, no gain"
+  call="believe"
+  callWhy={{
+    wrong: "Count the reads. Once all 16 of them fit in a clock, what is left for more ports to do?",
+    check: "The bound explains the row exactly. 16 reads, 16 memories, 2 ports.",
+  }}
+  reasons={[
+    "8 memories with 2 ports already deliver all 16 samples in one clock, and an II cannot be less than 1",
+    {text: "The tool ignored the larger factor", why: "It used it. There are 16 memories now, half of their ports idle."},
+    {text: "The multipliers are the limit at that point", why: "There are 16 of them, one for each product. They are busy because the II is 1, not the other way round."},
+  ]}
+  reason={0}
+  tell="Reads divided by two is the number of memories you need: 16 / 2 = 8. Everything above that is paid for and not used. When a bigger factor changes nothing, the limit has moved somewhere else, or there is none left."
+>
+
+The last two rows of the table above:
+
+```text
+memories   II   Msamples/s   multipliers   clocks for one result
+       8    1        307.2            16                       5
+      16    1        307.2            16                       5
+```
+
+</GutCheck>
+
+<Limits id="c140-ii-16-taps" />
+
+### What registers cost
+
+`complete` is the default type, and it is the one that hurts. It turns every bit into a <Term>flip-flop</Term>. And if the address changes from clock to clock, something has to pick the right word out of all of them: a <Term>multiplexer</Term> as wide as the array is deep.
+
+We measured it. One array of 16-bit words, one write and one read in each clock, built for UltraScale+ with the open tool Yosys, once as a memory and once as registers:
+
+```text
+16 bits wide   as a memory               as registers
+depth        LUTs   FFs  BRAM18          LUTs    FFs
+   16          16    16       0           108    272
+   32          16    16       0           299    528
+   64          24    16       0           522   1040
+  128          66    16       0          1292   2064
+  256           0     0       1          2569   4112
+```
+
+<Plot data={partitionFig} alt="Cost of an array of 16-bit words against its depth, from 16 to 256 words. As registers it needs 4112 flip-flops and 2569 LUTs at 256 words, rising in a straight line. As a memory it stays below 70 LUTs, and at 256 words it is one block RAM." caption="Measured with Yosys (labs/pragmas/partition_cost.py). The flip-flops are the same in any tool, one for each bit. Vivado will need another number of LUTs, of the same order." />
+
+256 words are one half of a block RAM, or 4112 flip-flops and 2569 <Term>LUTs</Term>. Both lines rise in step with the depth, for ever.
+
+<GutCheck
+  id="c140-gut-explosion"
+  title="One pragma for eight reads"
+  call="wrong"
+  callWhy={{
+    believe: "The estimate is right, and the design is not. Fifteen per cent of a large chip for 16 KB of samples is the wrong trade.",
+    check: "You know how many reads one turn makes and how many ports a memory has. That settles it.",
+  }}
+  reasons={[
+    "Eight reads in a clock need four memories, not 4096 registers",
+    {text: "The array should have been declared `static`", why: "That says how long the values live. It does not change what they are stored in."},
+    {text: "It should be in UltraRAM instead", why: "One UltraRAM has two ports too. The problem is the number of ports, and it needs several memories of any kind."},
+  ]}
+  reason={0}
+  tell="Multiply before you partition: 4096 × 32 = 131,072 flip-flops, and the multiplexers for eight reads come on top. With type=cyclic factor=4 the same loop runs at the same speed with four memories of 1024 words, which is 8 half block RAMs, 0.37 % of the part. Complete is for short arrays where every element is used in every clock, such as a delay line. AMD's own guidance names complete partitioning beyond 1024 elements as a reason for very long synthesis runs, so you would also wait for this mistake."
+>
+
+A loop reads eight neighbouring samples in each clock. To get an II of 1, somebody writes:
+
+```cpp
+ap_int<32> frame[4096];
+#pragma HLS ARRAY_PARTITION variable=frame type=complete
+```
+
+`predict.py` from module 6 says:
+
+```text
+throughput   2457.6 MSPS while the loop runs
+BRAM18       0, 0.00 % of the part
+FF           131072 for partitioned arrays alone, 15.41 % of the part
+```
+
+</GutCheck>
+
+<NumericAnswer
+  id="c140-banks-needed"
+  title="How many memories?"
+  prompt="A 64-tap filter uses the symmetry of its coefficients, but still reads all 64 samples in each turn. The data arrives at 76.8 MSPS and the clock is 307.2 MHz. Into how many dual-port memories do you split the delay line?"
+  answer={8}
+  tolerance={0.1}
+  unit="memories"
+  hint="How many clocks do you have for each sample?"
+  traps={[
+    {value: 32, why: "That gives an II of 1. You have 4 clocks for each sample, so an II of 4 is enough."},
+    {value: 16, why: "That is 64 / 4 reads in each clock with one port for each memory. Each one has two."},
+    {value: 4, why: "You used the symmetry to halve the reads. It halves the multiplications. Both samples of a pair still have to be read."},
+  ]}
+  explain="307.2 / 76.8 = 4 clocks for each sample. 64 reads in 4 clocks are 16 in each clock, and two ports make that 8 memories. If the samples also move along in these memories, the writes need ports too."
+/>
+
+<FieldNote>A delay line written as a shifting array is a special case. Every element moves in every clock, so it has to be registers. If only the last element is ever read, the tool can use shift-register LUTs instead, which hold up to 32 steps of one bit each. Written as a circular buffer, with a moving address, the line can stay in a block RAM. For a filter with 16 taps take the shifting array, for a delay of 1000 samples the buffer.</FieldNote>
+
+## Sums that wait for themselves
+
+An adder for floating-point numbers takes several clocks. So this loop cannot have an II of 1, whatever the pragma says:
+
+```cpp
+for (int n = 0; n < N; n++) {
+#pragma HLS PIPELINE II=1
+  sum += x[n];              // float: the next turn needs this result
+}
+```
+
+`python3 sched.py floats` gives an II of 4, with an adder of 4 clocks. The way out is to keep several partial sums and take turns:
+
+```cpp
+for (int n = 0; n < N; n++) {
+#pragma HLS PIPELINE II=1
+  part[n % 4] += x[n];      // each partial sum rests for 4 turns
+}
+return (part[0] + part[1]) + (part[2] + part[3]);
+```
+
+Now each value has four turns to come back, and the bound is $\lceil 4/4 \rceil = 1$.
+
+The bound says what is possible. The tool still has to see it, and from an index like `n % 4` it may not. Then it assumes the worst, that the next turn wants the same sum, and you are back at 4. So write the loop in a way that leaves nothing to prove: four samples in each turn, one for each partial sum, and a new turn every four clocks. Same rate, same additions, and no index that changes:
+
+```cpp
+for (int n = 0; n < N; n += 4) {
+#pragma HLS PIPELINE II=4
+  for (int k = 0; k < 4; k++) {
+#pragma HLS UNROLL
+    part[k] += x[n + k];    // one sample per clock, and each sum has 4 clocks
+  }
+}
+```
+
+That is the version in the lab. But look at what happened to the numbers. `make run` in `labs/pragmas` prints:
+
+```text
+float, in order         266.648834
+float, four part sums   266.648987
+double, in order        266.649017
+integer, in order       266649
+integer, four at a time 266649
+```
+
+The two float versions differ in the seventh digit, and neither is exact. In floating point, $(a+b)+c$ is not always $a+(b+c)$, because every addition rounds. So **a rewritten float loop cannot be compared with `==`**. Decide on a margin. With integers and fixed point, the order does not matter, as long as nothing overflows, and both versions agree to the last bit. That is why this course uses them wherever it can.
+
+## DATAFLOW: work on several blocks at once
+
+Pipelining overlaps the turns of one loop. <Term>DATAFLOW</Term> overlaps whole functions. Take a frame of 1024 samples and three steps, one after the other:
+
+| Step | Clocks for a frame |
+| --- | --- |
+| Window | 1030 |
+| Transform | 2060 |
+| Power | 1030 |
+
+As ordinary code, the frame takes the sum, 4120 clocks, and the next frame starts after that. With `DATAFLOW`, the window starts on frame 2 as soon as it is done with frame 1. Now a new frame can start every **2060 clocks: the slowest step sets the pace.**
+
+```text
+one column is 1030 clocks      0   1   2   3   4   5   6
+Window                        F1  F2   .  F3   .  F4   .
+Transform                      .  F1  F1  F2  F2  F3  F3
+Power                          .   .   .  F1   .  F2   .
+```
+
+Frame 1 still needs 4120 clocks from end to end. But from then on a result comes out every second column. The transform is always busy, and the other two wait for it half of the time.
+
+Between the steps the tool puts buffers. For arrays it uses a <Term>ping-pong buffer</Term>, two copies that swap. For an `hls::stream` it uses a small <Term>FIFO</Term>, and then the second step can start as soon as the first value comes out. Module 5 is about how small that FIFO is.
+
+DATAFLOW has rules about the code. Each buffer has one writer and one reader. Data flows forward only. There are no early exits. If you break one, you get a message in the log and a design without the overlap.
+
+<NumericAnswer
+  id="c140-dataflow-rate"
+  title="What rate does it keep up with?"
+  prompt="The three steps above run with DATAFLOW at 307.2 MHz, one frame of 1024 samples after another. What is the highest sample rate they keep up with, in MSPS?"
+  answer={152.7}
+  tolerance={0.3}
+  unit="MSPS"
+  traps={[
+    {value: 76.35, tolerance: 0.2, why: "That divides by 4120 clocks, the time one frame takes from end to end. The next frame does not wait for that."},
+    {value: 307.2, tolerance: 0.2, why: "That is one sample for each clock. The transform needs about two clocks for each sample."},
+    {value: 305.4, tolerance: 0.3, why: "That is the window's rate. The slowest step sets the pace, not the first one."},
+  ]}
+  explain="A new frame every 2060 clocks: 1024 / 2060 × 307.2 = 152.7 MSPS. To double it, work on the transform. Making the window faster does nothing."
+/>
+
+That sum, samples divided by interval times clock, is the only honest throughput of a kernel. Leave out the clock, and nothing has been said:
+
+<Quiz
+  id="c140-one-per-clock"
+  title="One sample per clock"
+  questions={[
+    {
+      prompt: "The notes of an HLS filter say: \"fully pipelined, throughput one sample per clock\". Your stream runs at 307.2 MSPS, one sample at a time. What do you still have to ask?",
+      choices: [
+        "Which clock it reaches after place and route in your part, and whether anything happens between two blocks",
+        {text: "Nothing: one sample per clock is what you need", why: "One sample per clock at 250 MHz is 250 MSPS, and your converter does not wait."},
+        {text: "How long the latency is", why: "Useful to know, but a long pipeline does not lower the rate."},
+      ],
+      answer: 0,
+      explain: "An II of 1 is half a statement. The other half is the clock, and the one that counts comes from the routed design. If the kernel works in blocks, the clocks between them count too.",
+    },
+  ]}
+/>
+
+Use the same sum on other people's numbers:
+
+<GutCheck
+  id="c140-gut-claimed-rate"
+  title="The sustained throughput"
+  call="check"
+  callWhy={{
+    believe: "Divide the samples by the time between two blocks and compare. The table does not agree with itself.",
+    wrong: "The design may be fine, and the two lines may count different clocks. What you cannot do is use 2.38 without asking how it was counted.",
+  }}
+  reasons={[
+    "4096 samples every 574 clocks at 312.5 MHz is 2.23 GSamples/s, not 2.38",
+    {text: "Co-simulation cannot measure throughput", why: "It can. It counts the clocks between two blocks, and that is the number to use."},
+    {text: "The latency is longer than the interval, which is impossible", why: "That is what overlapping blocks look like. A new one starts before the last one has finished."},
+  ]}
+  reason={0}
+  tell="Three numbers give the throughput: samples in a block, clocks between blocks, and the clock. 4096 / 574 × 312.5 = 2230. An II of 1 inside the loops gives the 2.5 that the efficiency is measured against, but the gaps between blocks count too. The same README works out 2.23 in another section. And there is a likely source for the 2.38: the README of the same kernel for a newer chip gives an interval of 538, and 4096 / 538 × 312.5 is 2379. Summary lines travel from one build to the next, and the inputs do not. When the two disagree, use the inputs."
+>
+
+A kernel sorts packets of 4096 samples. Its notes show this table *(from a README in AMD's Vitis-Tutorials, RTL co-simulation at 312.5 MHz, shortened)*:
+
+```text
+Latency                675 cycles (avg)
+Interval               574 cycles (avg)
+Sustained throughput   2.38 GSamples/s
+Efficiency             95.2%
+```
+
+</GutCheck>
+
+## The pragma that is a promise
+
+Look at a histogram. Each turn reads a count, adds one, and writes it back:
+
+```cpp
+COUNT:
+for (int n = 0; n < SAMPLES; n++) {
+#pragma HLS PIPELINE II=1
+  ap_uint<8> b = x[n];
+  count[b] = count[b] + 1;
+}
+```
+
+The tool gives it an II of 2. Two samples in a row may fall in the same bin, and then the second one must wait until the first has written its count. The tool cannot know whether that happens, so it assumes that it does.
+
+There is a pragma to tell it otherwise:
+
+```cpp
+#pragma HLS DEPENDENCE variable=count type=inter false
+```
+
+It says: no turn depends on an earlier one through `count`. The warning goes away. The II becomes 1. C simulation passes. And it is not true. `hazard.py` plays the pipeline with different inputs:
+
+```bash
+cd ~/rfsoc-university/courses/c140-hls/labs/pragmas
+python3 hazard.py
+```
+
+```text
+input                 samples   counted at II 1   counted at II 2
+every value in turn      4096              4096              4096
+random                   4096              4080              4096
+slow sine                4096              2308              4096
+constant                 4096              2048              4096
+```
+
+With a counter as test data nothing is lost. With random data, 16 of 4096 counts go missing, one in 256, and you would call it noise. With a slow sine, close to half are gone, because neighbours are nearly always equal.
+
+<Plot data={hazardFig} alt="Histogram of a slow sine. The true counts are about twice as high as the counts of the pipeline over most of the range, and at the two ends, where the sine turns, the difference is largest." caption="The histogram of a slow sine, and what the hardware would count with the false promise. The shape is nearly right, which is why this bug lives long. Simulated with hazard.py." />
+
+<GutCheck
+  id="c140-gut-histogram-total"
+  title="Some counts are missing"
+  call="wrong"
+  callWhy={{
+    believe: "A histogram has one property you can check without knowing the signal. Add up the bins.",
+    check: "There is nothing to look up. The sum of a histogram is the number of samples, always.",
+  }}
+  reasons={[
+    "The counts of a histogram must add up to the number of samples, and 1788 are missing",
+    {text: "Values outside the range were dropped", why: "8-bit samples and 256 bins: every value has a bin."},
+    {text: "The counters overflowed", why: "They have 13 bits and can hold 4096. And an overflow loses 8192 at once, not 1788."},
+  ]}
+  reason={0}
+  tell="Look for a quantity that must be conserved: the sum of a histogram, the energy through a transform, the number of packets in and out. It takes one line in the test bench. Then ask which pragma promised something. C/RTL co-simulation checks DEPENDENCE promises too, but only for the data you send, and a counter as test data would have passed."
+>
+
+A histogram kernel runs on 4096 samples of a slow sine, and the test bench adds up all its bins *(numbers from `hazard.py`)*:
+
+```text
+samples in             4096
+sum of all counts      2308
+```
+
+</GutCheck>
+
+There are honest uses. If you know that the same address comes back after D turns at the earliest, as in a circular buffer of D places, say that: `type=inter distance=D true`. That promise is true, and it gives the tool what it needs. Module 9 builds an FFT on it.
+
+For the histogram, the real cure is in the code. Keep the last bin and its count in registers, and write to the memory only when the bin changes. AMD's guide shows that version. It still needs one promise, about two accesses in the same turn, and that one is true: the bin it reads is never the bin it writes.
+
+## The order of work
+
+1. Write the loop so that it is right. C simulation.
+2. Work out the II you need: clock divided by sample rate.
+3. Pipeline the loop. Read the log for *Final II*.
+4. If it is too high, find out which bound it is. Ports: fewer reads, then cyclic partitioning with the factor you worked out. A value that comes back: integers, or partial sums.
+5. Only then unroll, if one sample in each clock is not enough.
+6. Put the finished parts in a DATAFLOW region.
+7. Compare the DSP and memory counts with what you expected. Module 6 does that.
+
+<FieldNote>Take pragmas out as readily as you put them in. A kernel with fifteen of them, collected over weeks, is usually slower and bigger than the same kernel with the four that matter. Delete all of them, synthesize, and add back only what earns its place.</FieldNote>
+
+<details>
+<summary>All the loops of this page: <code>labs/pragmas/src/sums.cpp</code></summary>
+
+<CodeBlock language="cpp" title="labs/pragmas/src/sums.cpp">{sums}</CodeBlock>
+
+</details>
+
+<Ask id="c140-ask-partition-cost" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/pragmas`, and you can explain each of its output lines.
+- [ ] For a loop with 16 reads you can say how many memories it needs at an II of 1, 2 and 4.
+- [ ] You can name a check that catches a false DEPENDENCE pragma.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| A bigger partition factor changes nothing | The elements of one turn still meet in the same memory, or ports are not the limit | For neighbours use `cyclic`, not `block`. Then look at the other bound |
+| The II is fine and the kernel is huge | PIPELINE sits on an outer loop, so the inner ones were copied | Move it one loop inwards, and check that the II you need still holds |
+| An array is registers although you never asked | The tool partitions small arrays by itself | Look at the pragma report and the storage report. `BIND_STORAGE` decides where it goes |
+| Results differ in the last digits after a rewrite | Floating point, and another order of additions | Compare within a margin, or use fixed point |
+| `partition_cost.py needs Yosys` | The open synthesis tool is missing | `pip install yowasp-yosys`, or use the saved numbers |
+
+## What to remember
+
+- A pragma is a request. Read what you got.
+- Memories needed: reads in each turn, divided by two ports, divided by the II you need.
+- Complete partitioning costs one flip-flop for each bit, and multiplexers on top.
+- In DATAFLOW the slowest step sets the pace. Throughput is samples over interval, times the clock.
+- DEPENDENCE is a promise. If it is false, C simulation still passes and the hardware loses data.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1399: <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Pipeline">Pipeline</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Automatic-Loop-Pipelining">Automatic Loop Pipelining</a> (the limit of 64), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Array-Partition-Configuration">Array Partition Configuration</a> (the automatic split), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Unroll">Unroll</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Array_partition">Array_partition</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Dataflow">Dataflow</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Dependence">Dependence</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Managing-Pipeline-Dependencies">Managing Pipeline Dependencies</a> (the histogram) and <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Verification-of-DATAFLOW-and-DEPENDENCE">Verification of DATAFLOW and DEPENDENCE</a>. Complete partitioning and run time: AMD UG1448, <a href="https://docs.amd.com/r/en-US/ug1448-hls-guidance/Long-Run-Time">Long Run Time</a>. The co-simulation table: <code>packet_receiver/README.md</code> in the AIE-ML channelizer tutorial of AMD's <a href="https://github.com/Xilinx/Vitis-Tutorials">Vitis-Tutorials</a>, and the file of the same name in the AIE-MLv2 version for the 538 clocks. Flip-flops of the XCZU48DR: AMD DS889.</>}
+/>

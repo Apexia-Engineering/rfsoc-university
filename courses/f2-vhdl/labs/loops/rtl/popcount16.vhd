@@ -6,7 +6,7 @@
 --
 -- Your turn. Inside the process, start total at zero, then use one
 -- for loop over bits'range that adds 1 for every bit that is '1'.
--- Synthesis unrolls the loop into an adder tree; nothing here runs in time.
+-- Synthesis unrolls the loop into a chain of adders; nothing here runs in time.
 
 library ieee;
 use ieee.std_logic_1164.all;

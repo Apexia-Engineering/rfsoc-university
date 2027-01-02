@@ -5,23 +5,26 @@ sidebar_position: 16
 description: Why testbenches need a framework once they grow, how VUnit organizes test cases and runs them, how OSVVM adds random stimulus, and how they compare with cocotb.
 tools: [ghdl, vunit, cocotb]
 image: /img/social/f2.png
+weight: useful
+matters: "Teams that write VHDL use VUnit, OSVVM or UVVM, and the ideas behind them are the same everywhere: independent tests, random input and a scoreboard."
+engineer_review: pending
 ---
 
 import CodeBlock from '@theme/CodeBlock';
 import runPy from '!!raw-loader!./labs/vunit/run.py';
 
-Module 13's testbench was a single process that ran one long story from reset to finish. That works for a counter. For a real block it stops working: you want dozens of separate tests, each starting from reset, each named, each runnable on its own; random stimulus with a seed you can repeat; results that CI can read. Writing that plumbing in every testbench is wasteful, so people built frameworks. This module uses the two most common open-source ones for VHDL, VUnit and OSVVM, together. It is an Apexia addition: neither book covers frameworks.
+Module 13's testbench was a single process that ran one long story from reset to finish. That works for a counter. For a real block it stops working: you want dozens of separate tests, each starting from reset, each named, each runnable on its own; random stimulus with a <Term>seed</Term> you can repeat; results that CI can read. Writing that plumbing in every testbench is wasteful, so people built frameworks. This module uses two widely used open-source ones for VHDL, VUnit and OSVVM, together. It is an Apexia addition: neither book covers frameworks.
 
 **You need:** module 13, and the virtual environment active. VUnit came with `requirements.txt` in S1; `make doctor` lists it.
 
-## The landscape
+## Who does what
 
 | Framework | What it is | Where you meet it |
 | --- | --- | --- |
 | **cocotb** | Testbenches in Python, driving the simulator from outside | Every lab in this course since S1 |
 | **VUnit** | A Python test runner plus VHDL libraries: test cases, checks, queues, logging | This module |
 | **OSVVM** | VHDL libraries: random stimulus, functional coverage, scoreboards, verification components | This module, through VUnit |
-| **UVVM** | VHDL libraries and verification components, with a structured testbench architecture | Vivado 2026.2 added support for compiling it for AMD's simulator |
+| **UVVM** | VHDL libraries and verification components, with a structured testbench architecture | Teams that want a fixed structure for every testbench. [Recent Vivado releases](https://www.amd.com/en/products/software/adaptive-socs-and-fpgas/vivado/vivado-whats-new/vivado-2026-2.html) can compile it for AMD's own simulator |
 
 They are complementary. A common setup, and this lab's, is VUnit to find, compile and run tests, with OSVVM's packages inside the testbenches. cocotb suits teams who would rather write tests in Python; VUnit and OSVVM suit teams who want tests in VHDL, next to the design.
 
@@ -48,7 +51,7 @@ The other half is a short Python script that tells VUnit what to compile and how
 
 <CodeBlock language="python" title="labs/vunit/run.py">{runPy}</CodeBlock>
 
-`add_config` runs the whole testbench again with different generics: here, a 4-word and a 16-word FIFO, so every test case runs twice. The same script lists tests (`--list`), runs a subset (`python3 run.py "*overflow*"`), and runs them in parallel (`-p 4`).
+`add_config` runs the whole testbench again with different generics: here, a 4-word and a 16-word <Term>FIFO</Term>, so every test case runs twice. The same script lists tests (`--list`), runs a subset (`python3 run.py "*overflow*"`), and runs them in parallel (`-p 4`).
 
 <NumericAnswer
   id="f2-vunit-runs"
@@ -62,7 +65,7 @@ The other half is a short Python script that tells VUnit what to compile and how
 
 ## OSVVM: random stimulus
 
-Hand-picked tests check what you thought of. **Constrained random** tests check what you did not: thousands of inputs chosen at random within limits you set. OSVVM's `RandomPkg` provides the generator:
+Hand-picked tests check what you thought of. **<Term>Constrained random</Term>** tests check what you did not: thousands of inputs chosen at random within limits you set. OSVVM's `RandomPkg` provides the generator:
 
 ```vhdl
 variable rnd : RandomPType;
@@ -72,11 +75,44 @@ wr  <= '1' when rnd.RandInt(0, 99) < 55 else '0';   -- write about 55 % of cycle
 din <= rnd.RandSlv(WIDTH);                -- a random data word
 ```
 
-The seed matters. A random test that fails once and never again is useless; seeding from the instance name makes every run identical, so a failure reproduces until you fix it. OSVVM's `CoveragePkg` then measures which cases the random stimulus actually reached, so you know when to stop; it is the next thing to learn after this course.
+The seed matters. A random test that fails once and never again is useless; seeding from the instance name makes every run identical, so a failure reproduces until you fix it. <FieldNote>When a random test finds a bug, keep it: write down the seed, or better, turn the failing sequence into a small directed test with a name. Otherwise the next change to the testbench shifts the random numbers, and the one sequence that found the bug is gone.</FieldNote> OSVVM's `CoveragePkg` then measures which cases the random stimulus actually reached, so you know when to stop; it is the next thing to learn after this course.
 
 ## A scoreboard
 
-Random traffic needs a checker that does not depend on knowing the inputs in advance. For a FIFO, the rule is simple: words come out in the order they went in. So the testbench keeps a **queue**, VUnit's `queue_t`: push every word the FIFO accepts, pop one every time the FIFO delivers, and `check_equal` the two. That pattern, a model of what the design must hold, compared at its outputs, is called a **scoreboard**, and it scales from FIFOs to whole network stacks.
+Random traffic needs a checker that does not depend on knowing the inputs in advance. For a FIFO, the rule is simple: words come out in the order they went in. So the testbench keeps a **queue**, VUnit's `queue_t`: push every word the FIFO accepts, pop one every time the FIFO delivers, and `check_equal` the two. That pattern, a model of what the design must hold, compared at its outputs, is called a **<Term>scoreboard</Term>**, and it scales from FIFOs to whole network stacks.
+
+<GutCheck
+  id="f2-gut-all-passed"
+  title="All passed"
+  ask="Somebody has edited `tb_fifo`, the testbench of this module's lab, and runs the random test again: 2,000 cycles of random reads and writes at each depth, checked by the scoreboard. Is that enough to accept the change?"
+  call="check"
+  callWhy={{
+    believe: "It says that no check failed. Does it say how many checks there were?",
+    wrong: "Nothing in this report is wrong. Ask what it does not tell you.",
+  }}
+  reasons={[
+    {text: "3.3 seconds is too short for 2,000 cycles", why: "Nearly all of that is the simulator starting up. The healthy version of this test took just as long."},
+    "It says that no check failed, and nothing about how many were made",
+    {text: "There should be more than two tests", why: "One test case at two FIFO depths is two tests."},
+  ]}
+  reason={1}
+  tell={"A green line answers \"did any check fail?\". The next question is \"how many were there?\", and in this run the answer is none. The line that releases reset had been deleted, so the FIFO stayed empty, no word was ever read, and the scoreboard had nothing to compare. The healthy version compares 922 words with a depth of 4 and 1,002 with a depth of 16. The lab's testbench protects itself with `check(n_reads > 500, ...)`, and that line had been deleted as well. Give every random test a line like it."}
+>
+
+```text
+==== Summary ===============================================
+pass lib.tb_fifo.depth_4.random_traffic  (3.3 seconds)
+pass lib.tb_fifo.depth_16.random_traffic (3.2 seconds)
+============================================================
+pass 2 of 2
+============================================================
+Total time was 6.4 seconds
+Elapsed time was 6.5 seconds
+============================================================
+All passed!
+```
+
+</GutCheck>
 
 <Quiz
   id="f2-frameworks"
@@ -124,6 +160,10 @@ make test      # VUnit compiles OSVVM and its own libraries on the first run
 ```
 
 VUnit prints one line per test and configuration, then a summary. `python3 run.py -v "*ignores_overflow*"` runs only your test and shows its full output.
+
+<Limits id="f2-random-reads" />
+
+<Ask id="f2-ask-random-test" />
 
 ## What to remember
 

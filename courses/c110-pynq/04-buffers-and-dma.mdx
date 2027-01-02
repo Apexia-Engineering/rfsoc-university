@@ -1,0 +1,465 @@
+---
+title: "Buffers and DMA transfers"
+sidebar_label: "4. Buffers and DMA"
+sidebar_position: 4
+description: Move samples from the fabric to NumPy with an AXI DMA, read its status when it hangs or ends early, recognise stale cache lines and lost beats, and work out which transfer rates are possible.
+tools: [pynq, pytest]
+weight: core
+matters: Every sample that leaves an RFSoC's fabric for its processor goes through a DMA, and "the DMA hangs" is the first serious bug most people meet.
+board_check: pending
+engineer_review: pending
+image: /img/social/c110.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import receiverStarter from '!!raw-loader!./labs/dma/starter/receiver.py';
+import packetPuzzle from './exercises/packetizer.wave.json';
+import staleBuffer from './figures/stale-buffer.json';
+import transferSize from './figures/transfer-size.json';
+import lostBeat from './figures/lost-beat.json';
+
+By the end of this module you can move samples from a stream in the fabric into a NumPy array, and say what is wrong when that fails: a DMA that waits for ever, one that ends early, one that halted on an error, a buffer that shows old data, and a transfer rate that cannot be true.
+
+**You need:** modules [2](./02-overlays-and-mmio.mdx) and [3](./03-gpio-and-interrupts.mdx). The lab runs on your laptop. The board part uses the base overlay and the loopback cable from DAC_A to ADC_A.
+
+## Let the hardware carry it
+
+[Module 2](./02-overlays-and-mmio.mdx) ended with a factor of 25,000 between a converter and a Python loop. A <Term>DMA</Term> closes it. You tell it where a buffer is and how long, and it moves the data itself, one 128-bit <Term>beat</Term> on every clock, while the processor does something else.
+
+```mermaid
+flowchart LR
+  S["samples<br/>AXI4-Stream"] -->|"S_AXIS_S2MM"| D["AXI DMA"]
+  D -->|"M_AXI_S2MM"| H["HP port"]
+  H --> M["PS DDR4"]
+  C["Python, through MMIO"] -->|"S_AXI_LITE<br/>address, length, status"| D
+  M --> N["NumPy array"]
+```
+
+Two words you will see everywhere: **S2MM** is stream to memory-mapped, which is receiving. **MM2S** is the other way, sending. PYNQ calls them `recvchannel` and `sendchannel`.
+
+## A buffer the hardware can find
+
+A NumPy array will not do as the target. Linux gives your program made-up addresses, and a large array lies in pieces scattered over real memory. The DMA needs one <Term>physical address</Term> and one unbroken piece. `allocate` gives you that, as a NumPy array with extras:
+
+```python
+from pynq import allocate
+import numpy as np
+
+buf = allocate(shape=(4096,), dtype=np.int16)
+buf.nbytes, hex(buf.physical_address)
+```
+
+- Without `dtype` you get unsigned 32-bit words, not NumPy's usual float.
+- The memory comes from a reserved pool. On the RFSoC 4x2 image that is 512 MB, for everything that allocates this way. Free a buffer with `buf.freebuffer()`, or use `with allocate(...) as buf:`. The older `buf.close()` frees nothing. It only raises a deprecation warning.
+- **Copy before you free.** `np.array(buf)` makes an ordinary array. A slice such as `buf[:100]` is still a window onto memory that you are about to give back.
+
+## Receive one packet
+
+This is PYNQ's driver at work. `ol.axi_dma` stands for a DMA in your overlay:
+
+```python
+dma = ol.axi_dma
+dma.recvchannel.transfer(buf)      # arm: address, then length
+start_the_source()                 # whatever makes the samples flow
+dma.recvchannel.wait()             # returns when the DMA is idle
+dma.recvchannel.transferred        # bytes that really arrived
+```
+
+**Arm first, then start the source.** A converter cannot be told to wait. If samples flow before the DMA is ready, they are gone.
+
+<Parsons
+  id="c110-dma-order"
+  title="One capture, in order"
+  prompt="Put the lines in order so that no sample is lost and the result survives after the buffer is freed. Two lines do not belong."
+  lines={[
+    "buf = allocate(shape=(4096,), dtype=np.int16)",
+    "dma.recvchannel.transfer(buf)",
+    "packet_generator.send()",
+    "dma.recvchannel.wait()",
+    "assert dma.recvchannel.transferred == buf.nbytes",
+    "x = np.array(buf)",
+    "buf.freebuffer()",
+  ]}
+  distractors={[
+    {text: "x = buf[:]", why: "That is a view of the same memory. After freebuffer() it points at memory that belongs to somebody else."},
+    {text: "buf = np.zeros(4096, dtype=np.int16)", why: "An ordinary array has no physical address to give to the DMA."},
+  ]}
+/>
+
+This module describes the DMA's simple mode, which the base overlay uses. Vivado builds a DMA with <Term>scatter-gather</Term> switched on unless you turn it off. PYNQ's driver handles that kind too, with the same calls.
+
+Every DMA has a longest transfer, set when it was built: its length register has a fixed number of bits. The IP's default is 14 bits, so at most $2^{14} - 1$ = 16,383 bytes. The base overlay uses 26 bits, which is 64 MB. PYNQ checks it: `Transfer size is 16384 bytes, which exceeds the maximum DMA buffer size 16383.`
+
+<NumericAnswer
+  id="c110-dma-max-samples"
+  title="The default DMA"
+  prompt="A DMA was built with the default 14-bit length register. How many complex samples, 16-bit I and 16-bit Q, fit in its longest transfer?"
+  answer={4095}
+  tolerance={0.5}
+  unit="samples"
+  traps={[
+    {value: 4096, why: "4096 samples are 16,384 bytes, one more than the register can hold. This is why a 4096-point capture fails on a default DMA."},
+    {value: 8191, why: "That counts 2 bytes for each sample. I and Q together are 4."},
+    {value: 16383, why: "That is the limit in bytes."},
+  ]}
+  explain="2^14 − 1 = 16,383 bytes, and 16,383 / 4 = 4095.75. A power-of-two capture needs one more bit than you would think. Set the width to 26 when you build the DMA: it costs almost nothing."
+/>
+
+## Under the hood: five writes and one read
+
+`transfer()` and `wait()` are short. Here is what they do to the receive channel's registers, which start at offset `0x30`:
+
+| Offset | Register | What the driver does with it |
+| --- | --- | --- |
+| `0x30` | DMACR | bit 0 runs the channel, bit 2 resets the engine, bit 12 enables the done interrupt |
+| `0x34` | DMASR | the status, below |
+| `0x48`, `0x4C` | destination address | low word, high word |
+| `0x58` | LENGTH | bytes. **Writing it starts the transfer**, so it comes last |
+
+Afterwards, LENGTH holds the number of bytes that were written to memory. That is where `transferred` comes from.
+
+The status register answers nearly every question about a DMA that misbehaves. Learn these bits:
+
+| Bit | Name | Means |
+| --- | --- | --- |
+| 0 | Halted | not running: never started, stopped, or an error |
+| 1 | Idle | the last transfer is complete |
+| 4 | DMAIntErr | the packet was longer than LENGTH, or LENGTH was 0 |
+| 5 | DMASlvErr | the memory refused |
+| 6 | DMADecErr | no memory at that address |
+| 12 | IOC_Irq | a transfer completed. Write 1 to clear |
+
+```python
+hex(dma.read(0x34))        # or dma.register_map.S2MM_DMASR
+```
+
+<Quiz
+  id="c110-dmasr-decode"
+  title="Read the status"
+  questions={[
+    {
+      prompt: "`wait()` has been stuck for a minute. From another cell you would read DMASR as `0x0000`. What is the DMA doing?",
+      choices: [
+        "It is running and waiting: for data, or for the end of a packet",
+        {text: "Nothing: it was never started", why: "Then bit 0, Halted, would be 1."},
+        {text: "It has finished, and the driver missed it", why: "Then bit 1, Idle, would be 1."},
+      ],
+      answer: 0,
+      explain: "Not halted, not idle, no error: it is busy. It is healthy and hungry. Look upstream.",
+    },
+    {
+      prompt: "`transfer()` worked. `wait()` at once raises `RuntimeError: DMA channel not started`. DMASR reads `0x4011`. What happened?",
+      choices: [
+        {text: "You have to call `start()` before `transfer()`", why: "The driver did that when it was made, and transfer() would have refused otherwise."},
+        "The packet was longer than the buffer. The DMA stopped on the error before wait() looked",
+        {text: "The address was wrong", why: "That is bit 6, 0x40. This is bit 4, 0x10."},
+      ],
+      answer: 1,
+      explain: "0x4011 is Halted, DMAIntErr and the error interrupt. PYNQ's wait() first checks whether the channel runs, so an error that came quickly is reported as 'not started'. Whenever you see that message after a good transfer(), read DMASR before you touch anything.",
+    },
+  ]}
+/>
+
+## Who decides that it is finished?
+
+Not the length. The **packet** does. The source marks its last beat with <Term>TLAST</Term>, and there the DMA stops. LENGTH is only how much room you have. So there are four outcomes:
+
+| The stream brings | The DMA | You see |
+| --- | --- | --- |
+| Exactly LENGTH bytes, with TLAST on the last beat | finishes | what you wanted |
+| TLAST earlier | finishes early | `transferred` is less than the buffer, and **no error** |
+| Data, but never a TLAST | never finishes | `wait()` hangs, DMASR has no error bit |
+| More than LENGTH bytes before TLAST | DMAIntErr, halts | an exception, and a dead channel until you reset it |
+
+A converter's stream has no packets. It just flows. Something in the fabric has to cut it up, and count the beats. In the base overlay that is the packet generator.
+
+<WaveDraw puzzle={packetPuzzle} />
+
+Now you can take a hang apart without opening Vivado. **Ask for much less than the source sends**, say 16 bytes. If you get an error at once, data is flowing and the DMA sees it: the framing is wrong, so look for TLAST. If it still hangs, no beat ever arrives: look at the source's clock, its reset and its enable.<FieldNote>This is a good habit with any pipe. Do not ask "why is there no output". Ask a question with two different answers, and cut the search in half. The status register plus one short transfer does in ten seconds what takes half an hour with a logic analyzer.</FieldNote>
+
+<Ask id="c110-ask-dma-hang" />
+
+<GutCheck
+  id="c110-gut-short-packet"
+  title="It returned, so it worked?"
+  call="check"
+  callWhy={{
+    believe: "Three quarters of this array is not from this capture. The jump at sample 512 and the value of `transferred` both say so.",
+    wrong: "The first 512 samples are perfectly good. Whether the packet was meant to be that short is something only the source can tell you.",
+  }}
+  reasons={[
+    "transferred is 1024 of 4096 bytes, so everything after sample 512 is left over from before",
+    {text: "The ramp should start at 1", why: "It starts at 0 and counts up without a gap. Those samples are fine."},
+    {text: "16-bit samples cannot reach 12047", why: "They go up to 32767."},
+  ]}
+  reason={0}
+  tell="A DMA that ends early is a success as far as the DMA is concerned, and PYNQ passes that success on. The buffer keeps its old contents from the point where the packet ended. Compare transferred with nbytes after every receive, and turn a mismatch into an error in your driver."
+>
+
+The source sends a ramp that starts at 0. `wait()` returned normally and there was no exception:
+
+```text
+In [5]: buf[:4], buf[509:515], buf[-3:]
+Out[5]: ([0, 1, 2, 3], [509, 510, 511, 10512, 10513, 10514], [12045, 12046, 12047])
+In [6]: dma.recvchannel.transferred, buf.nbytes
+Out[6]: (1024, 4096)
+```
+
+</GutCheck>
+
+<Limits id="c110-dma-shortfall" />
+
+### After an error
+
+An error clears the run bit, and the channel stays halted. Every later `transfer()` fails with `DMA channel not started`. Reset the engine and start both channels again:
+
+```python
+print(hex(dma.read(0x34)))        # first write down why
+dma.write(0x30, 0x4)              # bit 2: reset. It resets both directions
+dma.recvchannel.start()
+if dma.sendchannel:
+    dma.sendchannel.start()
+```
+
+The same recipe gets you out of a hang, where `transfer()` says `DMA channel not idle`. Fix the cause as well, or you will be back in a moment.
+
+One gap in PYNQ's driver is worth knowing. `wait_async()` waits for the done interrupt and nothing else, because the driver never enables the DMA's error interrupt. If the DMA halts on an error, that coroutine sleeps for ever. Put `asyncio.wait_for(..., timeout)` around it and read DMASR when it expires.
+
+## Two copies of the truth: caches
+
+The Cortex-A53 keeps recently used memory in its cache, in <Term>cache lines</Term> of 64 bytes. The DMA writes to the DDR behind the processor's back: an <Term>HP port</Term> does not look into the caches. So there can be two versions of your buffer. Two calls bring them together, and the direction matters:
+
+- **`flush()`** writes the processor's copy to memory. Call it after you fill a buffer, *before* the hardware reads it.
+- **`invalidate()`** throws the processor's copy away. Call it *after* the hardware has written, before you look.
+
+Most of the time you never notice, for two reasons. PYNQ's DMA driver calls both for you. And `allocate` on the board gives you memory that is not cached at all, unless you ask for `cacheable=1`.
+
+You need to think about it when you use a cacheable buffer to make NumPy faster, when your own IP writes to memory with no PYNQ driver in between, and with PYNQ.remote, where the buffer on your laptop is always a separate copy.
+
+<GutCheck
+  id="c110-gut-stale-lines"
+  title="A tone in two minds"
+  call="wrong"
+  callWhy={{
+    believe: "A clean tone is one smooth curve. This one jumps between two, several times.",
+    check: "The regular block length already decides it. This array does not hold what the converter sent.",
+  }}
+  reasons={[
+    "It switches between two smooth tones, and every switch falls on a multiple of 16 samples: one 64-byte cache line",
+    {text: "The ADC is overloaded", why: "Overload flattens the peaks. These peaks are round and below full scale."},
+    {text: "Samples were lost in the stream", why: "A loss shifts everything after it, once. Here the original curve comes back in its right place after each block."},
+  ]}
+  reason={0}
+  tell="Count the samples in each block: 16 complex samples of 4 bytes are 64 bytes, one cache line. Hardware that loses data never puts the old data back in the right place. This is the processor reading its own old copy, because nobody called invalidate() after the DMA finished. One more run with an uncached buffer confirms it."
+>
+
+A driver captures into a buffer made with `allocate(..., cacheable=1)`. The DMA finished with the right byte count. The input is one steady tone.
+
+<Plot data={staleBuffer} alt="192 samples of a tone. The curve follows one sine wave, jumps to another with a different phase at sample 16, returns at sample 32, and switches again at 64, 96, 128, 144 and 176." caption="Simulated with the lab's fake DMA and a cached buffer. Some cache lines were refreshed by chance and the others still hold the previous capture." />
+
+</GutCheck>
+
+<Ask id="c110-ask-cache" />
+
+## Lost beats
+
+TREADY is how a DMA says "wait". A converter cannot wait, and the base overlay's packet generator does not listen either: its counter follows TVALID alone. If the DMA is ever not ready, those beats are gone, and the packet simply arrives shorter.
+
+The byte count gives it away, and so does a phase plot. Take a tone whose frequency you know exactly, remove the rotation it should have, and the phase that is left is flat. When samples are missing, it jumps:
+
+<Plot data={lostBeat} alt="Phase error against sample number. It is flat at 0 degrees until sample 20000, then jumps to about 92 degrees and stays flat." caption="Simulated: one 8-sample beat is missing at sample 20,000. An amplitude plot of the same capture shows nothing, and its spectrum still has a peak in the right place." />
+
+<NumericAnswer
+  id="c110-phase-jump"
+  title="How big is the jump?"
+  prompt="A 1000 MHz tone is captured with the NCO at 1228.8 MHz, so it sits at −228.8 MHz in the samples. The rate is 2457.6 MSPS. One beat of 8 samples goes missing. By how many degrees does the phase jump? Give a value from 0 to 360."
+  answer={91.875}
+  tolerance={0.5}
+  unit="degrees"
+  traps={[
+    {value: 268.125, why: "That is the right size with the sign turned round. The tone is below the NCO, so its phase runs backwards, and skipping 8 samples moves it by −268.125, which is +91.875."},
+    {value: 11.48, why: "That is the jump divided by 8. Each lost sample moves the phase by 360 × 228.8 / 2457.6 = 33.5 degrees, and eight are lost."},
+    {value: 33.5, why: "That is one lost sample. A beat holds eight."},
+  ]}
+  explain="−228.8 / 2457.6 × 8 = −0.7448 turns, and −0.7448 + 1 = 0.2552 turns = 91.9 degrees. Choose the tone with care: at an offset of 307.2 MHz, eight samples are exactly one turn, and the loss is invisible."
+/>
+
+## Which rates are possible?
+
+A port moves at most one beat on each clock. So the ceiling is width times clock, and no software gets past it. These ports are at most 128 bits wide, and the data sheet allows at most 333 MHz:
+
+$$
+16 \text{ bytes} \times 333 \text{ MHz} = 5328 \text{ MB/s in each direction}
+$$
+
+`rates.py` in the lab folder does this for the streams of this course:
+
+```text
+one HP port, 128 bits at 333 MHz, one direction        5328.0 MB/s   100.0 % of one port
+the base overlay's radio port, 128 bits at 310 MHz     4960.0 MB/s    93.1 % of one port
+PS DDR4-2400, 64 bits, reads and writes together      19200.0 MB/s   360.4 % of one port
+one channel at 2457.6 MSPS complex                     9830.4 MB/s   184.5 % of one port
+one channel at 307.2 MSPS complex (decimate by 16)     1228.8 MB/s    23.1 % of one port
+one channel at 15.36 MSPS complex                        61.4 MB/s     1.2 % of one port
+```
+
+Look at the fourth line. One channel of the base overlay makes nearly twice what its port can carry. That is why `transfer(n)` gives you short bursts and never a continuous stream, and why this course's [capstone](/capstone) decimates by 16 before anything goes to memory.
+
+Real transfers stay below the ceiling. AMD's guide measures 99.8 % of it for sending and 74.6 % for receiving, with 10,000-byte packets and default settings.
+
+<NumericAnswer
+  id="c110-fifo-need"
+  title="Where do the extra bytes wait?"
+  prompt="A base overlay channel delivers 32,768 complex samples of 4 bytes in 13.33 µs, and its port carries 4960 MB/s. How many bytes have to wait in FIFOs in the fabric when the last sample arrives?"
+  answer={64939}
+  tolerance={600}
+  unit="bytes"
+  traps={[
+    {value: 131072, why: "That is the whole capture. The port has been carrying data away all the time."},
+    {value: 66133, why: "That is what the port has moved in 13.33 µs. The question is what is left."},
+  ]}
+  explain="131,072 bytes arrive. 4960 MB/s × 13.33 µs = 66,133 are already on their way to memory. The other 64,939 bytes, half the capture, have to fit in the FIFOs along the path, or beats are lost."
+/>
+
+Does the base overlay have that much room? Its documentation does not say, but its block design does. I and Q have a DMA each, and each DMA has 32,768 bytes of its own FIFO. Three of the four channels have a second FIFO between DMA and port, 8,192 bytes each for I and Q. That gives three cases:
+
+| Capture | Room | By our count |
+| --- | --- | --- |
+| up to 16,384 samples, any channel | 65,536 bytes, the size of the whole capture | nothing can be lost |
+| 32,768 samples on ADC_A, ADC_C or ADC_D | 81,920 bytes | fits while the port runs at 86 % of its rate or better |
+| 32,768 samples on **ADC_B** | 65,536 bytes | about 2,000 samples of I or of Q are lost, even at full rate |
+
+The 64,939 bytes above look as if they just fit into ADC_B's 65,536. They do not. I and Q use the port by turns, in whole blocks of 4096 bytes, so near the end one of the two is a block behind, and it cannot borrow the other's room. [101 module 6](../c101-first-light/06-first-capture.mdx#did-every-sample-arrive) shows what such a hole does to a spectrum. All of this comes from AMD's source and a small model of it, not from a board. The experiment at the end of this module puts it to the test.
+
+### The price of one call
+
+Around the data there is a fixed cost: Python, the register writes, the polling. Call it $T_0$. A transfer of $N$ bytes on a port of rate $B$ then runs at
+
+$$
+R = \frac{N}{T_0 + N/B}
+$$
+
+Half the port's rate is lost when $N = T_0 B$. With $T_0$ = 200 µs and $B$ = 4960 MB/s that is 992,000 bytes. Below a megabyte you are mostly measuring Python.
+
+<Plot data={transferSize} alt="Rate the program sees against transfer size, for fixed costs of 50, 200 and 1000 microseconds. Small transfers are limited by the fixed cost and rise in a straight line. Large ones approach 4960 MB/s." caption="Computed from R = N / (T0 + N/B) for a 4960 MB/s port. On the left, the slope is all overhead. On the right, all port." />
+
+<GutCheck
+  id="c110-gut-slow-dma"
+  title="Is the DMA broken?"
+  call="believe"
+  callWhy={{
+    check: "The table already holds the check. Look at how the time grows with the size.",
+    wrong: "41 MB/s looks bad next to 4960. But 4096 bytes need under 1 µs on the port, and the other 100 µs are not the port's.",
+  }}
+  reasons={[
+    "The time hardly changes from 4 KB to 64 KB, so it is a fixed cost for each call, and the largest transfer reaches 97 % of the port",
+    {text: "The port is running at 32 bits instead of 128", why: "Then the largest transfer could not pass 1240 MB/s. It reaches 4818."},
+    {text: "4 KB transfers cross a page boundary", why: "An allocated buffer is one unbroken piece, and AXI bursts are split at 4 KB without much cost."},
+  ]}
+  reason={0}
+  tell="Never judge a DMA by one size. Plot time against bytes: the slope is the port, and the intercept is your software. Here the intercept is about 100 µs. If you need speed, make fewer and larger transfers."
+>
+
+A colleague reports that the DMA is a hundred times too slow. The port runs at 128 bits and 310 MHz, so 4960 MB/s at best. The table was computed with the formula above and $T_0$ = 100 µs:
+
+```text
+    bytes        time         rate
+     4096     100.8 us      41 MB/s
+    65536     113.2 us     579 MB/s
+  1048576     311.4 us    3367 MB/s
+ 16777216    3482.5 us    4818 MB/s
+```
+
+</GutCheck>
+
+The opposite mistake is a rate that is too good. Start the timer after `transfer()`, and a short transfer has finished before you look: you time a few register reads and divide the bytes by that. 64 KB in 5 µs would be 13,107 MB/s, more than twice what the port can do.
+
+<Limits id="c110-dma-rate" />
+
+## Lab: a receiver that never hangs silently
+
+`labs/dma/starter/receiver.py` asks you to write the receive channel yourself, from the registers. PYNQ's driver is good, and yours will do three things it does not: give up after a timeout, say *why* in the message, and recover from an error by itself.
+
+```bash
+cd courses/c110-pynq/labs/dma
+make rates     # the table above
+make test
+```
+
+The tests send good packets, short ones, endless ones and ones that are too long, and use a cached buffer that goes stale if you forget it. The fake DMA follows AMD's product guide. PYNQ's own driver gives the same messages on it as you have read on this page.
+
+<details>
+<summary>The starter: <code>labs/dma/starter/receiver.py</code></summary>
+
+<CodeBlock language="python" title="labs/dma/starter/receiver.py">{receiverStarter}</CodeBlock>
+
+</details>
+
+## On the board: is the capture unbroken?
+
+Loop DAC_A to ADC_A as in [101 module 2](../c101-first-light/02-rf-safety.mdx). ADC_A is receiver channel 3, and its two DMAs are ordinary PYNQ DMA drivers that you can ask questions:
+
+```python
+import numpy as np
+from pynq.overlays.base import BaseOverlay
+
+base = BaseOverlay('base.bit')
+base.init_rf_clks()
+out, into = 1, 3                                # DAC_A to ADC_A. Later 0, 2: DAC_B to ADC_B
+tx = base.radio.transmitter.channel[out]
+rx = base.radio.receiver.channel[into]
+
+tx.dac_block.MixerSettings['Freq'] = 1000
+tx.control.gain = 0.5
+tx.control.enable = True
+rx.transfer(4096)                               # throw one away after a change
+
+for n in (2048, 4096, 8192, 16384, 32768):
+    x = rx.transfer(n)
+    got = rx.axi_dma_real.recvchannel.transferred, rx.axi_dma_imag.recvchannel.transferred
+    turn = np.exp(-2j * np.pi * (1000 - 1228.8) / 2457.6 * np.arange(n))
+    phase = np.angle(x * turn, deg=True)
+    jumps = np.count_nonzero(np.abs(np.diff(np.unwrap(phase, period=360))) > 5)
+    print(n, got, 'expected', 2 * n, 'jumps', jumps)
+
+tx.control.enable = False
+```
+
+Each DMA moves 16-bit values, so it should report $2n$ bytes. The DAC and the ADC share one reference clock, so the phase should be flat to within its noise. If a long capture reports fewer bytes or shows jumps, you have found the longest capture that you can trust on this channel, and every FFT longer than that deserves a second look.
+
+Then move the cable to DAC_B and ADC_B, set `out, into = 0, 2` and run it again. Save your work first. We expect 16,384 samples to be clean and 32,768 to lose some, and the lost ones may include the beat with TLAST. Then `transfer()` never returns. Restart the kernel and load the overlay again. [Tell us what you find](https://github.com/Apexia-Engineering/rfsoc-university/issues/new): we have not run this on a board yet.
+
+Then measure your own $T_0$. Time `rx.transfer(n)` for the same lengths, fit a straight line of time against bytes, and read the intercept.
+
+## Check your work
+
+- [ ] `make test` passes in `labs/dma` with your own receiver.
+- [ ] You can say what DMASR reads in each of the four outcomes, and what you would do next.
+- [ ] On the board, you know the longest capture with a flat phase and a full byte count, on ADC_A and on ADC_B.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `wait()` never returns, DMASR `0x0000` | No data, or no TLAST | Transfer 16 bytes: an error means data flows and TLAST is missing. Silence means no data |
+| `RuntimeError: DMA channel not started` after a good `transfer()` | The channel halted on an error before `wait()` looked | Read DMASR, then reset and `start()` |
+| `RuntimeError: DMA channel not idle` | The last transfer never finished | Reset and `start()`, then find out why |
+| `RuntimeError: DMA Internal Error (transfer length 0?)` | The packet was longer than the buffer | Make the buffer at least one packet long |
+| `ValueError: Transfer size is ... which exceeds the maximum DMA buffer size` | The length register is too narrow | Split the transfer, or rebuild the DMA with a 26-bit length |
+| `RuntimeError: DMA does not support unaligned transfers` | You started inside a beat | Start at a multiple of 16 bytes for a 128-bit DMA |
+| No error, and the end of the array is old data | The packet was short | Compare `transferred` with `nbytes` |
+| Blocks of old data, 64 bytes long | A stale cache | `invalidate()` after the DMA is done |
+| `RuntimeError: BO allocation failed` | The reserved memory is used up | Free buffers, or restart kernels that still hold some |
+
+## What to remember
+
+- Arm the DMA first, then start the source. Write LENGTH last.
+- TLAST ends a receive. LENGTH is only the room you have.
+- A hang is not an error to the DMA, and neither is a short packet. Check both yourself.
+- Flush before the hardware reads, invalidate after it writes. Stale data comes in 64-byte blocks.
+- Width times clock is the ceiling. Below about a megabyte, you are measuring your software.
+
+<Sources
+  from={{}}
+  note={<>AMD PG021 (AXI DMA: registers, direct register mode, default parameters, measured throughput), DS926 (maximum AXI interface clock), UG1085 (PS-PL interfaces, coherency of HP ports). PYNQ 4.1.0 source: <code>lib/dma.py</code>, <code>buffer.py</code>, <code>pl_server/xrt_device.py</code>; <a href="https://github.com/Xilinx/XRT">XRT</a>'s <code>zocl</code> driver (uncached mapping without the cacheable flag). The base overlay's block design, packet generator VHDL, radio driver and device tree in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (DMA settings, FIFOs on the way to memory, 310 MHz port clock, 512 MB pool). AMD's AXI DMA source, as shipped with Vivado (depth of its own FIFO), and PG059 (the 512-deep FIFO of the AXI Interconnect). The DMA messages were reproduced by running PYNQ's DMA driver on the lab's fake hardware.</>}
+/>

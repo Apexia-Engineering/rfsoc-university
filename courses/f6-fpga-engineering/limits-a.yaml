@@ -1,0 +1,122 @@
+# Left and right limits for F6 modules 1 to 8. STYLE.md, "Judging results".
+- id: f6-critical-warnings
+  quantity: Critical warnings at the end of a build
+  context: Any Vivado build you intend to put on a board
+  unit: messages
+  zones:
+    - {upto: 0, verdict: normal, says: "The only good number. Every constraint and option you gave was applied, as far as Vivado can tell. Ordinary warnings still need a read."}
+    - {upto: 9, verdict: check, says: "Read each one before you look at anything else in the build. Most often a constraint named a port, pin or clock that does not exist, so it was dropped and the build went on without it."}
+    - {verdict: wrong, says: "Ten or more usually have one cause, repeated: the constraints file belongs to another top level, another board or another part. Fix the first one and build again."}
+  basis: rule-of-thumb
+  why: AMD's methodology guide says to resolve all critical warnings. The split at ten is ours and only says that many copies of one message usually mean one wrong file.
+  lesson: f6-fpga-engineering/tool-flow
+- id: f6-clock-ratio
+  quantity: Constrained clock frequency divided by the real one
+  context: The frequency in the report's clock table over the frequency in the board's manual
+  unit: ""
+  zones:
+    - {upto: 0.9999, verdict: wrong, says: "The design is checked at a lower speed than it will run at. Either the period was rounded up, or the wrong clock was assumed. If the ratio is tiny, the frequency was typed where the period belongs."}
+    - {upto: 1.001, verdict: normal, says: "The same clock, rounded to the safe side. 3.255 ns for 307.2 MHz gives 1.00007."}
+    - {upto: 1.15, verdict: check, says: "Tighter than needed. Some teams do this on purpose to leave margin. Make sure it is written down, because it makes timing harder to meet and is easy to forget."}
+    - {verdict: wrong, says: "Far above the real clock. The tools will fight for speed nobody needs, and may fail for no reason. Look for a wrong period or a clock constrained twice."}
+  basis: arithmetic
+  why: The report checks the period you typed, not the clock on the board. Rounding to three decimals moves a period near 3 ns by less than 0.04 %, so anything larger is a decision or a mistake.
+  lesson: f6-fpga-engineering/top-level-and-constraints
+- id: f6-sim-latency
+  quantity: Simulated latency minus the number of registers in the path
+  context: One clock, inputs changed just after an edge, outputs read just before the next one
+  unit: clocks
+  zones:
+    - {upto: -1, verdict: wrong, says: "Data got through a register without waiting for its clock. In VHDL look for a clock that was assigned to another signal. In Verilog look for a blocking assignment in a clocked block."}
+    - {upto: 0, verdict: normal, says: "One clock for each register. The simulation and your drawing agree."}
+    - {upto: 1, verdict: check, says: "One extra clock. Either there is a register you forgot, often an output register, or the testbench reads the output after the edge instead of before it."}
+    - {verdict: wrong, says: "Two or more extra. Count the registers again, or look for a handshake or enable that is holding data back."}
+  basis: arithmetic
+  why: Each register delays its data by exactly one edge, so latency is a count. It cannot be off by a fraction, and it cannot be faster than the registers allow.
+  lesson: f6-fpga-engineering/simulation-in-vivado
+- id: f6-logic-levels
+  quantity: Logic levels on the worst path
+  context: UltraScale+ fabric at 307.2 MHz, one LUT and its wire per level, carry cells not counted
+  unit: levels
+  zones:
+    - {upto: 5, verdict: normal, says: "Fits even when the wires are long. Nothing to do here."}
+    - {upto: 8, verdict: check, says: "Fits if the placer keeps the cells close together. It may pass today and fail after the next change. Split it if that is easy."}
+    - {upto: 11, verdict: check, says: "Only fits with the shortest wires everywhere. Plan to pipeline it. If it is a feedback loop, simplify the loop."}
+    - {verdict: wrong, says: "Does not fit in 3.255 ns, whatever the tools do. Change the code. Common causes are a long if/elsif chain, a wide condition feeding a wide multiplexer, or a whole adder tree in one clock."}
+  basis: rule-of-thumb
+  why: "AMD's UG949 calls 500 ps one or two logic levels, so a level costs 0.25 to 0.5 ns. Take about 0.4 ns off the period for clock-to-Q, setup, the first wire and clock margins, then divide. Do the same for your own clock: 200 MHz gives 9 to 18."
+  lesson: f6-fpga-engineering/rtl-paradigm
+- id: f6-clock-skew
+  quantity: Clock skew on a path, without its sign
+  context: UltraScale+ timing report, register to register, after routing
+  unit: ns
+  zones:
+    - {upto: 0.3, verdict: normal, says: "What one clock network gives. Nothing to do."}
+    - {upto: 0.5, verdict: check, says: "Normal between two matched clocks from one generator. Inside a single clock it is high: look whether the path crosses I/O or hard-block columns, or whether the registers hang on different buffers."}
+    - {upto: 1, verdict: check, says: "AMD's guide says skew should stay below 0.5 ns. Look at the clock paths in the report: two buffers in series, or two clocks that do not share a generator."}
+    - {verdict: wrong, says: "These two registers are not on the same clock network. Common causes: a clock made by a register or a LUT, or two unrelated clocks that are being timed against each other and should not be."}
+  basis: rule-of-thumb
+  why: AMD's UG949 gives typical skew below 300 ps inside one clock and below 500 ps between balanced clocks, and several nanoseconds when two clock trees have no common point.
+  lesson: f6-fpga-engineering/fpga-clocks
+- id: f6-clock-uncertainty
+  quantity: Clock uncertainty in a setup report
+  context: UltraScale+, a path of one clock period, no user uncertainty added
+  unit: ns
+  zones:
+    - {upto: 0.034, verdict: check, says: "Less than the system jitter alone. Either this is a hold check at the same edge, where jitter cancels, or the clock is a virtual one."}
+    - {upto: 0.1, verdict: normal, says: "0.035 ns is a clock straight from a pin. 0.05 to 0.1 ns is a clock from an MMCM with an ordinary setting."}
+    - {upto: 0.25, verdict: check, says: "AMD's guide says to review the clocking above 0.1 ns. Usual causes: a large D in the MMCM, or a path between two MMCM outputs, which adds their phase error."}
+    - {upto: 0.5, verdict: check, says: "A quarter of a nanosecond or more, gone before any logic. Real between two outputs of an MMCM whose phase detector runs at only 10 to 20 MHz: a published RFSoC design has 0.48 ns. Expensive, so decide whether you want to pay it. Otherwise look for a set_clock_uncertainty somebody added."}
+    - {verdict: wrong, says: "More than the generator alone explains. Somebody typed a set_clock_uncertainty, perhaps in picoseconds, or left one in from an experiment."}
+  basis: arithmetic
+  why: "Half the root of squares of 71 ps system jitter and the generator's own jitter, plus phase error between outputs. With 190 ps of MMCM jitter, which is about as bad as published designs get, one clock still stays at 0.10 ns. Its phase error of 375 ps brings two outputs to 0.48 ns."
+  lesson: f6-fpga-engineering/fpga-clocks
+- id: f6-clock-error
+  quantity: Error of a generated clock against the frequency you asked for
+  context: Actual over requested, from the M, D and O that the wizard chose
+  unit: ppm
+  zones:
+    - {upto: 0.01, verdict: normal, says: "Exact. The only acceptable answer when a stream crosses between this clock and the one it was asked to match."}
+    - {upto: 100, verdict: check, says: "Like a crystal's tolerance. Fine for software timers, LEDs and a UART. For a sample stream at 307.2 MHz, each ppm is 307 samples per second too many or too few."}
+    - {upto: 20000, verdict: check, says: "Up to 2 %. Only good for things that do not care: a slow serial port, a display, a control loop. Write down why it is acceptable."}
+    - {verdict: wrong, says: "More than 2 % off. The wizard could not get near your request, or the input frequency you typed is not the one on the board."}
+  basis: arithmetic
+  why: "Two clocks that differ by 1 ppm drift apart by one cycle every million cycles. At 307.2 MHz that is one sample every 3.3 ms, so any FIFO between them fills or empties in the end."
+  lesson: f6-fpga-engineering/ip-and-wizards
+- id: f6-lut-utilization
+  quantity: LUTs used, as a share of the chip
+  context: A whole design, after opt_design, UltraScale+, several hundred megahertz
+  unit: "%"
+  zones:
+    - {upto: 0.1, verdict: check, says: "Almost nothing. Fine for a blinker. For a real design, a block has been removed: compare the register count with your budget and follow its outputs to a pin."}
+    - {upto: 60, verdict: normal, says: "Room for the placer to work. Block RAM and DSP slices may be much fuller without trouble."}
+    - {upto: 80, verdict: check, says: "Timing gets harder and builds get slower. AMD's advice starts here: reduce, or spread out. If DSP slices or memories are also above 80 %, expect a fight."}
+    - {verdict: wrong, says: "Not a place to start from. A slow design may still route. At several hundred megahertz, plan to remove something, move work into DSP slices, or choose a larger part."}
+  basis: rule-of-thumb
+  why: "AMD's guides advise action above 70 to 80 % overall, warn when several resources average more than 75 %, and want LUTs below 60 % when hard blocks are nearly full. The faster the clock, the earlier it hurts."
+  lesson: f6-fpga-engineering/synthesis-and-anatomy
+- id: f6-wns
+  quantity: WNS after routing
+  context: 307.2 MHz clock, paths of one period (3.255 ns), all registers constrained
+  unit: ns
+  zones:
+    - {upto: -1, verdict: wrong, says: "Not a tuning problem. Look at the requirement first: if it is tiny, two unrelated clocks are being compared. If it is the full 3.255 ns, there is far too much logic in one clock. Change the constraint or the structure, not the tool options."}
+    - {upto: -0.001, verdict: check, says: "Fixable. Look at the worst path of each clock: one register more, an output register on a memory, or a copied enable usually does it. Below about 0.2 ns, another placement strategy may be enough."}
+    - {upto: 1.6, verdict: normal, says: "Timing is met. Large designs end within a few tenths of zero, because the tools stop trying once every path passes. A small, well pipelined block can have more."}
+    - {upto: 3.255, verdict: check, says: "More than half of the period left over. Right for a tiny design. For a real one, compare the clock table with the board: the period may be too long, or the interesting registers have no clock."}
+    - {verdict: wrong, says: "Impossible for a path of one period: the slack is larger than the period. The constraint has the wrong number, often a frequency typed as a period."}
+  basis: arithmetic
+  why: "Slack is the period minus the path, so it can never pass the period. At this clock one logic level is worth 0.25 to 0.5 ns, so a miss of less than that can be tuned away, and a miss of several levels cannot."
+  lesson: f6-fpga-engineering/first-timing-analysis
+- id: f6-whs
+  quantity: WHS after routing
+  context: Any clock frequency, UltraScale+
+  unit: ns
+  zones:
+    - {upto: -0.001, verdict: wrong, says: "Hold fails, and no clock frequency cures it. Look for a clock made of logic, a large skew, or a wrong input delay. Before routing, small negative values are normal, because the router fixes them by adding wire."}
+    - {upto: 0.1, verdict: normal, says: "What nearly every routed design shows. The router adds just enough delay and stops."}
+    - {upto: 0.5, verdict: normal, says: "Also fine. Small designs without direct register-to-register paths end up here."}
+    - {verdict: check, says: "Unusually large. Either there are very few paths, or the short paths are not constrained. Look at the number of endpoints."}
+  basis: rule-of-thumb
+  why: "Hold compares the shortest path with the same clock edge, so the clock period does not appear in it. AMD's methodology guide says that no hold violation should remain after routing."
+  lesson: f6-fpga-engineering/first-timing-analysis

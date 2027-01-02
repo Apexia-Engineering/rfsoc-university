@@ -1,0 +1,333 @@
+---
+title: "Yellow blocks and the platform block"
+sidebar_label: "1. Yellow blocks"
+sidebar_position: 1
+description: See what is behind a yellow block, set the RFSoC 4x2 platform block so that you get the clock you asked for, and know what the block adds to your design without being asked.
+tools: [casper, python]
+tool_check: pending
+weight: useful
+matters: Every high-level tool hides hardware. Knowing which file turns a drawing into a pin, a register or a clock is what lets you fix the drawing when the hardware disagrees.
+engineer_review: pending
+image: /img/social/c150.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import clockError from './figures/clock-error.json';
+import plan from '!!raw-loader!./labs/platform-clock/clockplan.py';
+
+By the end of this module you can open any CASPER drawing and say what each block becomes in the chip, set the four fields of the platform block for an RFSoC 4x2, and work out the clock that you will really get, which is not always the one you typed.
+
+**You need:** Python 3 for the lab in `labs/platform-clock`. To draw and build, the setup from [S5](../s5-casper-setup/index.md). The drawing steps on this page are written from CASPER's library and tutorials. Nobody has run them in MATLAB for this course yet.
+
+## Three colours, two jobs
+
+[S5](../s5-casper-setup/01-version-matrix.mdx) introduced the colours. Here is what they mean for the chip:
+
+| Colour | Made by | In the chip | In simulation |
+| --- | --- | --- | --- |
+| White | MathWorks | **Nothing** | Runs: sources, scopes, constants |
+| Blue | AMD | Logic: adders, counters, memories | Runs, clock by clock |
+| Green | CASPER | Logic: many blue blocks in one frame | Runs, clock by clock |
+| Yellow | CASPER | Everything that is not plain logic: pins, buses, converters, memories that software can see | A stand-in, often just a wire |
+
+So a drawing has two kinds of content. Blue and green are *your circuit*. Yellow is *the edge of your circuit*, where it meets the rest of the board. White is your test bench. It can touch the circuit only through a yellow block's `sim` port, and it is gone when you build.
+
+One more difference from other Simulink models: **time is counted in clocks**. CASPER models run with a sample period of 1, so a stop time of `1000` means 1000 cycles of the <Term>fabric clock</Term>, about 4 µs of a real RFSoC's life.
+
+<GutCheck
+  id="c150-gut-led-never-blinks"
+  title="The LED that never blinks"
+  ask="CASPER's first tutorial blinks an LED with the top bit of a 27-bit counter. You simulate it. The scope on the LED stays at 0. Is the drawing correct so far?"
+  call="believe"
+  callWhy={{
+    check: "You can check it without touching the drawing. After how many clocks does bit 26 go high for the first time?",
+    wrong: "A line at zero is what a beginner fears. Work out when it should move.",
+  }}
+  reasons={[
+    "The top bit first rises after 2²⁶ = 67,108,864 clocks, and the simulation stopped after 10,000",
+    {text: "LEDs cannot be simulated, so the scope always shows 0", why: "The value on the way to the pin is an ordinary signal. Simulink knows it."},
+    {text: "The counter needs a reset before it starts", why: "A free-running counter starts at its initial value and counts at once."},
+  ]}
+  reason={0}
+  tell="Before you debug a flat line, ask how long the simulation ran in the unit the hardware uses. Ten thousand clocks at 245.76 MHz are 41 microseconds. Nobody has ever seen an LED blink in that time. To test the circuit, watch bit 4 instead of bit 26, or make the counter 6 bits wide for the simulation."
+>
+
+| Stop time | Value on the scope |
+| --- | --- |
+| 10 | 0 |
+| 1000 | 0 |
+| 10000 | 0 |
+
+</GutCheck>
+
+## What is behind a yellow block
+
+Take the `software_register`, the yellow block you will use most. It exists in five places, and each one does a part of the work:
+
+| Where | What is there | For a register |
+| --- | --- | --- |
+| The drawing | A block with a form to fill in, called a **mask** | `software_register`, with ten fields |
+| On that block | A **tag** that begins with `xps:` | `xps:sw_reg` |
+| `jasper_library/yellow_blocks/` | A **Python class** with the name in the tag | `sw_reg.py` |
+| `jasper_library/hdl_sources/` | The **HDL** that the class asks for | `cdc_synchroniser.vhd` |
+| `casperfpga` on your laptop | A class that knows how to use it | `register.py` |
+
+The tag is the whole connection. When you build, a script collects every block whose tag starts with `xps:` and writes its fields into a text file called `jasper.per`. Then Python reads the file, cuts off `xps:`, and loads the class of that name. This is how one register looks in it, shortened:
+
+```yaml
+  my_design/gain:
+    name: gain
+    fullpath: my_design/gain
+    tag: xps:sw_reg
+    io_dir: From Processor
+    init_val: 1024
+    bitwidths: 32
+    bin_pts: 0
+    arith_types: 0
+```
+
+The class then changes the design around your circuit. It has a handful of methods, and their names say what a yellow block can do:
+
+| Method | What it adds |
+| --- | --- |
+| `initialize` | Source files, and a list of what it *requires* and *provides* |
+| `modify_top` | Wires and instances in the top-level Verilog, and a place on the software bus |
+| `gen_children` | Other yellow blocks that it needs |
+| `gen_constraints` | Pins, clock periods, exceptions |
+| `gen_tcl_cmds` | Commands for Vivado |
+
+*Requires* and *provides* are plain words in two lists. The RFSoC 4x2 *provides* `adc_clk`, and the platform block *requires* the clock that you chose in its form. If nothing provides what something requires, Python stops with `DRC FAIL!` before Vivado has started. That is a fast and cheap error, so be glad when you get that one.
+
+<Parsons
+  id="c150-life-of-a-block"
+  title="From drawing to wire"
+  prompt="Put the life of a software register in order. One line describes another kind of tool."
+  lines={[
+    "You draw the block and fill in its form",
+    "A MATLAB script writes its tag and fields to jasper.per",
+    "Python loads the class that the tag names",
+    "The class adds wires to the top-level Verilog and a place on the bus",
+    "Vivado builds your circuit and this Verilog together",
+    "casperfpga finds the register's name and address in the .fpg",
+  ]}
+  distractors={[{text: "A program on the board discovers the registers at start-up", why: "Nobody searches. The names and addresses are fixed when you build, and they travel in the header of the .fpg."}]}
+/>
+
+Why does this matter to somebody who only draws? Because when a yellow block surprises you, the answer is in about a hundred lines of Python and not in a manual. Most of the facts on this page come from reading `rfsoc4x2.py`, which has about 120 lines.<FieldNote>When a tool gives you something you did not ask for, look for the template it filled in. Every generator has one: CASPER's Python, HLS, a block design, a vendor's wizard. Ten minutes in the template beat a day of guessing from the outside.</FieldNote>
+
+<Quiz
+  id="c150-white-block"
+  title="A white gain"
+  questions={[
+    {
+      prompt: "You put a white Simulink Gain block on the sim input of a register, so that the register gets 2 × 512. The simulation shows 1024. What does the real register hold after programming, if its initial value is 0?",
+      choices: [
+        {text: "1024, as in the simulation", why: "White blocks end at the edge of the chip. Nothing in the FPGA multiplies by two or knows the 512."},
+        "0, until software writes something",
+        {text: "512, because only the gain is missing", why: "The constant 512 is a white block too."},
+      ],
+      answer: 1,
+      explain: "The sim port takes the place of software while you simulate. In the chip, software is the only source. So write down the values that made your simulation work: your start-up script must write the same ones.",
+    },
+  ]}
+/>
+
+## The platform block
+
+Every design has exactly one **platform block**. For this board it is `RFSoC4x2`, in the library under **CASPER XPS Blockset → Platforms**. Put it on the top level, next to AMD's blue System Generator block. The platform block fills in that one's form for you: chip, package, speed grade and clock period.
+
+It is a yellow block like any other, with the tag `xps:xsg`. These are its fields:
+
+| Field | Variable | For this course | What it does |
+| --- | --- | --- | --- |
+| Hardware Platform | `hw_sys` | `rfsoc4x2:xczu48dr` | Chooses `platforms/rfsoc4x2.yaml`: chip, pins, bus |
+| User IP Clock source | `clk_src` | `adc_clk` | Which clock runs your circuit |
+| User IP Clock Rate (MHz) | `clk_rate` | 245.76 | The clock you *want* |
+| RFPLL PL Clock Rate (MHz) | `pl_clk_rate` | 122.88 | The clock that *arrives* from the board |
+| Sample Period | `sample_period` | 1 | Leave it |
+| Synthesis Tool | `synthesis_tool` | `XST` | A leftover of older chips. Leave it |
+
+### Two clock fields, and a promise between them
+
+The clock chip on the 4x2 sends 122.88 MHz to the logic ([S5 module 9](../s5-casper-setup/09-smoke-test.mdx) shows how it is switched on). An <Term>MMCM</Term> in the chip turns that into your fabric clock. It multiplies and divides:
+
+$$
+f_\text{fabric} = f_\text{arriving} \times \frac{M}{DD} \times \frac{1}{D},
+\qquad 800\ \text{MHz} < f_\text{arriving} \times \frac{M}{DD} < 1600\ \text{MHz}
+$$
+
+The middle part is the speed of the MMCM's own oscillator, and it must stay in that range. For 245.76 MHz the answer is easy: 122.88 × 8 = 983.04 MHz, and 983.04 / 4 = 245.76.
+
+`pl_clk_rate` is a *promise*. Nothing measures it. If the board sends another frequency than the one you typed, the ratio stays and the result is wrong by the same factor. [S5 module 6](../s5-casper-setup/06-casperfpga.mdx) has you meet that case.
+
+`clk_rate` is a *wish*. CASPER's Python tries whole numbers only: even values of $M$ up to 64, and whole $D$ and $DD$. Then it takes the combination that comes **nearest**. So what happens if you ask for a round number?
+
+```bash
+cd courses/c150-casper/labs/platform-clock
+python3 clockplan.py 250
+```
+
+```text
+asked   250 MHz from 122.88 MHz
+gets    253.952 MHz   (x 62 / 6 = 1269.76 MHz oscillator, / 5)
+NOT the clock you asked for: +1.58 %
+```
+
+CASPER's own script finds the same numbers, and it says nothing about the difference. We ran it: the top-level Verilog comes out with `MULTIPLY(62.0)`, `DIVCLK(6)` and `DIVIDE(5.0)`, and the log has no warning.
+
+Why is 250 so hard? Write the ratio as a fraction: 250 / 122.88 = 3125 / 1536. Nothing cancels. The MMCM would have to multiply by 3125, and it stops at 64.
+
+<Plot data={clockError} alt="Error of the clock you get against the clock you ask for, from 150 to 400 MHz. The curve jumps between plus 1.6 and minus 1.6 per cent and touches zero only at a few values, such as 192, 256 and 384 MHz. A mark shows plus 1.58 per cent at 250 MHz." caption="Computed for every whole number of megahertz. Only 192, 256 and 384 are exact in this range. The clocks that suit the converters, such as 245.76 and 307.2, are exact because they belong to the same family as 122.88." />
+
+<NumericAnswer
+  id="c150-mmcm-vco"
+  title="Check a plan by hand"
+  prompt="You want 307.2 MHz from 122.88 MHz with M = 10, DD = 1. What must D be?"
+  answer={4}
+  tolerance={0.01}
+  traps={[
+    {value: 2.5, why: "That is the whole ratio, 307.2 / 122.88. The multiplier is 10 already, so you must divide some of it away again."},
+    {value: 5, why: "That gives 1228.8 / 5 = 245.76 MHz, the other clock of this family."},
+    {value: 8, why: "1228.8 / 8 = 153.6 MHz, half of what you want."},
+  ]}
+  explain="The oscillator runs at 122.88 × 10 = 1228.8 MHz, inside 800 to 1600. Then 1228.8 / 307.2 = 4."
+/>
+
+<Limits id="c150-clock-plan" />
+
+### The clock has to fit the samples
+
+You do not choose the fabric clock freely. The converter does. It hands over a fixed number of samples on every clock, so
+
+$$
+f_\text{fabric} = \frac{f_\text{ADC}}{\text{decimation} \times \text{samples per clock}}
+$$
+
+CASPER's spectrometer samples at 3932.16 MSPS, decimates by 2 and takes 8 samples per clock: 3932.16 / 16 = 245.76 MHz. The `rfdc` block shows this number in its form, and it must agree with the platform block to the last digit. [Module 6](./06-rfdc-block.mdx) is about that block.
+
+<NumericAnswer
+  id="c150-stream-clock"
+  title="Another converter setting"
+  prompt="The ADC runs at 4915.2 MSPS with decimation by 4 and 4 samples per clock. What goes into User IP Clock Rate, in MHz?"
+  answer={307.2}
+  tolerance={0.001}
+  unit="MHz"
+  traps={[
+    {value: 1228.8, why: "That is the sample rate after decimation. Four of those samples arrive together, on one clock."},
+    {value: 153.6, why: "You divided by eight samples per clock. The setting here is four."},
+    {value: 614.4, why: "You decimated by 2. Divide 4915.2 by 4 and by 4 again."},
+  ]}
+  explain="4915.2 / 4 = 1228.8 MSPS, and 1228.8 / 4 = 307.2 MHz. From 122.88 MHz that clock is exact, with M = 10 and D = 4."
+/>
+
+What if the two disagree by 1.58%? At 250 MHz that is a difference of 3.95 million clocks in every second. The converter has nothing new to say on those clocks, or it says something that nobody takes. The symptom is not "no data". It is good data with a great many small gaps or jumps in it, and a tone that looks dirty.
+
+<GutCheck
+  id="c150-gut-fast-clock"
+  title="It is only the network"
+  ask="A design for 250 MHz. casperfpga's clock estimate is a little high, and you know from S5 that delay makes it high. Do you put it down to the slow network and go on?"
+  call="wrong"
+  callWhy={{
+    believe: "Delay does push the estimate up. It cannot push the last line up. That one does not use the library's two seconds.",
+    check: "The check is on the screen: two methods that fail in different ways. What do they agree on?",
+  }}
+  reasons={[
+    "The second method measures its own time, and it still finds 1.6 % too much",
+    {text: "The estimates differ from each other, so the clock is unstable", why: "They differ by 0.2 MHz in 250. That is the delay, which changes a little each time."},
+    {text: "250 MHz is too fast for this chip", why: "250 MHz is an ordinary fabric clock. And a circuit that is too slow for its clock does not change the clock."},
+  ]}
+  reason={0}
+  tell="Two explanations fit the first line, so find a measurement that separates them. Delay adds the same few milliseconds however long you wait, so over 30 seconds it almost disappears. What is left is +1.58 %, and that is no random number: it is the nearest clock that the MMCM can make to 250 from 122.88. Use 245.76, or change what the clock chip sends."
+>
+
+Real output of the two methods on the simulated board of [module 3](./03-casperfpga.mdx), behind a slow network:
+
+```text
+platform block            User IP Clock Rate 250, RFPLL PL Clock Rate 122.88
+estimate_fpga_clock()     254.9   254.7   254.9   254.7  MHz
+from acc_cnt over 30 s    253.96 MHz
+```
+
+</GutCheck>
+
+## What you get without asking
+
+Put only the platform block and the System Generator block in a drawing, and you already have a small system. This is what `rfsoc4x2.py` adds:
+
+```mermaid
+flowchart LR
+  P["Arm processor<br/>Linux, KATCP server"] --> C["protocol converter<br/>AXI4 to AXI4-Lite"]
+  C --> I["bus to your registers<br/>from 0xA0000000"]
+  I --> S["sys block<br/>board ID 166, clock counter"]
+  I --> Y["your registers<br/>and memories"]
+  K["122.88 MHz<br/>from the clock chip"] --> M["MMCM"] --> U["fabric clock<br/>for your circuit"]
+  M --> L["locked: LED 3"]
+```
+
+Four of these matter in daily work:
+
+- **The `sys` block.** Five registers with known answers ([S5 module 6](../s5-casper-setup/06-casperfpga.mdx)). They are your first read on any design.
+- **Two clocks.** The processor's bus runs on a clock of its own. Your circuit runs on the fabric clock. They are not related, and CASPER tells Vivado so. Every register crosses from one to the other. [Module 2](./02-registers-and-first-compile.mdx) shows what that means for the numbers you read.
+- **LED 3.** It is wired to the MMCM's *locked* output. It says that *some* clock arrives and that the MMCM follows it. It does not say that the clock has the right frequency.
+- **The speed grade.** `rfsoc4x2.yaml` names the part `xczu48dr-ffvg1517-2-e`. So timing is computed for a −2 chip, which is what AMD lists for this board. The marking on the chip's package has the last word ([S5 module 9](../s5-casper-setup/09-smoke-test.mdx)).
+
+The `.yaml` file is short, and worth opening. `mmbus_base_address: 0xA0000000` explains why every address you will see begins with A. `led`, `gpio`, `pmod` and `syzygy_d_p` are the pin groups that a `gpio` block can use.
+
+### Moving to another board
+
+CASPER's authors designed the flow so that a drawing moves between boards by changing the platform, and for blue, green and most yellow blocks that is true. Three things do not move by themselves: the clock fields, because another board sends another clock; the `rfdc` settings, because another chip has other tiles; and timing, because another chip has other wires. So porting is an afternoon and not a click. That is still a good deal.
+
+## Start a drawing
+
+With MATLAB started through `startsg` ([S5 module 5](../s5-casper-setup/05-clone-and-configure.mdx)):
+
+1. Type `simulink`, make a blank model, and save it in a working folder. Use only small letters, digits and underscores in the name. The folder's path must not contain a space.
+2. Add **System Generator** from the Xilinx Blockset, and **RFSoC4x2** from the CASPER XPS Blockset, both on the top level.
+3. Double-click the yellow block, and check the four fields from the table above.
+4. Save. You now have the smallest design that CASPER will build.
+
+The script that collects the blocks checks some rules, and its messages are worth knowing. These are the exact texts:
+
+| Message | What you did |
+| --- | --- |
+| `Block name can not contain whitespace: space, tab, newline, or carriage return` | A yellow or green block has a space in its name. Long names that break onto a second line count too |
+| `There has to be exactly 1 XPS_XSG block on each chip level (sub)system` | No platform block, or two |
+| `Xilinx input gateways cannot be used in a design. Only XPS GPIO blocks should be used.` | You used AMD's own way into the chip. Take a yellow `gpio` or a register instead |
+| `Working directory has a space in the pathname.` | The folder's name |
+
+<Ask id="c150-ask-behind-the-block" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/platform-clock`.
+- [ ] You can say which file decides that LED 3 shows *locked*, without looking it up.
+- [ ] You know the clock you would get for 300 MHz, and how you would notice on a board.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| The CASPER blocks are missing in the library browser | MATLAB was started directly, and not through `startsg` | Close it and start it again with `./startsg` |
+| The clock estimate is steadily off by a per cent or so | The clock you asked for does not exist | `clockplan.py`, with both numbers from the platform block |
+| LED 3 is dark | No clock arrives from the clock chip | Program it, as in [S5 module 9](../s5-casper-setup/09-smoke-test.mdx) |
+| `DRC FAIL!` | A block requires something that no block provides, or two want the same thing | The line above it names the block and the thing |
+
+<details>
+<summary>The lab: <code>labs/platform-clock/clockplan.py</code></summary>
+
+<CodeBlock language="python" title="labs/platform-clock/clockplan.py">{plan}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- White is the test bench, blue and green are your circuit, yellow is its edge.
+- A tag leads to a Python class. When a yellow block surprises you, read that class.
+- The arriving clock is a promise, and the fabric clock is a wish. Work out what you will get.
+- The converter sets the fabric clock: sample rate, divided by decimation, divided by samples per clock.
+- LED 3 says that a clock is there. It does not say which.
+
+<Sources
+  from={{}}
+  note={<>CASPER's <a href="https://github.com/casper-astro/mlib_devel">mlib_devel</a>, read at commit 0b8150e of branch m2021a and b34bc4b of m2022a. The two agree on everything here: <code>platforms/rfsoc4x2.yaml</code>, <code>yellow_blocks/rfsoc4x2.py</code>, <code>yellow_block.py</code>, <code>sw_reg.py</code>, <code>clk_factors.py</code>, <code>gen_block_file.m</code>, and the forms in <code>xps_library.slx</code>. The build for 250 MHz was made with the Python part of m2022a. CASPER, <a href="https://casper-toolflow.readthedocs.io/projects/tutorials/en/latest/tutorials/rfsoc/tut_platform.html">RFSoC platform tutorial</a>. J. Hickish and others, <a href="https://arxiv.org/abs/1611.01826">A Decade of Developing Radio-Astronomy Instrumentation using CASPER Open-Source Technology</a>, 2016 (the flow's parts and its portability). AMD's product page for the RFSoC 4x2 (the −2 part).</>}
+/>

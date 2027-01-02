@@ -1,0 +1,99 @@
+# Limits for F3. STYLE.md, "Judging results", says how these are written.
+- id: f3-reach
+  quantity: Largest total your tests reached, divided by the largest total the specification allows
+  context: packet_sum, packets of 256 samples of 16 bits. Take the size, so that -8,388,608 counts as 1.
+  unit: ""
+  zones:
+    - {upto: 0.16, verdict: check, says: "This is as far as random samples get. Their sum grows with the square root of the length, so the top bits of the adder have never been used. Add a directed packet of 256 equal samples."}
+    - {upto: 0.99, verdict: check, says: "Further than random data reaches, but not to the end. Is there an offset in your samples? Send the exact worst case, not something near it."}
+    - {upto: 1, verdict: normal, says: "The worst case has been through the adder. Do the same for the other sign."}
+    - {verdict: wrong, says: "Larger than the specification allows. Either a packet was longer than 256 samples, or the total did not start from zero."}
+  basis: arithmetic
+  why: "A uniform 16-bit sample has a standard deviation of 65536 / sqrt(12). 256 independent ones have 16 times that, which is 3.6 % of 2^23. The largest of a hundred thousand random packets is about four and a half times that, 16 %."
+  lesson: f3-verification/testbench-architecture
+- id: f3-mean-error
+  quantity: Mean of (hardware minus exact value) over many random vectors
+  context: round_gain, 10,000 random pairs, clipped results left out or clipped on both sides. Rounds to nearest, 14 bits dropped.
+  unit: output steps
+  zones:
+    - {upto: -0.55, verdict: wrong, says: "More than rounding can do. Look for an offset, or for outputs compared with the wrong inputs."}
+    - {upto: -0.45, verdict: wrong, says: "Half a step low: the design rounds down. The half step is missing before the shift."}
+    - {upto: -0.015, verdict: check, says: "A bias that should not be here. A quarter of a step low means that half the half step was added. Plot the error against the input."}
+    - {upto: 0.015, verdict: normal, says: "No bias. What is left is chance: with 10,000 vectors the mean wanders by 0.003 steps."}
+    - {verdict: check, says: "High instead of low. Near 0.5, the half step was added twice or the design rounds up. If you drop only one or two bits, ties going up give 0.25 or 0.125 by themselves, and that is right."}
+  basis: arithmetic
+  why: "Rounding to nearest leaves an error spread evenly from -0.5 to 0.5, with a standard deviation of 0.289 steps. The mean of N of them has 0.289 / sqrt(N): 0.003 for 10,000. Five times that is 0.015."
+  lesson: f3-verification/golden-models
+- id: f3-clocks-per-pair
+  quantity: Clocks from the first output pair to the last, divided by the number of pairs minus one
+  context: iq_pack, one 16-bit sample per clock at the input, no gaps and no stalls
+  unit: clocks per pair
+  zones:
+    - {upto: 1.99, verdict: wrong, says: "Faster than possible. A pair needs two samples, and one moves per clock. Pairs are being repeated, or the monitor counts a waiting pair more than once."}
+    - {upto: 2.01, verdict: normal, says: "Full speed. Write this down as an exact check, not as an impression."}
+    - {upto: 2.99, verdict: check, says: "Something pauses now and then. Look at s_tready with the sink always ready: on which clock does it drop, and after what?"}
+    - {verdict: check, says: "A lost clock on every pair, or worse. The usual cause is a ready signal that waits for the output register to be empty, instead of allowing it to be refilled on the clock on which it empties."}
+  basis: arithmetic
+  why: "Count what must cross the narrowest interface. Two samples per pair at one sample per clock is two clocks, whatever the design does inside."
+  lesson: f3-verification/cocotb-in-depth
+- id: f3-expected-hits
+  quantity: Expected hits of the rarest case you care about, which is the number of vectors times its probability
+  context: Independent random vectors
+  unit: hits
+  zones:
+    - {upto: 0.1, verdict: check, says: "You have almost certainly not tested it: less than one chance in ten. Do not run longer. Change the weights, or send the case on purpose."}
+    - {upto: 3, verdict: check, says: "A coin toss. The next seed may find a bug that this one missed, and the other way round. Coverage would tell you which it was this time."}
+    - {upto: 1000, verdict: normal, says: "At 3 expected hits the chance of having seen the case is 95 %. Above 5 it is over 99 %."}
+    - {verdict: check, says: "Thousands of hits on your rarest case. Either the case is not rare, or your list of cases is too short. What is on it that is harder to reach?"}
+  basis: arithmetic
+  why: "The chance of missing a case of probability p in N independent tries is (1 - p)^N, which is close to e^(-Np). With Np = 3 that is 5 %."
+  lesson: f3-verification/random-and-coverage
+- id: f3-steered-draws
+  quantity: Random choices needed to close the coverage, divided by bins times goal
+  context: Up to a few hundred bins that can all be reached. Goal of 1 to 5 hits per bin.
+  unit: times
+  zones:
+    - {upto: 0.99, verdict: wrong, says: "Impossible. One choice fills one place in one bin. Bins are being counted twice, or the goal is lower than you think."}
+    - {upto: 1.01, verdict: normal, says: "Steered coverage, such as OSVVM's GetRandPoint. Every choice went to a bin that still needed it."}
+    - {upto: 8, verdict: normal, says: "Unsteered, with bins that are about equally likely. 25 bins twice each take 2.8 times the minimum on average. 800 bins once each take about 7."}
+    - {verdict: check, says: "Some bin is much rarer than the others, or cannot be reached at all. List the holes, and work out the probability of the worst one."}
+  basis: arithmetic
+  why: "The minimum is one choice per bin and per hit. With equally likely bins, n bins once each need about n (ln n + 0.58) choices, because near the end most of them land in full bins."
+  lesson: f3-verification/vunit-and-osvvm
+- id: f3-bmc-depth
+  quantity: Depth of the bounded check, divided by the number of steps needed to reach the deepest state you care about
+  context: A bounded check from reset, such as SymbiYosys in bmc mode. For a FIFO the deepest state is full, or one past full.
+  unit: times
+  zones:
+    - {upto: 0.99, verdict: wrong, says: "The state cannot be reached within the search, so a PASS says nothing about it. Go deeper, or make the design smaller: a FIFO of 4 words has the same logic as one of 1,024."}
+    - {upto: 1.2, verdict: check, says: "Just reached. The state is visited, but hardly anything can happen after it. What goes wrong one clock later, or on the way back down?"}
+    - {upto: 5, verdict: normal, says: "Deep enough to enter the state and leave it again. Confirm it with a cover statement for that state."}
+    - {verdict: check, says: "Deeper than you need. Each further step costs more than the one before. If it is slow, stop here and try induction."}
+  basis: rule-of-thumb
+  why: "The lower limit is arithmetic: a state that takes n clocks to reach is invisible to a search of fewer. The rest is experience with leaving room for what happens around that state."
+  lesson: f3-verification/assertions-and-formal
+- id: f3-failing-share
+  quantity: Share of random seeds that fail
+  context: At least 100 seeds, each with its own traffic, all of the same length
+  unit: ""
+  zones:
+    - {upto: 0, verdict: check, says: "Nothing failed. With N seeds that puts the rate below about 3/N, so 200 clean seeds still allow a bug at 1.5 %. Check that the traffic reached the corners at all."}
+    - {upto: 0.01, verdict: check, says: "A rare bug. Do not debug it at this rate: you would need hundreds of seeds to believe the fix. Make the design smaller or the traffic harder until it fails often."}
+    - {upto: 0.5, verdict: normal, says: "What a random test is for. Take the seed that fails at the earliest clock, fix the cause, and run 3 divided by this number clean seeds."}
+    - {upto: 0.99, verdict: normal, says: "Common enough for a directed test. Write one, so that the next failure takes a second to find."}
+    - {verdict: check, says: "Everything fails, so luck has nothing to do with it. Look at the first clocks: reset, the order of bits, or the testbench itself."}
+  basis: arithmetic
+  why: "If a share p of the seeds fails, N seeds all pass with probability (1 - p)^N. That is 5 % when N is about 3/p, which gives both the number of clean seeds after a fix and the meaning of zero failures."
+  lesson: f3-verification/regression-and-ci
+- id: f3-fifo-peak
+  quantity: Highest level a FIFO reached during a test, divided by its depth
+  context: A test that is meant to verify the FIFO, with random gaps and stalls
+  unit: ""
+  zones:
+    - {upto: 0.5, verdict: check, says: "It never got half full. Everything about full, overflow and refilling is untested, whatever the number of beats. Add long stalls with the source pushing."}
+    - {upto: 0.99, verdict: check, says: "Close, but not full. Most FIFO faults sit exactly at the last place. Let the output stop until s_tready goes low."}
+    - {upto: 1, verdict: normal, says: "Full was reached. Now check that it was also left again, with the source still pushing, and that empty was reached as well."}
+    - {verdict: wrong, says: "More inside than there is room for. The FIFO has overwritten a word, or the count is wrong."}
+  basis: arithmetic
+  why: "With fixed chances of a beat arriving and leaving, each level is less likely than the one below it by a constant factor, so a queue that drains faster than it fills never gets near full. A test has to push it there."
+  lesson: f3-verification/capstone-fifo-and-fir

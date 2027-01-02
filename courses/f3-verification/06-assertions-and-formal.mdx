@@ -1,0 +1,418 @@
+---
+title: "Assertions, and a first look at formal"
+sidebar_label: "6. Assertions and formal"
+sidebar_position: 6
+description: State what must always be true, make sure your simulator treats a broken rule as a failure, and let a free solver look for the input sequence that breaks it.
+tools: [iverilog, verilator, ghdl, yosys]
+weight: useful
+matters: A solver finds in a second what a random test misses in a million years, if you ask the right question. Knowing what it did not check is the other half.
+engineer_review: pending
+image: /img/social/f3.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import packProps from '!!raw-loader!./labs/formal/solution/iq_pack_props.svh';
+import fifoLevel from '!!raw-loader!./labs/formal/deep/fifo_level.sv';
+import imSum from '!!raw-loader!./labs/formal/corner/im_sum.sv';
+
+By the end of this module you can write an assertion that fails loudly in the simulator you use, prove that a small block keeps its rules for every possible input, and say in one sentence what such a proof does not cover.
+
+**You need:** [module 3](./03-cocotb-in-depth.mdx), because this module takes its design and its seven bugs from there. The examples are in SystemVerilog, and one section shows the VHDL side. The formal tools come from PyPI:
+
+```bash
+pip install yowasp-yosys z3-solver
+```
+
+## A rule that is always checked
+
+The scoreboard looks at results. An <Term>assertion</Term> looks at a rule, on every clock, in every test. You state once what must be true, and from then on nobody can break it without being told:
+
+```systemverilog
+always @(posedge clk) begin
+    assert (level <= 8) else $error("level is %0d", level);
+end
+```
+
+Assertions are at their best next to the thing they protect. They name the clock on which the fault happens, not the later clock on which its effect reaches an output. And they document what the designer believed: "this counter never passes 8" is worth more as a line that is checked than as a comment that is not.
+
+Good candidates, in nearly any design: a counter stays in its range, a one-hot register has exactly one bit set, two enables are never active together, a FIFO is never written when full, a source holds its data while it waits.
+
+## Does anybody hear it?
+
+Here is the part that catches teams out. Below is the output of a run in Icarus Verilog, and the exit code that `make` and CI got to see.
+
+<GutCheck
+  id="f3-gut-test-passed"
+  title="TEST PASSED"
+  ask="This log is from a nightly run that was marked green. Was it right to mark it green?"
+  call="wrong"
+  callWhy={{
+    believe: "The last line says so, and the exit code is 0. Read the lines above them.",
+    check: "The log already answers the question. The assertion failed, twice.",
+  }}
+  reasons={[
+    "An assertion failed on two clocks, and the simulator went on, printed TEST PASSED and reported success",
+    {text: "The level went up to only 10, which is close enough", why: "The rule says 8. A rule with a margin that nobody wrote down is not a rule."},
+    {text: "The test printed TEST PASSED before the errors", why: "It printed it afterwards, as the order of the lines and the times show. It never looked at the assertion."},
+  ]}
+  reason={0}
+  tell="Two different people decided the two messages. The assertion complained. The testbench, which knows nothing about assertions, reached its end and said so. In Icarus a failed assertion prints a line and the simulation carries on with exit code 0. Ten-second check, for any simulator you have not used before: write an assertion that must fail, run it, and look at the exit code. Then search old logs for ERROR."
+>
+
+```text
+ERROR: tb_silent.sv:15: level is 9
+       Time: 95000  Scope: tb_silent
+ERROR: tb_silent.sv:15: level is 10
+       Time: 105000  Scope: tb_silent
+TEST PASSED
+
+exit code 0
+```
+
+</GutCheck>
+
+`make silent` runs the same failing assertion in six ways:
+
+| How it is run | What it prints about the assertion | Exit code |
+| --- | --- | --- |
+| Icarus | Two `ERROR` lines | 0 |
+| Verilator | **Nothing** | 0 |
+| Verilator with `--assert` | `Assertion failed`, and it stops | 134 |
+| GHDL, assertion in PSL comments | **Nothing** | 0 |
+| GHDL with `-fpsl` | Two `psl assertion error` lines | 0 |
+| GHDL with `-fpsl` and `--assert-level=error` | One line, and it stops | 1 |
+
+Two of six notice. In two of the others the assertion was never even compiled in. Your tool may have yet another set of switches. Do not learn this table. Learn to do the experiment.
+
+<FieldNote>With cocotb on Icarus the trap is deeper, because cocotb decides pass or fail from the Python side and never sees the simulator's own error lines. If your design has assertions, either use a simulator that stops on them, or have the runner search the log for ERROR and fail. The runner of this course, labs/f3lab.py, does the second.</FieldNote>
+
+## Which assertions does your tool understand?
+
+SystemVerilog has a small language for rules over several clocks, called <Term>SVA</Term>. In it, "a stalled output must not change" is one line:
+
+```systemverilog
+assert property (@(posedge clk) disable iff (rst)
+    m_tvalid && !m_tready |=> m_tvalid && $stable(m_tdata));
+```
+
+Read `|=>` as "then, on the next clock". Commercial simulators and formal tools take all of SVA. Open tools take part of it, and not the same part. `make tools` asks them:
+
+```text
+                                          Icarus  Verilator   Yosys
+assert (x); in a clocked block               yes        yes     yes
+assume (x); cover (x);                       yes        yes     yes
+... else $error("...")                       yes        yes      no
+name: assert (x);                             no        yes     yes
+$past(x), $stable(x)                          no        yes     yes
+assert property (@(posedge clk) ...)          no        yes      no
+... a |-> b, a |=> b                          no        yes      no
+... a ##1 b                                   no         no      no
+... s_eventually b                            no         no      no
+property ... endproperty                      no        yes      no
+```
+
+Only the first two rows work everywhere. That is enough. A rule about the clock before needs a memory, and a memory is a register, so you write it yourself:
+
+```systemverilog
+logic        waiting;                 // on the last edge a beat was offered and not taken
+logic [32:0] offered;
+always_ff @(posedge clk) begin
+    waiting <= !rst && m_tvalid && !m_tready;
+    offered <= {m_tlast, m_tdata};
+    if (!rst && waiting) begin
+        assert (m_tvalid);                        // it cannot be withdrawn
+        assert ({m_tlast, m_tdata} == offered);   // or changed
+    end
+end
+```
+
+It is longer than the SVA line, and it runs in all three tools. You also have to think about what "the clock before" means, which does no harm the first few times.
+
+Run `make tools` again after every upgrade. This table changes with each release.
+
+**In VHDL** the matching language is PSL. VHDL-2008 includes it, and GHDL understands a good part. It can stand in comments, so that tools without PSL still read the file:
+
+```vhdl
+-- psl default clock is rising_edge(clk);
+-- psl in_range : assert always (level <= 8) report "level is above 8";
+```
+
+For GHDL, give `-fpsl` at **every** step: analysis, elaboration and run. Depending on how your GHDL was built, one of the three steps is the one that counts. Here it is the run, because this build compiles the file again at that moment. Leave the switch out there and the assertion is gone, with no message. That is the fourth row of the table above.
+
+## From checking to proving
+
+A simulation tries one input sequence at a time. <Term>Formal verification</Term> turns the question around. You give a tool the design and the assertions, and ask: *is there any input sequence at all that breaks one of them?* The tool translates the design into logic, and a solver either finds such a sequence or shows that there is none.
+
+There is no stimulus to write. Every input is free on every clock. You only say what must hold, and if needed, what the inputs may do. Three words do all the work:
+
+| Word | For the tool it means |
+| --- | --- |
+| `assert` | Try to break this |
+| `assume` | Only consider inputs for which this is true |
+| `cover` | Show me that this can happen |
+
+The lab takes `iq_pack` from module 3 and adds a file of properties. Here is what comes back for the reference properties, first on the good design and then with each planted bug:
+
+```text
+iq_pack, properties from solution/
+  bmc    PASS     no counterexample in 10 steps  (1.1 s)
+  prove  PASS     true for ever, by induction  (1.1 s)
+  cover  PASS     reached at step 4, 5  (0.9 s)
+  swaps_iq         caught  step 4: if (ref_due) assert ({m_tlast, m_tdata} == ref_pair);
+  wrong_tlast      caught  step 4: if (ref_due) assert ({m_tlast, m_tdata} == ref_pair);
+  never_waits      caught  step 6: assert ({m_tlast, m_tdata} == offered);
+  gives_up         caught  step 5: assert (m_tvalid);
+  data_moves       caught  step 5: assert ({m_tlast, m_tdata} == offered);
+  waits_for_ready  caught  step 4: assert (m_tvalid == ref_due);
+  slow             caught  step 4: if (m_tready) assert (s_tready);
+  grade: PASS, 7 of 7 planted bugs caught
+```
+
+Compare that with module 3. Nobody told the tool to stall the output, to leave gaps, or to make the sink wait for valid. It found the stall by itself, because a stall was the way to break the rule. And each <Term>counterexample</Term> is as short as it can be: four, five or six clocks from reset. You get it as a waveform, in `build/.../trace.vcd`, and it is usually the clearest bug report you will ever receive.
+
+Now the three lines at the top, one at a time.
+
+### The bounded check
+
+<Term>BMC</Term> stands for bounded model checking. It looks at every possible behaviour for a fixed number of clocks from reset, here 10. Within those ten clocks the answer is complete. About clock 11 it says nothing at all.
+
+<GutCheck
+  id="f3-gut-five-steps"
+  title="No counterexample"
+  ask="This is the counter of a FIFO that should hold 8 words. The assertion says that level never goes above 8. The formal tool says PASS. Is the counter right?"
+  call="check"
+  callWhy={{
+    believe: "PASS in five steps. How many clocks does it take to fill eight words?",
+    wrong: "The tool's answer is correct as far as it goes. How far does it go?",
+  }}
+  reasonPrompt="What do you check?"
+  reasons={[
+    "Whether the search was deep enough: in 5 clocks nobody can write 9 words, so the interesting state was never reached",
+    {text: "Whether the solver is reliable", why: "Solvers have faults, but very rarely. Questions that are too small are common."},
+    {text: "Whether random simulation agrees", why: "It would be a useful second look. But the number in the report already tells you that this check proved nothing about a full FIFO."},
+  ]}
+  reason={0}
+  tell="With a bounded check, the first question is always: how many clocks to the deepest state? One for reset, one for each word, and a few for the result to show. Nine words cannot fit into five clocks. With twelve, the same file fails at step 11. A quick way to be sure is a cover statement for the state you care about, here full. If the cover is not reached within the depth, no assertion about that state has been tested."
+>
+
+```text
+fifo_level, looking 5 steps deep
+  bmc    PASS     no counterexample in 5 steps  (0.9 s)
+```
+
+</GutCheck>
+
+The design has a bug, and `make depth` shows both runs:
+
+```text
+fifo_level, looking 12 steps deep
+  bmc    FAIL     step 11: assert (level <= 4'd8);  (0.9 s)
+```
+
+<details>
+<summary>The counter with its bug: <code>deep/fifo_level.sv</code></summary>
+
+<CodeBlock language="systemverilog" title="labs/formal/deep/fifo_level.sv">{fifoLevel}</CodeBlock>
+
+</details>
+
+Count along. The tool numbers its steps from 0. Step 0 is reset. Steps 1 to 9 each write a word. At step 10 `level` is 9. The assertion is in a clocked block, so its verdict arrives one step later, at step 11. So the search must be 12 steps deep.
+
+<NumericAnswer
+  id="f3-bmc-depth-needed"
+  title="Deep enough"
+  prompt="The same counter, with the same kind of bug, is built for 16 words: it accepts a 17th. What is the smallest depth at which the bounded check finds it?"
+  answer={20}
+  tolerance={0.1}
+  unit="steps"
+  traps={[
+    {value: 17, why: "That counts the writes only. Add the reset step at the start, and two at the end: one for the new level to show, one for the clocked assertion to report it."},
+    {value: 19, why: "19 is the number of the failing step, and steps are counted from 0. So 20 of them are needed."},
+    {value: 24, why: "Twice 12 doubles the overhead too. Only the writes grow: 8 more words, 8 more steps."},
+  ]}
+  explain="Step 0 is reset, steps 1 to 17 write, step 18 shows level 17, step 19 reports the failure. That is 20 steps. We ran it: depth 19 says PASS and depth 20 says FAIL. For a 1,024-word FIFO it would be more than a thousand steps, which is why people prove a small one: make the depth a parameter and check it at 4."
+/>
+
+<Limits id="f3-bmc-depth" />
+
+### The proof
+
+<Term>Induction</Term> removes the limit. The tool tries to show: *if the assertions held for the last few clocks, whatever state the design was in, they also hold on the next one.* Together with the bounded check from reset, that covers every clock there will ever be.
+
+"Whatever state the design was in" is the catch. The solver may start from a state that the real design can never reach, and fail there. Then the result is not FAIL but UNKNOWN. You can see it in the lab by deleting step 3 of the reference properties:
+
+```text
+  bmc    PASS     no counterexample in 10 steps  (1.6 s)
+  prove  UNKNOWN  no counterexample from reset, but induction failed  (2.9 s)
+```
+
+The model in the properties remembers which sample comes next, and so does the design. Nothing says that the two agree. So the solver starts in a state where they do not, lets nothing happen for ten clocks, and then sends one sample. The cure is one more assertion that states what you know to be true: `assert (have_i == ref_have_i)`. Such helpers are called invariants, and finding them is most of the work in formal proofs.
+
+UNKNOWN is not a bug report. It means: *your assertions do not say enough for a proof.*
+
+### The cover
+
+The third line looks like the least, and it protects you from the worst mistake.
+
+<GutCheck
+  id="f3-gut-vacuous"
+  title="True for ever"
+  ask="Somebody added one assumption, 'our sink is always ready', which is true in their system. The tool then says this. Has it been proven that iq_pack keeps its output still while it waits?"
+  call="wrong"
+  callWhy={{
+    believe: "Two PASS lines, one of them a proof. Now read the third line, and ask when 'while it waits' can happen if the sink is always ready.",
+    check: "No further check is needed. The cover line says that the situation never occurred.",
+  }}
+  reasons={[
+    "With m_tready assumed to be 1, the output never waits, so the rule about waiting was never tested",
+    {text: "A cover that fails means that the design is broken", why: "It means that the tool could not find a way to get there. Here the assumption forbids it, and the design is fine."},
+    {text: "The proof needs more steps", why: "More depth cannot help. The assumption rules the situation out at every depth."},
+  ]}
+  reason={0}
+  tell="A rule of the form 'when A, then B' is true whenever A never happens. That is called a vacuous pass, and one careless assumption is enough to produce it. So read the cover results first. Each important situation gets a cover statement, and a cover that is not reached turns every PASS next to it into an open question. Here it hides four bugs: with this assumption, never_waits, gives_up, data_moves and waits_for_ready all pass."
+>
+
+```text
+iq_pack, properties from solution/, and assuming m_tready
+  bmc    PASS     no counterexample in 10 steps  (0.9 s)
+  prove  PASS     true for ever, by induction  (1.1 s)
+  cover  FAIL     nothing reached  (0.9 s)
+         never: cover (m_tvalid && !m_tready);
+         never: cover (waiting && m_tvalid && m_tready && m_tlast);
+```
+
+</GutCheck>
+
+`make vacuous` runs it and then grades it: three of seven. An assumption is a promise about the world outside. Write down who keeps it. Better still, turn it into an assertion on the neighbour that has to keep it. <FieldNote>This is where formal work differs most from simulation. In a simulation, a mistake in the stimulus makes you test too little, and the coverage shows it. In formal, a mistake in an assumption makes the proof look better. The more you assume, the easier everything passes.</FieldNote>
+
+<Quiz
+  id="f3-formal-words"
+  title="What did it show?"
+  questions={[
+    {
+      prompt: "All assertions pass the bounded check at depth 30, induction says UNKNOWN, and every cover is reached. What may you say?",
+      choices: [
+        {text: "The design is proven correct", why: "A proof needs the induction to pass. And even then it proves the assertions, not that the design does what the customer wants."},
+        {text: "The design has a bug that appears after clock 30", why: "It may, but UNKNOWN does not say so. Often the solver started from a state that cannot be reached."},
+        "No input sequence of up to 30 clocks from reset breaks any of these assertions, and the situations you covered are within reach",
+      ],
+      answer: 2,
+      explain: "That is a strong statement already. Many teams stop there on purpose, after making sure that the depth is well beyond the deepest interesting state.",
+    },
+    {
+      prompt: "Someone has seven assertions, all proven by induction. What can still be wrong with the design? Choose every answer that applies.",
+      choices: [
+        "A behaviour that none of the seven mentions",
+        "A situation that an assumption rules out",
+        {text: "A failure of one of the seven after a very long time", why: "That is what induction excludes: it holds for every clock, for ever."},
+        "A specification that was misunderstood",
+      ],
+      answer: [0, 1, 3],
+      explain: "A proof is exactly as good as the questions. Plant bugs to find out how good yours are. It works for properties just as it does for tests.",
+    },
+  ]}
+/>
+
+## The one in eighteen quintillion
+
+Module 4 had a bug that only one of $2^{64}$ inputs could show. Ask the solver. The claim is that the imaginary part of a complex product, $a_r b_i + a_i b_r$, fits into 32 bits:
+
+<CodeBlock language="systemverilog" title="labs/formal/corner/im_sum.sv">{imSum}</CodeBlock>
+
+```text
+im_sum, looking 1 step deep
+  bmc    FAIL     always_comb assert (33'(kept) == exact);  (1.1 s)
+         ai = -32768
+         ar = -32768
+         bi = -32768
+         br = -32768
+```
+
+About a second. It did not try inputs one after another. It turned the circuit into equations between single bits, and every contradiction it met ruled out a whole family of inputs at once. Now the same claim about the real part, $a_r b_r - a_i b_i$:
+
+<GutCheck
+  id="f3-gut-all-inputs"
+  title="All of them"
+  ask="The tool says that no input at all, out of 2^64, makes the real part overflow 32 bits. It took 1.1 seconds. Do you believe it?"
+  call="believe"
+  callWhy={{
+    check: "You can check it on paper in two lines. What is the largest value of ar × br, and what is the most negative value of ai × bi?",
+    wrong: "It would be impossible by trying inputs one at a time. That is not what a solver does. And the same tool has just shown that it can find the one bad input when there is one.",
+  }}
+  reasons={[
+    "There is no time in this circuit, so one step covers everything, and on paper the largest possible value is 2^31 − 32,768, which fits",
+    {text: "Solvers are always right", why: "They are rarely wrong, but a question can be wrong. That is why you look for a check on paper, or for a sister case that fails."},
+    {text: "Real and imaginary parts are symmetric, so both must behave the same", why: "They do not. The imaginary part overflows and the real part does not, because one adds and the other subtracts."},
+  ]}
+  reason={0}
+  tell="A PASS is believable when you know why it should be true, or when the same set-up has just caught a fault. Here both hold. The largest product is 2^30, from two times −32,768. To get the largest difference, ai × bi must be as negative as possible, and that is −32,768 × 32,767 = −2^30 + 32,768. The difference is 2^31 − 32,768, which is below the limit of 2^31 − 1."
+>
+
+```text
+re_sum, looking 1 step deep
+  bmc    PASS     no counterexample in 1 step  (1.1 s)
+```
+
+</GutCheck>
+
+This result has a practical side. Suppose you plant the "32-bit sum" bug in the *real* part of `cmult`. No test can ever catch it, because it is not a bug. Such a change is called an <Term>equivalent mutant</Term>. When a planted bug survives every test you can think of, there are two explanations: your tests have a hole, or the change makes no difference. A solver is the quickest way to find out which.
+
+Do not expect this speed everywhere. Solvers are quick at control logic: handshakes, counters, arbiters, state machines, address maps. They are slow at arithmetic in general. Ask whether two different 16-bit multipliers give the same result, and you may wait for days. So the usual split is: **prove the control, simulate the arithmetic.**
+
+## Lab: prove a handshake
+
+1. Run `make silent`, `make tools` and `make depth`, and read them against this page.
+2. Run `make grade`. The starter has one property and catches one of seven.
+3. **Step 1:** finish the AXI rules. Which bugs does that find?
+4. **Step 2:** write the small model, in registers of its own, and compare the outputs with it. This is the predictor of module 1, in hardware.
+5. Run `make test`. Does the induction still pass? If it says UNKNOWN, open the trace and look at the first clock. Is that state possible?
+6. Run `make vacuous`, and then write down one assumption of your own that would hide `slow`.
+
+```bash
+cd ~/rfsoc-university/courses/f3-verification/labs/formal
+make test
+make grade
+make corner
+```
+
+<details>
+<summary>The reference properties: <code>solution/iq_pack_props.svh</code></summary>
+
+<CodeBlock language="systemverilog" title="labs/formal/solution/iq_pack_props.svh">{packProps}</CodeBlock>
+
+</details>
+
+The same file also compiles in Icarus and Verilator with `-DFORMAL`, so your properties can watch every simulation too, once you have made sure that somebody hears them.
+
+<Ask id="f3-ask-formal" />
+
+## Check your work
+
+- [ ] `make grade` ends with seven of seven, and `prove` says PASS.
+- [ ] Every cover is reached.
+- [ ] You know what your simulator returns when an assertion fails, because you have tried it.
+- [ ] You can say what your proof assumes about the source and the sink.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `z3 is not installed. Run: pip install z3-solver` | The solver is missing from this virtual environment | Do as it says |
+| `bmc FAIL` at step 1 or 2 on the good design | The design has not been reset, or an assertion runs during reset | Keep `assume (rst)` for the first step, and guard assertions with `started && !rst` |
+| `prove UNKNOWN` | The model and the design may disagree in the solver's starting state | Assert what connects them |
+| `bmc ERROR` with `syntax error` in the log | A form of SVA that Yosys does not read | Use a plain `assert` in a clocked block. See `make tools` |
+| `cover FAIL`, and it did not before | A new assumption, or not enough depth | Remove the assumption first |
+
+## What to remember
+
+- Break an assertion on purpose and look at the exit code before you rely on it.
+- Plain `assert` in a clocked block, with your own registers for the past, works in every open tool.
+- A bounded check is complete up to its depth and silent beyond it. Compare the depth with the deepest state.
+- UNKNOWN asks for more assertions. It does not report a bug.
+- Cover the situations that matter, and distrust every PASS whose cover was not reached.
+- Prove control, simulate arithmetic, and plant bugs in both.
+
+<Sources
+  from={{}}
+  note={<>The <a href="https://yosyshq.readthedocs.io/projects/sby/en/latest/">SymbiYosys documentation</a> (modes bmc, prove and cover, and what UNKNOWN means). The <a href="https://verilator.org/guide/latest/">Verilator guide</a> (<code>--assert</code>). The <a href="https://ghdl.github.io/ghdl/using/ImplementationOfVHDL.html">GHDL documentation</a> on PSL. IEEE Std 1800, <i>SystemVerilog</i>, clause 16 (assertions). IEEE Std 1850, <i>Property Specification Language</i>. Arm IHI 0051, <i>AMBA AXI-Stream Protocol Specification</i>. The tables of tool behaviour are results of the lab's own experiments with the tool versions of this course, and may change in other versions.</>}
+/>

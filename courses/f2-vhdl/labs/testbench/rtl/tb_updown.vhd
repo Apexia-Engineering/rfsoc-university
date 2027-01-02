@@ -5,7 +5,7 @@
 --
 -- Your turn. This testbench runs the counter but checks nothing, so it
 -- "passes" every broken counter too. make test grades it against the good
--- counter and four broken ones. Add assert statements (and the stimulus they
+-- counter and six broken ones. Add assert statements (and the stimulus they
 -- need) until it passes the good counter and fails every broken one.
 
 library ieee;

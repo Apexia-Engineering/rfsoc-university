@@ -6,12 +6,14 @@
     python3 nyquist.py 3000            where a 3000 MHz input lands at 4915.2 MSPS
     python3 nyquist.py 3000 --fs 3932.16
     python3 nyquist.py --sweep         the module's DAC sweep, with predicted roll-off
+    python3 nyquist.py --loopback      the same tones in a DAC to ADC loopback at equal rates
 
 Frequencies are in MHz. Pure Python: no NumPy needed.
 """
 from __future__ import annotations
 
 import argparse
+import cmath
 import math
 
 FS = 4915.2           # the base overlay's converter sample rate, MHz
@@ -61,6 +63,28 @@ def nrz_droop_db(f: float, fs: float = FS) -> float:
     return -math.inf if s == 0 else 20 * math.log10(s)
 
 
+def loopback_db(f: float, delay: float, fs: float = FS, bandwidth: float = 6000.0) -> float:
+    """Level of a DAC tone at f, relative to a slow one, read by an ADC that runs at the same rate.
+
+    The ADC folds every image k*fs + f back onto f, so all of them add up there. Each has the DAC's
+    NRZ weight, one pole at `bandwidth` for the DAC and one for the ADC (DS926: 6 GHz each), and a
+    phase set by the delay around the loop, in sample periods."""
+    total = 0j
+    for k in range(-60, 61):
+        g = f + k * fs
+        weight = 1.0 if g == 0 else math.sin(math.pi * g / fs) / (math.pi * g / fs)
+        total += weight * cmath.exp(-1j * math.pi * g / fs * (1 + 2 * delay)) / (1 + 1j * g / bandwidth) ** 2
+    return 20 * math.log10(abs(total))
+
+
+def loopback_range_db(f: float, fs: float = FS, bandwidth: float = 6000.0) -> tuple[float, float]:
+    """(lowest, highest) level over every possible loop delay. With an unlimited bandwidth they are
+    20 log10(cos(pi f / fs)), the ADC sampling on the edge between two steps, and 0 dB, sampling on
+    the flat part of a step."""
+    levels = [loopback_db(f, d / 100, fs, bandwidth) for d in range(100)]
+    return min(levels), max(levels)
+
+
 def cal_mode_hint(f: float, fs: float = FS) -> int:
     """AMD's rule for the Gen 3 RF-ADC calibration mode: mode 1 when the signal, folded into
     the first zone, sits within 10 % of fs of fs/2 (0.4 fs to 0.5 fs); mode 2 otherwise.
@@ -93,17 +117,29 @@ def sweep_table(fs: float = FS) -> str:
     return "\n".join(lines)
 
 
+def loopback_table(fs: float = FS) -> str:
+    lines = [f"{'DAC tone':>9}  {'NRZ alone':>9}  {'highest':>8}  {'lowest':>8}"]
+    for f in SWEEP:
+        lo, hi = loopback_range_db(f, fs)
+        lines.append(f"{f:7.1f} MHz {nrz_droop_db(f, fs):7.2f} dB {hi:6.1f} dB {lo:6.1f} dB")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("freq", nargs="?", type=float, help="input frequency, MHz")
     ap.add_argument("--fs", type=float, default=FS, help=f"sample rate, MHz (default {FS})")
     ap.add_argument("--sweep", action="store_true", help="print the module's DAC sweep prediction")
+    ap.add_argument("--loopback", action="store_true", help="what an equal-rate loopback can read for the sweep")
     args = ap.parse_args(argv)
+    if args.loopback:
+        print(loopback_table(args.fs))
+        return 0
     if args.sweep:
         print(sweep_table(args.fs))
         return 0
     if args.freq is None:
-        ap.error("give a frequency in MHz, or --sweep")
+        ap.error("give a frequency in MHz, --sweep or --loopback")
     a, flipped = alias(args.freq, args.fs)
     print(f"{args.freq} MHz at {args.fs} MSPS: zone {zone(args.freq, args.fs)}, appears at {a:.1f} MHz"
           f"{' (spectrum flipped)' if flipped else ''}, calibration mode {cal_mode_hint(args.freq, args.fs)}")

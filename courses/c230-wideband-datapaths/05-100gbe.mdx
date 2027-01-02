@@ -1,0 +1,340 @@
+---
+title: "100GbE output and host capture"
+sidebar_label: "5. 100GbE and the host"
+slug: 100gbe
+sidebar_position: 5
+description: Send samples over 100 Gb/s Ethernet in packets that can prove nothing is missing, know how much bandwidth really fits, and find out where packets disappear between the FPGA and your program.
+tools: [iverilog, cocotb, python]
+weight: useful
+matters: The network is where most wideband data leaves an RFSoC, and the person who can say where a packet was lost is the person the team calls.
+board_check: pending
+tool_check: pending
+engineer_review: pending
+image: /img/social/c230.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import payloadPlot from './figures/m05-payload.json';
+import longFft from './figures/m05-long-fft.json';
+import gear from './exercises/beat-gear.wave.json';
+import packetizer from '!!raw-loader!./labs/packetizer/rtl/packetizer.sv';
+
+By the end of this lesson you can turn a stream of samples into Ethernet frames, prove in simulation that the packetizer never damages a packet and counts every one it drops, say how many bits per sample fit through 100 Gb/s, and follow a missing packet from the FPGA to your program.
+
+**You need:** [lesson 4](./04-capture-to-ddr.mdx), and the lesson on transceivers and Ethernet in [F7](../f7-building-blocks/index.md). The packetizer lab runs in simulation. The steps for real hardware are written from documents and marked.
+
+## Does the band fit the wire?
+
+100 Gb/s Ethernet carries 100 Gb/s of frames **and** everything around them. For each packet, the line also spends:
+
+| On the wire | Bytes |
+| --- | --- |
+| Preamble and start marker | 8 |
+| Ethernet header | 14 |
+| IPv4 header | 20 |
+| <Term>UDP</Term> header | 8 |
+| Your own header | 22 in this course |
+| **Samples** | **the part you want** |
+| Checksum of the frame | 4 |
+| Shortest gap to the next frame | 12 |
+
+That is 88 bytes of overhead for each packet, whatever its size. With 8192 bytes of samples, a packet takes 8280 bytes of line time, and 98.9 % of the line is yours. With 1408 bytes, which fits a normal 1500-byte packet, it is 94.1 %.
+
+<Plot data={payloadPlot} alt="Samples carried in Gb/s against the sample bytes in a packet: about 42 at 64 bytes, 94 at 1408, 98.9 at 8192, with a line at 78.6" caption="How much of a 100 Gb/s line is left for samples. Computed." />
+
+One full band, 78.64 Gb/s, fits. With 8192 sample bytes in each packet it makes exactly 1.2 million packets per second, one every 833 ns, and takes 79.5 Gb/s on the wire. Two bands do not fit. Nor does this one:
+
+<NumericAnswer
+  id="c230-five-gsps"
+  title="A rate that cannot fit"
+  prompt="A colleague plans to send I and Q at 5 GSPS, 16 bits each, over one 100 Gb/s link. Up to 98.9 Gb/s of samples fit. By what factor is the plan over?"
+  answer={1.62}
+  tolerance={0.01}
+  unit="times"
+  traps={[
+    {value: 0.81, why: "That counts 16 bits per sample. Each sample is an I and a Q, so 32."},
+    {value: 1.6, why: "Close: that compares with the full 100 Gb/s. The overhead takes its share."},
+  ]}
+  explain="5×10⁹ × 32 = 160 Gb/s, and 160 / 98.9 = 1.62. Do this sum in the meeting, before anyone draws a block diagram. The ways out are fewer bits (9 would fit), less bandwidth, or two links."
+/>
+
+| Bits for I and for Q | Most complex samples per second | Notes |
+| --- | --- | --- |
+| 16 | 3.09 GSPS | What the converter gives you |
+| 12 | 4.12 GSPS | Needs packing. 12-bit words do not line up with bytes |
+| 8 | 6.18 GSPS | Simple for the host, if you set the gain so that noise covers a few steps |
+| 4 | 12.4 GSPS | Common in radio astronomy, after a channelizer |
+
+Cutting bits is not as rude as it sounds. If the input is mostly noise, even 4 bits keep nearly 99 % of the sensitivity. What they cannot do is carry a strong signal next to a weak one. A channelizer in front separates the two, and then each channel can be given the gain it needs. That is why requantizing usually comes **after** it.
+
+## The hard part is already in the chip
+
+These RFSoCs have two <Term>CMAC</Term> blocks. A CMAC takes your packets on a 512-bit <Term>AXI4-Stream</Term> and does the rest: preamble, checksum, gaps, and the four lanes. Its stream runs at 322.265625 MHz, which is the lane rate of 25.78125 Gb/s divided by 80. That makes $512 \times 322.27 \text{ MHz} = 165$ Gb/s of room on the bus for 100 on the line, so expect `TREADY` to be low more than a third of the time when you send flat out.
+
+It is a hard block, and AMD charges nothing for the core that wraps it, but Vivado wants a license file for it all the same. You generate that free key on AMD's site. Find this out before the evening you wanted to build the bitstream.
+
+### The socket matters
+
+| Board | What is on it | What that means for 100 Gb/s |
+| --- | --- | --- |
+| RFSoC 4x2 | One <Term>QSFP28</Term> socket, four lanes of one transceiver quad | Made for it. Plug in a cable and go |
+| ZCU208, ZCU216 | One cage for four <Term>SFP28</Term> modules, two lanes on quad 128 and two on quad 129. An FMC+ connector with two whole quads, 130 and 131 | Four 25 Gb/s links out of the box, or a QSFP28 card on the FMC+ connector |
+
+AMD's guide for the CMAC asks that all four lanes come from the same quad. The cage on the ZCU208 and ZCU216 splits them two and two, so it breaks that rule. It can be done all the same: CASPER's 100GbE block wraps AMD's core, gives it one clock PLL block in each of the two quads, and places the lanes by hand. It drives the four SFP28 ports as one 100 Gb/s link, and the CASPER tutorial ships a ready bitstream for the ZCU208. If you want to stay within AMD's rules, use an FMC+ card, or send four separate 25 Gb/s streams.<FieldNote>Four times 25 Gb/s Ethernet is not one link of 100. Each packet goes over one of the four, so you decide which, and the receiver sorts them out. For a channelizer that is often the better design anyway: a quarter of the channels on each link.</FieldNote>
+
+One setting is easy to miss and fatal to a first link. **RS-<Term>FEC</Term>** is an error-correcting code on the link. Short copper cables and multimode optics (CR4 and SR4) need it. Long-range optics (LR4) do not use it. Both ends must agree, and if they do not, the link stays down and nothing tells you why. CASPER's settings for these three boards switch it on. The CMAC in PYNQ's base overlay for the 4x2 has it off.
+
+## A packet that can testify
+
+Ethernet and UDP never confirm anything. If a packet is lost, nobody is told. So the packet must carry the evidence:
+
+- A **sequence number** that goes up by one for every packet. A jump is a loss, and its size says how many.
+- A **timestamp**: the number of the packet's first sample, counted from a known moment. It says where the samples belong, even after a loss, and even when two boards send to one server.
+- A **format version** and a **stream number**, because in two years there will be two formats and eight streams.
+
+Make both counters 64 bits wide. It costs nothing.
+
+<NumericAnswer
+  id="c230-ts-wrap"
+  title="Why not 32 bits?"
+  prompt="A timestamp counts samples at 2457.6 MSPS in 32 bits. After how many seconds does it start again from zero?"
+  answer={1.748}
+  tolerance={0.005}
+  unit="s"
+  traps={[
+    {value: 0.874, why: "That is at 4915.2 MSPS, or with a signed counter."},
+    {value: 3579, why: "That is a 32-bit count of packets at 1.2 million per second: about an hour. Samples are 2048 times as many."},
+  ]}
+  explain="2³² / 2457.6×10⁶ = 1.748 s. Any pause in the receiver longer than that, and the time is ambiguous. With 64 bits it lasts for more than 200 years."
+/>
+
+This course puts all the headers in exactly one beat. Ethernet, IPv4 and UDP take $14 + 20 + 8 = 42$ bytes. That leaves 22 in a 64-byte beat, which is just enough:
+
+```text
+bytes  0-13   Ethernet   destination MAC, source MAC, type 0x0800        big-endian
+bytes 14-33   IPv4       20 bytes, no options, checksum filled in        big-endian
+bytes 34-41   UDP        ports, length, checksum 0 (not used)            big-endian
+bytes 42-63   stream     magic, version, flags, stream id, sequence, timestamp   little-endian
+bytes 64-     samples    16-bit I, 16-bit Q, oldest first                little-endian
+```
+
+The samples then start at the beginning of a beat, and no data has to be shifted sideways. That one decision removes the most tedious part of a packetizer. Two more simplifications: the packet length never changes, so the IPv4 checksum is a constant, and IPv4 lets you send a UDP checksum of zero, meaning "not used". The Ethernet checksum still protects every bit on the cable.
+
+Byte order is where beginners lose a day. The network headers are big-endian by standard. The samples are little-endian, because that is how the RF-ADC packs them and how an x86 or Arm server reads them. Mixing the two in one packet is normal. Write it down.
+
+## Two rules for the packetizer
+
+**Rule 1: once a frame has started, never pause it.** An Ethernet frame is on the line from start to end without a gap. If your `TVALID` drops in the middle, the CMAC runs dry, raises `tx_unfout`, and sends a damaged frame. So the packetizer waits until a whole packet is in its buffer, and only then starts it. This is **<Term>store and forward</Term>**. AMD's stream FIFO calls it packet mode.
+
+**Rule 2: never let the network stop the converter.** The ADC side has no `TREADY`. When the buffer is full, a whole packet is dropped. The sequence number still goes up, so the receiver sees the hole, and a counter goes up, so you can compare. Half a packet must never leave.
+
+<CodeBlock language="systemverilog" title="labs/packetizer/rtl/packetizer.sv (starter)">{packetizer}</CodeBlock>
+
+```bash
+cd courses/c230-wideband-datapaths/labs/packetizer
+make test
+```
+
+The starter breaks both rules. Fix the second marked line first, so that frames start only when they are complete, and the first test passes. The second test then stalls the MAC for a long time, and reports something like this:
+
+```text
+AssertionError: packet 4: byte 65 is 0x03, expected 0x01
+```
+
+Look at what that means. The header is right. The checksum is right. Packet 4 arrived on time, in order, with the samples of another packet inside. Nothing on the network would ever have noticed. That is why rule 2 drops whole packets instead of letting the writer run over the reader, and why the test checks every byte of the payload.
+
+<Quiz
+  id="c230-pkt-quiz"
+  title="Design choices"
+  questions={[
+    {
+      prompt: "The packetizer has just dropped three packets. What should the next packet's sequence number be?",
+      choices: [
+        "Three higher than if nothing had been lost in between",
+        {text: "The next one in order, so that the receiver sees no gap", why: "Then the loss is invisible. The receiver joins samples that do not belong together, and every long FFT across that point is wrong."},
+        {text: "Zero, to show that something happened", why: "The receiver could not tell a loss from a restart, and the count of lost packets would be gone."},
+      ],
+      answer: 0,
+      explain: "Number packets when their samples arrive, not when they are sent. The gap in the numbers then is the loss, with its exact size.",
+    },
+    {
+      prompt: "A frame has 129 beats and the CMAC accepts beats on 60 % of its clocks. What may your logic do in the other 40 %?",
+      choices: [
+        {text: "Drop TVALID to save power", why: "A source may not take back an offer, and here it would also risk running the MAC dry."},
+        {text: "Put the next beat on TDATA early", why: "The beat on offer must stay until it is taken."},
+        "Hold TVALID high and the beat unchanged until TREADY returns",
+      ],
+      answer: 2,
+      explain: "That is ordinary AXI4-Stream behaviour. TREADY low in the middle of a frame is normal: the bus is faster than the line. TVALID low in the middle of a frame is the fault.",
+    },
+  ]}
+/>
+
+On the way in, the widths do not match. The converter gives 256 bits per clock at 307.2 MHz, or 8 complex samples, and the packetizer wants 512. Two words make one beat.
+
+<WaveDraw puzzle={gear} />
+
+In a real design the packetizer's buffer also crosses from the converter's clock to the CMAC's. Use an asynchronous FIFO in front of it, wide enough for a beat, and keep the overflow flag on the converter's side.
+
+<GutCheck
+  id="c230-gut-tready"
+  title="The MAC keeps saying no"
+  call="believe"
+  callWhy={{
+    wrong: "Compare bus and line before you blame the MAC: 165 Gb/s of bus for 100 Gb/s of line.",
+    check: "Two lines of arithmetic: 129 beats × 64 bytes = 8256 bytes in 213.5 clocks of 3.103 ns is 99.7 Gb/s. The missing 0.3 is preamble, checksum and gap. It is running at full speed.",
+  }}
+  reasons={[
+    {text: "The CMAC is being held back by pause frames from the switch", why: "Pauses come in long stretches. This is a steady fraction, and the result is full line rate."},
+    "The 512-bit bus is 1.65 times as fast as the line, so at full rate it must be idle about 40 % of the time",
+    {text: "The clock is too slow for 100 Gb/s", why: "322.27 MHz × 512 bits is 165 Gb/s, which is more than enough."},
+    {text: "RS-FEC takes 40 % of the line", why: "It takes nothing from your data rate. The space for it comes from a tighter line code."},
+  ]}
+  reason={1}
+  tell="Count bytes per microsecond, not ready cycles. A stream that is ready all the time would be the strange one: the line cannot take 165 Gb/s, so the frames would have to be going nowhere. What I check is that TVALID never drops inside a frame, and that tx_unfout stays low."
+>
+
+```text
+CMAC transmit side, one packet of 129 beats, repeated without a break
+
+beats per packet              129
+clocks from first to first    213.5 on average (3.103 ns each)
+TREADY high                    60 %
+TVALID low inside a packet      0 clocks
+tx_unfout                       0
+```
+
+(Computed for a 100 Gb/s line: 8280 bytes of line time per packet.)
+
+</GutCheck>
+
+## What a lost packet costs
+
+One packet in ten thousand sounds harmless. For a picture or a phone call it is. It depends on what you do with the samples. A long FFT needs every one of them.
+
+A $2^{26}$-point FFT of one full band covers 32,768 packets. If 0.01 % of them are lost at random, 3.3 are missing from an average transform, and the chance that none is missing is $0.9999^{32768} = 3.8$ %. What happens then depends on the receiver:
+
+<Plot data={longFft} alt="Spectrum around a tone: a clean line when nothing is lost, a line with a low skirt when lost packets are filled with zeros, and a broad split peak 6 dB lower when they are ignored" caption="A long FFT of a steady tone with four packets missing. 2^20 points and 512 packets, so the loss is 1 % here; what counts is the number of gaps in one transform. Simulated." />
+
+- **Filled with zeros**, the tone keeps its place and its level. The gaps add a skirt some 40 dB down, and nothing else.
+- **Ignored**, so that the samples after the gap follow directly on those before, the tone's phase jumps at each loss. The transform now adds up five pieces that disagree, and the line splits and drops by 6 dB. Nothing in the data says why.
+
+This is what the timestamp is for. Put each packet where its timestamp says, leave zeros in the holes, and keep the list of holes.
+
+<Limits id="c230-loss" />
+
+## From the cable to your program
+
+At the other end is a server with a 100 Gb/s <Term>NIC</Term>. A packet passes five places on its way to your code, and can be lost at each.
+
+```mermaid
+flowchart LR
+  A["Packetizer<br/>dropped counter"] --> B["CMAC and cable<br/>bad FCS counter"]
+  B --> C["NIC and its rings<br/>ethtool -S"]
+  C --> D["Kernel and socket buffer<br/>/proc/net/udp"]
+  D --> E["Your program<br/>sequence gaps"]
+```
+
+**The MTU.** Packets with 8 kB of samples are <Term>jumbo frames</Term>. The IP packet of this course is 8242 bytes, and the default <Term>MTU</Term> is 1500. Every device on the path must be set to 9000. If the receiver is not, all packets vanish, and the only trace is an error counter in the NIC.
+
+**The <Term>receive ring</Term>.** The NIC copies packets into a ring of empty buffers in the server's memory, and the kernel refills it. At 1.2 million packets per second, a ring of 1024 entries lasts 0.85 ms. If the processor is busy elsewhere for longer, packets are dropped in the NIC. Make the ring as large as it goes.
+
+<NumericAnswer
+  id="c230-ring"
+  title="How long does a ring last?"
+  prompt="A NIC's ring is set to its largest size, 8192 entries, one packet each. Packets arrive at 1.2 million per second. For how many milliseconds can the processor core that empties it look away?"
+  answer={6.83}
+  tolerance={0.05}
+  unit="ms"
+  traps={[
+    {value: 0.85, why: "That is a ring of 1024."},
+    {value: 6827, why: "That is microseconds."},
+  ]}
+  explain="8192 / 1.2×10⁶ = 6.83 ms. It is the kernel that empties the ring, and it can be held up that long by other work on the same core. Your program has the same problem one step later, with the socket buffer. That is why both get processor cores to themselves."
+/>
+
+**One core is not enough, or is it?** A NIC shares packets among cores by a hash of their addresses and ports. That is called <Term>RSS</Term>. All packets with the same addresses and ports get the same hash, so they land on one core. One stream from one FPGA is therefore one core's problem, no matter how many cores the server has. Give the packets several destination ports in turn, say 60000 to 60007 by the lowest three bits of the sequence number, and the load spreads over up to eight. Check that your NIC includes ports in its hash for UDP; `ethtool -n eth0 rx-flow-hash udp4` shows it.
+
+**Ordinary sockets, packet rings or <Term>DPDK</Term>.** There are three ways to receive, and each step is faster and more work:
+
+| Way | How it works | Reach for it when |
+| --- | --- | --- |
+| UDP socket, `recvmmsg` | The kernel checks each packet and copies it to you | Always first. It is simple, and its counters tell you when it is no longer enough |
+| `AF_PACKET` with a memory-mapped ring | The kernel puts whole frames in memory you share, in blocks, without a system call for each | The socket is the bottleneck. Several rings can share the load between cores |
+| DPDK, or the NIC vendor's own library | Your program drives the NIC and polls it. The kernel never sees the packets | You need most of 100 Gb/s without loss, and have whole cores to give away |
+
+For a sense of scale, a well-known experiment by Cloudflare in 2015 got about 350,000 small packets per second through one core and one queue, and 1.4 million with several of each and much tuning. Large packets help you here, because most of the cost is per packet. But 9.83 GB/s must then be copied as well, and a careless second copy can be what breaks you.<FieldNote>Put the NIC, the memory and the cores of a capture program on the same processor socket. On a two-socket server, data that crosses over takes the slow road, and the result is a loss that comes and goes with each restart.</FieldNote>
+
+**Count everywhere, then subtract.** A single loss count tells you that you have a problem. Five tell you where it is.
+
+<GutCheck
+  id="c230-gut-ledger"
+  title="Whose fault is it?"
+  call="believe"
+  callWhy={{
+    check: "You can finish the check on the page: 120,000,000 − 1,080,000 = 118,920,000, and the sequence numbers miss exactly what the kernel dropped. Nothing is left to check, only something to fix.",
+    wrong: "The ledger is fine: 1,080,000 lost in the program equals the kernel's drops. Nothing contradicts anything.",
+  }}
+  reasons={[
+    {text: "The cable or the optics are bad", why: "Bad cables make FCS errors, and there are none. The NIC counted every packet that the FPGA sent."},
+    {text: "The FPGA sends too fast", why: "It sends at the rate of the band, and the network delivered all of it."},
+    "All the loss is at the socket: the program does not empty its buffer fast enough",
+    {text: "The NIC's ring is too small", why: "Then the NIC would report drops. It reports none."},
+  ]}
+  reason={2}
+  tell="A loss can be a good measurement. The ledger adds up, so I believe it and use it: go down the rows until the numbers change. Sent, received by the NIC and passed to the kernel are all the same, so the FPGA, the cable and the ring are innocent. The first place where packets disappear is the socket buffer. So: a bigger buffer, a core of its own, less work in the receive loop. And run it again, because a loss of exactly zero is the goal here."
+>
+
+```text
+100 s of one full band, 1,200,000 packets per second
+
+FPGA packetizer      sent       120,000,000     dropped            0
+NIC                  received   120,000,000     bad FCS            0     no buffer       0
+UDP socket           delivered  118,920,000     buffer full    1,080,000
+program              received   118,920,000     missing numbers 1,080,000
+```
+
+(An example, made up to be consistent. Your own ledger should add up like this one.)
+
+</GutCheck>
+
+## Setting up the CMAC
+
+These steps come from AMD's guide for the core and from the CMAC instance in PYNQ's base overlay. They have not been run for this course.
+
+1. Generate the free license key for the core, and install it.
+2. Add the core with four lanes of 25G, a 512-bit AXI4-Stream user interface, a 156.25 MHz reference clock, and RS-FEC as your optics need. On the 4x2, PYNQ uses `CMACE4_X0Y0` and the transceiver group `X0Y4~X0Y7`.
+3. Bring it up in order: enable the receiver, send the remote-fault signal, wait until the receiver reports that it is aligned, then stop the fault signal and enable the transmitter. Sending before the other side is ready loses packets that nobody counts.
+4. Connect `tx_unfout` and `tx_ovfout` to sticky bits that software can read.
+5. Test without a cable first. The transceivers have an internal loopback, and a counter in the payload proves the path.
+
+## Check your work
+
+- [ ] `make test` passes in `labs/packetizer`, and you can say which marked line fixes which rule.
+- [ ] You can say how many bits per sample fit for any rate, in your head, to within 10 %.
+- [ ] You can name the counter you would read at each of the five places a packet can vanish.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The link never comes up | RS-FEC is on at one end only, or the optics and the setting do not match | Set it the same at both ends; `ethtool --show-fec eth0` shows the server's side |
+| The link is up, the NIC counts packets, the program gets none | The MTU is 1500, the MAC or IP address is wrong, or a firewall drops them | Look with `tcpdump -i eth0 -c 1 -xx` first |
+| The NIC counts bad FCS | The cable, or a transmit underflow in the FPGA | Read the sticky `tx_unfout` bit before you buy a cable |
+| Samples look like noise, and the counter pattern is scrambled | Byte order | Send a counter and compare the first 16 bytes with the format |
+| Loss comes in bursts every few seconds | The program writes to disk in the receive loop | Receive in one thread, write in another, with a large buffer between |
+
+<Ask id="c230-ask-100g" />
+
+## What to remember
+
+- 88 bytes of overhead for each packet. Large packets, or you pay for it in bandwidth and in processor time.
+- One full band fits 100 Gb/s at 16 bits. Two do not, and neither does I and Q at 5 GSPS.
+- Never pause inside a frame, and never let the network stop the converter.
+- Number packets when their samples arrive. A loss you can see is repairable; a hidden one is not.
+- Count at every stage, and find the place where the numbers first differ.
+
+<Sources
+  from={{}}
+  note={<>AMD PG203, <i>UltraScale+ Devices Integrated 100G Ethernet Subsystem</i> (interface, clocks, lane rules, bring-up, underflow, license). AMD UG1410 and UG1390 (transceiver maps of the ZCU208 and ZCU216). Real Digital, <i>RFSoC 4x2 Reference Manual</i>, revision A6. AMD PG085 (packet mode of the stream FIFO). The CMAC in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> and the 100GbE block in <a href="https://github.com/casper-astro/mlib_devel">CASPER's mlib_devel</a>. IEEE Std 802.3 (frame format, RS-FEC). RFC 768 and RFC 791. The Linux kernel documentation, <a href="https://docs.kernel.org/networking/scaling.html">network scaling</a> and <a href="https://docs.kernel.org/networking/packet_mmap.html">packet_mmap</a>. M. Majkowski, <a href="https://blog.cloudflare.com/how-to-receive-a-million-packets">"How to receive a million packets per second"</a>, Cloudflare, 2015. A. R. Thompson, J. M. Moran and G. W. Swenson, <i>Interferometry and Synthesis in Radio Astronomy</i>, Springer, 2017 (loss from coarse quantization).</>}
+/>

@@ -1,0 +1,218 @@
+---
+title: "Apexia Fabric: plan and simulate the chain, then check the export"
+sidebar_label: "5. Apexia Fabric"
+sidebar_position: 5
+description: Draw a receive chain with its sample rate on every wire, export the converter settings for Vivado, and check the export against your own plan before you build on it.
+tools: [python, vivado]
+weight: reference
+matters: Any graphical tool is only as good as its export, and checking an export against an independent plan is a skill you will use with every one of them.
+tool_check: pending
+engineer_review: pending
+image: /img/social/c160.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import exported from '!!raw-loader!./labs/chain-plan/examples/exported.tcl';
+
+By the end of this module you can draw a receive chain in Fabric and read the rate at every wire, you know exactly what its Vivado export contains and what it does not, and you have a script that compares any converter Tcl with your plan.
+
+**You need:** Python for the lab. Fabric itself is optional: a free download for the drawing part. No paid license and no board.
+
+:::note[Who made this]
+**Fabric is made by Apexia, which also publishes this course.** So read this page with that in mind. We try to be as plain about its limits as about everybody else's. It is **beta software**: a free prerelease, with the launch planned for the second quarter of 2027. It is closed source. If you never open it, you lose nothing that the rest of course 160 needs.
+:::
+
+## What it is, and what it is not
+
+Fabric is a visual tool for designing RF and DSP signal chains, for RFSoC boards and for USB software radios. You drag blocks onto a canvas and wire them. Ports have types, and **every wire shows its sample rate**. The chain runs in simulation, with a live Scope: spectrum, time, constellation, waterfall and other views.
+
+| It does | It does not |
+| --- | --- |
+| Show the rate at every point while you draw | Generate RTL for your filters, FFTs or anything after the converter |
+| Simulate the chain with a live Scope | Turn an RFSoC chain into a bitstream |
+| Show frequencies as absolute values: a tone at 1000 MHz reads 1000 MHz | Show its source code, so you cannot check how a number was computed |
+| Export the <Term>RF Data Converter</Term>'s settings as Vivado <Term>Tcl</Term> | Replace the model that you judge your HDL against. That one has to be yours |
+
+The most important line is the first on the right. The **Vivado Tcl export configures the RF Data Converter IP only**: which tiles are on, the sampling rate, the mixer and its NCO, and the decimation inside the converter. The Decimator, the FIR and the Gain that you draw behind the converter stay a drawing. In this course the DSP comes from another flow: HDL Coder, Model Composer, or your own RTL.
+
+So Fabric belongs at the *beginning* of a project, where you decide on rates and frequencies, and at the converter. It does not belong where SoC Blockset and HDL Coder do their work.
+
+<Quiz
+  id="c160-fabric-scope"
+  title="What did you export?"
+  questions={[
+    {
+      prompt: "You draw ADC, Mixer, Decimator, FIR Filter, Gain and Scope, and export Vivado Tcl. You run it in Vivado. What is in your block design?",
+      choices: [
+        {text: "The complete chain", why: "The export covers the converter. The FIR and the Gain are not in it."},
+        "The RF Data Converter, configured. The FIR and the Gain are still yours to build",
+        {text: "Nothing, because Fabric is a simulator", why: "It does export something: the converter's settings."},
+      ],
+      answer: 1,
+      explain: "A missing piece is not a fault when you know about it. It becomes one when you find out after a week. Ask this question of every tool that has an Export menu.",
+    },
+  ]}
+/>
+
+## Draw a chain
+
+1. Download the beta from [apexia-us.com/fabric](https://apexia-us.com/fabric) or from the project's [releases page](https://github.com/Apexia-Engineering/fabric-releases), and start it.
+2. Open the example **RFSoC ADC Receiver Chain**. The chain is ADC, Mixer, Decimator, FIR Filter, Gain, Scope.
+3. Read the wires. After the ADC and after the mixer they say 625.00 MHz. After the Decimator, set to 2, they say 312.50 MHz.
+4. Change the Decimator to 4. Everything behind it follows: 156.25 MHz.
+5. Run the simulation and open the Scope.
+
+Step 4 is worth doing slowly. One factor changed, and every rate behind it changed with it. In a hand-drawn block diagram those numbers are the ones that people forget to update.
+
+<NumericAnswer
+  id="c160-fabric-rate-3"
+  title="Predict the wire"
+  prompt="In the same example the ADC runs at 625 MSPS. You put a second Decimator, set to 5, behind the first one, which is set to 2. What does the wire after both say, in MHz?"
+  answer={62.5}
+  tolerance={0.01}
+  unit="MHz"
+  traps={[
+    {value: 89.29, why: "You added the factors. Decimation factors multiply: 2 × 5 = 10."},
+    {value: 125, why: "That is 625 / 5. The first decimator counts too."},
+  ]}
+  explain="625 / 2 = 312.5, and 312.5 / 5 = 62.5 MHz. Make the prediction first and then look at the wire. If you only look, you learn what the tool thinks."
+/>
+
+### A rate is not a clock
+
+625 MHz on a wire is a **sample rate**. It is tempting to read it as the clock of the logic. In the fabric of an RFSoC those are two things. If one sample came per clock, this wire would need logic at 625 MHz, and ordinary logic does not close timing there. Real designs carry several samples side by side: two per clock at 312.5 MHz, or four at 156.25 MHz. Write the samples per clock next to every rate that leaves the converter, because your DSP has to be built for that number.
+
+<Limits id="c160-fabric-rate" />
+
+<GutCheck
+  id="c160-gut-absolute"
+  title="The same number after the mixer"
+  ask="A tone at 1000 MHz goes into the chain. The Scope behind the mixer and the decimator still says 1000 MHz. A colleague says the mixer must be switched off. Do you believe the Scope?"
+  call="believe"
+  callWhy={{
+    check: "You can check by moving the NCO: the tone's label should not move. But think first about what the label means.",
+    wrong: "The mixer moved the samples. It did not move the tone in the world, and the axis describes the world.",
+  }}
+  reasons={[
+    "The axis shows the frequency at the antenna, so the same tone keeps its label at every point of the chain",
+    {text: "The mixer has no effect on complex signals", why: "It shifts them by the NCO frequency. That is its only job."},
+    {text: "The decimator moved the tone back to where it was", why: "A decimator changes the rate and the width of the band. It does not know where the tone came from."},
+  ]}
+  reason={0}
+  tell="Every spectrum display makes a choice: the frequency in the data, or the frequency in the air. Fabric shows the second. A plain NumPy FFT shows the first, and so does MATLAB's spectrum analyzer until you give it an offset. There the same tone sits at its distance from the NCO. Before you compare two screens, find out which choice each of them made."
+>
+
+Written from the tool's rule that its frequency readings are absolute. It is not a screenshot.
+
+```text
+input                          one tone, 1000 MHz
+Scope after the ADC            1000 MHz
+Scope after mixer, decimator   1000 MHz
+```
+
+</GutCheck>
+
+## Export, and do not trust it
+
+The Export menu has these entries: Python Script, Vivado TCL, PYNQ Config, SigMF Metadata, System Bundle, and Synthesize for SDR. For the RFSoC flow in this course you want **Vivado TCL**.
+
+An export is a translation between two programs, and translations contain mistakes: a unit, a sign, a channel number. That is true of this tool, of SoC Builder, and of a script that you wrote yourself. So never check an export by looking at the screen it came from. Check the **file**, against a plan that was made somewhere else.
+
+`labs/chain-plan` is that somewhere else. It works out what the converter's settings must be for the capstone's chain. Then it reads any Tcl that sets properties of AMD's RF Data Converter, whoever wrote it, and lists the differences. Here is a file with a few mistakes of the kind that a graphical tool makes easy to miss. **We wrote it for this exercise. It is not output from Fabric.**
+
+<CodeBlock language="tcl" title="labs/chain-plan/examples/exported.tcl">{exported}</CodeBlock>
+
+Find the mistakes yourself first. The plan: ADC_A of the RFSoC 4x2, which is tile 226, block 1. 4915.2 MSPS, decimation 16, one complex sample per clock, band centre 1228.8 MHz. In AMD's property names, `22` means tile 2, slice 2, and tile 2 of the IP is tile 226 of the chip.
+
+<GutCheck
+  id="c160-gut-exported-tcl"
+  title="What the check says"
+  ask="Vivado accepts the file without an error. May you build on it?"
+  call="wrong"
+  callWhy={{
+    believe: "Vivado checks that each value is legal. It cannot know which values you wanted.",
+    check: "The comparison has already been made. Each of these lines changes what your design receives.",
+  }}
+  reasons={[
+    "The wrong converter is switched on, the rate is twice the plan, and the sign of the NCO mirrors the band",
+    {text: "The sampling rate is given in GSPS and not in MSPS", why: "4.9152 is how this property is written. It matches the plan, so the check does not list it."},
+    {text: "Only the missing line matters, because a default is used for it", why: "The default is off, so the channel you wanted stays silent. And the other three are wrong too."},
+  ]}
+  reason={0}
+  tell="Every value in the file is legal, and that is why nothing complained. The sign of the NCO is the classic: with +1.2288 you receive the same band mirrored, so a tone above the centre shows up below it, and a tone in the centre looks perfect. Each of these costs an afternoon on the board and one second here. Check legality with the tool, and intention with your own plan."
+>
+
+```text
+MISSING  ADC_Slice22_Enable: expected true. Left at its default, or set by software at run time
+DIFFERS  ADC_Decimation_Mode22: 8, expected 16. Every rate after the converter is off by this ratio
+DIFFERS  ADC_Data_Width22: 2, expected 1. Samples per clock: the stream is not the width your DSP expects
+DIFFERS  ADC_NCO_Freq22: 1.2288, expected -1.2288. GHz, and negative to bring a band down to 0 Hz
+```
+
+</GutCheck>
+
+Run it, and then run it on a file of your own:
+
+```bash
+cd courses/c160-model-based/labs/chain-plan
+make check
+python3 chain_plan.py --tcl /path/to/your/export.tcl
+```
+
+"Missing" is not always wrong. A design may leave the NCO at zero in Vivado and set it from software, as PYNQ's base overlay does. The script cannot know that. You can.<FieldNote>Put the exported file and the plan into the repository together, and run the comparison in CI. The day someone changes a frequency in the drawing and forgets the plan, or the other way round, the build says so. A drawing that only exists on one laptop is not a source.</FieldNote>
+
+<Parsons
+  id="c160-export-order"
+  prompt="Put the steps from a drawing to a converter you can rely on in order. One does not belong."
+  lines={[
+    "Work out the rates, the band and the channel on paper or in a script",
+    "Draw the chain and compare each wire with your plan",
+    "Simulate, and look for anything outside the band",
+    "Export the converter settings",
+    "Compare the exported file with the plan",
+    "Create the converter in Vivado and read its settings back",
+    "Add your own DSP behind it, from another flow",
+  ]}
+  distractors={[{text: "Trust the export, because the simulation looked right", why: "The simulation and the export are two programs. One can be right while the other is not."}]}
+/>
+
+## Where it fits beside the others
+
+| You want to | Good choice | Why |
+| --- | --- | --- |
+| Settle rates, band and decimation with a team at a table | Fabric, or the Python script | Both show the rate at every point, and both are free |
+| Set up the converter from a file, not by hand in Vivado's dialog | Fabric's export, or Tcl by hand | Both end in the same properties. Check both |
+| Generate the DSP | HDL Coder, Model Composer, or RTL | Fabric does not do this |
+| Get a bitstream for a ZCU208 from one button | SoC Blockset | Fabric does not do this either |
+| Know exactly how a number was computed | The Python script, or your own model | You can read the code. Fabric is closed source |
+
+<Ask id="c160-ask-tool-export" />
+
+## Check your work
+
+- [ ] You predicted the rates of the example before you read them.
+- [ ] You can say in one sentence what the Vivado export contains, and what is left for you.
+- [ ] `make check` lists four lines, and you found the mistakes behind them before you ran it.
+- [ ] `python3 chain_plan.py --tcl examples/capstone.tcl` says that the file matches the plan.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| The script finds no properties in your file | The file sets them in another form than `CONFIG.NAME {value}` | Create the IP in Vivado, run `write_bd_tcl`, and compare that file |
+| Everything is listed as missing | Another tile or block than the plan | The plan is for ADC_A of the 4x2, slice `22`. Change `tile` and `block` in the script |
+| The rate on a wire differs from your plan | One of you has the wrong factor | Find out which before you change anything |
+| The application stops or behaves oddly | It is a prerelease | Save often, and report it on the releases page |
+
+## What to remember
+
+- Fabric is for planning, simulating and setting up the converter. Its Vivado export contains no RTL for your chain.
+- A sample rate on a wire is not a clock. Write the samples per clock next to it.
+- Ask of every display: frequency in the data, or frequency in the air?
+- Check an export against a plan that the tool did not make, and check the file, not the screen.
+- Legal is not the same as intended.
+
+<Sources
+  from={{}}
+  note={<>Apexia, <a href="https://apexia-us.com/fabric">Fabric</a> and its <a href="https://github.com/Apexia-Engineering/fabric-releases">releases page</a> (beta, closed source; Apexia publishes this course). AMD PG269 (RF Data Converter settings) and the property names in AMD's <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> base design for the RFSoC 4x2. The comparison output comes from <code>labs/chain-plan</code>. We did not run any exported file in Vivado for this page.</>}
+/>

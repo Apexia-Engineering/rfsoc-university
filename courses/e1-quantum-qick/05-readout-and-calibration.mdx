@@ -1,0 +1,371 @@
+---
+title: "Readout chains and calibration loops"
+sidebar_label: "5. Readout and calibration"
+sidebar_position: 5
+description: Turn I and Q into a 0 or a 1, add up the errors that a readout must make, calibrate a simulated qubit from nothing, and reject the results that cannot be true.
+tools: [python]
+weight: useful
+matters: Every number in a paper about qubits has passed through a readout and a fit. This module is about knowing which of them to believe.
+engineer_review: pending
+rfsoc_book:
+  chapters: [7]
+  note: Complex signals and I/Q, which the rotation on this page relies on.
+image: /img/social/e1.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import judgeSrc from '!!raw-loader!./labs/simboard/judge.py';
+import programs from '!!raw-loader!./labs/tune-up/programs.py';
+import resonator from './figures/resonator.json';
+import clouds from './figures/clouds.json';
+import histGood from './figures/histogram-good.json';
+import histTooGood from './figures/histogram-too-good.json';
+import rabiTooBig from './figures/rabi-too-big.json';
+import t1Good from './figures/t1-good.json';
+import t1Short from './figures/t1-short.json';
+
+By the end of this module you can calibrate a qubit that you know nothing about: find it, turn it over, read it, and measure how long it lives. You do it with real QICK programs on a simulated device. More important, you can look at each result and say "fine", "repeat it" or "that is impossible", and give the reason in one sentence.
+
+**You need:** [module 1](./01-what-a-qubit-controller-does.mdx) for the experiments and [module 4](./04-pulse-programs.mdx) for the programs.
+
+## From a tone to a bit
+
+Follow the readout tone once around:
+
+| Step | Where | What happens |
+| --- | --- | --- |
+| 1 | DAC | a pulse of 2.5 µs leaves the board |
+| 2 | refrigerator | it loses most of its power in attenuators, and passes the <Term>readout resonator</Term> |
+| 3 | resonator | amplitude and phase change a little, depending on the qubit |
+| 4 | amplifiers | the first one, in the cold, sets the noise of the whole chain |
+| 5 | ADC and readout block | down to zero frequency, then all samples in the window are added |
+| 6 | Python or tProcessor | rotate, compare with a threshold: 0 or 1 |
+
+Only three choices on this path are yours: the **frequency** of the tone, its **power**, and the **length** of the window. Each has a best value, and none of them is at the end of its range.
+
+**The frequency.** When the qubit is excited, the whole resonance moves, here by 0.9 MHz. You want the tone where the two states differ most. That is not at the peak. As long as the shift is smaller than the width of the resonance, it is half way between the two peaks:
+
+<Plot data={resonator} alt="Two resonance curves, 0.9 MHz apart. A dashed line shows the distance between the two states in the I/Q plane. It is largest, 0.94, half way between the peaks, and 0.81 at the peak of the ground state" caption="Computed from the formula of a resonance with a width of 1.3 MHz." />
+
+**The power.** More is better for the noise, until the tone itself disturbs the qubit. Real devices have such a limit, and it has to be measured. The simulated qubit of this course has none, so do not learn your power level from it.
+
+**The length.** A longer window averages more noise. But the qubit keeps decaying while you look at it. The best length balances the two, and the arithmetic for it comes next.
+
+## Two clouds
+
+Prepare the qubit in ground 4000 times and read it. Do the same after a pi pulse. Each shot is one point:
+
+<Plot data={clouds} alt="Two round clouds of points in the I/Q plane, one above the other around I of 15, at Q of about minus 9 and plus 9. A few points of each colour lie in the other cloud" caption="Simulated. Note the points of each colour in the other cloud. They are the subject of this section." />
+
+Draw the line through the two centres. Rotate the plane so that this line lies along I. Put a threshold half way. Each shot is now a bit, and there are two kinds of mistake: P(e|g), read "excited" although prepared in ground, and P(g|e), the other way round. In this course the <Term>readout fidelity</Term> is
+
+$$
+F = 1 - P(e|g) - P(g|e)
+$$
+
+Some papers divide the two errors by two first. Then the same readout looks better. Always ask.
+
+<FieldNote>Find each centre with a median, so that the few shots in the wrong cloud do not pull it. But take the median of I and of Q separately. NumPy's `median` of complex numbers sorts them by the real part and hands you the imaginary part of whichever point lands in the middle. It looks like a result, and it is a random number. We walked into this one while we wrote the lab.</FieldNote>
+
+### What the errors must be
+
+Before you look at a histogram, work out the smallest errors that are possible. There are three sources, and they add:
+
+1. **Overlap.** Two round clouds that are $d$ sigmas apart overlap by $Q(d/2)$, the tail of a Gaussian. For 4.6 sigma that is 1.1 %.
+2. **<Term>Idle population</Term>.** In 3 % of the shots the qubit was excited before you began. They count as an error on both sides, because a pi pulse sends them to ground.
+3. **Decay in the window.** An excited qubit that decays in the first half of the window spends more time in ground and is read as ground. The chance is $T_\mathrm{window}/2T_1$.
+
+With a window of 2.5 µs and a T1 of 62 µs:
+
+| | P(e given g) | P(g given e) |
+| --- | --- | --- |
+| overlap | 1.1 % | 1.1 % |
+| idle population | 3.0 % | 3.0 % |
+| decay | 0 | 2.0 % |
+| together | **4.0 %** | **6.0 %** |
+
+The sum is a little below the plain total, because an error that happens twice cancels. So the best possible fidelity is 90 %. Even a perfect amplifier would only bring it to 92 %.
+
+<NumericAnswer
+  id="e1-decay-floor"
+  title="The cost of looking"
+  prompt="A qubit has T1 = 40 µs. You read it for 5 µs and put the threshold half way between the clouds. Which percentage of excited qubits is read as ground because of decay alone?"
+  answer={6.25}
+  tolerance={0.3}
+  unit="%"
+  traps={[
+    {value: 12.5, why: "That is the chance to decay at any moment in the window. A decay in the second half comes too late to change the answer."},
+    {value: 11.75, why: "That is 1 − exp(−5/40), a decay at any moment in the window. Only the first half counts."},
+    {value: 88, why: "That is the part that survives the whole window."},
+  ]}
+  explain="5 / (2 × 40) = 6.25 %. With a perfect amplifier and a perfectly cold qubit, this readout still cannot pass 94 %. A window of half the length would halve this loss, and make the noise larger by √2. The best window is where the next microsecond costs as much in decay as it gains in noise."
+/>
+
+<GutCheck
+  id="e1-gut-histogram-good"
+  title="Ten percent wrong"
+  call="believe"
+  callWhy={{
+    check: "You have all the numbers to check it: 4.6 sigma, 3 % idle, 2.5 µs against 62 µs. The sum is 4.0 and 6.0.",
+    wrong: "It looks messy, but each part of the mess has a cause and the right size.",
+  }}
+  reasons={[
+    "Overlap, idle population and decay add up to 4.0 % and 6.0 %, and that is very nearly what we see",
+    {text: "90 % is the usual value in papers, so it must be fine", why: "What other laboratories reach says little. What matters is what this qubit and this window allow."},
+    {text: "The peaks are far apart, so the readout is good", why: "Far apart says that the amplifier is good. It says nothing about the shots in the wrong peak, which are most of the errors here."},
+  ]}
+  reason={0}
+  tell="On a log scale, look at the part between the peaks and at the small bump under the other peak. The bump under 'excited' in the ground data is the idle population. The bridge that leads from the excited peak to the ground peak is decay in the middle of the window. Real data have both. The 0.9 % that is left over on one side is mostly the scatter of 4000 shots, which is 0.4 %, and a resonator that needs a moment to fill."
+>
+
+<Plot data={histGood} alt="Histogram on a log scale of two sets of shots. Each has a main peak, a smaller peak under the other main peak, and for the excited set a flat bridge between the two" caption="Simulated, 4000 shots each. P(e|g) 4.0 %, P(g|e) 6.9 %, clouds 4.6 sigma apart." />
+
+T1 is 62 µs, the window is 2.5 µs, and the idle qubit is excited in 3 % of the shots.
+
+</GutCheck>
+
+<GutCheck
+  id="e1-gut-histogram-too-good"
+  title="The best readout in the building"
+  call="wrong"
+  callWhy={{
+    believe: "This would need a qubit that never decays and is never warm. The text below says that it does decay.",
+    check: "You can reject it from the numbers alone. At least 2 % of the excited qubits must decay before the middle of the window.",
+  }}
+  reasons={[
+    "P(g|e) is below 1 %, and decay alone must cost 2 % with this T1 and this window",
+    {text: "The clouds are too far apart for a real amplifier", why: "8 sigma is possible with a good amplifier or a long window. It is the missing tails that give it away."},
+    {text: "The two sets do not have the same number of shots", why: "They do, and it would not matter for a percentage."},
+  ]}
+  reason={0}
+  tell="Too clean is a finding. Ask what else makes two separate clouds: two different readout powers, a drive pulse that leaks straight into the ADC, or a test signal in place of the device. Then do the test that none of these survives. Wait one T1 between the pi pulse and the readout. With a real qubit, 37 % of the excited shots stay. With a fake, nothing changes."
+>
+
+<Plot data={histTooGood} alt="Histogram on a log scale of two sets of shots with two clean separate peaks and almost nothing between or below them" caption="Simulated, 4000 shots each. P(e|g) 0.0 %, P(g|e) 0.8 %, clouds 8.2 sigma apart." />
+
+Same qubit, with its T1 of 62 µs, and the same window of 2.5 µs. "After the new settings we have a fidelity of 99.2 %!"
+
+</GutCheck>
+
+<Limits id="e1-readout-fidelity" />
+
+## The loop
+
+A calibration has an order, because each step needs the one before. You cannot find the qubit before you can read it, and you cannot read it well before you can excite it. So you go around twice: once roughly, and once with what you learned.
+
+<Parsons
+  id="e1-calibration-order"
+  title="From a cold chip to a T1"
+  prompt="Put the steps in the order in which each can be done with what came before. Two do not belong."
+  lines={[
+    "Find the time of flight, so that the window opens when the pulse arrives",
+    "Sweep the readout tone with an idle qubit: find the resonator",
+    "Sweep a long, weak drive: find the qubit",
+    "Sweep the gain of a short drive: find the pi pulse",
+    "Compare idle and pi pulse at several readout tones: find the best tone",
+    "Take single shots of both: find rotation, threshold and errors",
+    "Sweep the wait after a pi pulse: measure T1",
+  ]}
+  distractors={[
+    {text: "Measure T1 first, to know how long to rest between shots", why: "You would need a pi pulse and a readout for it. Start with a rest that is surely long enough, 500 µs for instance, and shorten it later."},
+    {text: "Set the threshold by hand until the fidelity is above 99 %", why: "A threshold is measured, not chosen for the result it gives. And 99 % may not be possible."},
+  ]}
+  explain="After the last step you know T1, so you can set the rest time properly and go around again with better numbers. In a working lab this loop runs on its own, every few hours."
+/>
+
+All of these are one program. Look at how little changes between a Rabi curve and a T1: one number in `cfg` becomes a sweep.
+
+<CodeBlock language="python" title="labs/tune-up/programs.py">{programs}</CodeBlock>
+
+Run the whole chain on the first simulated device. It takes less than ten seconds:
+
+```bash
+cd courses/e1-quantum-qick/labs/tune-up
+python3 tune_up.py
+```
+
+```text
+resonator  peak at 5904.99 MHz
+qubit      line at 4210.01 MHz
+rabi       pi pulse at gain 0.4196 +- 0.0010
+tone       states furthest apart at 5904.54 MHz
+readout    clouds 4.6 sigma apart, P(e|g) 5.5 %, P(g|e) 6.2 %, fidelity 88.4 %
+           CHECK: P(e|g) = 5.5 %, where 1.1 % is possible: idle population, preparation or threshold
+           CHECK: P(g|e) = 6.2 %, where 1.1 % is possible: idle population, preparation or threshold
+rabi again pi pulse at gain 0.4162 +- 0.0009
+t1         T1 = 64.4 +- 1.8 us
+again      clouds 4.5 sigma apart, P(e|g) 5.3 %, P(g|e) 6.3 %, fidelity 88.4 %
+           CHECK: P(e|g) = 5.3 %, where 1.2 % is possible: idle population, preparation or threshold
+```
+
+The lines with `CHECK` come from `judge.py`. They are not verdicts. Each says that two numbers do not fit together **with what the script knows**. At the first `readout` it knew neither T1 nor the idle population, so it asked about both errors. After T1 was measured, one question went away. The other stays, because nobody has told it that this qubit is 3 % warm. That is the right way to work with such a list: for each line, find the reason or the fault.
+
+Three experiments in this list have limits that you should carry in your head.
+
+### Rabi: the swing is given
+
+The readout gives one value for ground and one for excited. A Rabi curve is a mixture of the two, so it can never leave the range between them. If the drive is right, it uses all of it.
+
+<Limits id="e1-rabi-contrast" />
+
+<GutCheck
+  id="e1-gut-rabi-too-big"
+  title="Strong signal"
+  call="wrong"
+  callWhy={{
+    believe: "The shape is a perfect sine. But its height has a limit, and this one is past it.",
+    check: "No check is needed to know that it is wrong, only to find out why. A probability of 1.35 does not exist.",
+  }}
+  reasons={[
+    "The curve swings to 1.35, and a qubit cannot be more excited than excited",
+    {text: "It starts at 0, and there should be 3 % idle population", why: "The scale is set so that the idle qubit reads 0, warm or not. That part is right."},
+    {text: "The first top is at a gain of 0.42, which is too low", why: "Where the top is depends on the attenuation in the line. No value is too low."},
+  ]}
+  reason={0}
+  tell="Draw two lines before you look at a Rabi curve, one at the level of the idle qubit and one at the level after a pi pulse, both from single shots. The curve must lie between them. If it does not, either the two levels were measured with other settings, or a part of the drive goes straight to the ADC and adds itself to the reading."
+>
+
+<Plot data={rabiTooBig} alt="A Rabi curve that starts at 0, reaches 1.35 at a gain of 0.42, returns to 0 and rises again. Two lines mark 0 for idle and 1 for excited" caption="Simulated. The scale comes from last week's single-shot run." />
+
+"Very nice contrast today."
+
+</GutCheck>
+
+A swing that is too **small** is more common, and more dangerous, because nothing about it is impossible. Try it:
+
+```bash
+python3 tune_up.py --detune 8
+```
+
+Now the drive is 8 MHz beside the qubit. The arrow turns around a tilted axis and never reaches the bottom. The Rabi fit still returns a gain, with a small error bar and a remark about the residuals. The single shots are much clearer: the clouds seem to move together, and each is 2.5 times wider along the line than across it, because **each preparation makes both states**.
+
+### T1: the sweep must outlast the decay
+
+<Plot data={t1Good} alt="A T1 curve that falls from 1 to 0 over 310 microseconds, with the fit through all points" caption="Simulated. The fit gives 61.5 ± 1.9 µs. The true value is 62." />
+
+This sweep is five T1 long. It shows the start, the curve and the floor, and each pins down one of the three numbers in the fit. Take away the floor, and the fit has to guess it:
+
+<GutCheck
+  id="e1-gut-t1-short"
+  title="A new record for T1"
+  call="check"
+  callWhy={{
+    believe: "The points lie on the line. But look at how far the line goes: the sweep ends before one fifth of the claimed T1.",
+    wrong: "The data are fine. It is the number that has no support. A longer sweep with the same program will settle it.",
+  }}
+  reasons={[
+    "The fitted T1 is five times longer than the sweep, and its error bar is larger than the value",
+    {text: "The points scatter too much around the fit", why: "They scatter by 0.018, which is about what 400 shots give."},
+    {text: "The curve starts at 1, so the idle population is missing", why: "1 is the level after a pi pulse, whatever the idle population."},
+  ]}
+  reason={0}
+  tell="Compare two numbers before you read a T1: the fitted value and the last delay. If T1 is larger, the data contain a slope and nothing more. Here the truth was 62 µs. Force T1 to 62, 164 or 400 µs, and the points scatter around the curve by 0.018 every time. Only the floor changes. The fit says so itself, if you print the error bar."
+>
+
+<Plot data={t1Short} alt="Points that fall in a nearly straight line from 1 to about 0.6 over 30 microseconds, with a fitted line through them" caption="Simulated. The fit returns 164 µs, with an error bar of 224 µs." />
+
+"T1 = 164 µs. The fit is excellent."
+
+</GutCheck>
+
+<Limits id="e1-t1-span" />
+
+<FieldNote>Two traps of curve fitting. We met the first one while we wrote this lab. SciPy's `curve_fit` estimates slopes by nudging each starting value by a small fraction of itself. If a starting value is exactly 0, or 10⁻¹⁷, the nudge is nothing, that parameter never moves, and the error bar comes back as infinite. Give it the derivatives, or start from a value that is not 0. Second: an infinite or huge error bar is a message. Print it every time.</FieldNote>
+
+### The rest between shots
+
+```bash
+python3 tune_up.py --relax 30
+```
+
+With 30 µs between shots nothing is at rest any more. Count how many of the results look bad, and then look at the T1 line:
+
+```text
+t1         T1 = 61.2 +- 11.0 us
+           CHECK: the start is 1.07, the calibration says 1
+           CHECK: the floor is -1.53, the calibration says 0
+           CHECK: the residuals come in long runs of one sign: this is not one exponential
+```
+
+The value is right, by luck. The floor is absurd. A script that prints only the first line would have sent this number into a report.
+
+## What an experienced person asks
+
+These questions are in `judge.py`, one function for each experiment. It needs only NumPy and SciPy, and works on data from any instrument. Read it once, because the comments carry the reasons:
+
+<CodeBlock language="python" title="labs/simboard/judge.py">{judgeSrc}</CodeBlock>
+
+## Lab: judge twelve records
+
+Now without help. This lab shows you twelve records from a simulated laboratory, with what the person at the bench says about each. Some are good, and some of the good ones are ugly.
+
+```bash
+cd courses/e1-quantum-qick/labs/judge-it
+python3 judge_it.py show 1
+```
+
+Write "believe" or "doubt" behind each number in `my_calls.txt`. Decide before you compute anything: ten seconds each. Then
+
+```bash
+make score
+```
+
+Ten of twelve is good. Record 7 is the hard one, because nothing **inside** it is wrong. You find it only if you remember record 1.
+
+## Lab: a device you do not know
+
+`tune_up.py --fridge B` runs the chain on a second device. Its qubit, its resonator and its faults are different.
+
+1. Run it, and write down the qubit's frequency, the gain of the pi pulse and T1.
+2. In the first `readout` line both error rates draw a `CHECK`. Work out from T1 and the window how much of P(g|e) is decay. What must the rest be?
+3. Test your answer: what would the idle population have to be, so that `floor_errors()` in `judge.py` gives the measured values?
+4. Only then open `fridges.py`.
+
+<NumericAnswer
+  id="e1-fridge-b"
+  title="Fridge B is warm"
+  prompt="Your second device shows P(e|g) = 8.6 % with clouds 4.7 sigma apart, which costs 0.9 % in overlap. Assume that the rest is idle population. What is it, in percent?"
+  answer={7.7}
+  tolerance={0.5}
+  unit="%"
+  traps={[
+    {value: 8.6, why: "That still contains the overlap of the two clouds. Take away 0.9."},
+    {value: 4.3, why: "No need to share it between two states. P(e|g) contains the idle population once."},
+    {value: 11.9, why: "That is P(g|e), which also contains decay in the window."},
+  ]}
+  explain="8.6 − 0.9 = 7.7 %. The true value in the simulation is 7 %. The difference is small change: a few qubits are heated during the window, and a few are still excited from the shot before. At 4389 MHz, 7.7 % means 85 mK. The next step in a real lab is not in software. It is to look for a missing attenuator or filter."
+/>
+
+<Ask id="e1-ask-t1" />
+
+<Ask id="e1-ask-fidelity" />
+
+## Check your work
+
+- [ ] Your calls in `judge-it` score ten or more.
+- [ ] You ran `tune_up.py` with `--relax 30`, `--detune 8` and `--t1-span 40`, and can explain the first `CHECK` of each.
+- [ ] You can write down the error budget of a readout from T1, the window and the idle population, without the page.
+- [ ] You know T1 and idle population of fridge B, and how sure you are of each.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `no clear peak: wrong range, or no signal` | The sweep misses the resonator, or the window opens before the tone arrives | Widen the sweep, and check the time of flight |
+| `no clear line` | The drive is too weak, or the qubit is outside the range | Raise the gain of the long pulse. Too much makes the line wide, and that helps you to find it |
+| The two clouds are one | Tone in the wrong place, or the pi pulse does nothing | Repeat the Rabi sweep and look at its swing |
+| The fidelity drops when you make the window longer | Decay wins against noise | That is physics. Go back to the shorter window |
+| `a qubit pulse runs into a readout window` | In the simulator only: a pulse while the readout is open | Move the pulse, or make the wait longer |
+
+## What to remember
+
+- Work out the errors you must have before you look at the ones you got: overlap, idle population, window over twice T1.
+- Too good is a fault. Real histograms have tails.
+- A Rabi curve lies between the two levels of the readout. Above is impossible, far below means detuned or not rested.
+- A T1 that is longer than the sweep is a guess. Look at the error bar, and at the floor.
+- A complaint from a script is a question. Answer it, or find the fault.
+
+<Sources
+  from={{}}
+  note={<>Notebook `06_qubit_demos.ipynb` in the <a href="https://github.com/openquantumhardware/qick">QICK repository</a> (MIT license), where the authors tune up a real transmon in this order; our programs are written from scratch for tProc v2. L. Stefanazzi et al., <a href="https://arxiv.org/abs/2110.00557">The QICK</a> (a readout fidelity of 94.7 % with a T1 of 119.5 µs). P. Krantz et al., <a href="https://arxiv.org/abs/1904.06560">A quantum engineer's guide to superconducting qubits</a> (dispersive readout, T1, Rabi). All data on this page come from the simulated device of this course, which is tested against the textbook formulas for Rabi, Ramsey, T1 and a driven resonator.</>}
+/>

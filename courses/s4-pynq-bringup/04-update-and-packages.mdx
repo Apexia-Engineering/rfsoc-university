@@ -6,6 +6,9 @@ description: Find where PYNQ's Python lives on the board, add Python and Ubuntu 
 tools: [pynq]
 board_check: pending
 image: /img/social/s4.png
+weight: reference
+matters: "One careless install can stop a board from working an hour before a demonstration. Protecting a working set of versions is ordinary professional practice."
+engineer_review: pending
 ---
 
 By the end of this module you know what the image contains, you can add Python and Ubuntu packages without breaking PYNQ, and you have installed an overlay package from GitHub. The board needs internet for this module: use the Ethernet link from [module 3](./03-network-and-jupyter.mdx).
@@ -14,7 +17,7 @@ By the end of this module you know what the image contains, you can add Python a
 
 | What | Where |
 | --- | --- |
-| PYNQ's Python (3.12) and every package PYNQ uses | the virtual environment `/usr/local/share/pynq-venv` |
+| PYNQ's Python (3.12) and every package PYNQ uses | the <Term>virtual environment</Term> `/usr/local/share/pynq-venv` |
 | The line that activates it for every login shell | `/etc/profile.d/pynq_venv.sh` |
 | JupyterLab | runs as root, from that environment |
 | Notebooks | `/home/xilinx/jupyter_notebooks` |
@@ -29,11 +32,13 @@ python3 -c "import pynq, numpy; print(pynq.__version__, numpy.__version__)"
 pip list 2>/dev/null | grep -i -E "^(pynq|xrfdc|xrfclk|rfsystem|jupyterlab) "
 ```
 
-On the PYNQ 4.0.0 image the first line prints `4.0.0 1.26.4`.
+On the PYNQ 4.1.0 image the first line prints `4.1.0 1.26.4`. The second of those numbers is the one that gets broken:
+
+<Limits id="s4-numpy-version" />
 
 ## Rule 1: a new PYNQ release is a new card
 
-The kernel, the drivers, the overlays and the Python packages on an image were built and tested together for one PYNQ release and one Vivado version. Move to a new release by writing its image to a fresh card ([module 2](./02-flash-the-image.mdx)), then copying your work across ([module 7](./07-backups-and-recovery.mdx)). Do not `pip install --upgrade pynq` across releases.
+The kernel, the drivers, the overlays and the Python packages on an image were built and tested together for one PYNQ release and one Vivado version. Move to a new release by writing its image to a fresh card ([module 2](./02-flash-the-image.mdx)), then copying your work across ([module 7](./07-backups-and-recovery.mdx)). Do not `pip install --upgrade pynq` across releases.<FieldNote>Treat an image as a matched set, like the parts of an engine. When something stops working, the first question is what changed since it last worked. A second card you can swap in answers it in five minutes.</FieldNote>
 
 Within a release, a bug-fix update of the `pynq` package is fine, and this is the PYNQ project's own command for it:
 
@@ -41,15 +46,16 @@ Within a release, a bug-fix update of the `pynq` package is fine, and this is th
 pip install --upgrade --upgrade-strategy only-if-needed pynq
 ```
 
-`only-if-needed` leaves every dependency alone unless the new version demands a change. As of this writing 4.0.0 is the newest release on PyPI, so there is nothing to update yet.
+`only-if-needed` leaves every dependency alone unless the new version demands a change. As of this writing 4.1.0 is the newest release on PyPI, so on a 4.1.0 card there is nothing to update yet. On a 4.0.0 card the same command would fetch `pynq` 4.1.0, and that is the move this rule forbids. The boot files, the base overlay and the `xrfdc` driver are part of the image and do not come from PyPI with it, so you would have a new `pynq` on top of old everything else.
 
 ## Rule 2: protect the image's packages when you add your own
 
-`pip` checks what a new package needs, but not what the packages already installed need. PYNQ 4.0.0 requires NumPy older than 2.0. Ask pip for anything that wants NumPy 2 and it upgrades NumPy anyway, then prints a warning after the damage is done:
+`pip` checks what a new package needs, but not what the packages already installed need. PYNQ 4.1.0 requires NumPy older than 2.0. Ask pip for anything that wants NumPy 2 and it upgrades NumPy anyway, then prints a warning after the damage is done:
 
 ```text
 ERROR: pip's dependency resolver does not currently take into account all the packages that are installed. This behaviour is the source of the following dependency conflicts.
-pynq 4.0.0 requires numpy<2.0, but you have numpy 2.5.5 which is incompatible.
+pynq 4.1.0 requires numpy<2.0, but you have numpy 2.6.0 which is incompatible.
+pynqutils 0.1.4 requires numpy<2.0, but you have numpy 2.6.0 which is incompatible.
 ```
 
 From then on, `import pynq` may fail in every notebook. The fix is to make the image's versions a hard limit. Do this once, before you install anything:
@@ -64,7 +70,29 @@ and then install everything with that file as a constraint:
 pip install sigmf -c /home/xilinx/image-packages.txt
 ```
 
-Now a package that needs a newer NumPy stops pip with `ResolutionImpossible` instead of breaking PYNQ, and you decide what to do. (The `grep` keeps only `name==version` lines, because pip does not accept the image's locally built packages as constraints.)
+Now a package that needs a newer NumPy stops pip with `ResolutionImpossible` instead of breaking PYNQ, and you decide what to do.<FieldNote>An error that stops you is better than a warning that does not. Whenever a tool offers to turn a warning into an error, and the warning matters to you, say yes.</FieldNote> (The `grep` keeps only `name==version` lines, because pip does not accept the image's locally built packages as constraints.)
+
+<GutCheck
+  id="s4-gut-two-numpys"
+  title="Repaired?"
+  ask="NumPy 2 got in, and you put 1.26.4 back with pip. Can you carry on in the notebook?"
+  call="check"
+  callWhy={{believe: "The two lines disagree, and your notebook is the one you are about to use.", wrong: "The repair worked, and both lines are true. They come from two different running programs."}}
+  reasons={[
+    "The notebook's kernel imported NumPy before the repair and still holds the old one in memory",
+    {text: "pip repaired a different Python from the one the notebook uses", why: "Terminals and notebooks in JupyterLab share one environment. If pip had missed it, the terminal would show 2.6.0 too."},
+    {text: "The notebook has to be opened again in the browser", why: "The browser only shows results. The Python process on the board is what holds the old module."},
+  ]}
+  reason={0}
+  tell="Python loads a package once, when it is first imported, and keeps it until the process ends. Changing the files on disk does nothing to a program that is already running. Restart the kernel and ask again. The same question, which process is this and when did it start, explains a great many results that seem impossible."
+>
+
+| Where | What you run | What it prints |
+| --- | --- | --- |
+| JupyterLab terminal | `python3 -c "import numpy; print(numpy.__version__)"` | `1.26.4` |
+| The notebook you had open | `print(numpy.__version__)` | `2.6.0` |
+
+</GutCheck>
 
 After you add packages, keep a list of them for the day you rebuild the card:
 
@@ -128,6 +156,8 @@ pynq get-notebooks --list
 pynq get-notebooks <module> -p /home/xilinx/jupyter_notebooks
 ```
 
+PYNQ 4.1.0 adds `pynq install <package>`, which installs an overlay package and delivers its notebooks in one step. It holds `pynq`, `pynqutils` and `pynqmetadata` at the versions you have, and nothing else. It does not know about your constraint file, so check NumPy's version after you use it.
+
 <Parsons
   id="s4-safe-install"
   title="Add a package over SSH"
@@ -141,14 +171,16 @@ pynq get-notebooks <module> -p /home/xilinx/jupyter_notebooks
   ]}
   distractors={[
     {text: "sudo pip install sigmf", why: "`sudo` alone reaches Ubuntu's system Python, which refuses with externally-managed-environment."},
-    {text: "pip install --upgrade numpy", why: "PYNQ 4.0.0 needs NumPy older than 2.0. Upgrading it is the one thing to avoid."},
+    {text: "pip install --upgrade numpy", why: "PYNQ 4.1.0 needs NumPy older than 2.0. Upgrading it is the one thing to avoid."},
   ]}
 />
 
 ## Check your work
 
-- [ ] `python3 -c "import pynq, numpy; print(pynq.__version__, numpy.__version__)"` still prints `4.0.0 1.26.4` after everything you installed.
+- [ ] `python3 -c "import pynq, numpy; print(pynq.__version__, numpy.__version__)"` still prints `4.1.0 1.26.4` after everything you installed.
 - [ ] `/home/xilinx/image-packages.txt` exists, and you install with `-c` from now on.
+
+<Ask id="s4-ask-pinning" />
 
 ## If it does not work
 
@@ -156,11 +188,11 @@ pynq get-notebooks <module> -p /home/xilinx/jupyter_notebooks
 | --- | --- | --- |
 | `error: externally-managed-environment` | pip ran in Ubuntu's system Python, usually through plain `sudo` | `sudo -i`, then `pip install` |
 | `Temporary failure in name resolution` | The board has no internet | Use Ethernet to a router (module 3) |
-| `pynq 4.0.0 requires numpy<2.0, but you have numpy 2.x` | A package pulled in NumPy 2 | `pip install "numpy==1.26.4"`, then install with `-c image-packages.txt` from now on |
+| `pynq 4.1.0 requires numpy<2.0, but you have numpy 2.x` | A package pulled in NumPy 2 | `pip install "numpy==1.26.4"`, then install with `-c image-packages.txt` from now on |
 | `ERROR: ResolutionImpossible` | The constraint file did its job: the package needs a newer version of something the image pins | Look for an older release of the package that fits, or leave it off the board |
 | `ModuleNotFoundError` in a notebook, though pip said it installed | pip ran in a different Python | Install from a JupyterLab terminal or after `sudo -i`, then restart the kernel |
 
 <Sources
   from={{}}
-  note={<>PYNQ <a href="https://github.com/Xilinx/PYNQ">README</a> (updating the pynq package) and the 4.0.0 image build scripts (virtual environment, package list, self-test overlay install). PyPI metadata for pynq 4.0.0 (requires numpy&lt;2.0). The pip behaviour on this page was reproduced with pynq 4.0.0 and NumPy 1.26.4 on Python 3.12.</>}
+  note={<>PYNQ <a href="https://github.com/Xilinx/PYNQ">README</a> (updating the pynq package) and the 4.1.0 image build scripts (virtual environment, package list, self-test overlay install). The source of <code>pynq install</code>. PyPI metadata for pynq 4.1.0 (requires numpy&lt;2.0). The pip behaviour on this page was reproduced with pynq 4.1.0 and NumPy 1.26.4 on Python 3.12.</>}
 />

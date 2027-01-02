@@ -1,0 +1,308 @@
+---
+title: "Serial console, networking, SSH and NFS root"
+sidebar_label: "6. Serial, network and NFS"
+sidebar_position: 6
+description: Get a serial console you can trust, tell silence from garbage, then move to SSH and a root file system on your own computer so that a change takes seconds.
+tools: [petalinux]
+weight: useful
+matters: The serial console is the only thing that works when nothing else does, and you will use one on every embedded board you ever touch.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+image: /img/social/s3.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import uartFig from './figures/uart-wrong-baud.json';
+import baudPy from '!!raw-loader!./labs/boot-log/baud.py';
+
+By the end of this module you can connect to a board over its <Term>serial console</Term>, say at once whether a silent or garbled screen is the cable, the speed or the board, and run the board's root file system from a folder on your computer.
+
+**You need:** a board and a card from [module 5](./05-boot-bin-and-sd-card.mdx) for the board steps. The serial lab needs only Python.
+
+## The serial console comes first
+
+Before there is a network, a screen or a login, there is a serial port. The FSBL is the first thing to print on it, and every later stage uses the same wire.
+
+<Tabs groupId="board">
+<TabItem value="4x2" label="RFSoC 4x2" default>
+
+Connect the micro-USB 2.0 port labelled **PROG UART**. Two ports appear. The first is JTAG and **the second is the console**: `/dev/ttyUSB1` on Linux, if nothing else is plugged in.
+
+The USB 3.0 port also gives a serial port with the PYNQ image, and it is no use here: Linux creates it, so it does not exist until Linux is up.
+
+</TabItem>
+<TabItem value="zcu208" label="ZCU208 and ZCU216">
+
+Connect **J24**. Four ports appear: JTAG, **the processor's console**, a port for your own logic, and the board's system controller. Use the second.
+
+</TabItem>
+</Tabs>
+
+```bash
+ls /dev/ttyUSB*                       # before and after you plug in: the new ones are the board's
+sudo usermod -aG dialout $USER        # once, then log out and in: permission to open serial ports
+sudo apt install picocom
+picocom -b 115200 --logfile boot.txt /dev/ttyUSB1
+```
+
+The settings are 115200 baud, 8 data bits, no parity, 1 stop bit, which people write as **115200 8N1**. To leave `picocom`, press **Ctrl+A**, then **Ctrl+X**.
+
+**Open the port first, then switch the board on.** The first lines are gone at once, and they are the ones you need when a board does not boot. And keep the log file: a boot log from a day when everything worked is the best tool you will have on the day it does not.
+
+## Silence and garbage are different faults
+
+Beginners treat "I can't read anything" as one problem. It is two, with nothing in common:
+
+| You see | It means | So look at |
+| --- | --- | --- |
+| **Nothing at all** | No byte arrived | The port, the cable, power, the boot switches, the card. After a change to the hardware design, the DDR settings too |
+| **Garbage** | Bytes arrive. The board is alive, the wire is good, and the two ends disagree about time | The <Term>baud rate</Term>, and nothing else |
+
+To see why, look at what goes down the wire. A <Term>UART</Term> has no clock line. Each byte is a start bit, which is low, then eight data bits, lowest first, then a stop bit, which is high. The receiver sees the line fall and then counts time by its own clock, sampling the middle of each bit.
+
+<Plot data={uartFig} alt="The letter A on a serial line: high, then low for the start bit, high for one bit, low for five, high for one, low for one, then high. Ten dots above it at 115200 baud hit the middle of each bit. Ten dots below it at 230400 baud cover only the first half, two to a bit." caption="Simulated with labs/boot-log/baud.py. The same letter A at 115200 baud, sampled by a receiver at the right speed (top) and at twice the speed (bottom). The fast receiver reads every bit twice and is finished half way through." />
+
+The lab sends a line of text through this model and reads it at other speeds:
+
+```bash
+cd courses/s3-petalinux-yocto/labs/boot-log
+make baud
+```
+
+```text
+sent at 115200: 'U-Boot 2026.01'
+read at 115200:  16 bytes, 0 framing errors  b'U-Boot 2026.01\r\n'
+read at 117000:  16 bytes, 0 framing errors  b'U-Boot 2026.01\r\n'
+read at  57600:   7 bytes, 1 framing errors  b'\xc2\x0fJjI\x9d\xfe'
+read at  38400:   5 bytes, 4 framing errors  b'\xf4\xf2\xf0\xb1\xf3'
+read at   9600:   2 bytes, 0 framing errors  b'\x94\xf8'
+read at 230400:  26 bytes, 14 framing errors  b'ff\x9e\x18\x80\xe6\x9e\xfe\x9e`\x06\x18x\x00\x18xx\x18\x86\x00\x98\xe0\x98\x1e\x98\x80'
+read at 921600:  48 bytes, 25 framing errors  b'\x80\x80\x80\x80\x80\x80\x80\x80\x00\x00\x00\x80\x80\x80\x80\x80\x80\x80\x00\x80\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x00\x00\x80\x00\x00\x00\x80\x00\x00\x80\x80\x00\x00\x80\x00'
+every byte survives a speed error up to about 4.4%
+```
+
+There is a pattern you can use at the bench. **Too slow** a receiver gives you *fewer* characters than were sent, and **too fast** gives you *more*. If a whole boot log arrives as a handful of odd symbols, your terminal is set too low.
+
+<GutCheck
+  id="s3-gut-garbage"
+  title="A screen of symbols"
+  call="wrong"
+  callWhy={{
+    believe: "No boot program prints this. It is real data, read with the wrong clock.",
+    check: "You have enough to decide. Bytes are arriving, so the board and the cable work, and only the speed is left.",
+  }}
+  reasons={[
+    {text: "The board is damaged", why: "A damaged board sends nothing. This one is sending, steadily, and it starts when you switch it on."},
+    {text: "The cable is bad", why: "A bad cable gives nothing, or text with gaps. It does not change one byte into another in a regular way."},
+    "The terminal is set to a different speed from the board",
+  ]}
+  reason={2}
+  tell="Garbage is good news. It proves power, the card, the FSBL, the USB chip and the port, all at once. Change the speed to 115200 and switch the board off and on. People lose hours here because they start by suspecting the hardware."
+>
+
+A new board, and the terminal was left at the setting of an older project. This appears when the power goes on (computed with the lab: `U-Boot 2026.01` read at 230400, as a terminal shows it):
+
+```text
+ff�����`xxx������
+```
+
+</GutCheck>
+
+How exact must the speed be? The receiver lines up on the start bit's edge and must still be inside the stop bit 9.5 bit times later. It may drift by half a bit in that time:
+
+$$
+\frac{0.5}{9.5} = 5.3\%
+$$
+
+A real receiver loses a little more finding the edge, which is how the simulation gets 4.4%. Both ends share that budget.
+
+<NumericAnswer
+  id="s3-baud-error"
+  title="Is it close enough?"
+  prompt="A board's UART clock can only make 117,647 baud when you ask for 115,200. By how many percent is it off?"
+  answer={2.12}
+  tolerance={0.05}
+  unit="%"
+  traps={[
+    {value: 97.9, why: "That is the ratio of the two. The error is the difference from 100%."},
+    {value: 0.0212, why: "Right, but as a fraction. Multiply by 100."},
+  ]}
+  explain="117647 / 115200 = 1.0212, so 2.1% fast. It works, with a little over half the budget left for the other end. At 4% you would start to see odd letters."
+/>
+
+<Limits id="s3-baud-error" />
+
+There is a third case, and it confuses everyone once: clean text through the firmware and the kernel's first lines, then silence. That is neither the cable nor the speed. The kernel has handed the console to its real driver, or to another device. Look at `console=` on the <Term>kernel command line</Term>, and at [module 7](./07-smoke-test.mdx), where we caught it happening.
+
+<FieldNote>When you cannot tell whether your side works, take the board away. Join the adapter's transmit and receive pins with a wire and type: if your own letters come back, the port, the driver and the permissions are fine, and the fault is on the board's side.</FieldNote>
+
+## The network
+
+Most images ask for an address by DHCP. On the console:
+
+```bash
+ip -br addr                # is there an address?
+ip -br link                # is there a link at all? UP, LOWER_UP
+ethtool eth0 | grep -i -E "speed|link detected"
+```
+
+Work from the bottom up: link, then address, then service. With no link, `ping` and SSH settings are a waste of time. If the PHY is not found, go back to [module 3](./03-project-from-xsa.mdx). In U-Boot, `mdio list` shows which PHY answers, and at what address.
+
+U-Boot and Linux may say they use a **random MAC address**. Nothing is broken: no address was stored where they looked. It does mean that the board looks like a new machine after every restart, and your router may give it a new IP address each time. For a board you use every day, set one: `local-mac-address` in the device tree node, or `macaddress` in the image's network settings.
+
+## SSH
+
+Both tool sets now come with no usable password. The first login has to be on the serial console:
+
+| Image | First user | What happens |
+| --- | --- | --- |
+| PetaLinux | `petalinux` | It asks for a new password on the console. Logging in as `root` is off |
+| EDF | `amd-edf` | The same, and SSH refuses passwords until you have set one |
+
+After that, `ssh petalinux@<address>` works. `Permission denied` before you have logged in on the console is expected.
+
+<GutCheck
+  id="s3-gut-host-key"
+  title="Someone is doing something nasty"
+  call="believe"
+  callWhy={{
+    check: "Ask yourself one thing: did I change what is at this address? You did, ten minutes ago.",
+    wrong: "The message is accurate. The machine at this address really is not the one your computer remembers.",
+  }}
+  reasons={[
+    {text: "SSH always prints this for embedded boards", why: "It prints it only when the key for an address has changed. If it came up on a board nobody had touched, you should stop."},
+    "You wrote a new card, and a new root file system makes itself a new key",
+    {text: "The password was wrong", why: "You never got as far as a password. The key comes first."},
+  ]}
+  reason={1}
+  tell="The warning is right and the reason is innocent. Remove the old key with ssh-keygen -R and the address, and go on. The habit to avoid is switching the check off for good: one day the warning will be the only sign that you are logged into somebody else's board."
+>
+
+You wrote a new image to the card, booted, and ran `ssh petalinux@192.168.1.50`:
+
+```text
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!
+```
+
+</GutCheck>
+
+## NFS root: stop swapping cards
+
+While you develop, the slow part is the card: out of the board, into the computer, write, and back. With an **<Term>NFS root</Term>** the board still starts from the card, but its root file system is a folder on your computer. Copy a program into the folder, and the board can run it a second later.
+
+**On your computer** (Ubuntu, at 192.168.1.10 here):
+
+```bash
+sudo apt install nfs-kernel-server
+sudo mkdir -p /srv/nfs/rfsoc
+sudo tar xpf images/linux/rootfs.tar.gz -C /srv/nfs/rfsoc
+echo '/srv/nfs/rfsoc 192.168.1.0/24(rw,sync,no_subtree_check,no_root_squash)' | sudo tee -a /etc/exports
+sudo exportfs -ra
+```
+
+`no_root_squash` lets the board's root user own files, which a root file system needs. It also lets any machine on that network write to the folder as root. Use it on a private network at your desk and nowhere else.
+
+**In PetaLinux**, run `petalinux-config`, open **Image Packaging Configuration**, then **Root File System Type**, choose **NFS**, and set the location to `/srv/nfs/rfsoc`. Build, and copy the new boot files to the card. AMD's default kernel already has the two options this needs, root on NFS and network set-up by the kernel.
+
+**To try it once, without building**, copy `Image` and `system.dtb` from `images/linux/` to the card's first partition, stop U-Boot with a key, and start the kernel yourself:
+
+```text
+ZynqMP> setenv bootargs "earlycon console=ttyPS0,115200 root=/dev/nfs nfsroot=192.168.1.10:/srv/nfs/rfsoc,tcp,v3 ip=dhcp rw"
+ZynqMP> load mmc 0:1 0x200000 Image
+ZynqMP> load mmc 0:1 0x100000 system.dtb
+ZynqMP> booti 0x200000 - 0x100000
+```
+
+Why not just type `boot` after the first line? Because that runs the card's `boot.scr`, and one version of AMD's script reads the arguments from the device tree again and writes them over yours. The board then boots from the card as before, and you wonder why NFS "does nothing". The lone `-` in the last line says that there is no initramfs. That matters too: with one, its own script chooses the root file system, and yours may be ignored.
+
+`/dev/nfs` is not a real device. It is the kernel's word for "use NFS". `ip=dhcp` makes the kernel set up the network itself, because there is no root file system yet to do it.
+
+<Parsons
+  id="s3-nfs-order"
+  title="Set up the server"
+  prompt="Put the computer's side in order. Two lines do not belong."
+  lines={[
+    "sudo apt install nfs-kernel-server",
+    "sudo mkdir -p /srv/nfs/rfsoc",
+    "sudo tar xpf rootfs.tar.gz -C /srv/nfs/rfsoc",
+    "echo '/srv/nfs/rfsoc ...' | sudo tee -a /etc/exports",
+    "sudo exportfs -ra",
+  ]}
+  distractors={[
+    {text: "tar xf rootfs.tar.gz -C /srv/nfs/rfsoc", why: "Without sudo, every file would belong to you, and programs that must be root's would not work."},
+    {text: "cp rootfs.tar.gz /srv/nfs/rfsoc/", why: "The board needs the files, not the archive."},
+  ]}
+  swappable={[[2, 3]]}
+/>
+
+The kernel itself can also come over the network, by <Term>TFTP</Term>. PetaLinux copies each build to `/tftpboot` if that folder exists and you may write to it. That is what this warning is about, and with an SD card you can ignore it:
+
+```text
+[WARNING] Unable to access the TFTPBOOT folder /tftpboot!!!
+```
+
+## How fast should it be?
+
+A full-size packet carries 1448 bytes of your data and takes 1538 bytes on the wire, so a gigabit link delivers 941 Mb/s at best. That is 117.7 MB/s.
+
+<NumericAnswer
+  id="s3-copy-time"
+  title="A slow copy"
+  prompt="You copy a 500 MB file to the board over NFS. The link came up at 100 Mb/s because of a bad cable. About how many seconds should it take, at best?"
+  answer={42.5}
+  tolerance={1.5}
+  unit="s"
+  traps={[
+    {value: 5, why: "That divides megabytes by megabits. There are 8 bits in a byte."},
+    {value: 4.25, why: "That is the time at 1000 Mb/s. This link is ten times slower."},
+  ]}
+  explain="100 Mb/s × 0.941 / 8 = 11.8 MB/s, and 500 / 11.8 = 42 s. If a copy takes 42 seconds and you expected 4, look at the speed of the link before you look at anything else."
+/>
+
+<Limits id="s3-network-copy" />
+
+<Ask id="s3-ask-silent-serial" />
+
+## Check your work
+
+- [ ] `make baud` runs, and you can say from the number of characters whether a terminal is too fast or too slow.
+- [ ] You have a saved log that starts with the FSBL's banner.
+- [ ] `ethtool` reports 1000 Mb/s.
+- [ ] You can log in over SSH.
+- [ ] With an NFS root, a file you create in `/srv/nfs/rfsoc` on your computer shows up on the board.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `picocom`: `Permission denied` | Your account is not in the `dialout` group, or you have not logged in again since | Log out and in, and check with `groups` |
+| Nothing, and the board's power LEDs are on | The wrong port of two or four, or the boot switch is on JTAG | Try the next `ttyUSB` number, then the switch, then the card |
+| Text arrives, and your typing does nothing | Flow control is on, or a second program has the port open | Turn hardware flow control off, and close the other one |
+| `VFS: Unable to mount root fs via NFS` | The server is not reachable, or does not export to this address | On the computer: `showmount -e localhost`. Then the firewall, then the address in `nfsroot=` |
+| NFS boots, then programs fail with permission errors | The archive was unpacked without `sudo`, or the export squashes root | Unpack it again with `sudo tar xpf`, and export with `no_root_squash` |
+
+<details>
+<summary>The lab: <code>labs/boot-log/baud.py</code></summary>
+
+<CodeBlock language="python" title="labs/boot-log/baud.py">{baudPy}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- 115200 8N1, the second port, and open it before you switch on.
+- Nothing means no bytes: port, power, switch, card. Garbage means the speed, and it is good news.
+- Fewer characters than you expect: the terminal is too slow. More: too fast.
+- The first login is on the serial console. SSH comes after.
+- NFS root turns a five-minute card swap into a file copy.
+
+<Sources
+  from={{}}
+  note={<>Real Digital, <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a> (console port and settings), and AMD UG1410 (ZCU208 USB-UART bridge), as in S4. AMD UG1144: Booting a PetaLinux Image on Hardware, Login Changes, Configuring NFS Boot, Configuring TFTP/PXE Boot. AMD EDF documentation, <a href="https://edf.docs.amd.com/en/latest/linux/ssh-and-services.html">SSH Access and systemd Services</a>. The boot scripts in <a href="https://github.com/Xilinx/meta-xilinx">meta-xilinx</a> (<code>boot.cmd.generic.root</code> overwrites <code>bootargs</code>), and the EDF FAQ for the load addresses. The Linux kernel's <a href="https://docs.kernel.org/admin-guide/nfs/nfsroot.html">nfsroot</a> document, and AMD's arm64 default configuration in <a href="https://github.com/Xilinx/linux-xlnx">linux-xlnx</a>. The serial figure and output come from the lab.</>}
+/>

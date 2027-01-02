@@ -1,0 +1,50 @@
+# Interview questions for F7 modules 1 to 7.
+- id: f7-ask-device-budget
+  level: new-grad
+  question: A customer wants four ADC channels at 4.9 GSPS, each through a 128-tap filter, recorded continuously to DDR on an XCZU48DR. What do you say?
+  answer: "Two sums kill it. At 4915.2 MSPS and about 300 MHz there are 16 samples per clock, so one 128-tap filter needs 2,048 DSP slices and four need 8,192. The chip has 4,272. And four channels of 16 bits are 315 Gb/s, twice the theoretical peak of the PS DDR4. Then I offer what does work: decimate in the converter tiles to the bandwidth they really need, which shrinks the filter and the data rate together, or capture bursts into on-chip memory."
+  weak: "Says it depends on the optimization, or only gives one of the two sums. The strong answer puts numbers on both within a minute and then asks how much bandwidth the customer needs."
+  follow: How much decimation makes it fit?
+  lesson: f7-building-blocks/device-map
+- id: f7-ask-count-luts
+  level: engineer
+  question: How would you estimate the size of an 8-channel accumulator, 40 bits per channel, one input shared by all channels, before you synthesize it?
+  answer: "Each channel needs 40 flip-flops, so 320. If all channels can add at once, that is eight 40-bit adders: 320 LUTs and 40 CARRY8. If only one channel adds per clock, one adder is enough: 40 LUTs and 5 CARRY8, plus an 8-way multiplexer at 2 LUTs a bit, 80, to pick the channel, and eight enables. Or the eight sums go into a small distributed RAM and the multiplexer disappears. Then I compare with the report, and if it says 2,000 LUTs I go looking for what I described without meaning to."
+  weak: "Gives one number and no structure, or says the tool will tell. The point of the question is whether you can turn code into parts, and whether you ask how many channels update per clock."
+  follow: What changes if the accumulator has to run at 500 MHz?
+  lesson: f7-building-blocks/luts-flip-flops-and-carry
+- id: f7-ask-ram-inference
+  level: new-grad
+  question: You wrote a 2,048 x 32 memory and expected two block RAMs. The report shows none, and 65,536 flip-flops. What happened, and how do you make sure it never happens again?
+  answer: "65,536 is 2,048 x 32, so the array became registers. Something in the code asks for what a block RAM cannot do: most often a reset that clears every word, sometimes logic that reads the whole array at once. I take the reset off the array, keep a reset on the output register if I need one, and make sure the read is on a clock edge. Then I add a check: an attribute that forces block RAM, so that the tool complains, or a test in the build that compares the RAM count with what I expect."
+  weak: "Says to set ram_style to block and moves on. The attribute does not remove the reset, so the tool still cannot build it. A strong answer recognizes the number 65,536 first."
+  follow: The same memory now takes four blocks and not two. What do you look at?
+  lesson: f7-building-blocks/block-ram-and-ultraram
+- id: f7-ask-delay-line
+  level: engineer
+  question: Two paths leave a splitter. One goes through a filter with 180 clocks of latency, and the other has to wait for it. The data is 64 bits wide. How do you build the delay, and how do you prove it is the right length?
+  answer: "180 clocks of 64 bits as shift-register LUTs is 6 LUTs a bit, 384 LUTs and 64 flip-flops. A block RAM used as a ring, 512 x 72, is one block and an 8-bit counter. I would take the block if I have them to spare, since the LUTs are usually worth more. Valid gets its own delay with a reset, and the data gets none. To prove the length I send a single non-zero sample and check that both paths show it on the same clock. Better still, I make the filter's latency a constant that the delay line uses, so that they cannot drift apart."
+  weak: "Describes 11,520 flip-flops, or says to adjust the delay until the output looks right. A tone looks right at the wrong delay."
+  follow: The filter now has back-pressure and can stall. What happens to your delay line?
+  lesson: f7-building-blocks/distributed-ram-and-srls
+- id: f7-ask-dsp-registers
+  level: engineer
+  question: A filter uses the right number of DSP slices and fails timing at 491.52 MHz inside the slices themselves. What do you check, in what order?
+  answer: "First whether the pipeline registers are in the slices. With none of its internal pipeline registers a -2 part stops at 410 MHz, and a -1 part at 338, so no amount of placement will help. With only the M register missing it is 544 and 456, which is too close or too slow. I look at the register properties of one slice, or at the flip-flop count: registers that stayed outside show up there. If they are outside, I look for an asynchronous reset, a product used twice, or logic between the adder and its register. If the code never had the registers, I add them and delay the control signals to match. Only when all registers are in do I look at the routes between slices, and there the dedicated cascade wires are the answer."
+  weak: "Starts with placement directives or a faster speed grade. Both are expensive and neither adds the missing register."
+  follow: Adding the register makes the filter one clock longer. Who needs to know?
+  lesson: f7-building-blocks/dsp48e2-in-practice
+- id: f7-ask-clock-plan
+  level: senior
+  question: Your RFSoC design samples at 4915.2 MSPS. A colleague wants to run the signal processing from the processor's 300 MHz clock, because it is already there. What is your answer?
+  answer: "No, for two reasons. The rate does not fit: with 16 samples per clock, 300 MHz moves 4,800 million samples a second and the converter makes 4,915.2. And even at 307.2 MHz from the processor it would be a different clock from the converter's. They differ by parts per million, so a FIFO between them slowly fills or runs dry. I clock the sample path from the converter tile, where the clock is made from the sample clock itself, and cross to the processor's clock once, at the DMA, with a dual-clock FIFO. I make the memory side a little faster, so that the FIFO always drains."
+  weak: "Says clock domain crossing is hard and stops there, or proposes an MMCM that makes 307.2 MHz from 300 MHz as if that solved it."
+  follow: Why would 307.2 MHz from an MMCM on the 300 MHz clock still lose samples?
+  lesson: f7-building-blocks/clocking-resources
+- id: f7-ask-fifo-depth
+  level: new-grad
+  question: A writer sends bursts of 1,000 words at 100 MHz, one word per clock. A reader takes one word per clock at 80 MHz. How deep must the FIFO be, and what else do you want to know?
+  answer: "The burst lasts 10 µs. In that time the reader takes 800 words, so 200 pile up. I add what the flags and synchronizers need, perhaps ten words, and take 256. Then I ask how often the bursts come. The 200 words take 2.5 µs to drain, so the next burst has to leave at least that gap, or the level climbs from burst to burst. I also ask whether the reader can ever pause, and whether the two clocks come from the same source."
+  weak: "Gives 200 and stops, or gives 1,000 to be safe. The number is the easy half. The gap between bursts decides whether any depth works."
+  follow: The bursts now come back to back for an hour. What do you do?
+  lesson: f7-building-blocks/fifos

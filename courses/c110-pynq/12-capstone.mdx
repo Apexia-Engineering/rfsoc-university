@@ -1,0 +1,421 @@
+---
+title: "Capstone: spectrum analyzer overlay"
+sidebar_label: "12. Capstone"
+sidebar_position: 12
+description: Put a real-time spectrum analyzer core into your overlay, drive it from Python, show it on a live dashboard, and pass the six acceptance tests that every flow on this site must pass.
+tools: [vivado, pynq, cocotb, iverilog, pytest]
+weight: useful
+matters: It is the first instrument that is entirely yours, and the tests decide whether it is finished, not the plot.
+board_check: pending
+tool_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [9, 10]
+  notebooks: [C1, C2]
+  note: The chapters cover the RF-ADC and receiver architectures. Notebook C2 is a complete RFSoC spectrum analyzer with its own overlay, worth comparing with yours once it runs.
+image: /img/social/c110.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import spectrumTcl from '!!raw-loader!./labs/spectrum-analyzer-vivado/spectrum.tcl';
+import analyzerPy from '!!raw-loader!./labs/spectrum-analyzer/analyzer.py';
+import toneFig from './figures/analyzer-tone.json';
+import leakFig from './figures/leak-shape.json';
+
+By the end of this module you have a spectrum analyzer: 307.2 MHz wide, 75 kHz per bin, averaging up to 65,536 spectra in the fabric without losing a sample inside a run, tuned and read from Python, and judged by six tests that you did not get to soften.
+
+**You need:** modules [7](./07-xrfdc.mdx), [9](./09-your-own-overlay.mdx) and [11](./11-dashboards.mdx). The driver, the dashboard and the acceptance run work on a laptop against a model of the core. The overlay needs Vivado, and the last run needs the board, a loopback cable, a combiner and a 50 Ω terminator.
+
+## What you are building
+
+Every Tier 1 course builds this same instrument with its own tools, so that you can compare the flows. The core is shared. It lives in `capstone/` at the top of the repository, and its [page](/capstone) describes the arithmetic. In this course the core is a finished part, as it often is at work, and your job is everything around it.
+
+```mermaid
+flowchart LR
+  A["ADC_A<br/>mixer, decimate by 16"] -->|"I, Q"| J["iq_join"]
+  J --> P["iq_packetizer, FIFO, DMA<br/>module 9"]
+  J --> C["spectrum_core<br/>Hann, FFT 4096, power, average"]
+  C <-->|"AXI4-Lite, 64 KB"| S["processor"]
+  P --> S
+  S --> D["Python driver, dashboard, tests"]
+```
+
+Both users of the samples stay in the design. You can record the samples and look at the spectrum of the same signal, and when the two disagree you know that the error is in one of them.<FieldNote>Keep a way to record raw samples in every instrument you build, even when nobody asks for it. On the day a processed result looks wrong, it is the only way to find out whether the input was already wrong.</FieldNote>
+
+The core has a small <Term>register map</Term>:
+
+| Offset | Name | What it holds |
+| --- | --- | --- |
+| `0x00` | ID | `0x53504543`, the letters SPEC |
+| `0x04` | CTRL | bit 0 starts a run, bit 1 resets |
+| `0x08` | AVG_LOG2 | k: the run averages $2^k$ spectra, k from 0 to 16 |
+| `0x0C` | STATUS | bit 0 busy, bit 1 done, bit 2 input overflow, bit 3 input gap |
+| `0x10` | FRAMES | spectra added so far |
+| `0x14` | PEAK_BIN | the strongest bin of the last run |
+| `0x1000` to `0x8FFF` | POWER | 4096 averaged powers of 64 bits, bin 0 first |
+
+Bits 2 and 3 are <Term id="sticky-flag">sticky</Term>: once set, they stay until a reset. One look after an hour of runs covers the hour.
+
+## From words to a spectrum
+
+Two conversions stand between those registers and a plot. Both are easy to get slightly wrong.
+
+**Frequency.** An FFT of complex samples puts the centre first. Bin 0 is the <Term>NCO</Term> frequency, bins 1 to 2047 lie above it, and bins 2048 to 4095 are the ones **below** it, counted from the far end:
+
+$$f = f_{\text{NCO}} + \begin{cases} k \times 75\ \text{kHz} & k < 2048 \\ (k - 4096) \times 75\ \text{kHz} & k \ge 2048 \end{cases}$$
+
+**Level.** Each word is the average power in a fixed-point format. A complex tone at <Term>full scale</Term>, exactly on a bin, gives $2^{58}$. The window's gain and the average are already in that number, whatever k is. So
+
+$$L = 10 \log_{10}\left(\frac{\text{word}}{2^{58}}\right)\ \text{dBFS}$$
+
+It is 10 and not 20, because the word is a power.
+
+Full scale here means a **complex** tone of amplitude 1. One real tone at the SMA cannot get there. The mixer splits it into two halves, one at each side of zero, and the filter keeps one of them. A tone that just fills the ADC therefore reads −6.02 dBFS. That gives you a right limit for free:
+
+<Limits id="c110-iq-tone-top" />
+
+<NumericAnswer
+  id="c110-peak-bin"
+  title="Where is bin 3200?"
+  prompt="PEAK_BIN reads 3200, and the NCO is at 1228.8 MHz. What RF frequency is that, in MHz?"
+  answer={1161.6}
+  tolerance={0.04}
+  unit="MHz"
+  traps={[
+    {value: 1468.8, why: "That counts bin 3200 as 240 MHz above the centre. The band is only 153.6 MHz wide on each side. Bins from 2048 up are below the NCO."},
+    {value: 1296, why: "The size is right and the sign is wrong: 896 bins below the centre, not above."},
+    {value: 1315.2, why: "That assumes that bin 0 is the lowest frequency. In FFT order, bin 0 is the centre."},
+  ]}
+  explain="3200 − 4096 = −896 bins, and −896 × 0.075 MHz = −67.2 MHz. 1228.8 − 67.2 = 1161.6 MHz."
+/>
+
+<NumericAnswer
+  id="c110-word-to-dbfs"
+  title="What level is this word?"
+  prompt="A bin's 64-bit word reads 0x0010000000000000. What level is that, in dBFS?"
+  answer={-18.06}
+  tolerance={0.05}
+  unit="dBFS"
+  traps={[
+    {value: -36.12, why: "You used 20 × log10. The word is already a power, so the factor is 10."},
+    {value: 156.5, why: "That is 10 × log10 of the word itself. Compare it with full scale, 2^58, first."},
+    {value: -72.25, why: "That takes 2^64 as full scale and 20 as the factor. Full scale is 2^58."},
+  ]}
+  explain="The word is 2^52. 2^52 / 2^58 = 2^−6, and 10 × log10(2^−6) = −18.06 dBFS. Each factor of 2 in power is 3.01 dB."
+/>
+
+`capstone/model/spectrum_model.py` does both conversions, and every flow uses it. Our driver does too. It adds only what belongs to PYNQ and the converter:
+
+- **Tune with an event, and measure afterward.** `tune()` writes the mixer and sends the update event. The next `measure()` starts a fresh run, so no average mixes two frequencies.
+- **Refuse a span that leaves the Nyquist zone.** The centre must stay between 153.6 and 2304 MHz, or the edges show folded signals at frequencies that do not exist there.
+- **Report the sticky bits in words**, in `health()`. The overflow bit means that I or Q reached the end of its range at the core. It says nothing about the ADC in front of the mixer.
+
+<details>
+<summary>The driver: <code>labs/spectrum-analyzer/analyzer.py</code></summary>
+
+<CodeBlock language="python" title="labs/spectrum-analyzer/analyzer.py">{analyzerPy}</CodeBlock>
+
+</details>
+
+## Try it without a board
+
+`fake_core.py` has the same registers with the core's **golden model** behind them. The model is the definition of the core: the RTL is tested to return the same integers, bit for bit. So what you see on the model is what correct hardware would compute from the same samples.
+
+```bash
+cd courses/c110-pynq/labs/spectrum-analyzer
+make fake
+```
+
+```text
+flow 110 PYNQ, source: simulated
+PASS    1. ID: reads 0x53504543
+PASS    2. Tone: peak at 1299.975 MHz, -25 kHz from 1300.000; -12.67 dBFS, -0.26 dB from the 101 lab
+PASS    3. Resolution: peaks at 1299.825 and 1300.125 MHz, -18.7 and -18.6 dBFS, with a 22.8 dB dip between them
+PASS    4. Averaging: scatter 5.39 dB with 1 frame, 0.258 dB with 256: 17.0 times less in linear power; the mean floor moved -0.18 dB
+PASS    5. Floor: median -103.4 dBFS per bin, 0.45 dB from lowest to highest over 1106.0 to 1351.6 MHz
+PASS    6. No gaps: 9 runs in 60.0 s, STATUS 0010: no gap seen
+6 of 6 passed
+test 6 is simulated: 9 runs of the model stand in for 60 s
+```
+
+<Plot data={toneFig} alt="A spectrum from 1075 to 1382 MHz with a tone at 1300 MHz at minus 12.7 dBFS and a flat floor near minus 103 dBFS. The passband from 1106 to 1352 MHz is shaded." caption="Simulated: the golden model's output for the acceptance tone. The noise level is a made-up one, not a measurement of a converter." />
+
+A simulation in which everything works teaches you little. Break it:
+
+```bash
+python3 accept.py --fake --fault iq-swapped
+python3 accept.py --fake --fault no-samples
+python3 accept.py --fake --fault gaps
+```
+
+With I and Q exchanged, the tone appears at 1157.6 MHz, the mirror of 1300 about 1228.8, and tests 2 and 3 fail. The other four pass. A floor, an average and an ID look the same in a mirror.
+
+The join between your RTL and the core is simulated too. `tests/chain.v` wires the converter's two streams through `iq_join` into the real core with a 64-point FFT. A tone above the centre must land in a bin above it, and all 64 words must equal the model's. The same test with the two wires crossed must give the mirrored bin. That is how you know that the test can see the fault it is there for.
+
+## Build the overlay
+
+`labs/spectrum-analyzer-vivado/spectrum.tcl` runs after the script of module 9 and adds one block:
+
+```bash
+cd courses/c110-pynq/labs/spectrum-analyzer-vivado
+make core                                # the core's sources and tables, no Vivado needed
+make test RFSOC_PYNQ=~/RFSoC-PYNQ        # spectrum.bit and spectrum.hwh in build/
+```
+
+`make test` runs `make core` by itself. That step is about the core's window and its FFT factors, which are tables in block RAM. The core can work them out with `$cos` while it is being synthesized. The simulators on this site do that without trouble, but AMD's synthesis guide contradicts itself on whether Vivado can. So the golden model writes the tables to `.mem` files, and a switch at the top of two source files makes the core read those. A test checks that the prepared core holds the same numbers, bit for bit.
+
+After the build, `bitstream.tcl` opens the window's table in the finished design and stops if every row is zero.<FieldNote>A table that was not filled is the quietest fault in this design. Timing is met, the ID is right, every run finishes, and every bin reads zero, because every sample was multiplied by zero. Synthesis mentions it in one line among thousands. Whenever a design reads a file, check that the contents arrived.</FieldNote>
+
+<details>
+<summary>The script: <code>labs/spectrum-analyzer-vivado/spectrum.tcl</code></summary>
+
+<CodeBlock language="tcl" title="spectrum.tcl">{spectrumTcl}</CodeBlock>
+
+</details>
+
+Three choices in it are worth understanding:
+
+- **The core runs on the converter's clock.** One sample per clock at 307.2 MHz, and no FIFO in front that could overflow. The register bus is the one that crosses, inside the AXI interconnect. The price is a rule you know by now: no converter clock, no answer from the registers.
+- **`overflow_in` is tied low**, because nothing between the converter and the core can lose a sample.
+- **The interrupt stays open.** The driver polls STATUS. Averaging 256 spectra takes 3.4 ms, so polling costs nothing you would notice.
+
+Like the script of module 9, this one has been run against stand-ins for Vivado's commands, and not in Vivado. Timing is the open question: 307.2 MHz leaves 3.26 ns per clock. The core was written for it, with registers around every multiplier and memory, and its README says which two paths to look at first if it fails.
+
+## The six tests, on the board
+
+Measure the 101 level **first**, on the base overlay, today, with the cable you are about to use:
+
+```bash
+cd courses/c101-first-light/labs/measure
+python3 measure.py --board --tone 1300 --gain 0.25 --tx 1 --rx 3
+```
+
+Then load your overlay and run the tests with the number it printed:
+
+```bash
+cd courses/c110-pynq/labs/spectrum-analyzer
+make board LAB101=-15.1                  # your number, not this one
+```
+
+| Test | What you do | What it can catch |
+| --- | --- | --- |
+| 1. ID | nothing | wrong address, wrong bitstream |
+| 2. Tone | DAC_A to ADC_A, 1300 MHz | mirrored or shifted axis, wrong scale |
+| 3. Resolution | both DACs through a combiner, 300 kHz apart | wrong window, wrong bin order |
+| 4. Averaging | 50 Ω on ADC_A, transmitters off | the same frame added up many times, a sum instead of a mean |
+| 5. Floor | the same | spurs nobody explained, a tilted or stepped floor |
+| 6. No gaps | runs for 60 s | samples lost inside a run |
+
+The spectra and the numbers go to `build/capture`, so somebody else can judge them again later, on another computer, with `capstone/model/acceptance.py`.
+
+What floor should you expect in test 5? Not the −103.4 dBFS of the simulation: that noise was made up. AMD's data sheet leads to about −109.5 dBFS per bin, and the [capstone page](/capstone#left-and-right-limits) does the sum.
+
+<Limits id="c110-analyzer-floor" />
+
+Test 5 also deserves patience. A real converter has spurs. The program lists every line that stands more than 3 dB above the floor and fails until you have named it. Name it honestly: find out what it is, then add its frequency to `known_spurs`. The one at 1228.8 MHz is on the list already. Each ADC here is eight slower ones that take turns, and small differences in their offsets leave lines at multiples of fs/8, which is 614.4 MHz. 1228.8 is the only multiple inside this band, as long as the NCO stays where it is ([F5 module 5](../f5-rf-sampling/05-spurs.mdx)).
+
+Test 6 has a blind spot. The gap bit sees a clock on which the converter's stream brought no sample. Between the converter and your fabric sits a small FIFO of the converter's own, and when its two clocks do not match, it can repeat or drop samples. AMD gives that FIFO a flag of its own, and does not say that the gap bit would see it too. So read the flag before and after the 60 seconds, and expect 0:
+
+```python
+an.adc.BlockStatus['IsFIFOFlagsAsserted']
+```
+
+If it is not 0 before the run, it may be left over from the start of the tile. Load the overlay again and compare.
+
+<Parsons
+  id="c110-accept-order"
+  title="Measure in the right order"
+  prompt="Put the evening in order. Two steps do not belong."
+  lines={[
+    "Connect DAC_A to ADC_A",
+    "Measure 1300 MHz at gain 0.25 with the 101 lab on the base overlay",
+    "Load the spectrum overlay and check its ID",
+    "Measure the same tone with the same cable",
+    "Put the combiner in, and measure the two tones",
+    "Switch the transmitters off and terminate ADC_A",
+    "Measure the floor with 1 and with 256 averages",
+    "Run for 60 seconds, then read STATUS",
+  ]}
+  distractors={[
+    {text: "Use the 101 level from last month", why: "Cables, connectors and temperatures change. A comparison to 1 dB needs both measurements close together, with nothing touched in between."},
+    {text: "Soft reset, then read STATUS", why: "The reset clears the sticky bits. You would read that all is well, always."},
+  ]}
+/>
+
+<Limits id="c110-level-vs-101" />
+
+<GutCheck
+  id="c110-gut-two-equal-bins"
+  title="A tone with a flat top"
+  call="believe"
+  callWhy={{
+    check: "The picture explains itself: two equal bins mean a tone halfway between them, and the level is low by the amount this window predicts.",
+    wrong: "Nothing is broken. A Hann window always spreads a tone over a few bins, and how it does depends on where the tone falls between them.",
+  }}
+  reasons={[
+    "The tone lies halfway between two bins, so both read the same, 1.4 dB below the true level",
+    {text: "There are two tones, 75 kHz apart", why: "Two tones that close would beat and not stand still. And the skirts fall off on both sides exactly as one tone's do."},
+    {text: "The average has smeared a tone that drifts", why: "Over 3.4 ms a loopback tone does not drift by even a hertz. Transmitter and receiver share the clock."},
+  ]}
+  reason={0}
+  tell="Two neighbours at the same height: the tone is between them. With a Hann window the worst case is 1.42 dB low, and it is called scalloping. So a tone that reads −13.5 dBFS here and −12.0 after you move it by half a bin is one tone with one level. If you need better than that, fit a curve through the three highest bins, or use a flat-top window."
+>
+
+The signal generator is set to 1300.0125 MHz, and its level should read −12.04 dBFS in the I/Q spectrum. The peak of the spectrum reads −13.46 dBFS, and it has two bins at the same height:
+
+<Plot data={leakFig} alt="Close-up of a tone in stems 75 kHz apart. The bins at 1299.975 and 1300.050 MHz are both at minus 13.46 dBFS, the next ones at minus 27.4." caption="Simulated with the golden model, 256 averages." />
+
+</GutCheck>
+
+<GutCheck
+  id="c110-gut-average-stuck"
+  title="256 averages"
+  call="wrong"
+  callWhy={{
+    believe: "256 independent spectra must bring 5.6 dB down to about 0.27 dB. 4.6 dB is far outside anything that chance could do.",
+    check: "The expected number is known exactly, and this is 17 times larger. There is nothing left to check about whether it is wrong, only why.",
+  }}
+  reasons={[
+    "The scatter barely fell, so the 256 spectra were not independent: it was one spectrum, added again and again",
+    {text: "The floor's mean moved, so the gain is wrong", why: "With only one real spectrum behind it, the mean is a poor estimate and wanders. That is an effect, not the cause."},
+    {text: "The noise of this converter is larger than usual", why: "Scatter in dB does not depend on how strong the noise is. It depends only on how many independent spectra you average."},
+    {text: "AVG_LOG2 was 0", why: "Then the two numbers would be alike, and it is a good thought. But FRAMES reads 256, so the core did add 256 times."},
+  ]}
+  reason={0}
+  tell="The scatter of averaged noise is arithmetic, not opinion: 5.57 dB for one spectrum, 4.34 / √M dB for M of them. If 256 averages do not give 0.27 dB, they were not 256 averages. Look for a buffer that is read again and again, or a frame counter that counts something other than new frames."
+>
+
+Test 4 on a design with a fault put in on purpose, from `capstone/model/acceptance.py --simulate`:
+
+```text
+FAIL    4. Averaging: scatter 5.87 dB with 1 frame, 4.571 dB with 256: 1.8 times less in linear power; the mean floor moved -3.44 dB
+```
+
+STATUS says done, and FRAMES reads 256.
+
+</GutCheck>
+
+<Limits id="c110-floor-scatter-256" />
+
+<GutCheck
+  id="c110-gut-reset-first"
+  title="An hour without a gap"
+  call="check"
+  callWhy={{
+    believe: "The bits are sticky until a soft reset, and there is a soft reset in the loop. Look at when it runs and when the bits are read.",
+    wrong: "There may well be no gap. This program would say so either way.",
+  }}
+  reasons={[
+    "The reset inside the loop clears the gap bit before anybody looks at it",
+    {text: "An hour is too short", why: "The acceptance test asks for a minute. Length is not the problem."},
+    {text: "health() should be called from another thread", why: "The bits do not go away by themselves, so one read at the end would be enough, if nothing had cleared them."},
+  ]}
+  reason={0}
+  tell="Before you trust a zero, make it a one. Ask how this program would report a gap if there were one. Here it cannot: each pass wipes the evidence of the pass before. Reset once at the start, run, read once at the end, and prove the path with the fake core's `gaps` fault."
+>
+
+A colleague's soak test, written in a hurry:
+
+```python
+end = time.time() + 3600
+while time.time() < end:
+    an.core.reset()              # start every run from a clean state
+    an.measure(256)
+print(an.health() or 'no gaps in one hour')
+```
+
+It prints `no gaps in one hour`.
+
+</GutCheck>
+
+## The dashboard
+
+The analyzer has the two methods that the dashboard of module 11 asks for, `tune` and `frame`. So it is two lines:
+
+```python
+import sys
+sys.path[:0] = ['../dashboard', '.']
+from analyzer import open_overlay
+from dashboard import Dashboard
+
+ol, an = open_overlay('spectrum.bit')
+Dashboard(an).show()
+```
+
+Everything you built there comes with it: thinning that keeps lines, sliders that work, and the repeated-frame check. That check earns its place here. If `start` were written while the core is busy, the core would ignore it, and you would read the last result again.
+
+A run of 1024 averages takes 13.67 ms: 13.65 ms of samples, and 13.7 µs to push the last spectrum out of the FFT. Then Python reads 8192 words, draws, and starts the next run. Inside a run no sample is lost. **Between** runs the instrument is blind for as long as your software takes. Say that when you show it to someone.
+
+<Quiz
+  id="c110-capstone-quiz"
+  title="Judge the instrument"
+  questions={[
+    {
+      prompt: "The tone test fails: the peak is at 1157.6 MHz, at the right level. All the other tests except resolution pass. What is wrong?",
+      choices: [
+        {text: "The NCO is set 142 MHz too low", why: "Then the tone would still be at its RF frequency, as long as the axis uses the same NCO. And 1157.6 is a special number here."},
+        "I and Q are exchanged, or the NCO has the wrong sign: 1157.6 is the mirror of 1300 about 1228.8",
+        {text: "The bins are in bit-reversed order", why: "Then the tone would land in a bin with no simple relation to its frequency, and the two-tone test would show two lines far apart."},
+      ],
+      answer: 1,
+      explain: "2 × 1228.8 − 1300 = 1157.6. When a wrong number is a simple function of the right one, the function is the fault.",
+    },
+    {
+      prompt: "After a retune from 1228.8 to 1310 MHz, the 1300 MHz tone is displayed at 1381.2 MHz. What happened?",
+      choices: [
+        {text: "The tone moved", why: "Nobody touched the transmitter. 81.2 MHz is the size of the retune."},
+        {text: "The run mixed samples from before and after the change", why: "Then you would see the tone twice, at two places, each weaker."},
+        "The new frequency was stored but its update event never came",
+      ],
+      answer: 2,
+      explain: "The axis moved by 81.2 MHz and the data did not. This is the fault of module 7, and the fake core has it under the name `no-event`.",
+    },
+    {
+      prompt: "A strong carrier at the input reads −4.5 dBFS in your spectrum. `health()` reports nothing, so the overflow bit is 0. Is the input level fine?",
+      choices: [
+        "No. One real tone cannot read above −6.02 dBFS in I/Q samples unless the ADC clips, and the core cannot see that",
+        {text: "Yes: 4.5 dB of room is left, and the overflow bit agrees", why: "Full scale of the spectrum is not full scale of the ADC. For one real tone the ADC is full at −6.02 dBFS."},
+        {text: "Yes, because clipping would set the overflow bit", why: "The bit watches I and Q, after the mixer and the filter. When a single tone clips the ADC, they still reach only about two thirds of their range."},
+      ],
+      answer: 0,
+      explain: "The overflow bit guards the core's own input. The ADC's clipping happens earlier, and the thresholds and the `over_range` output of module 7 watch for it. Add attenuation with the DSA until the reading follows dB for dB.",
+    },
+  ]}
+/>
+
+<Ask id="c110-ask-acceptance" />
+
+## Check your work
+
+- [ ] `make test` in `labs/spectrum-analyzer` passes: driver, acceptance run, dashboard and the RTL chain.
+- [ ] You ran the fake bench with each fault, and you could say beforehand which tests would fail.
+- [ ] The overlay builds and meets timing.
+- [ ] On the board: six of six, with `build/capture` saved beside the version of the bitstream.
+- [ ] You compared the live spectrum with one computed from a DMA capture of the same tone.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `ID reads 0x00000000` or `0xFFFFFFFF` | Wrong address or wrong overlay | Compare `ol.ip_dict` with the script's `0xB00B0000` |
+| The board hangs on the first read | The converter clock is off | `init_rf_clks()` first. Use `open_overlay` |
+| `no result after 5.0 s ... FRAMES 0` | No samples reach the core | The ADC tile: module 7's `health.py` |
+| `no result ... FRAMES` at some number | Samples stopped in the middle of a run | The same, and look for a tile that restarted |
+| The ID is right, every run finishes, and every power is 0 | The window's table is empty, or the samples are zero | Capture the same input with the DMA. If it has a signal, the table is empty: look for `hann4096.mem` in the synthesis log |
+| STATUS bit 3 is set after the first run | A gap from before the tile was stable | `reset()` once after start-up, then run again |
+| Test 2 is off by 1 to 1.5 dB | Between two bins | Move the tone by 37.5 kHz and compare |
+| Test 5 lists lines you do not know | Real spurs, or the transmitters are still on | Name them one at a time, with [F5](../f5-rf-sampling/index.md) |
+
+## What to remember
+
+- Bin 0 is the centre, and the upper half of the bins lies below it.
+- The words are powers, with full scale at 2^58 for every averaging setting.
+- Choose tests so that each can fail for another reason, and break the design to see that they do.
+- Averaging M spectra gives a scatter of 4.34 / √M dB. Anything else is not an average of M spectra.
+- Sticky bits cover the whole run only if nothing clears them before you look.
+- Inside a run nothing is lost. Between runs the instrument is blind. Know both numbers.
+
+<Sources
+  from={{}}
+  note={<>The shared capstone in this repository: <code>capstone/README.md</code> (register map, formats, run times), the golden model and the acceptance tests. AMD's RFSoC 4x2 base design in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>, which the overlay starts from. AMD PG269 for the converter's stream, mixer and interface FIFO, and DS926 for its noise. AMD UG901 for what synthesis accepts in an <code>initial</code> block. F. J. Harris, "On the use of windows for harmonic analysis with the discrete Fourier transform", Proc. IEEE, 1978, for the Hann window's noise bandwidth and scalloping loss. All printed results come from the model, not from a board.</>}
+/>

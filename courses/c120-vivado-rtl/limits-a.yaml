@@ -1,0 +1,72 @@
+# Left and right limits for 120 modules 1 to 5. STYLE.md, "Judging results".
+- id: c120-core-registers
+  quantity: Registers in your own block, divided by the number you worked out
+  context: After synthesis, counting only your own instance and not the processor or AMD's IP
+  unit: ""
+  zones:
+    - {upto: 0, verdict: wrong, says: "Your logic is gone. Its outputs reach nothing, or its clock or an input is tied to a constant. Look for an open port in the instance, and for 'unused' or 'removed' in the synthesis log."}
+    - {upto: 0.9, verdict: check, says: "Part of it is missing. Subtract, and see which registers add up to the difference: a whole counter or a whole bus usually points at one open port. Shift registers that became SRLs also lower the count."}
+    - {upto: 1.1, verdict: normal, says: "The tool built what you drew. A few more or less come from merged or copied registers."}
+    - {upto: 2, verdict: check, says: "More than planned. Look for a memory or an output register that did not go into a block RAM, or for registers that were copied to help timing."}
+    - {verdict: wrong, says: "Twice or more. A memory probably became flip-flops, or the block is in there twice. Compare the block RAM count with your plan."}
+  basis: rule-of-thumb
+  why: A register in your code is a flip-flop in the chip unless the tool has a reason, and the reasons are few. The 10 % is our choice for blocks of a hundred registers or more. In a tiny block every single one should be explained.
+  lesson: c120-vivado-rtl/setup
+- id: c120-blink-rate
+  quantity: How often an LED goes on
+  context: An LED that is on for half of every period, seen in a room by a person
+  unit: Hz
+  zones:
+    - {upto: 0.1, verdict: check, says: "Slower than once in ten seconds. You will think it is stuck. Watch it for a minute, or pick a lower bit of the counter."}
+    - {upto: 5, verdict: normal, says: "Easy to see and slow enough to count. This is where a heartbeat belongs, because counting it also measures the clock."}
+    - {upto: 90, verdict: check, says: "You see flicker but cannot count it. The divider is a few bits too short, or the clock is faster than you think."}
+    - {verdict: wrong, says: "It looks steadily on and a little dim. The LED is blinking, far too fast to see. Compare its brightness with an LED that is always on, and check which bit of the counter it shows."}
+  basis: rule-of-thumb
+  why: Bit n of a counter repeats every 2^(n+1) clocks, which is arithmetic. Where the eye stops seeing flicker is not. Most people lose it somewhere between 50 and 90 Hz, depending on brightness and on where they look.
+  lesson: c120-vivado-rtl/blinky-and-axi-gpio
+- id: c120-run-clocks
+  quantity: Clocks to process a buffer of 1,024 words
+  context: The worker of module 3, one word per clock, one read port and one write port
+  unit: clocks
+  zones:
+    - {upto: 1023, verdict: wrong, says: "Impossible. One port reads one word per clock, so 1,024 words need 1,024 clocks. The run stopped early, or the counter was read before the end."}
+    - {upto: 1040, verdict: normal, says: "One word per clock, plus the few clocks the last word needs to get through the pipeline. The lab's worker takes 1,027."}
+    - {upto: 2100, verdict: check, says: "Up to two clocks per word. The worker waits for each answer before it asks again, or the address moves only every other clock. Fine for a slow job, a missed chance for a fast one."}
+    - {verdict: wrong, says: "Several clocks per word. The pipeline is not one: read, compute and write happen one after the other. Or the worker shares the memory port with somebody."}
+  basis: arithmetic
+  why: Words divided by words per clock, plus the latency once. Latency is paid once for a whole buffer, and throughput is paid for every word.
+  lesson: c120-vivado-rtl/shared-bram
+- id: c120-ila-step
+  quantity: How far a free-running counter moves from one ILA sample to the next
+  context: A counter that goes up by 1 on every clock in the HDL, captured without a capture condition
+  unit: counts
+  zones:
+    - {upto: 0, verdict: check, says: "It stands still. Either the counter is held, by reset or by an enable, or the probe hangs on a net that is not the counter. Trigger on a change of it: if that never comes, it is not moving."}
+    - {upto: 1, verdict: normal, says: "The ILA sees every clock. Now you can trust everything else in this capture that depends on time."}
+    - {verdict: wrong, says: "The ILA's clock is not the counter's clock. A whole number such as 3 or 4 is the ratio of the two. A step that changes, such as 3, 3, 4, means that the ratio is not a whole number. Move the ILA to the right clock before you read anything into the picture."}
+  basis: arithmetic
+  why: The ILA takes one sample per edge of its own clock. If counter and ILA share the clock, there is exactly one count between two samples.
+  lesson: c120-vivado-rtl/live-ila
+- id: c120-pl-clock-error
+  quantity: Measured pl_clk against the frequency its dividers give, without the sign
+  context: RFSoC 4x2, measured with the clk_meter lab against the board's 100 MHz clock, 10 ms gate
+  unit: ppm
+  zones:
+    - {upto: 15, verdict: normal, says: "The dividers are what you think they are. One count of the meter at 300 MHz is 0.33 ppm, and the processor's reference may be 33.33333 or 33.333 MHz, which is another 10 ppm."}
+    - {upto: 1000, verdict: check, says: "Too far for counting and rounding. Both clocks come from the same Si5395, so its crystal cancels out. Look for a meter bug, such as a lost edge with a short gate, before you blame the clock."}
+    - {verdict: wrong, says: "Another divider than you assumed. Divide the PLL frequency by your reading and see which whole number comes out. Software may have set it after the build."}
+  basis: arithmetic
+  why: Dividers are whole numbers, so a wrong one is off by percents and never by a few ppm. Between rounding and the next divider there is a wide empty gap, and a reading in that gap points at the meter.
+  lesson: c120-vivado-rtl/zynq-mpsoc-ip
+- id: c120-hp-throughput
+  quantity: Data rate through one HP port, each way
+  context: 128 bits wide on a 300 MHz clock, bursts to the processor's DDR4
+  unit: GB/s
+  zones:
+    - {upto: 1, verdict: check, says: "Well below what the port can carry. The usual causes: single beats instead of bursts, a data width of 32 or 64 bits left at a default, or one transaction at a time."}
+    - {upto: 4.3, verdict: normal, says: "What a DMA with long bursts can reach. The last few percent go to address phases, refresh, and everybody else who uses the memory."}
+    - {upto: 4.8, verdict: check, says: "Almost a full beat in every clock. Possible for a short burst that fits into the FIFOs of the port. For longer, check how you measured the time."}
+    - {verdict: wrong, says: "More than 16 bytes in every clock. Count again: bits for bytes, both directions added together, or a clock that is not 300 MHz."}
+  basis: arithmetic
+  why: 16 bytes times 300 million clocks is 4.8 GB/s, and nothing gets past that. The line at 90 % is a rule of thumb for what a good DMA keeps up over time.
+  lesson: c120-vivado-rtl/zynq-mpsoc-ip

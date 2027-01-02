@@ -1,0 +1,356 @@
+---
+title: "The RFdc driver and libmetal"
+sidebar_label: "6. The RFdc driver"
+sidebar_position: 6
+description: Start AMD's converter driver on bare metal, find out whether a tile really runs, tune a mixer in the right order, and judge a readback to the last digit.
+tools: [vitis, python, pytest]
+weight: useful
+matters: The driver returns success for settings that reach a tile which is switched off, so "no error" and "it works" are two different results.
+rfsoc_book:
+  chapters: [9, 11]
+engineer_review: pending
+tool_check: pending
+board_check: pending
+image: /img/social/c130.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import rfH from '!!raw-loader!./labs/rfdc-host/app/rf.h';
+import rfC from '!!raw-loader!./labs/rfdc-host/app/rf.c';
+import mainC from '!!raw-loader!./labs/rfdc-host/app/main.c';
+import ncoFig from './figures/m06-nco-error.json';
+
+By the end of this module you can start the RFdc driver without an operating system, say from one number what a silent tile is waiting for, set a mixer so that the hardware really takes it, and tell a readback that is perfect from one that only looks close.
+
+**You need:** [module 5](./05-interrupts-timers-r5f.mdx), the converter settings from [120 module 9](../c120-vivado-rtl/09-rf-data-converter-ip.mdx), and Nyquist zones from [F5 module 6](../f5-rf-sampling/06-frequency-planning.mdx). The lab compiles AMD's own driver on your computer and runs it against a model of the converter's registers. On the board you also need running clock chips, which is the subject of module 7.
+
+## One driver, two worlds
+
+You have used this driver before without seeing it. PYNQ's `xrfdc` calls it for you ([101 module 6](../c101-first-light/06-first-capture.mdx)). It is a C library, `rfdc`, of a few thousand lines, and it is the same source on bare metal and under Linux. What makes that possible is a small library under it: <Term>libmetal</Term>. It offers the same functions for three things that differ between the two worlds: reach a device's registers, wait, and write a log.
+
+| | Bare metal | Linux |
+| --- | --- | --- |
+| Where are the registers? | At their address | Mapped into the program by a UIO device |
+| Who knows that the device exists? | Your program says so | The device tree says so |
+| Link with | `rfdc` and `metal` | The same two |
+
+So on bare metal there is one extra step, and examples that leave it out fail in a confusing way. Your program describes the converter to libmetal itself:
+
+```c
+static struct metal_device converter = { .num_regions = 1, .regions = {{ /* address and size */ }} };
+
+metal_init(&params);                                  // once per program
+XRFdc_RegisterMetal(&rf, 0, &device);                 // this device exists
+XRFdc_CfgInitialize(&rf, XRFdc_LookupConfig(base));   // now the driver may use it
+```
+
+`rf_open` in the lab does this completely. Notice what `XRFdc_CfgInitialize` does and does not do. It copies the configuration that your Vivado design was built with into the driver's memory. It does not start a tile. And the instance `XRFdc rf` is about 7 KB, while the default stack of a Vitis program has 8 KB. Make it `static`.
+
+## Is the tile running?
+
+A <Term>tile</Term> is not simply on or off. After a start it walks through a <Term>power-on sequence</Term> of 16 steps, and it stops at the first one that does not succeed. AMD's product guide lists them, and the number of the step tells you which part of your **system** has not done its job:
+
+| State | The tile waits for | You look at |
+| --- | --- | --- |
+| 0 to 2 | The supplies, or for somebody to start it | Was it started, or shut down? |
+| 3 to 5 | Its analog supplies to settle | Power |
+| 6 to 10 | A sample clock, and its PLL to lock | The clock chips. Nobody has programmed them, or for another frequency |
+| 11 to 13 | The ADC's calibration, some 60 ms on Gen 3 | Wait and look again. If it stays, the clock |
+| 14 | The reset of the sample streams to be released | The reset and the stream clock in your PL design |
+| 15 | Nothing: it runs | |
+
+`XRFdc_StartUp` waits for this, for up to one second. This is how the two most common cases look, with the driver's own message in the first line of each:
+
+```bash
+cd courses/c130-vitis-linux/labs/rfdc-host
+make show
+```
+
+```text
+$ rf_host status no-clock
+ ADC 2 timed out at state 6 in XRFdc_WaitForRestartClr
+XRFdc_StartUp returned 1 after 1.0 s
+ADC tile 2: state 6, powered up 0, PLL locked 0. Waiting for a sample clock: is the clock chip programmed?
+
+$ rf_host status reset
+ ADC 2 timed out at state 14 in XRFdc_WaitForRestartClr
+XRFdc_StartUp returned 1 after 1.0 s
+ADC tile 2: state 14, powered up 0, PLL locked 1. Waiting for the AXI4-Stream reset to be released
+```
+
+Both say "timed out", and both are perfectly healthy tiles. The number is the message.
+
+<Quiz
+  id="c130-which-state"
+  title="Read the number"
+  questions={[
+    {
+      prompt: "On a 4x2, a bare-metal program reports state 6 for both tiles. The same bitstream works under PYNQ on the same board. What is different?",
+      choices: [
+        "PYNQ programs the clock chips before it starts the tiles, and this program does not",
+        {text: "PYNQ uses a newer version of the driver, which starts the tiles correctly", why: "It is the same driver, and it does not make clocks."},
+        {text: "The bare-metal program runs at a lower exception level and may not write to the converter", why: "It runs at the highest level there is. And a refused write would be an abort, not a state number."},
+      ],
+      answer: 0,
+      explain: "State 6 is the step that looks for a sample clock. On this board the clock comes from two chips that forget everything at power-off. Under PYNQ, init_rf_clks does it. In your program it is your job.",
+    },
+    {
+      prompt: "A tile is in state 15, and the DMA receives nothing. Is the start-up sequence the place to look?",
+      choices: [
+        {text: "Yes: state 15 means that it still waits for the last step", why: "15 is the end. The tile has done everything it can."},
+        "No: the tile runs, so the fault is behind it, in the stream, its clock or the DMA",
+        {text: "Yes: restart the tile, it may have missed the reset", why: "That was step 14, and it is past it. A restart makes the symptom move, and you learn nothing."},
+      ],
+      answer: 1,
+      explain: "The number divides the problem in two. Below 15 the cause is in front of the tile, at 15 it is behind it.",
+    },
+  ]}
+/>
+
+<Limits id="c130-tile-state" />
+
+## Success is not what you think
+
+Now the trap that gave this module its first sentence. Shut a tile down, and then tune its mixer. This is what the plain driver calls give you:
+
+```text
+$ rf_host naive dac 1300 off
+XRFdc_SetMixerSettings returned 0
+XRFdc_GetMixerSettings says 1299.999999999994 MHz
+the mixer runs at 0.000000000000 MHz
+```
+
+Zero is success. The readback is right to the 15th digit. And nothing happens, because the tile is off.
+
+The driver did not lie. It checked what it says it checks: that your design was **built** with this tile and this mixer, and that your settings are legal. Then it wrote registers, and it could read them back. Whether the tile is running is another question, and no function asks it for you. `XRFdc_CheckTileEnabled` does not either, in spite of its name: it reads a register in which the IP says which tiles it was built with, and that answer is the same when the tile is switched off.
+
+<GutCheck
+  id="c130-gut-success-off"
+  title="Every call returned success"
+  ask="No signal at DAC_A. A colleague has logged every driver call since the start. All of them returned 0, and the mixer's readback is exactly the frequency that was set. So the software part is fine, they say, and it must be the cable. Do you go and get a new cable?"
+  call="wrong"
+  callWhy={{
+    believe: "What does a return value of 0 prove? Look for a line in the log that says something about the tile itself.",
+    check: "One line in the evidence answers it without any cable. Which one comes from the hardware's state, and not from the registers that were just written?",
+  }}
+  reasons={[
+    "The tile is in state 1, so it is switched off. Settings are accepted and read back anyway, because they only go into registers",
+    {text: "The readback differs from 1300 in the last digits, so the setting was not accepted", why: "6 microhertz is the rounding of the frequency word. That is as exact as it gets."},
+    {text: "The driver would have returned an error if the cable were missing", why: "It knows nothing about cables. This one also does not tell you that the tile is off, which it could know."},
+  ]}
+  reason={0}
+  tell="I do not read return values to find out if something works, I read the state. 15 or not 15. A register that can be written and read back proves that the bus works, nothing more. State 1 after a start-up that returned success usually means that somebody shut the tile down later, and I would search the code for that."
+>
+
+```text
+DAC tile 2: state 1, powered up 0, PLL locked 0. Waiting for the converter supplies, or it has been shut down
+XRFdc_SetMixerSettings returned 0
+XRFdc_GetMixerSettings says 1299.999999999994 MHz
+```
+
+Simulated: AMD's driver with the lab's register model.
+
+</GutCheck>
+
+## The frequency word
+
+The fine <Term>mixer</Term> has an <Term>NCO</Term> with a 48-bit frequency word. The driver turns your megahertz into it with one line of arithmetic:
+
+$$
+\text{word} = \operatorname{trunc}\left( \frac{f \cdot 2^{48}}{f_s} \right)
+$$
+
+The fraction is cut off, so the result is always a little closer to zero than what you asked for. One step of the word is $f_s / 2^{48}$. At 4915.2 MSPS that is 17.5 µHz. So the frequency you get differs from the one you asked for by less than 17.5 µHz, and that is the only rounding in the chain.
+
+<NumericAnswer
+  id="c130-nco-step"
+  title="One step"
+  prompt="A tile runs at 2457.6 MSPS. What is the smallest step of its 48-bit NCO, in microhertz?"
+  answer={8.73}
+  tolerance={0.05}
+  unit="µHz"
+  traps={[
+    {value: 17.46, why: "That is for 4915.2 MSPS. Half the rate gives half the step."},
+    {value: 572204.6, why: "That is the step with a 32-bit word: 0.57 Hz. This one has 48 bits."},
+    {value: 4.37, why: "You divided by two once too often. The word covers the whole sample rate, not half of it."},
+  ]}
+  explain="2457.6e6 / 2^48 = 8.73e-6 Hz. At that step it takes more than a day until the phase is off by one full turn."
+/>
+
+Ask for 1234.567 MHz, and the driver reads back 1234.566999999998. The difference is in the 16th digit. If you see an error in the ninth, it is not the NCO.
+
+<Plot data={ncoFig} alt="Error of the mixer frequency for 98 requests between 1234 and 1235 MHz on a logarithmic axis. With a double in the program all errors are below 17.5 microhertz. With a 32-bit float they lie between about 1 and 60 Hz, except for the two whole numbers at the ends, which a float holds exactly." caption="Computed with the driver's arithmetic. The same hardware, a million times worse, because one variable on the way was a float." />
+
+A 32-bit float keeps about seven digits. 1234.567 MHz has seven already, and in hertz it has ten. The value that arrives at the driver is 1234.567016601562. That is 16.6 Hz off. Nobody notices until two boards that should run at the same frequency drift apart by 16 turns per second.
+
+<GutCheck
+  id="c130-gut-six-microhertz"
+  title="Not quite 1300"
+  ask="A test compares the readback with the request and fails: 1300 asked, 1299.999999999994 read. The author wants to report a bug in AMD's driver. Should they?"
+  call="believe"
+  callWhy={{
+    wrong: "Work out the difference in hertz, and then the size of one step of the NCO.",
+    check: "The check is a subtraction. Do it in hertz, and compare with fs / 2^48.",
+  }}
+  reasons={[
+    "The difference is 6 microhertz, which is less than one step of the frequency word. The hardware cannot be closer",
+    {text: "The print shows too many digits, and the real value is exactly 1300", why: "It is really not 1300. 1300 MHz is not a whole number of steps at this sample rate."},
+    {text: "The PLL of the tile is off by this amount", why: "The readback is arithmetic with the sample rate that was configured. It cannot see the real clock at all."},
+  ]}
+  reason={0}
+  tell="The driver is right and the test is wrong. Never compare frequencies with ==. I allow one step, 17.5 microhertz, and everything beyond that is an error in software. And keep in mind what this number is: register times configured sample rate. If the crystal is off by 10 ppm, the real frequency is off by 13 kHz, and the readback looks just as perfect."
+>
+
+```text
+asked 1300.000000000000 MHz
+got   1299.999999999994 MHz
+```
+
+Printed by AMD's driver in the lab's model.
+
+</GutCheck>
+
+<Limits id="c130-nco-readback" />
+
+## Zone first, then the mixer, then the event
+
+Three things about the mixer are not in its name, and each of them produces a plausible wrong result.
+
+**The sign.** An ADC's mixer shifts down, so for 1300 MHz its frequency is −1300. A DAC's shifts up: +1300. And a signal in an even <Term>Nyquist zone</Term> arrives mirrored, which turns the sign once more. AMD's guide has the table:
+
+| | Odd zone | Even zone |
+| --- | --- | --- |
+| ADC | − | + |
+| DAC | + | − |
+
+**The order.** `XRFdc_SetMixerSettings` reads the zone while it works out the word. So the zone has to be set before. Do it afterwards, and the word was made for the other zone:
+
+```text
+$ rf_host tune dac 3500
+asked 3500.000000000000 MHz
+got   3500.000000000005 MHz
+the mixer runs at -1415.199999999994 MHz
+
+$ rf_host late-zone 3500
+set -3500.0 MHz, then the zone. Readback -6330.4 MHz, the mixer runs at +1415.2 MHz
+```
+
+Both mixers run at 1415.2 MHz, so in both cases there is power at 3500 MHz in the second zone. But the second one has the wrong sign: the band comes out mirrored. A single tone in the middle looks perfect.
+
+**The event.** The registers hold the new value, and the mixer goes on with the old one until an <Term>update event</Term>. That is on purpose, so that several mixers can change in the same instant. If you forget it, `XRFdc_GetMixerSettings` shows the new frequency all the same:
+
+```text
+$ rf_host naive adc 1300
+XRFdc_SetMixerSettings returned 0
+XRFdc_GetMixerSettings says -1299.999999999994 MHz
+the mixer runs at 0.000000000000 MHz
+```
+
+<Parsons
+  id="c130-tune-order"
+  title="Tune a DAC to 3500 MHz"
+  prompt="Put the calls in order. One line does not belong."
+  lines={[
+    "if (rf_ready(&rf, XRFDC_DAC_TILE, 2) != RF_OK) return RF_TILE_OFF;",
+    "XRFdc_SetNyquistZone(&rf, XRFDC_DAC_TILE, 2, 0, XRFDC_EVEN_NYQUIST_ZONE);",
+    "XRFdc_SetMixerSettings(&rf, XRFDC_DAC_TILE, 2, 0, &mixer);      // .Freq = -3500",
+    "XRFdc_UpdateEvent(&rf, XRFDC_DAC_TILE, 2, 0, XRFDC_EVENT_MIXER);",
+    "XRFdc_GetMixerSettings(&rf, XRFDC_DAC_TILE, 2, 0, &now);",
+  ]}
+  distractors={[{text: "XRFdc_SetNyquistZone(&rf, XRFDC_DAC_TILE, 2, 0, XRFDC_ODD_NYQUIST_ZONE);   // back to normal", why: "The zone stays as long as you transmit in it. Setting it back changes the DAC's output response, and the next SetMixerSettings works with the wrong sign."}]}
+  explain="State, zone, settings, event, readback. The readback at the end proves that the registers hold what you meant. Only an instrument or a loopback proves that the signal is there."
+/>
+
+<GutCheck
+  id="c130-gut-late-zone"
+  title="An alias, they say"
+  ask="The readback after tuning a DAC is -6330.4 MHz, and -3500 was asked for. The converter runs at 4915.2 MSPS. A colleague is relaxed: frequencies repeat every fs, so this is the same frequency under another name. Is it?"
+  call="wrong"
+  callWhy={{
+    believe: "The idea is right, and it can be tested with one subtraction. By how much do the two numbers differ?",
+    check: "You can finish the check right here. Two names of one frequency differ by a whole number of fs.",
+  }}
+  reasons={[
+    "They differ by 2830.4 MHz, and that is not a multiple of 4915.2. So it is another frequency: the zone was set after the mixer",
+    {text: "A negative readback always means an error", why: "-3500 is right for a DAC in the second zone. The sign belongs to the rule."},
+    {text: "The readback is larger than fs, and that cannot be", why: "The driver may print a frequency outside of ±fs. It is unusual, and it is no proof."},
+  ]}
+  reason={0}
+  tell="Anybody can say alias. I subtract and divide by fs. 2830.4 over 4915.2 is 0.576, so no. What I do notice is that -6330.4 is -1415.2 minus one fs, and 1415.2 is what I want, with the other sign. Right frequency and wrong sign: a mirrored band. That is a zone set too late, and I would swap two lines."
+>
+
+```text
+set -3500.0 MHz, then the zone. Readback -6330.4 MHz, the mixer runs at +1415.2 MHz
+```
+
+Printed by AMD's driver in the lab's model.
+
+</GutCheck>
+
+### Lab: rf.c
+
+Two functions of the starter trust an answer that means less than it seems to. Make `rf_ready` ask the hardware, and make `rf_tune` do all five steps:
+
+<CodeBlock language="c" title="labs/rfdc-host/app/rf.h">{rfH}</CodeBlock>
+
+<CodeBlock language="c" title="labs/rfdc-host/app/rf.c (the starter)">{rfC}</CodeBlock>
+
+```bash
+make test
+```
+
+One detail for `rf_ready`. `XRFdc_GetIPStatus` fills in a structure, but only for the tiles that exist. What it does not write keeps the value it had. Set the structure to zero first, or a tile that is not there reports whatever was on the stack.
+
+Then build it for the board, with the RF design of course 120:
+
+```bash
+cd ../vitis-apps
+make rf
+make run PROGRAM=rf BIT=../../../c120-vivado-rtl/labs/rf-build/build/rf.bit
+```
+
+After a power-up this program reports state 6 or close to it, and that is the right result: nobody has programmed the clock chips. Module 7 does that, and then the same program goes on to the mixers.
+
+<FieldNote>Write one function that prints the state of every tile, and call it at the start of each program and after each error. One line per tile: state, PLL, mixer frequency. Most questions about a converter that people bring to you are answered by the line they did not print.</FieldNote>
+
+<Ask id="c130-ask-driver-success" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/rfdc-host`.
+- [ ] You can name the missing part of the system from states 1, 6 and 14.
+- [ ] You can say by how much a readback may differ from the request at your own sample rate.
+- [ ] With a board: the program prints a state for both tiles, and you can explain it.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `undefined reference to metal_init`, or `xrfdc.h: No such file or directory` | The platform was made from an XSA without an RF data converter. The driver, and libmetal with it, comes into a BSP only if the design has the block | Build the platform from the RF design's XSA. In an older flow: add `libmetal` to the domain, and link `rfdc` and `metal` |
+| `rf_open` says refused | The device was not registered with libmetal | Register it before `XRFdc_CfgInitialize` |
+| The program dies in a strange place soon after the start | `XRFdc` or `XRFdc_IPStatus` on a small stack | `static`, or a larger `_STACK_SIZE` in the linker script |
+| `timed out at state 6` | No sample clock | Program the clock chips, then start the tile |
+| `timed out at state 14` | The stream reset is not released | Its reset, and the clock that the reset waits for |
+| Every call succeeds and there is no signal | The tile is off, or there was no update event | Read the state, then send the event |
+| The spectrum is mirrored | The sign, or the zone was set after the mixer | Zone first, and the table of signs |
+| The frequency is off by some tens of hertz | A 32-bit float on the way | `double` from the input to the driver |
+
+## What to remember
+
+- Return value 0 means that the call was legal. State 15 means that the tile runs.
+- The state number names the part of your system that has not done its job: 6 the clock, 14 the reset.
+- Zone, settings, event, readback. In this order.
+- The only rounding is one step of the frequency word, microhertz. Larger errors are made in software.
+- The readback is arithmetic. Only a measurement knows the real clock.
+
+<Sources
+  from={{}}
+  note={<>AMD PG269, <i>Zynq UltraScale+ RFSoC RF Data Converter</i> (power-on sequence, NCO frequency and sign, update events, Nyquist zones, and the driver's reference). The driver's behaviour was read from and run with its source: <code>drivers/rfdc</code> in <a href="https://github.com/Xilinx/embeddedsw">Xilinx/embeddedsw</a>. <a href="https://github.com/OpenAMP/libmetal">libmetal</a>. The clock setup of the board under PYNQ: <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>.</>}
+/>
+
+<details>
+<summary>The board's program: <code>labs/rfdc-host/app/main.c</code></summary>
+
+<CodeBlock language="c" title="labs/rfdc-host/app/main.c">{mainC}</CodeBlock>
+
+</details>

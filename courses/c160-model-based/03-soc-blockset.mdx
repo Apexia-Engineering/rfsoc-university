@@ -1,0 +1,296 @@
+---
+title: "SoC Blockset: model the converter, the fabric and the processor together"
+sidebar_label: "3. SoC Blockset"
+sidebar_position: 3
+description: See what a system-level model of an RFSoC can tell you, which of its two converter modes to trust for what, how slow such models are, and how the build for a supported board works.
+tools: [matlab, python, verilator, iverilog]
+weight: reference
+matters: Knowing what a simulation leaves out, and how long it will take, saves more time than any single tool.
+tool_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [9, 10, 13]
+  note: The RF data converters and example receiver architectures.
+image: /img/social/c160.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import bench from '!!raw-loader!./labs/sim-speed/bench.py';
+
+By the end of this module you can plan a receive chain's rates on paper and check them with a script, say what a system model shows and what it hides, and estimate how long a simulation will run before you start it. If you own a ZCU208 or ZCU216, you also know the steps from a model to a bitstream.
+
+**You need:** [module 2](./02-axi-stream-ip-core.mdx) and Python. SoC Blockset and a supported board only for the last section. **The RFSoC 4x2 is not supported**: [S6 module 4](../s6-matlab-setup/04-soc-blockset-rfsoc.mdx) has the details. Everything up to that section is useful with any board.
+
+## What it adds
+
+HDL Coder sees one block of logic. SoC Blockset sees the chip around it:
+
+```mermaid
+flowchart LR
+    subgraph RFDC[RF Data Converter block]
+        A[ADC rate] --> B[Mixer, NCO] --> C[Decimation]
+    end
+    C -->|stream: samples per clock| D[FPGA algorithm<br/>your DUT, HDL Coder]
+    D -->|AXI4-Stream, DMA| E[Memory<br/>bursts, latency]
+    E --> F[Processor algorithm<br/>C code, tasks]
+    F -->|registers| D
+```
+
+Each box is a model of the real thing, and you can ask it questions that the DUT alone cannot answer. Does the buffer overflow when the processor is late? Does the stream from the converter have the width my DUT expects? Is this converter setting legal at all?
+
+## First, the rates
+
+Every mistake at this level starts with a rate. So write them down before you open any tool. The chain of the capstone:
+
+| Point | Rate | How you get it |
+| --- | --- | --- |
+| RF-ADC | 4915.2 MSPS, real | The board's clock plan |
+| After the mixer and decimation by 16 | 307.2 MSPS, complex | 4915.2 / 16 |
+| Fabric clock | 307.2 MHz | Rate divided by samples per clock, which is 1 |
+| Usable band | 245.76 MHz | 80 % of 307.2, the flat part of the decimation filter |
+
+The lab script does the same arithmetic and also knows the chips' limits:
+
+```bash
+cd courses/c160-model-based/labs/chain-plan
+make plan
+```
+
+```text
+RF-ADC                       4915.20 MSPS  real
+mixer and decimate by 16      307.20 MSPS  complex, 1228.8 MHz at 0 Hz
+fabric clock                  307.20 MHz   1 complex sample per clock
+usable band                  1105.92 to 1351.68 MHz
+```
+
+The same settings in the RF Data Converter block: ADC sample rate 4915.2, decimation 16, samples per clock 1, digital interface I/Q, mixer type Fine, and an NCO of −1.2288 GHz. The mixer mode then reads Real->I/Q by itself. The minus sign is not a typing mistake. The mixer *adds* its frequency, and you want to bring 1228.8 MHz down to zero.
+
+<NumericAnswer
+  id="c160-stream-clock"
+  title="Two samples per clock"
+  prompt="A ZCU208 channel runs at 4915.2 MSPS with decimation by 4 and two complex samples per clock. What is the fabric clock, in MHz?"
+  answer={614.4}
+  tolerance={0.1}
+  unit="MHz"
+  traps={[
+    {value: 1228.8, why: "That is the sample rate after decimation. Two samples arrive together, so the clock is half of it."},
+    {value: 307.2, why: "That would be four samples per clock. You have two."},
+    {value: 2457.6, why: "Divide by the decimation first."},
+  ]}
+  explain="4915.2 / 4 = 1228.8 MSPS. Two samples in each clock: 1228.8 / 2 = 614.4 MHz. The script accepts that, and you should not: general fabric logic at 614 MHz is a timing fight. Take four samples per clock, or decimate by 8."
+/>
+
+Now try `--part XCZU49DR`, the chip on the ZCU216. The plan fails, because that chip's ADCs stop at 2500 MSPS. Then try `--fs 2457.6 --decim 8 --part XCZU49DR`. The rates are right again, and the script still objects: the band from 1105.92 to 1351.68 MHz now lies across the edge between two <Term>Nyquist zones</Term>, at 1228.8 MHz. Its two halves would fold onto each other.
+
+## Two modes for the converter, and what each one hides
+
+The RF Data Converter block can simulate in two ways:
+
+| Mode | It simulates | It does not simulate |
+| --- | --- | --- |
+| **Pass-through** | The interface: widths, valid, frames | **Decimation, interpolation.** The data goes through |
+| **Behavioral** | The digital chain: mixer, decimation, interpolation | The analog side. MathWorks' page describes filters and mixers only, so do not expect noise, clipping, calibration or clock jitter. A DAC in its second Nyquist zone is not simulated either |
+
+Pass-through is fast and good for testing your logic. It says nothing about the spectrum. The trap is to forget which one is on.<FieldNote>Write the list of what a model leaves out next to its results, every time you show them to somebody. Nobody is misled by a model that says "no noise, no clipping, no filter" on the slide. Everybody is misled by a clean spectrum without a word under it.</FieldNote>
+
+A model that you draw by hand has the same trap in another form. Suppose you model the converter as a mixer followed by a Downsample block. It gives the right rate. Here is what it does to a single tone at 1428.8 MHz:
+
+<GutCheck
+  id="c160-gut-two-tones"
+  title="One tone in, two lines out"
+  ask="The input is one tone at 1428.8 MHz. Would a real RFSoC show these two lines?"
+  call="wrong"
+  callWhy={{
+    believe: "Where is 1428.8 MHz in relation to the band that this chain passes? Work that out first.",
+    check: "Two subtractions settle it. You do not need a second simulation.",
+  }}
+  reasons={[
+    "1428.8 MHz lies outside the band, so a real decimation filter would remove it; this model has no filter",
+    {text: "The ADC is overloaded and makes harmonics", why: "Harmonics do not sit at mirrored distances from the centre, and they are not both as strong as the tone itself."},
+    {text: "The NCO has the wrong sign", why: "That would move a line that belongs in the band. Nothing here belongs in the band."},
+  ]}
+  reason={0}
+  tell="Two lines at the same distance from the centre, both at full level: that is aliasing, with nothing in its way. A real tone at −6 dBFS is two halves of −12 each, one at positive and one at negative frequency, and both are here. 1428.8 is 200 MHz above the centre, and the filter lets 122.88 through. Throwing away 15 of 16 samples changes the rate and folds everything onto the band. The RFSoC's own filter is at least 89 dB down out there, so on the board both lines sit near −100 dBFS or vanish in the noise."
+>
+
+Simulated with NumPy: 4915.2 MSPS, mixed by −1228.8 MHz, every 16th sample kept. The usable band is 1105.92 to 1351.68 MHz. These are the first lines of `make alias` in `labs/chain-plan`. Run it after your call: the rest shows the same tone with a filter before the last step.
+
+```text
+input      1428.8 MHz, -6.0 dBFS at the ADC
+no filter  1121.6 MHz   -12.7 dBFS   (centre -107.2)
+no filter  1336.0 MHz   -12.7 dBFS   (centre +107.2)
+```
+
+</GutCheck>
+
+<Quiz
+  id="c160-which-mode"
+  title="Which model answers which question?"
+  questions={[
+    {
+      prompt: "You want to know whether your AXI4-Stream logic loses samples when the DMA pauses. Which converter mode do you use?",
+      choices: [
+        "Pass-through: the question is about the handshake, and it runs faster",
+        {text: "Behavioral, because it is more accurate", why: "It is more accurate about the spectrum. That costs time and answers another question."},
+        {text: "Neither, this needs the board", why: "The board will show it one day, at the worst moment. A model with a pausing memory shows it in a minute."},
+      ],
+      answer: 0,
+      explain: "Choose the model by the question, and use the cheapest one that can say no.",
+    },
+    {
+      prompt: "And to find out whether an interferer 200 MHz outside the band shows up inside it?",
+      choices: [
+        {text: "Pass-through", why: "It has no decimation filter, so it would answer wrong in either direction."},
+        "Behavioral, and then on the board, because the analog path is in neither mode",
+      ],
+      answer: 1,
+      explain: "Behavioral mode has the digital filter. What the balun, the traces and the ADC do to the interferer is known only on the board.",
+    },
+  ]}
+/>
+
+## How long will it take?
+
+A system model moves one sample at a time through every block. Hardware does all of it at once. So the model is slower than the hardware, and by a factor that surprises everybody the first time. Measure it with a small filter, 16 taps, in four ways:
+
+```bash
+cd ../sim-speed
+make bench
+```
+
+```text
+                             samples a second  of real time  one second takes
+NumPy, whole array at once         18,348,624          1/17              17 s
+Python, sample by sample              555,556         1/553             9 min
+Icarus, event by event                 13,089      1/23,470             6.5 h
+Verilator, compiled                 7,905,138          1/39              39 s
+```
+
+Your numbers will differ, and the order will not. All four gave the same checksum, so they did the same work. A larger design is slower: the real 4096-point FFT from module 2, compiled with the same Verilator, ran at 1/1,150 of real time here.
+
+<Limits id="c160-sim-slowdown" />
+
+<GutCheck
+  id="c160-gut-slow-sim"
+  title="A simulation that takes all night"
+  ask="One second of data would take 6.5 hours in this simulator. A colleague says that cannot be right. Do you believe the number?"
+  call="believe"
+  callWhy={{
+    check: "Compare with the table above. Is there any sign that this run is slower than its kind?",
+    wrong: "The number is right. What is wrong is the plan to simulate a second.",
+  }}
+  reasons={[
+    "It is the normal speed of an event-driven simulator: every register at every clock, one after another",
+    {text: "The computer is too slow", why: "A computer four times as fast makes it an hour and a half. The factor is 23,000."},
+    {text: "The testbench prints too much", why: "That can happen, and it does not here: the run prints one line."},
+  ]}
+  reason={0}
+  tell="1/23,000 of real time is an ordinary result for RTL. The useful question is what the second of data was for. To find out whether the logic is right, a few thousand samples are enough, and they take a fraction of a second. To collect statistics, use the array model, which the RTL was checked against. To run for hours, use the board."
+>
+
+```text
+Icarus, event by event                 13,089      1/23,470             6.5 h
+```
+
+</GutCheck>
+
+<NumericAnswer
+  id="c160-soak-time"
+  title="The 60-second test"
+  prompt="The capstone's last acceptance test runs for 60 seconds without a gap. Your cycle-accurate model runs at 1/1,000 of real time. How many hours would the simulation take?"
+  answer={16.67}
+  tolerance={0.1}
+  unit="h"
+  traps={[
+    {value: 1000, why: "That is in minutes. Divide by 60."},
+    {value: 0.0167, why: "You multiplied by 1,000 the wrong way, or not at all. The simulation is slower than the chip: 60 seconds become 60,000."},
+  ]}
+  explain="60 s × 1,000 = 60,000 s = 16.7 h. And in an event-driven simulator it would be more than two weeks. So nobody simulates that test. You prove in simulation that the logic notices a gap when there is one, and you let the board run for the minute."
+/>
+
+The way out is always the same: a ladder of models, each checked against the next on a small overlap.
+
+<Parsons
+  id="c160-model-ladder"
+  prompt="Put the levels of a verification plan in the order you climb them. One does not belong."
+  lines={[
+    "Floating-point array model: is the algorithm right?",
+    "Bit-true array model: are the types right? Millions of samples",
+    "Cycle-accurate model or RTL: is the logic right? Thousands of samples, compared bit for bit",
+    "System model with memory and processor: do the buffers hold?",
+    "The board: is the real world what you assumed? Hours",
+  ]}
+  distractors={[{text: "Cycle-accurate model for one second of data, to be sure", why: "Hours or days of computing for an answer that the level below gives in seconds."}]}
+/>
+
+## From a model to a supported board
+
+If you have a ZCU111, ZCU208 or ZCU216, the build is short to describe:
+
+1. Run `socModelCreator` in MATLAB. Choose your board and a reference design: **Real ADC/DAC Interface** or **IQ ADC/DAC Interface**. MathWorks' walk-through uses the ZCU111. Its list of reference designs names the ZCU208 and ZCU216 too, so look for your board in the tool first.
+2. Enter the converter settings. For the capstone on a ZCU208: 4915.2 MSPS, decimation 16, one sample per clock, fine mixer, −1.2288 GHz. On a ZCU216 take a legal plan from the script first.
+3. It makes a Simulink model with two empty boxes, one for the FPGA and one for the processor. Put your DUT into the first.
+4. Simulate. Then start **SoC Builder**. It generates the HDL, builds the Vivado project around it, compiles the software, and programs the board over Ethernet or JTAG.
+5. Read the timing report it leaves behind. The button does not read it for you.
+
+Step 4 is where MATLAB drives Vivado, so it needs the tested Vivado version from [S6 module 2](../s6-matlab-setup/02-version-pairs.mdx), installed next to yours, with a license that opens it.
+
+What you get is a Linux on the board that talks to MATLAB, with captured data in your workspace. It is the fastest way from an idea to a live signal *if* everything in it fits your board and your plan. When something does not fit, such as another clock, a second FPGA image or a PYNQ notebook, you need a Vivado design of your own again. Then the generic IP core from module 2 is the better start.
+
+**On an RFSoC 4x2,** skip this section and use that core. You lose the button. You lose nothing of what this module taught: rates, modes, and how long to simulate.
+
+<Quiz
+  id="c160-4x2-or-not"
+  title="A mixed laboratory"
+  questions={[
+    {
+      prompt: "A lab has one ZCU208 and ten RFSoC 4x2 boards. They want one design for all. Where should the signal processing live?",
+      choices: [
+        {text: "In a SoC Blockset project for the ZCU208, loaded on all boards", why: "Same chip, other pins. Never load it on a 4x2."},
+        "In one board-independent IP core, placed in one Vivado project for each board",
+        {text: "In two models, one for each board", why: "Two models drift apart. Only the shell around the core differs between the boards."},
+      ],
+      answer: 1,
+      explain: "Keep the part that depends on the board thin, and the part that does not depend on it in one place. This is how the Strathclyde analyzer covers four boards.",
+    },
+  ]}
+/>
+
+<Ask id="c160-ask-sim-speed" />
+
+## Check your work
+
+- [ ] `make plan` and `make test` pass in `labs/chain-plan`, and you can explain both complaints about the ZCU216.
+- [ ] You ran `make bench` and wrote down your own four factors. You will use them for planning.
+- [ ] You can say which converter mode is on in a model by looking at one property, **RFDC simulation**.
+- [ ] You can name two things that even the Behavioral mode does not contain.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| A tone outside the band shows up inside it | Pass-through mode, or a plain Downsample | Behavioral mode, or a filter before the rate change |
+| The block refuses a sample rate | Outside the chip's range, or not one of the rates that multi-tile sync allows | `chain_plan.py` with your part; then the block's documentation |
+| The model is much slower than your table says | Scopes, logging of every signal, or a very small step somewhere | Turn off the scopes, and look for the fastest rate in the model (module 4) |
+| SoC Builder stops at a version check | Wrong Vivado | S6 module 2 |
+| The board's clock does not match the plan | The clock chip was not programmed for this rate | The reference design does that; your own design has to do it too |
+
+## What to remember
+
+- Work out the rates first. Most system-level mistakes are a wrong rate or a wrong number of samples per clock.
+- Pass-through shows the interface, Behavioral shows the digital filters, and neither shows the analog side.
+- Changing a rate without a filter folds everything into your band.
+- Compiled RTL runs at 1/40 of real time for a small filter and 1/1,000 for a large FFT. Event by event it is 1/20,000 or less. Plan a ladder of models and never simulate a second.
+- SoC Blockset gives a button for the ZCU111, ZCU208 and ZCU216. For the 4x2 you place an IP core.
+
+<details>
+<summary>The benchmark: <code>labs/sim-speed/bench.py</code></summary>
+
+<CodeBlock language="python" title="labs/sim-speed/bench.py">{bench}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>MathWorks: <a href="https://www.mathworks.com/help/soc/ref/rfdataconverter.html">RF Data Converter block</a>, <a href="https://www.mathworks.com/help/soc/ug/rfsoc-design-using-ip-core-generation-workflow.html">RFSoC design with SoC Model Creator</a>, <a href="https://www.mathworks.com/help/soc/ug/reference-designs-for-rfsoc-devices.html">RFSoC reference designs</a>, <a href="https://www.mathworks.com/help/soc/ug/supported-third-party-tools-and-hardware.html">supported hardware</a>. AMD PG269 (decimation factors, 80 % passband, 89 dB stop band). All times were measured with <code>labs/sim-speed</code> on a 2.6 GHz server core; the alias example comes from <code>labs/chain-plan/alias_demo.py</code>.</>}
+/>

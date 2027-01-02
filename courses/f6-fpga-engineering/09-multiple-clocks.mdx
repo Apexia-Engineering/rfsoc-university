@@ -1,0 +1,488 @@
+---
+title: "Multiple clocks: metastability, synchronizers and safe crossings"
+sidebar_label: "9. Multiple clocks"
+sidebar_position: 9
+description: Work out how often a synchronizer fails, move one bit, a pulse, a count or any word between two clocks without losing it, and watch unsafe crossings fail in a simulation that behaves like hardware.
+tools: [vivado, ghdl, iverilog, cocotb]
+weight: core
+matters: A bad clock crossing passes every simulation and every timing report, then fails once an hour in the field. Interviewers ask about it because so many designs get it wrong.
+engineer_review: pending
+tool_check: pending
+image: /img/social/f6.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import syncVhd from '!!raw-loader!./labs/cdc-inject/rtl/sync_bits.vhd';
+import syncSv from '!!raw-loader!./labs/cdc-inject/rtl/sync_bits.sv';
+import metaVhd from '!!raw-loader!./labs/cdc-inject/rtl/meta_ff.vhd';
+import metaSv from '!!raw-loader!./labs/cdc-inject/rtl/meta_ff.sv';
+import wordVhd from '!!raw-loader!./labs/cdc-inject/rtl/word_cross.vhd';
+import wordSv from '!!raw-loader!./labs/cdc-inject/rtl/word_cross.sv';
+import fifoXdc from '!!raw-loader!./labs/async-fifo/constraints/async_fifo.xdc';
+import settleFig from './figures/mtbf-settling.json';
+import rateFig from './figures/bad-rate.json';
+import hourFig from './figures/hourly-bug.json';
+import togglePuzzle from './exercises/toggle-edge.wave.json';
+
+By the end of this module you can say how often a synchronizer will fail and what moves that number, pick the right circuit for a bit, a pulse, a count or a word that goes from one clock to another, and recognise a crossing that is broken from the way it fails.
+
+**You need:** [module 8](./08-first-timing-analysis.mdx) for slack, and the labs `labs/mtbf`, `labs/cdc-inject` and `labs/async-fifo`. All three run without Vivado.
+
+An RFSoC design always has several clocks. Converter samples arrive on one, the processor talks on another, DDR memory has a third. Any signal that goes from a register on one clock to a register on another makes a <Term>CDC</Term>, a clock domain crossing. If the two clocks have no fixed relation, no timing report can tell you that it works.
+
+## What happens at one flip-flop
+
+A <Term>flip-flop</Term> needs its input to be still for a moment around the clock edge: the <Term>setup time</Term> before it and the <Term>hold time</Term> after it. Inside one clock domain, timing analysis makes sure of that. A signal from an unrelated clock can change at any moment, so sooner or later it changes inside that window.
+
+Then the flip-flop can go **metastable**. Inside it, two inverters drive each other round a loop. The loop rests happily at 0 or at 1. It can also balance in the middle, like a pencil on its tip. Any tiny push sends it one way or the other, and the push grows exponentially: the further it has moved, the faster it goes. So <Term>metastability</Term> always ends, and almost always quickly, but there is no time after which it is certain to have ended.
+
+Two facts follow, and the whole subject rests on them:
+
+- You cannot stop a flip-flop from going metastable. You can only **give it time to settle** before anyone looks.
+- When it settles, it settles to **either** value, the old one or the new one. That is not an error. The signal was changing, so both are true.
+
+### How often, in numbers
+
+Three things multiply.
+
+1. **How often the input changes near an edge.** Call the risky window $T_w$. The clock has $f_{clk}$ edges per second, so a fraction $T_w f_{clk}$ of all moments lies inside a window. With $f_{data}$ changes per second, $T_w f_{clk} f_{data}$ of them land in it every second.
+2. **How likely the output is still undecided after a time $t$.** The push grows with a time constant $\tau$, so the chance of still being in the middle falls as $e^{-t/\tau}$.
+3. **How long you wait**, $t$. That is your decision.
+
+Failures per second are the product of the first two, and the mean time between them is the inverse:
+
+$$
+\text{MTBF} = \frac{e^{\,t/\tau}}{T_w \, f_{clk} \, f_{data}}
+$$
+
+This number is the <Term>MTBF</Term>. Put numbers in. A 307.2 MHz clock looks at a signal that changes 10 million times a second, with $T_w$ = 100 ps. Every second, $10^{-10} \times 307.2 \times 10^6 \times 10^7$ = 307,200 changes land in the window. Metastability is not rare. It happens 300,000 times a second in this one flip-flop, and a working design simply never notices.
+
+Now give each one time. For $\tau$ we need a measured value, and here is an honest gap: **AMD does not print $\tau$ or $T_w$ for UltraScale+.** Vivado knows them and uses them in a report you will meet below. For learning, this course uses 36.8 ps, which Xilinx measured on a Virtex-II Pro flip-flop in 2005.<FieldNote>Application note XAPP094. The same note measured 42.9 ps with the supply 10 % low and 28.0 ps with it 10 % high. Use these numbers to learn what moves an MTBF. Never use them to sign off a product.</FieldNote>
+
+```bash
+cd courses/f6-fpga-engineering/labs/mtbf
+python3 mtbf.py --fclk 307.2 --fdata 10 --target 1e9
+```
+
+```text
+clock 307.2 MHz (3.255 ns), data changes 10 million times a second, 2 flip-flops, 0.2 ns of wire
+settling time 2.945 ns = 80.0 time constants of 36.8 ps
+MTBF 10^21.8 years
+an MTBF of 1e+09 years needs 1.863 ns of settling time: you have it
+```
+
+<NumericAnswer
+  id="f6-settling-time"
+  title="Time to settle"
+  prompt="Two flip-flops on a 307.2 MHz clock (3.255 ns) form a synchronizer. Clock to Q is 0.08 ns, the wire between them 0.50 ns, the setup time 0.03 ns. How long may the first one stay undecided before the second one looks, in ns?"
+  answer={2.645}
+  tolerance={0.006}
+  unit="ns"
+  traps={[
+    {value: 3.255, why: "That is the whole clock period. The signal still has to leave the first flip-flop, travel, and be steady a setup time before the edge."},
+    {value: 2.755, why: "That takes off the wire and nothing else. Clock to Q and setup also come out of the period."},
+  ]}
+  explain="3.255 − 0.08 − 0.50 − 0.03 = 2.645 ns. This is the ordinary setup slack of the path from the first to the second flip-flop. In a synchronizer, slack is not spare: it is the product."
+/>
+
+<Plot data={settleFig} alt="MTBF in powers of ten against settling time for three values of tau. At 36.8 ps the line passes three days at 0.93 ns and a billion years at 1.86 ns." caption="Computed from the formula with XAPP094's three measured time constants. The axis is in powers of ten: the line is straight, so every extra 85 ps buys another factor of ten." />
+
+Drag the sliders and watch which one matters:
+
+<MtbfExplorer start={{fclk: 307.2, fdata: 10, tau: 37, t0: 100, stages: 2, lost: 0.3}} />
+
+<NumericAnswer
+  id="f6-tau-decade"
+  title="What ten times safer costs"
+  prompt="With a time constant of 36.8 ps, how much more settling time makes the MTBF ten times longer, in ps?"
+  answer={84.7}
+  tolerance={0.5}
+  unit="ps"
+  traps={[
+    {value: 36.8, why: "One time constant gives a factor of e, about 2.7. Ten needs ln(10) = 2.30 of them."},
+    {value: 368, why: "Ten time constants give a factor of e to the 10th, about 22,000."},
+  ]}
+  explain="exp(t/τ) = 10 gives t = 2.303 × 36.8 = 84.7 ps. Halving the data rate, by comparison, only doubles the MTBF. Time in the exponent beats everything outside it."
+/>
+
+<Limits id="f6-synchronizer-mtbf" />
+
+<GutCheck
+  id="f6-gut-old-as-time"
+  title="A very large number"
+  ask="The calculator says 10^21.8 years. Is that a believable answer?"
+  call="believe"
+  callWhy={{check: "There is nothing to chase here. Two flip-flops, side by side, at a moderate clock: a huge number is what the exponential gives.", wrong: "It looks absurd next to the age of the universe, 1.4 × 10^10 years. An exponential of 80 is absurd, and it is right."}}
+  reasons={[
+    "The settling time is 80 time constants, and e to the 80th is that large",
+    {text: "Modern flip-flops cannot go metastable", why: "They can, 300,000 times a second in this example. They settle before anyone looks."},
+    {text: "The data rate is low", why: "10 million changes a second is not low, and it would only move the result by its own factor."},
+  ]}
+  reason={0}
+  tell="Healthy MTBFs look ridiculous. Nobody plans to wait 10^21 years; the size of the number is the margin against everything you do not know, such as a slow chip on a cold day. The worrying ones are those you can picture: days, years, decades."
+>
+
+```text
+settling time 2.945 ns = 80.0 time constants of 36.8 ps
+MTBF 10^21.8 years
+```
+
+</GutCheck>
+
+<GutCheck
+  id="f6-gut-three-days"
+  title="Same code, new build"
+  ask="One unused module was removed, and the design was built again. Would you ship this build?"
+  call="wrong"
+  callWhy={{believe: "The number is real, and that is the problem: this synchronizer fails twice a week in every unit.", check: "There is enough here to say no. The two reports differ in one place, and it explains everything."}}
+  reasons={[
+    "The wire between the two flip-flops grew from 0.20 to 2.22 ns and ate the settling time",
+    {text: "The data rate went up", why: "Both runs say 10 million changes a second."},
+    {text: "Two flip-flops are never enough, there should be three", why: "Two gave 10^21.8 years in the first build. The count did not change, the placement did."},
+  ]}
+  reason={0}
+  tell="Three days and a billion years are less than one nanosecond apart. Nothing in the code changed: the placer was free to put the two flip-flops far from each other, because nobody told it they belong together. That is what ASYNC_REG is for. With it, both sit in one CLB and the wire stays near 0.2 ns in every build. A third flip-flop would also have helped, 10^8.9 years even with the long wires, but it treats the symptom."
+>
+
+```text
+build 41   2 flip-flops, 0.2 ns of wire     settling time 2.945 ns   MTBF 10^21.8 years
+build 42   2 flip-flops, 2.22 ns of wire    settling time 0.925 ns   MTBF 3.13 days
+```
+
+Both lines are from `mtbf.py`, with `--route 0.2` and `--route 2.22`.
+
+</GutCheck>
+
+## The two-flop synchronizer
+
+The circuit that gives a signal time to settle is two flip-flops in a row on the receiving clock, a <Term>synchronizer</Term>. The first one may go metastable. The second one looks a whole clock later.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/cdc-inject/rtl/sync_bits.vhd">{syncVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/cdc-inject/rtl/sync_bits.sv">{syncSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Four rules make it work, and breaking any one of them breaks it:
+
+1. **Drive it from a flip-flop.** Logic can glitch: while a LUT's inputs change one after another, its output can jump to a value that is neither the old one nor the new one. Inside a clock domain nobody sees that. A synchronizer on another clock will, sooner or later. Register the signal on its own clock first.
+2. **Nothing between the two flip-flops.** Every gate there takes settling time away.
+3. **Use only the last one.** If the first flip-flop feeds two places, one may read its undecided output as 0 and the other as 1.
+4. **Mark them <Term>ASYNC_REG</Term>.** Vivado then keeps them, puts them in the same CLB and recognises them in its reports.
+
+The price is time, and it is not a fixed time. A change that just misses an edge waits for the next one, so the output follows the input after **one to two** receiving clocks for two stages, and you never know which. Design the other side so that it does not care.
+
+<Quiz
+  id="f6-sync-rules"
+  title="Spot the broken synchronizer"
+  questions={[
+    {
+      prompt: "`busy` is `(state /= idle) or (count > 0)`, computed by logic on clock A. It goes straight into a correct two-flop synchronizer on clock B. What can go wrong?",
+      choices: [
+        "B can see `busy` drop for one clock although it never did, when both terms change together",
+        {text: "Nothing, the synchronizer removes glitches", why: "It removes undecided levels. A glitch that is a clean 0 at the moment of B's edge is captured as a 0."},
+        {text: "The MTBF halves", why: "The MTBF does get worse, because glitches add changes. The real damage is a wrong value, captured cleanly."},
+      ],
+      answer: 0,
+      explain: "When the state leaves idle as the count reaches zero, the LUT output can dip for a fraction of a nanosecond. Register `busy` on clock A first. Vivado calls this CDC-10, logic in front of a synchronizer, and marks it Critical.",
+    },
+    {
+      prompt: "A start bit from clock A feeds two separate synchronizers on clock B, one in each of two blocks that must start together. Is that fine?",
+      choices: [
+        {text: "Yes, both are correct synchronizers", why: "Each is. Together they are not: each may take one clock or two, so the blocks can start a clock apart."},
+        "No: in some starts one block goes a clock before the other",
+        {text: "No, because the fan-out makes the path too slow", why: "Delay is not the issue. Two independent captures of one change are."},
+      ],
+      answer: 1,
+      explain: "Synchronize once, then distribute the result inside clock B. Vivado reports this as CDC-11, fan-out before a synchronizer, also Critical.",
+    },
+  ]}
+/>
+
+## Why simulation never shows it
+
+Ordinary simulation has no metastability. All bits of a register change at the same instant, every wire takes zero time, and a flip-flop that samples a changing input simply takes the old value. A broken crossing looks perfect.
+
+So the lab gives the first flip-flop of each synchronizer a bad habit. When its input changes within a chosen window of the clock edge, it picks the old or the new value **at random, separately for each bit**. Real hardware does this over a far narrower window. Widen it, and a bug that takes a month in the lab takes a second here.
+
+<details>
+<summary>The flip-flop that misbehaves: <code>meta_ff</code></summary>
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/cdc-inject/rtl/meta_ff.vhd">{metaVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/cdc-inject/rtl/meta_ff.sv">{metaSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+</details>
+
+## A bus is not a bundle of bits
+
+Send an 8-bit count from a 100 MHz clock to a 307 MHz clock with one good synchronizer per bit. Every bit is now safe. Is the bus?
+
+```bash
+cd courses/f6-fpga-engineering/labs/cdc-inject
+make numbers          # add HDL=sv for SystemVerilog
+```
+
+```text
+bus_binary   window   0 ps:     0 wrong values in 8000 samples (100.00 % right)
+bus_binary   window  15 ps:    29 wrong values in 30000 samples (99.90 % right)
+bus_binary   window 100 ps:    52 wrong values in 8000 samples (99.35 % right)
+bus_gray     window   0 ps:     0 wrong values in 8000 samples (100.00 % right)
+bus_gray     window 100 ps:     0 wrong values in 8000 samples (100.00 % right)
+pulse_cross  window   0 ps: 300 of 300 pulses arrived
+pulse_cross  window 100 ps: 300 of 300 pulses arrived
+word_cross   window   0 ps: 0 of 500 words wrong, 30.0 ns per word
+word_cross   window 100 ps: 0 of 500 words wrong, 30.0 ns per word
+```
+
+The first line is the trap: an ordinary simulation finds nothing. The next two are the same circuit with a flip-flop that behaves like one.
+
+Look at the step from 7 to 8, `0111` to `1000`. Four bits change. If the capture edge falls in the middle, each bit is taken old or new on its own, and the far side can read any of the 16 values: 15, 0, 5. None of them was ever sent.
+
+How often? You can derive it. A count that changes every $T$ has a change inside the window $\pm W$ of a capture edge with probability $2W/T$. Counting up changes $k$ bits with probability $2^{-k}$: half the steps change only bit 0. When $k$ bits change and each is a coin toss, two of the $2^k$ outcomes are good, all old or all new. Add it up:
+
+$$
+P(\text{wrong} \mid \text{hit}) = \sum_{k \ge 1} 2^{-k}\left(1 - \frac{2}{2^k}\right) = 1 - 2\sum_{k\ge1} 4^{-k} = 1 - \frac{2}{3} = \frac{1}{3}
+$$
+
+So the share of wrong samples is $(2W/T)/3$. For $W$ = 15 ps and $T$ = 10 ns that is 0.10 %, and the simulation gave 29 in 30,000.
+
+<Plot data={rateFig} alt="Share of wrong samples against capture window on logarithmic axes. Simulated points lie on the straight line two W over T, divided by three." caption="Simulated with one million samples per point, and the formula. Halving the window halves the errors. It never makes them zero." />
+
+<NumericAnswer
+  id="f6-binary-bus-rate"
+  title="From percent to per second"
+  prompt="A receiver on a 307.2 MHz clock reads such a bus every clock and is right 99.90 % of the time. How many wrong values does it read each second, in thousands?"
+  answer={307.2}
+  tolerance={3}
+  unit="thousand"
+  traps={[
+    {value: 0.1, why: "0.1 is the percentage. Multiply by how many samples are taken in a second."},
+    {value: 306893, why: "That is the number of right ones, in thousands."},
+  ]}
+  explain="0.001 × 307.2 million = 307,200 wrong values every second. A percentage hides how fast hardware repeats itself."
+/>
+
+<Limits id="f6-crossing-errors" />
+
+<GutCheck
+  id="f6-gut-999-bus"
+  title="99.90 % right"
+  ask="A status count is read through one synchronizer per bit. The log compares it with the truth. Good enough?"
+  call="wrong"
+  callWhy={{believe: "In analog work 99.9 % is a fine result. A digital bus is either always right or broken.", check: "No more data is needed. A correct crossing gives exactly zero wrong values, however long you look."}}
+  reasonPrompt="What is the cause?"
+  reasons={[
+    "Several bits change at once and are captured one by one",
+    {text: "The synchronizers need a third stage", why: "More stages help a bit to settle. Each bit here is settled and clean, and still belongs to a different moment than its neighbour."},
+    {text: "Noise on the board", why: "Noise does not wait for the count to step. All of these wrong values appear exactly when the count changes."},
+  ]}
+  reason={0}
+  tell="Any success rate that is not 100 % means a structural mistake, not bad luck. Look at the wrong values: if each one is a mix of the bits of the old and the new value, the bus was torn. A 12 read between 7 and 8, for example, has the top bit of the new value and one bit left over from the old. Adding stages changes nothing. Changing the method, to Gray code or a handshake, makes the count zero."
+>
+
+```text
+bus_binary   window  15 ps:    29 wrong values in 30000 samples (99.90 % right)
+```
+
+</GutCheck>
+
+### The same trap with two single bits
+
+Two signals that each cross correctly and are then used **together** have the same problem. Engineers call it <Term>reconvergence</Term>. Say `mode` and `start` leave clock A in the same cycle. Each has its own good synchronizer. If the wire of `mode` is 90 ps longer, then at a 3.255 ns clock an edge falls between the two arrivals in 90 / 3255 = 2.8 % of all starts. Then `start` is seen a clock before the new `mode`, and the block starts in the old mode, once in 36 times.
+
+The cure is always the same: let **one** bit cross, and let it vouch for the rest.
+
+## Pick the crossing
+
+| What crosses | Circuit | Why it is safe |
+| --- | --- | --- |
+| One bit that stays put for a while | Two-flop synchronizer | Old or new, both are true |
+| A short pulse | Flip a level, synchronize, detect the edge | A level cannot be missed |
+| A count or a pointer | <Term>Gray code</Term>, one synchronizer per bit | Only one bit changes at a time |
+| Any word, now and then | Handshake: hold the word, let one bit cross | The word is still when it is read |
+| A stream of words | Asynchronous FIFO | The data waits in memory, only pointers cross |
+
+### A pulse
+
+A pulse one fast clock wide can fall entirely between two edges of a slow clock. From 307 MHz to 100 MHz, a 3.25 ns pulse meets a 10 ns clock edge only 32.5 % of the time. The lab's starter does exactly that and loses two in three: 101 of 300 pulses arrived in the run for this page.
+
+Turn the event into a level instead. Each pulse **flips** a bit. The bit crosses. On the far side, every change of the synchronized bit is one event.
+
+<WaveDraw puzzle={togglePuzzle} />
+
+Leave enough time between events for the level to be seen: AMD's own macro asks for a gap of at least two periods of the slower clock.
+
+### Any word, with a handshake
+
+To move a word that changes in any way, do not synchronize the word at all. Put it in a register, leave it alone, and send **one** bit that says "it is there". When that bit has come through its synchronizer, the word has been still for over a clock, and the receiver can take it like any local signal. A second bit goes back and says "I have it, you may change it".
+
+<details>
+<summary>The handshake: <code>word_cross</code></summary>
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/cdc-inject/rtl/word_cross.vhd">{wordVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/cdc-inject/rtl/word_cross.sv">{wordSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+</details>
+
+It is safe and slow. Each word pays for a round trip through two synchronizers. The lab measures 30 ns a word between 100 MHz and 307 MHz, one word in three slow clocks. That is fine for a gain setting and useless for samples.
+
+### A stream, with an asynchronous FIFO
+
+For samples, use a <Term>FIFO</Term>. One side writes words into a small memory on its clock, the other reads them on its own. Each side needs to know how far the other has got, so the two **pointers** cross. A pointer counts up by one, so it can travel in Gray code, where only one bit changes per step. Read at the wrong moment, it is the old value or the new one.
+
+To turn a binary number into Gray code, XOR it with itself shifted right by one: `gray = b ^ (b >> 1)`.
+
+<NumericAnswer
+  id="f6-gray-11"
+  title="One number in Gray code"
+  prompt="What is 11 (binary 1011) in Gray code? Answer with the decimal value of the Gray-code bits."
+  answer={14}
+  tolerance={0.01}
+  traps={[
+    {value: 11, why: "That is the binary number itself. XOR it with its right shift."},
+    {value: 5, why: "That is 11 shifted right by one. XOR it with 11."},
+    {value: 13, why: "That is 9 in Gray code. 9 is 1001."},
+  ]}
+  explain="1011 xor 0101 = 1110, which is 14. The neighbours 10 and 12 give 1111 and 1010: each differs from 1110 in one bit."
+/>
+
+The lab's FIFO starter has everything but the Gray code, and it teaches something subtle. Its binary pointers **pass** an ordinary simulation. They even pass with random capture at each bit. A torn pointer lasts one read clock, and in that clock the reader takes at most one word, which really has arrived. The FIFO breaks when the bits of the pointer arrive more than one read clock apart. Then two torn values follow each other, and the reader takes a word that is not there:
+
+```text
+AssertionError: word 17: read 0xf7c1 from a FIFO that holds nothing
+```
+
+A design can be wrong and still survive your test. That is why the lab also checks the rule itself: no more than one bit of a crossing pointer may change per clock.
+
+Gray code has a limit too. If one bit of the pointer arrives more than a full **source** clock after another, two steps can overlap and the rule no longer holds. The lab's last test adds that much <Term>bus skew</Term> and watches the correct FIFO fail. On the chip, a constraint forbids it.
+
+<FifoExplorer />
+
+The explorer is about depth, which is the other half of using a FIFO. [F7](../f7-building-blocks/07-fifos.mdx) covers that half.
+
+## What Vivado does for you
+
+**Ready-made crossings.** The <Term>XPM</Term> library that comes with Vivado has all of the circuits above. Use them in real designs: they carry their own constraints, and every report recognises them.
+
+| Macro | Crosses |
+| --- | --- |
+| `xpm_cdc_single` | One bit |
+| `xpm_cdc_array_single` | Several bits that have nothing to do with each other |
+| `xpm_cdc_pulse` | A pulse |
+| `xpm_cdc_gray` | A count, up to 32 bits, that changes by one |
+| `xpm_cdc_handshake` | A word, up to 1024 bits |
+| `xpm_cdc_async_rst` | A reset ([module 15](./15-reset-strategy.mdx)) |
+| `xpm_fifo_async` | A stream |
+
+The `xpm_cdc` macros have a parameter `DEST_SYNC_FF` for the number of stages, 2 to 10, and the default is 4. In `xpm_fifo_async` it is called `CDC_SYNC_STAGES`, goes from 2 to 8, and starts at 2.
+
+**The crossing report.** After synthesis, run `report_cdc -details`. It looks at structure, not at delays, and gives each crossing a rule number. These are the ones to know:
+
+| Rule | Severity | Meaning |
+| --- | --- | --- |
+| CDC-3 | Info | One bit, synchronized, marked. Good. |
+| CDC-1, CDC-4 | Critical | One bit, or a bus, with no synchronizer it knows |
+| CDC-10 | Critical | Logic in front of a synchronizer |
+| CDC-11 | Critical | One signal into several synchronizers on the same clock |
+| CDC-6 | Warning | A bus with one synchronizer per bit. Fine for Gray code, broken for anything else. Only you know which. |
+| CDC-15 | Warning | A word loaded by a synchronized enable: a handshake. Check that the word really holds still. |
+
+**The failure report.** `report_synchronizer_mtbf` exists for UltraScale and UltraScale+ parts. For each synchronizer it gives the settling time, the data rate it assumed and the MTBF, using AMD's real constants, and then one number for the whole design. It needs the clocks constrained and `ASYNC_REG` on the chain.
+
+**The constraints.** Timing analysis tries to time every path between two clocks, which makes no sense when they are unrelated. Tell it what does matter. For the FIFO:
+
+<CodeBlock language="tcl" title="labs/async-fifo/constraints/async_fifo.xdc">{fifoXdc}</CodeBlock>
+
+[Module 13](./13-timing-exceptions.mdx) explains each command, and why `set_clock_groups` would quietly cancel these limits.
+
+## Recognise it in the field
+
+You will rarely see metastability. You will see its footprint.
+
+<GutCheck
+  id="f6-gut-hourly"
+  title="About once an hour"
+  ask="A gain word is rewritten every 100 seconds. In 24 hours it was wrong 21 times, always for one write. A colleague says it is a loose connector. Do you believe that?"
+  call="wrong"
+  callWhy={{believe: "A loose connector follows vibration, touch or temperature. These errors follow nothing at all, and only ever hit a write.", check: "The list already says enough: the errors are spread at random, and each belongs to one rewrite of one word."}}
+  reasonPrompt="What does the pattern point to?"
+  reasons={[
+    "A word that crosses clocks bit by bit, and tears when a write meets a clock edge",
+    {text: "A timing path with a little negative slack", why: "That follows temperature and data, and it usually shows up in bursts when the chip gets warm."},
+    {text: "Single event upsets from radiation", why: "Those hit any register at any time, and far more rarely than 21 times a day on one 8-bit word."},
+  ]}
+  reason={0}
+  tell="Random spacing with a steady average is the mark of two clocks that do not know each other. Do the sum: if the bits of the word arrive 90 ps apart at a 3.255 ns clock, one write in 36 is torn. One write every 100 s makes that one error an hour. The sum fits, so look at the crossing first. Gaps of 2 minutes and of 148 minutes in the same log are normal for a random process."
+>
+
+<Plot data={hourFig} alt="Times of 21 errors over 24 hours, scattered without a pattern." caption="Simulated: one write every 100 s, 90 ps between the first and the last bit, 3.255 ns clock. 23.9 errors expected, 21 drawn." />
+
+</GutCheck>
+
+| What you see | Points to a crossing | Points elsewhere |
+| --- | --- | --- |
+| When it fails | At random times with a steady average rate | Always at the same address, count or data pattern |
+| Temperature | Hardly matters | Clearly matters: a timing path that is too slow or too fast |
+| Slower clock | Changes the rate a little | Cures it: setup. Changes nothing: hold |
+| Adding an ILA | Moves it or hides it | Nothing changes |
+| Wrong values | A mix of old and new bits | One bit stuck, or a whole word late |
+
+## Check your work
+
+- [ ] `make test` in `labs/mtbf` passes, and you can say which two inputs you would change first to rescue an MTBF of three days.
+- [ ] In `labs/cdc-inject`, `bus_gray` and `pulse_cross` pass in the language you use. Before your change, 2 of 3 pulses were lost.
+- [ ] In `labs/async-fifo`, all five tests pass, and you can explain why the last one expects a failure.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `7938 of 8000 captured values never existed on the source side` | The count is Gray coded on one side and not decoded on the other | Each binary bit is the XOR of the Gray bit and the binary bit above it |
+| `101 of 300 pulses arrived` | The pulse itself crosses | Flip a level on each pulse, and use `xor` on the far side, not "rising edge" |
+| `wgray went from 00001 to 00010: 2 bits at once` | The pointer still crosses in binary | `b ^ (b >> 1)` in `to_gray` |
+| `took 24 words, holds 16` | `full` still compares as if the pointers were binary | In Gray code, a full FIFO is the read pointer with its top **two** bits inverted |
+| Vivado: `report_synchronizer_mtbf` says UNDEFINED | A clock is not constrained, the chain fails timing, or the tool thinks the data never changes | Constrain both clocks; give the data's rate with `set_switching_activity` |
+
+<Ask id="f6-ask-cdc" />
+
+## What to remember
+
+- Metastability cannot be prevented. Two flip-flops side by side give it a clock period to end.
+- MTBF is exponential in settling time. 85 ps is a factor of ten, so placement matters more than anything else.
+- One synchronizer per bit is safe for a bit, not for a bus. Let one bit cross and vouch for the rest, or use Gray code for a count.
+- A working crossing is right 100 % of the time. 99.9 % is a broken one.
+- Ordinary simulation cannot see any of this. Inject random capture, run `report_cdc`, and use the XPM macros.
+
+<Sources
+  from={{}}
+  note={<>AMD XAPP094, <i>Metastable Recovery in Virtex-II Pro FPGAs</i> (the MTBF formula and the measured time constants). D. Chen and others, "A comprehensive approach to modeling, characterizing and optimizing for metastability in FPGAs", FPGA 2010 (why settling times add along a chain). AMD UG974 (XPM macros), UG906 (Report CDC rules), UG912 (ASYNC_REG), UG949 (choosing a crossing), UG903 (bus skew) and UG835 (<code>report_synchronizer_mtbf</code>). Simulation results are from the labs on this page; nothing here was run in Vivado.</>}
+/>

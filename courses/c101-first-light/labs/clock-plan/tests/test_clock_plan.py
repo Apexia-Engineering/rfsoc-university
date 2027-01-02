@@ -29,6 +29,9 @@ def test_the_chain_multiplies_out():
     (dict(lmx_vco=16000.0), "LMX2594 VCO"),
     (dict(tile_ref=500.0), "LMX output divider"),
     (dict(fabric=300.0), "fabric clock"),
+    (dict(fs=4000.0, tile_ref=320.0), "tile PLL"),              # M = 2 would divide, but its VCO is too slow
+    (dict(tile_ref=983.04), "tile PLL"),                         # N would be 10, and 13 is the smallest
+    (dict(fs=7000.0), "tile PLL"),                               # even M = 2 needs a VCO that is too fast
 ])
 def test_broken_plans_fail(change, words):
     problems = cp.check(dataclasses.replace(cp.Plan(), **change))

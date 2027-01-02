@@ -1,0 +1,43 @@
+# Interview questions for course 230. `weak` says what a weak answer leaves out.
+- id: c230-ask-ssr
+  level: engineer
+  question: "An ADC gives you 8 samples per clock. How do you run a 32-tap FIR on that stream, and what does it cost?"
+  answer: "I keep the last 39 samples in a window. Each of the 8 lanes computes its own output from 32 of them, starting at its own newest sample, so the older samples come from other lanes and from earlier words. That is 8 × 32 = 256 products, or 128 DSP slices if the taps are symmetric and the pre-adder is used. If I only need every eighth output, one lane is enough and it costs 16. I would check it against a one-sample-at-a-time model, bit for bit, with gaps in valid."
+  weak: "Saying 'eight copies of the filter'. Eight independent copies, one per lane, filter eight different signals. The lanes have to read each other's samples. Forgetting the decimating case is the other common miss."
+  follow: "The output shows images spaced by fs/8. Where do you look?"
+  lesson: c230-wideband-datapaths/ssr-at-gsps
+- id: c230-ask-pfb
+  level: engineer
+  question: "How would you split a 2 GHz band into a few hundred channels on an FPGA, and why not use a plain FFT?"
+  answer: "With a polyphase filter bank: weight a block of samples longer than the FFT with a low-pass prototype, fold it to the FFT's length, and transform. It gives the same result as one mixer, filter and decimator per channel, but all the channels share one filter, so it costs 2T multipliers for each complex sample per clock plus the FFT. A plain FFT is the same thing with one tap per branch. Its channels leak: −13 dB in the next ones, falling slowly, so one strong signal hides weak ones everywhere. I would choose 4 to 8 taps per branch, and oversample by 2 if each channel will be demodulated."
+  weak: "Knowing the block diagram but not why it equals a bank of down-converters. Or offering a window instead: a window on a plain FFT lowers the side lobes, but it makes every channel wider than its spacing."
+  follow: "A tone shows up equally in two neighbouring channels. Is that a fault?"
+  lesson: c230-wideband-datapaths/polyphase-channelizers
+- id: c230-ask-realtime
+  level: senior
+  question: "What does 'real time' mean for a spectrometer, and what do you lose without it?"
+  answer: "That a new transform starts every N/fs, so every sample is used. It says nothing about latency. Without it I lose sensitivity by the square root of the duty cycle, because the noise scatter is one over the square root of bandwidth times watched time. For a steady signal I can wait longer. For bursts I can't: what arrives while I am not looking is gone. I would prove real time by counting frames against the sample clock, or by checking that the measured scatter agrees with the formula."
+  weak: "Answering 'fast' or 'low latency'. Or saying that averaging lowers the noise floor: it makes the floor smoother, and the mean stays where it is."
+  follow: "Your averaged floor is smoother than the formula allows. What could be wrong?"
+  lesson: c230-wideband-datapaths/wideband-ffts
+- id: c230-ask-ddr
+  level: engineer
+  question: "An ADC makes 9.8 GB/s and your DDR4 can take 19.2. Why do you still need a FIFO, and how deep?"
+  answer: "Because 19.2 is an average and a raw one. The memory stops for refresh, about 350 ns in every 7.8 µs, and for other masters, and the ADC does not stop. The FIFO holds what arrives during the longest pause: 9.8 bytes per ns times 350 ns is 3.4 kB for a refresh alone, and I would size it for the longest burst of any other master on top. Then it has to drain before the next pause, so the average with margin matters too: I plan on 89 % of raw for sequential writes. And I add an overflow flag that stays set."
+  weak: "Giving a depth without a pause length behind it. Or 'as deep as possible': depth does nothing for an average that does not fit."
+  follow: "It overflows once an hour. What do you measure first?"
+  lesson: c230-wideband-datapaths/capture-to-ddr
+- id: c230-ask-100g
+  level: engineer
+  question: "You stream ADC samples over 100 Gb/s Ethernet and a few packets go missing. How do you find out where, and how do you keep the data usable?"
+  answer: "I count at every stage: packets sent and dropped in the FPGA, bad FCS and ring overruns in the NIC, drops at the socket, and gaps in the sequence numbers in my program. The first place where the numbers differ is where they are lost. For a direct cable it is almost always the server. To keep the data usable, every packet has a sequence number and a sample timestamp, given when its samples arrive, so the receiver can put it in its place, fill the hole with zeros and keep a list of holes. Then a long FFT loses a little power instead of its phase."
+  weak: "Proposing TCP or retransmission. At 80 Gb/s the FPGA would have to keep everything until it is confirmed. And joining the samples around a hole without a word: that damages far more than the missing packet."
+  follow: "All five counters say zero lost, and the spectrum is still wrong. What now?"
+  lesson: c230-wideband-datapaths/100gbe
+- id: c230-ask-bringup
+  level: senior
+  question: "You have a new FPGA design, a new server and a new 100 Gb/s link, and no packets arrive. How do you go about it?"
+  answer: "I would rather not start there. I bring up one unknown at a time: my receiver against a sender on the same machine, then the server and its settings, then the link with a bitstream that is known to work, and my own design last. If I am already in that situation, I split it in the middle: does the card see a link, and do its own counters move? No link means FEC, optics or the transceiver. A link and no packets means the transmitter or the address. Packets in the card and none in my program means the MTU, the port or the firewall. I write down the packet rate I expect before I look."
+  weak: "A list of things that could be wrong, in no order. The interviewer wants to see you halve the problem with each step."
+  follow: "The card counts exactly half the packets you expect, without errors. What do you think of first?"
+  lesson: c230-wideband-datapaths/lab-stream-a-band

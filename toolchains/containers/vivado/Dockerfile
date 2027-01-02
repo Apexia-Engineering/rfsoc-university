@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # SPDX-FileCopyrightText: 2026 Apexia LLC
 # SPDX-License-Identifier: MIT
 #
@@ -5,7 +6,7 @@
 # AMD's installer cannot be redistributed, so this image is built locally or on
 # the licensed CI runner, never published. See README.md in this folder.
 #
-#   docker build \
+#   DOCKER_BUILDKIT=1 docker build \
 #     --build-arg INSTALLER=FPGAs_AdaptiveSoCs_Unified_SDI_2026.1_XXXX.tar \
 #     -t rfsocu-vivado:2026.1 toolchains/containers/vivado
 #   docker run --rm -it -e XILINXD_LICENSE_FILE=2100@license-server \
@@ -37,13 +38,15 @@ ENV LANG=en_US.UTF-8
 # families to Zynq UltraScale+ (MPSoC and RFSoC). Regenerate it for a new release:
 #   ./xsetup -b ConfigGen
 # and check the EULA names `xsetup --help` asks for before changing --agree.
-COPY ${INSTALLER} /tmp/installer.tar
+# The installer is mounted, not copied: a COPY would leave its whole size in the image
+# even after a later rm.
 COPY install_config.txt /tmp/install_config.txt
-RUN mkdir /tmp/inst \
- && tar -xf /tmp/installer.tar -C /tmp/inst --strip-components=1 \
+RUN --mount=type=bind,source=${INSTALLER},target=/mnt/installer.tar \
+    mkdir /tmp/inst \
+ && tar -xf /mnt/installer.tar -C /tmp/inst --strip-components=1 \
  && /tmp/inst/xsetup --agree XilinxEULA,3rdPartyEULA --batch Install \
       --config /tmp/install_config.txt --location ${INSTALL_ROOT} \
- && rm -rf /tmp/inst /tmp/installer.tar
+ && rm -rf /tmp/inst
 
 # From 2026.1 Vivado will not launch without a license file. Pass one at run
 # time (XILINXD_LICENSE_FILE=port@server or a mounted .lic); never bake it in.

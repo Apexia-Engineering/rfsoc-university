@@ -1,0 +1,280 @@
+---
+title: "Board files for the RFSoC 4x2, ZCU208 and ZCU216"
+sidebar_label: "7. Board files"
+sidebar_position: 7
+description: Install the board files for three RFSoC boards, learn exactly what they tell Vivado, and check them against the real chip, down to the speed grade.
+tools: [vivado, python]
+weight: useful
+matters: A board file decides which chip your timing report is about, and nothing in Vivado will ever tell you that it describes the wrong one.
+engineer_review: pending
+tool_check: pending
+image: /img/social/s2.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import audit from '!!raw-loader!./labs/board-audit/board_audit.py';
+
+By the end of this module Vivado knows your board, and you know what it knows: the chip, the pins and the processor settings. You can check any board file against the real chip in a minute.
+
+**You need:** [Vivado with the RFSoC family installed](./03-unified-installer.mdx) for the steps in the tool. The audit in this module needs only Python.
+
+## What a board file is, and is not
+
+A <Term>board file</Term> is a folder with three XML files:
+
+| File | What it holds |
+| --- | --- |
+| `board.xml` | The name, the chip, and the list of connectors and LEDs |
+| `part0_pins.xml` | Which pin of the chip each signal goes to, and its voltage standard |
+| `preset.xml` | The settings of the processor: memory type, clocks, and which pins it uses |
+
+It saves work. Without it you would type a few hundred processor settings by hand, and one wrong memory setting means that Linux never starts.
+
+It is also just a **claim that somebody typed**. Vivado never compares it with your board. If the file is wrong, every tool after it is wrong in the same way, and with a straight face.
+
+## Names and where to get them
+
+A `board_part` has four parts: vendor, board, component, and version of the file.
+
+| Board | `board_part` | Chip in the file | Where it comes from |
+| --- | --- | --- | --- |
+| RFSoC 4x2 | `realdigital.org:rfsoc4x2:part0:1.0` | `xczu48dr-ffvg1517-2-e` | Real Digital, by hand |
+| ZCU208 | `xilinx.com:zcu208:part0:2.0` and `:3.0` | `xczu48dr-fsvg1517-2-e` | Vivado Store |
+| ZCU216 | `xilinx.com:zcu216:part0:2.0` and `:3.0` | `xczu49dr-ffvf1760-2-e` | Vivado Store |
+
+Two things to see here. The RFSoC 4x2 and the ZCU208 carry the same device in two packages, `ffvg` and `fsvg`, that share one pinout: AMD calls packages with the same last letter and number, here G1517, footprint compatible. So pin AR11 exists on both, **and the two boards wire it to different things**. A constraints file for one is accepted without a word for the other. And AMD's boards have two versions of the file. Most published designs name version 2.0, and a script that asks for 2.0 fails if only 3.0 is installed. Install both.
+
+### ZCU208 and ZCU216: the Vivado Store
+
+Open **Tools > Vivado Store > Boards**, search for the board, and click **Install**. Vivado downloads it to `~/.Xilinx/Vivado/2026.1/xhub/board_store/`.
+
+### RFSoC 4x2: by hand
+
+The RFSoC 4x2 is not in the store for 2026.1. Get the files from Real Digital's repository and tell Vivado where they are:
+
+```bash
+mkdir -p ~/board_files
+git clone --depth 1 https://github.com/RealDigitalOrg/RFSoC4x2-BSP.git ~/RFSoC4x2-BSP
+cp -r ~/RFSoC4x2-BSP/board_files/rfsoc4x2 ~/board_files/
+```
+
+Then put this line into `~/.Xilinx/Vivado/Vivado_init.tcl`. Create the file if it does not exist. Vivado runs it at every start, for every version:
+
+```tcl
+set_param board.repoPaths [list "$::env(HOME)/board_files"]
+```
+
+The path is the folder **above** `rfsoc4x2`. In the graphical interface the same setting is under **Tools > Settings > Vivado Store > Board Repository**. Restart Vivado and ask:
+
+```tcl
+get_board_parts *rfsoc4x2*
+get_board_parts *zcu2*
+```
+
+<GutCheck
+  id="s2-gut-board-not-found"
+  title="No such board"
+  ask="On a fresh installation the first command answers with nothing at all, and the second lists the ZCU208 and the ZCU216. Your colleague says: 'The installation is fine.' Do you believe that?"
+  call="believe"
+  callWhy={{check: "You could check, but both answers are what a healthy fresh installation gives once the two AMD boards were added.", wrong: "An empty list is an answer. It means that no board file matched, and you have not added that one yet."}}
+  reasons={[
+    "The RFSoC 4x2 is not in AMD's store, so it only shows up after you add Real Digital's files by hand",
+    {text: "The RFSoC family is missing", why: "Then the ZCU208 would be missing too. It carries the same device."},
+    {text: "The license does not cover the board", why: "A license covers chips and releases. It has nothing to do with boards."},
+  ]}
+  reason={0}
+  tell="An empty reply is not an error. Ask what the tool could possibly know: it lists the files it found. If a path is missing from board.repoPaths, or points one folder too deep, you get exactly this silence."
+>
+
+```text
+Vivado% get_board_parts *rfsoc4x2*
+Vivado% get_board_parts *zcu2*
+xilinx.com:zcu208:part0:3.0 xilinx.com:zcu216:part0:3.0
+```
+
+</GutCheck>
+
+## Audit the file before you trust it
+
+The lab's script reads a board file and compares it with the ordering code of the real chip. For the RFSoC 4x2, AMD's product page gives **XCZU48DR-2FFVG1517E**.
+
+```bash
+cd ~/rfsoc-university/courses/s2-vivado-vitis/labs/board-audit
+python3 board_audit.py ~/board_files/rfsoc4x2/1.0 --silicon XCZU48DR-2FFVG1517E
+```
+
+```text
+board_part  realdigital.org:rfsoc4x2:part0:1.0
+part        xczu48dr-ffvg1517-2-e
+interfaces  ps8_fixedio, reset, dip_switches_4bits, led_4bits, push_buttons_5bits, rgbled0, rgbled1, pmod0, pmod1, pmod01
+pins        42
+the board file and the chip agree
+```
+
+The two codes are written differently and mean the same. AMD's ordering code puts the speed grade **before** the package, and Vivado puts it **after**:
+
+| | Device | Package | Speed grade | Temperature |
+| --- | --- | --- | --- | --- |
+| Ordering code `XCZU48DR-2FFVG1517E` | XCZU48DR | FFVG1517 | 2 | E |
+| Vivado part `xczu48dr-ffvg1517-2-e` | xczu48dr | ffvg1517 | 2 | e |
+
+### Why the speed grade deserves a check
+
+AMD sorts finished chips by how fast they are. The <Term>speed grade</Term> is the digit, and **-2 is faster than -1**. Vivado takes every delay in its timing report from the grade in your project. If the project says -2 and the chip is a -1, the bitstream loads without complaint, because the IDCODE does not contain the grade. The report says that everything is met, for a chip you do not have.
+
+How big would the error be? AMD's data sheet allows 775 MHz on the clock network of a -2 and 667 MHz on a -1, a ratio of 1.16. Logic does not scale by exactly the same factor, but it is a fair first guess.
+
+<NumericAnswer
+  id="s2-grade-scaling"
+  title="Met, for somebody else's chip"
+  prompt="A path takes 3.00 ns in a -2 part. The clock is 307.2 MHz, a period of 3.255 ns. You load the same bitstream into a board with a -1. If that part is slower by the factor 775/667, how long does the path take there, in ns?"
+  answer={3.49}
+  tolerance={0.02}
+  unit="ns"
+  traps={[
+    {value: 2.58, why: "You divided by the ratio. A slower chip takes longer, so the time goes up."},
+    {value: 3.255, why: "That is the time available, not the time the path needs."},
+  ]}
+  explain="3.00 × 775 / 667 = 3.49 ns. In the -2 report this path has 0.255 ns to spare. In the -1 it would be 0.23 ns too late."
+/>
+
+<Limits id="s2-grade-margin" />
+
+### When two documents disagree
+
+Sooner or later two documents about one board will disagree, and this board has a fine example. Its published schematic names a -1 on every page that shows the chip. So does its parts list. The board files, the build scripts and AMD's page all say -2.
+
+<GutCheck
+  id="s2-gut-two-documents"
+  title="Two documents, one chip"
+  ask="A colleague wants to change every project for the RFSoC 4x2 to a -1. 'The schematic is what the board was built from, so it is right.' Here is what he has collected. Do you believe him?"
+  call="wrong"
+  callWhy={{believe: "A schematic shows what somebody planned, and this one says Prototype in its title block. Look at the last two rows together.", check: "Reading the package would settle it, and is always worth doing. But there is already a fact here that only fits one of the two."}}
+  reasons={[
+    "The board is sold with a 9.85 GSPS RF-DAC, and the data sheet allows that rate only in a -2. A -1 stops at 8.92",
+    {text: "Two votes for -2 against one for -1", why: "The board file may simply have been copied from somewhere. Counting documents proves little when they copy each other."},
+    {text: "AMD's web page is always right", why: "Web pages contain mistakes too. What makes this one convincing is that the number fits."},
+  ]}
+  reason={0}
+  tell="Do not count documents. Look for a property that only one answer allows, as the DAC rate does here. Then look at the chip: the marking on the package beats every document. And read a drawing's title block before you lean on it. This one still says Prototype, next to a date three years after its copyright line."
+>
+
+| Source | What it says |
+| --- | --- |
+| Real Digital's schematic, copyright 2021, dated May 2024, marked "Prototype" | XCZU48DR-**1**FFVG1517E |
+| Real Digital's board file | `xczu48dr-ffvg1517-2-e` |
+| AMD's product page, December 2026 | XCZU48DR-**2**FFVG1517E |
+| AMD's product page, RF-DAC rate | 9.85 GSPS |
+| AMD DS926, fastest RF-DAC rate without clock forwarding | 9.85 GSPS for -2E, **8.92 GSPS for -1E** |
+
+</GutCheck>
+
+So build for `xczu48dr-ffvg1517-2-e`, as the board file, PYNQ and the CASPER tools do. If the marking on your own chip says something else, believe the marking.
+
+<GutCheck
+  id="s2-gut-met-for-minus-two"
+  title="Timing is met"
+  ask="A lab builds its own board with the same device, and its parts list says XCZU48DR-1FFVG1517E. The project was copied from one for the RFSoC 4x2. The designer shows you these lines and wants to release. Do you believe that it is safe on this board?"
+  call="wrong"
+  callWhy={{believe: "The slack is positive. Now read the other line: positive for which chip?", check: "Both facts you need are on the table. The report is for a -2, this board has a -1, and the margin is a tenth of a nanosecond."}}
+  reasons={[
+    "The report is for a -2 chip, and 0.11 ns is far less than the roughly 0.45 ns that a -1 may need at this clock",
+    {text: "A slack of 0.11 ns is always too small", why: "For the right part, any positive slack is enough. The tool has already counted the worst temperature and voltage."},
+    {text: "Hold slack is smaller than setup slack", why: "Hold slack is nearly always a few hundredths of a nanosecond. That is normal."},
+  ]}
+  reason={0}
+  tell="Read the part before you read the slack. This build may even work on the bench, because most chips are better than their grade promises. It is the unit that fails in a warm rack, months later, that costs you. Change one line, build again, and you know."
+>
+
+An example of the three lines that matter in a timing report:
+
+```text
+| Device       : xczu48dr-ffvg1517
+| Speed File   : -2
+WNS 0.110 ns   WHS 0.014 ns   clock 3.255 ns
+```
+
+</GutCheck>
+
+Ask one question about every project you inherit: does the part in the build script match the chip on the board?<FieldNote>It takes a minute, and it is one of the few checks where a wrong answer changes everything that comes after. Ask it again when a board gets a new revision: parts are swapped for what is in stock.</FieldNote>
+
+### The pins
+
+`--pins` lists all 42. Three things are worth knowing:
+
+- **There is no clock among them.** The board's 100 MHz clock is not in the file, so you have to write that constraint yourself. People who rely on the board file alone wonder why their design has no clock.
+- **One button appears twice.** Pin `AN12` is in the `reset` interface and is also the fifth push button. Use one of the two. As a reset it is **active low**, and the other buttons are active high.
+- **Every pin there is `LVCMOS18`**, the Pmod connectors too, and a Pmod module works at 3.3 V. Is that a fault? The board file cannot tell you, and the schematic can: three level translators (NVT2008) sit between the chip and the connector, with a 1.15 kΩ resistor to 3.3 V on each module-side wire. So ordinary 3.3 V modules are fine, an open input reads high, and a module has to sink about 3 mA to pull a wire low. Always look for that chip before you connect 3.3 V to an `LVCMOS18` pin. On a board without one, you can damage the input.
+
+### The processor settings
+
+Real Digital publishes this board file in two places, its Git repository and a ZIP on its website. Both say version 1.0. They are not the same: the number of row address bits of the processor's memory is **16** in one and **17** in the other. The memory chip on the board's parts list, an 8 Gbit part with a 16-bit bus, has 16. PYNQ's own base design uses 17.
+
+Do not worry about which one is right today. Learn the habit: **a version number in a file is also just a claim.** Keep the board file you built with in your own repository, next to the script that uses it.
+
+<Quiz
+  id="s2-board-file-facts"
+  title="What does the board file do?"
+  questions={[
+    {
+      prompt: "You delete the line for LED 2 from your copy of the board file. What changes on the real board?",
+      choices: [
+        {text: "LED 2 stops working", why: "The board has not changed. Only Vivado's knowledge of it has."},
+        "Nothing. Vivado no longer offers that LED as an interface, and you can still use the pin with your own constraint",
+        {text: "Vivado reports an error at the next build", why: "It has no way to know that something is missing."},
+      ],
+      answer: 1,
+      explain: "A board file is a convenience for the tool. Your design works from pins and constraints, whoever wrote them.",
+    },
+    {
+      prompt: "A script stops because it cannot find `xilinx.com:zcu208:part0:2.0`. The ZCU208 is installed. What is the likely cause?",
+      choices: [
+        "Only version 3.0 of the board file is installed, and the script names 2.0",
+        {text: "The ZCU208 is not supported by this Vivado", why: "It is. The board is in the store for 2026.1."},
+        {text: "The chip's family is missing", why: "Then it would complain about the part and not about the board."},
+      ],
+      answer: 0,
+      explain: "The version is part of the name. Install 2.0 next to 3.0. Changing the script also works, but then you no longer build what its author built.",
+    },
+  ]}
+/>
+
+<Ask id="s2-ask-speed-grade" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/board-audit`.
+- [ ] `get_board_parts *rfsoc4x2*` prints `realdigital.org:rfsoc4x2:part0:1.0`.
+- [ ] You ran the audit on your own copy, and it agrees with the chip. If you can see the marking on the package, you compared that too.
+- [ ] Your copy of the board files is in your own repository.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `get_board_parts` prints nothing for your board | The path is one folder too deep, or Vivado was not restarted | The path ends above `rfsoc4x2`, not in it |
+| The path is right and is ignored | `Vivado_init.tcl` is in the wrong place, or another one, for this version or in the installation, sets it again | `puts [get_param board.repoPaths]` shows what Vivado has |
+| The store does not load | A proxy, or no network | Clone AMD's XilinxBoardStore repository and add its path by hand |
+| The board appears twice | An old copy in the store folder and a new one in your path | Remove one, and keep the one in your repository |
+| The part is missing although the board shows up | The RFSoC family is not installed, or the license tier hides it | [Module 3](./03-unified-installer.mdx), then [module 4](./04-licensing.mdx) |
+
+<details>
+<summary>The lab: <code>labs/board-audit/board_audit.py</code></summary>
+
+<CodeBlock language="python" title="labs/board-audit/board_audit.py">{audit}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- A board file is a claim about a board. Vivado believes it and never checks it.
+- The RFSoC 4x2 carries an XCZU48DR-2FFVG1517E, and its board file agrees. Its schematic does not.
+- A bitstream for the wrong speed grade loads without a word. Only the timing report's header tells you.
+- When documents disagree, look for a fact that fits only one of them, and then at the chip itself.
+- Read the part before you read the slack.
+- Keep the board file you built with in version control.
+
+<Sources
+  from={{}}
+  note={<>Real Digital, <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a> (board files), and the schematic, parts list and manual on its <a href="https://www.realdigital.org/hardware/rfsoc-4x2">RFSoC 4x2 page</a>. AMD, <a href="https://www.amd.com/en/corporate/university-program/aup-boards/rfsoc4x2.html">RFSoC 4x2 product page</a> (the part number and the converter rates). AMD, <a href="https://github.com/Xilinx/XilinxBoardStore/tree/2026.1">XilinxBoardStore</a>, branch 2026.1 (names, versions, and that the RFSoC 4x2 is not in it). AMD UG895, <a href="https://docs.amd.com/r/2026.1-English/ug895-vivado-system-level-design-entry">System-Level Design Entry</a> (board repositories, <code>board.repoPaths</code>). AMD UG894, <a href="https://docs.amd.com/r/2026.1-English/ug894-vivado-tcl-scripting">Using Tcl Scripting</a> (<code>Vivado_init.tcl</code>). AMD DS926, <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DC and AC Switching Characteristics</a> (clock buffer and RF-DAC limits by speed grade). The audit's output is from running it on the repository's files.</>}
+/>

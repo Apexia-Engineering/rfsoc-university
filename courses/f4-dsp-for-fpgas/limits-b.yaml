@@ -1,0 +1,96 @@
+# Left and right limits for F4 modules 7 to 11.
+- id: f4-image-rejection
+  quantity: Image rejection of an analog I/Q receiver, before correction
+  context: one tone well above the noise, two analog mixers and two ADCs, no digital I/Q correction
+  unit: dB
+  zones:
+    - {upto: 20, verdict: wrong, says: "More error than part tolerances make: it takes 1.6 dB or 11 degrees. Look for a late rail, a missing connection or a gain set on one rail only."}
+    - {upto: 45, verdict: normal, says: "What about 0.1 to 1 dB and half a degree to 5 degrees of mismatch gives. Plan a digital correction if you need more."}
+    - {upto: 65, verdict: check, says: "Needs the two paths matched to a few hundredths of a dB and a few tenths of a degree. Believe it only after a correction, near the frequency and temperature it was trained at."}
+    - {verdict: wrong, says: "No uncorrected analog pair does this. The image is probably hidden in the noise, or you are looking at the wrong side of the spectrum."}
+  basis: rule-of-thumb
+  why: The boundaries are the formula 20 log10 of 2 / sqrt(e^2 + p^2), with e the gain error as a fraction and p the phase error in radians, evaluated at the mismatch that ordinary analog parts have. The zones assume that mismatch, so a well-trimmed part can sit one zone higher.
+  lesson: f4-dsp-for-fpgas/complex-mixers
+- id: f4-digital-image
+  quantity: Image of a tone in an all-digital mixer
+  context: real or complex samples of 16 bits or more, strong tone, NCO with at least 12 phase bits into its sine table
+  unit: dBc
+  zones:
+    - {upto: -90, verdict: normal, says: "Only rounding is left. This is what correct arithmetic looks like."}
+    - {upto: -70, verdict: check, says: "In reach of an NCO with a 12 to 15 bit table address: 6 dB per bit. Work out the spur your table gives and see whether it lands here. Behind an RF-ADC with the NCO at fs/4, the converter's own interleaving image lands on the same frequency: move the NCO, and if the line is no longer at minus the tone, it is that one."}
+    - {verdict: wrong, says: "Arithmetic cannot make this. One rail is scaled, rounded or delayed differently, or sine and cosine are not a quarter turn apart."}
+  basis: arithmetic
+  why: Both rails are computed from the same numbers, so their only honest differences are rounding, under -90 dBc at 16 bits, and the truncated phase of the NCO, about 6 dB down per phase bit.
+  lesson: f4-dsp-for-fpgas/complex-mixers
+- id: f4-rounding-rms
+  quantity: RMS error of one rounding, model against exact sum
+  context: a busy signal, error measured in units of the output's last bit, one rounding to nearest
+  unit: LSB rms
+  zones:
+    - {upto: 0.2, verdict: check, says: "Less than one rounding leaves. The signal may be zero most of the time, or repeat after a few samples, or the two things you compare are the same."}
+    - {upto: 0.32, verdict: normal, says: "One rounding to the nearest step. The mean should be 0 and the largest error 0.5."}
+    - {upto: 0.65, verdict: check, says: "Look at the mean. Near -0.5 the bits are cut and not rounded, which reads 0.58 when the mean is counted in. With a mean of 0 there are two or more roundings in the chain."}
+    - {verdict: wrong, says: "More than a few roundings can explain. Look for a wrong shift, a wrong coefficient or a delay between the two signals."}
+  basis: arithmetic
+  why: An error spread evenly over one step has an RMS of 1/sqrt(12) = 0.289 of a step. Cutting has the same spread around -0.5, which is sqrt(0.289^2 + 0.5^2) = 0.577 in all. Independent roundings of the same size add as squares, so two give 0.41 and four give 0.58.
+  lesson: f4-dsp-for-fpgas/filter-design
+- id: f4-multiplier-busy
+  quantity: How busy a shared multiplier is
+  context: products per second divided by clock rate times multipliers, for a stage fed by a converter that cannot wait
+  unit: "%"
+  zones:
+    - {upto: 50, verdict: check, says: "Half the multiplier's time is unused. Share it between two rails or channels, or ask whether the clock must be this fast."}
+    - {upto: 95, verdict: normal, says: "It keeps up, with room for a pause or two."}
+    - {upto: 100.01, verdict: check, says: "It keeps up only if results are never asked for closer together than planned. Prove that from the block in front."}
+    - {verdict: wrong, says: "It cannot keep up. Data is lost at a steady rate, and no FIFO helps. Add a multiplier, raise the clock or decimate earlier."}
+  basis: arithmetic
+  why: A multiplier makes at most one product per clock. Above 100 % the work arrives faster than it can be done, for ever.
+  lesson: f4-dsp-for-fpgas/pipelining
+- id: f4-latency-error
+  quantity: Measured latency minus the latency you counted
+  context: simulation or logic analyzer, one clock domain, pipeline registers plus group delay counted by hand
+  unit: clocks
+  zones:
+    - {upto: -0.5, verdict: wrong, says: "Nothing is faster than its registers. The valid bit or the trigger is ahead of the data, or you counted a register that is not there."}
+    - {upto: 0.5, verdict: normal, says: "You know your design."}
+    - {upto: 4.5, verdict: check, says: "A few registers you did not count: an input register, a memory's output register, a register in the wrapper. Find each one by name."}
+    - {verdict: wrong, says: "Too much for forgotten registers. Did you leave out the filter's group delay, convert between two rates, or start the count at the wrong sample?"}
+  basis: arithmetic
+  why: Latency in one clock domain is an exact count. Any difference has a cause you can name. Across clock domains or through a FIFO it may vary by a few clocks, and this limit does not apply.
+  lesson: f4-dsp-for-fpgas/pipelining
+- id: f4-lane-line
+  quantity: Line exactly one fabric clock away from a test tone
+  context: 4 to 16 samples per clock, complex tone at a tenth of the sample rate or more above 0 Hz and not at a multiple of the fabric clock
+  unit: dBc
+  zones:
+    - {upto: -80, verdict: normal, says: "Nothing but rounding. The lanes are in order."}
+    - {upto: -40, verdict: check, says: "Too strong for rounding and too weak for swapped lanes. Look for a lane that is rounded or scaled differently, or for the converter's own interleaving images."}
+    - {verdict: wrong, says: "Lanes swapped, reversed or late. Send a ramp and read the lanes one by one."}
+  basis: simulated
+  why: Swapping one neighbouring pair makes lines of -11 dB with 4 lanes, -16 dB with 8 and -22 dB with 16 for a tone at a tenth of the sample rate, and more above it. ssr.py in the lab computes them for any order.
+  lesson: f4-dsp-for-fpgas/super-sample-rate
+- id: f4-ddc-tone-level
+  quantity: DDC output level minus input level, real tone in, complex out
+  context: tone inside the passband and on an FFT bin, both levels in dBFS, no gain stage in the chain
+  unit: dB
+  zones:
+    - {upto: -6.2, verdict: check, says: "Lower than one half. The tone may sit between FFT bins, which costs up to 1.4 dB with a Hann window, or outside the passband."}
+    - {upto: -5.8, verdict: normal, says: "One of the two halves of a real tone, as it should be."}
+    - {upto: -0.5, verdict: wrong, says: "No exact cause gives this. At -3 dB somebody compared a power with an amplitude. Otherwise look for a wrong shift or a filter gain that is not 1."}
+    - {upto: 0.5, verdict: check, says: "There is a gain of 2 somewhere. Many designs add one on purpose. Find it, and check that the output saturates and does not wrap."}
+    - {verdict: wrong, says: "A mixer and a filter with a gain of 1 cannot make a signal larger. Look for a shift that is one short."}
+  basis: arithmetic
+  why: cos = (e^jx + e^-jx) / 2, so each half has half the amplitude, 20 log10(0.5) = -6.02 dB. The passband ripple of this design adds at most 0.08 dB.
+  lesson: f4-dsp-for-fpgas/capstone-ddc
+- id: f4-ddc-snr-gain
+  quantity: SNR improvement of a DDC that decimates by 16
+  context: real input with white noise, SNR at the input over the whole first Nyquist zone, 80 % of the output band kept flat
+  unit: dB
+  zones:
+    - {upto: 8.5, verdict: check, says: "Less than the bandwidth gives. Output rounding, an alias or a spur is adding to the noise, or the input noise is not white."}
+    - {upto: 10.05, verdict: normal, says: "The ratio of the real bandwidth to the filter's noise bandwidth."}
+    - {upto: 12.1, verdict: wrong, says: "Near 12 dB somebody used 10 log10(16) and forgot that a real tone loses half its power. Check how both SNRs were computed."}
+    - {verdict: wrong, says: "More than any filter can do that keeps this band. The noise is being measured over less than the whole output band."}
+  basis: arithmetic
+  why: A filter that is flat over 80 % of the output band has a noise bandwidth of at least 1/20 of the input rate, and a real input has half its rate as bandwidth, so the gain is at most 10 log10(10) = 10 dB. If the noise bandwidth equals the whole output band it is 10 log10(8) = 9.0 dB.
+  lesson: f4-dsp-for-fpgas/capstone-ddc

@@ -1,0 +1,57 @@
+# Interview questions for F6 modules 1 to 8.
+- id: f6-ask-flow
+  level: new-grad
+  question: Walk me through what happens between your VHDL or Verilog and a working FPGA. What can go wrong at each step?
+  answer: "Elaboration fills in parameters and connects instances, and catches width and wiring mistakes. Synthesis maps the code to LUTs, flip-flops, block RAM and DSP slices, and this is where a latch or a removed block shows up. Placement gives each cell a position and routing connects them, and crowding or long distances show up there as negative slack. Then you check setup, hold, unconstrained paths and the design rules before you generate the bitstream. At each step I look at the messages and at one number I predicted beforehand, such as the register count after synthesis."
+  weak: "It lists tool buttons: run synthesis, run implementation, generate bitstream. It does not say what each step decides, or what you look at before you go on."
+  follow: "Timing met after synthesis and failed after routing. What changed, and what do you look at first?"
+  lesson: f6-fpga-engineering/tool-flow
+- id: f6-ask-constraints
+  level: new-grad
+  question: What happens if you build an FPGA design and forget to constrain the clock?
+  answer: "The build succeeds and the timing report shows no failures, because no path has a requirement. The registers are listed as having no clock, the unconstrained endpoints are not zero, and WNS has no value. The tools also had no reason to keep paths short, so the design may fail on the board, often only when it is warm or at low voltage. I check for zero registers without a clock before I read any slack number, and I compare the clock table with the board's frequencies."
+  weak: "It says 'timing will fail' or 'Vivado gives an error'. Neither happens, and not knowing that is exactly the danger."
+  follow: "How would you find out whether an inherited project has unconstrained clocks, without reading its HDL?"
+  lesson: f6-fpga-engineering/top-level-and-constraints
+- id: f6-ask-sim-vs-hw
+  level: engineer
+  question: Your design passes every simulation and fails on the board. What do you suspect, and in what order?
+  answer: "First the things RTL simulation cannot see: unconstrained paths, so I check the timing report for registers without a clock and for failing slack, then clock domain crossings without a synchronizer. Then code that synthesis reads differently, which shows up as latch and sensitivity-list warnings, and which I confirm by running the same testbench on the post-synthesis netlist. Then the boundary: wrong pins, wrong clock frequency, reset polarity, and inputs that the testbench drives more politely than the real world does. If all that is clean, I put an ILA on the last point where the data was still right."
+  weak: "It goes straight to the oscilloscope or the ILA, or blames the tools. It does not separate what simulation can prove from what it cannot."
+  follow: "The post-synthesis simulation also passes. What does that rule out, and what does it leave?"
+  lesson: f6-fpga-engineering/simulation-in-vivado
+- id: f6-ask-pipeline
+  level: new-grad
+  question: A path fails timing by 0.5 ns at 300 MHz. What does adding a pipeline register do, and when can you not add one?
+  answer: "It splits the logic between two clock periods, so each part is shorter and the clock can be met. Latency goes up by one clock and throughput stays at one result per clock. Everything that travels with the data, such as the valid bit and frame markers, needs the same extra register. I cannot add one inside a feedback loop, such as an accumulator or a state machine, because the next result needs this one. There I have to make the loop simpler, compute part of it a clock earlier, or interleave several channels. A wide accumulator is the one special case: I can cut its carry chain and run the upper half a clock behind the lower."
+  weak: "It says pipelining makes the design faster without separating latency from throughput, or it forgets that the control signals must be delayed too."
+  follow: "After your change the results are right but the first two outputs are garbage. What did you forget?"
+  lesson: f6-fpga-engineering/rtl-paradigm
+- id: f6-ask-clock-enable
+  level: new-grad
+  question: Part of your design needs to run at one sixteenth of the clock rate. How do you do it, and why not divide the clock with a counter?
+  answer: "I keep one clock and use a clock enable: a counter on the main clock makes a signal that is high for one clock in 16, and the slow registers load only then. A clock made by a counter leaves the dedicated clock network, so its delay and skew depend on placement, paths between it and the main clock are hard to time, and the tool does not treat it as a clock unless I constrain it. If I really need a slower clock network, for power, I use an MMCM output or a BUFGCE_DIV, which are made for it."
+  weak: "It says 'use an MMCM' for everything, or says dividers are bad without saying why: unknown skew and an unconstrained clock."
+  follow: "The logic between two of those enabled registers takes 20 ns. Is that a timing failure? What do you have to tell the tool?"
+  lesson: f6-fpga-engineering/fpga-clocks
+- id: f6-ask-ip
+  level: engineer
+  question: You have to integrate a vendor FFT core you have never used. How do you make sure it really works in your design?
+  answer: "I write down what the data sheet promises: latency, scaling, output order, number format, reset level, and how it handles back pressure. Then I build a small testbench around the core alone with a tone, an impulse and full-scale noise, compare with NumPy, and measure the latency instead of believing it. In the design I derive the delay of my valid and frame bits from the core's own configuration. I keep the configuration as a script in version control, and I check after implementation that the core was built for the real clock frequency and is not on an evaluation license."
+  weak: "It says 'simulate it' without saying against what, or trusts the wizard's summary for latency and scaling."
+  follow: "The spectrum is right but every bin is 6 dB low. What do you suspect?"
+  lesson: f6-fpga-engineering/ip-and-wizards
+- id: f6-ask-utilization
+  level: engineer
+  question: After a small code change, the synthesis report shows 30 % fewer registers than yesterday. Good news?
+  answer: "Not until I know why. I compare with the budget I wrote for the design, then look at which block lost them, using a hierarchical utilization report. The usual causes are an output that is no longer connected, so the logic behind it was removed, a signal that became constant, for example an enable tied low, or a width that shrank. The log shows it as unused elements being removed or nets without a driver. Real savings also happen, such as a shift register that moved into LUTs after a reset was removed, and then the LUT-as-memory count goes up by a matching amount."
+  weak: "It accepts the saving as optimization, or looks only at the percentages."
+  follow: "Simulation still passes. How can that be?"
+  lesson: f6-fpga-engineering/synthesis-and-anatomy
+- id: f6-ask-negative-slack
+  level: new-grad
+  question: Your build finishes with WNS at −3 ns. Talk me through the next ten minutes.
+  answer: "I do not touch the code yet. I check that the report is for the right part and after routing, and that all clocks are there with the right periods. Then I open the worst path and read the requirement. If it is a tiny number between two clocks, the clocks are unrelated and being compared, so I look for the synchronizer and then the missing constraint. If it is a full period, I read the logic levels: with 20 levels, it is structure, such as a loop that became a chain, and I pipeline it. With few levels and long wires I look at fan-out and placement. TNS and the failing count tell me whether it is one path or a whole block."
+  weak: "It starts with 'try another implementation strategy' or 'add pipeline registers' before knowing what kind of path fails."
+  follow: "It is a crossing between two unrelated clocks, and there is no synchronizer. Is the constraint alone a fix?"
+  lesson: f6-fpga-engineering/first-timing-analysis

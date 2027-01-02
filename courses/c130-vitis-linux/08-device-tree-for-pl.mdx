@@ -1,0 +1,363 @@
+---
+title: Device tree for PL designs
+sidebar_label: "8. Device tree for PL"
+sidebar_position: 8
+description: Describe the blocks of your PL design to Linux, load the description while the system runs, and tell a driver that never starts from one that waits for the wrong interrupt.
+tools: [python, pytest, petalinux]
+weight: core
+matters: When a PL block does not work under Linux, the first hour goes into the device tree, and people who know four places to look turn that hour into five minutes.
+board_check: pending
+tool_check: pending
+engineer_review: pending
+image: /img/social/c130.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/pl-overlay/dts/pl.dtso';
+import fiveNodes from '!!raw-loader!./labs/uio/qemu/five-nodes.dtsi';
+
+By the end of this module you can write the device tree node for a block in your PL design from the Address Editor and the interrupt wiring, load it into a running Linux as an overlay, and, when a driver does not start, name the broken property from what `/sys` and `/proc` show.
+
+**You need:** `sudo apt install device-tree-compiler` for the lab. [S3 module 3](../s3-petalinux-yocto/03-project-from-xsa.mdx) introduces the <Term>device tree</Term> and the board's own part of it. This module is about the part that describes *your* logic.
+
+## Linux cannot see your design
+
+A PC finds its PCIe cards by asking them. An AXI block has no way to answer such a question, and if the PL is empty, a read from its address may hang the processor. So Linux does not look. It reads the device tree, and believes it.
+
+For each block it needs five facts, and you have all of them on the screen in Vivado:
+
+| Fact | In Vivado | In the node |
+| --- | --- | --- |
+| Which driver? | the kind of IP | <Term>compatible</Term> |
+| Where are the registers, and how many? | Address Editor: offset and range | `reg` |
+| Which interrupt? | the wire to `pl_ps_irq0` or `pl_ps_irq1` | `interrupts` |
+| Which clocks? | the clock pins | `clocks`, `clock-names` |
+| Is it in use? | | `status`, and no `status` means yes |
+
+Here is the capstone's spectrum core, at `0xA0000000` with a range of 64K and its `irq` wired to bit 0 of `pl_ps_irq0`:
+
+```dts
+spectrum_core_0: spectrum@a0000000 {
+	compatible = "generic-uio";
+	linux,uio-name = "spectrum";
+	reg = <0x0 0xa0000000 0x0 0x10000>;
+	interrupt-parent = <&gic>;
+	interrupts = <0 89 4>;
+};
+```
+
+The address and the size take two numbers each, because this bus says `#address-cells = <2>` and `#size-cells = <2>`: high half, then low half. The name behind the `@` is only a name. The kernel takes the address from `reg`.
+
+## The number that is off by 32
+
+`interrupts = <0 89 4>` has three parts: the kind, the number, and how the line behaves.
+
+- **0** means a <Term>shared peripheral interrupt</Term>. Everything from the PL is one. Arm's documents shorten it to SPI, which has nothing to do with the SPI bus.
+- **4** means level-sensitive, active high. **1** is a rising edge.
+- **89** is the number, and it is not the one in the manual.
+
+UG1085 lists `pl_ps_irq0[0]` as interrupt **121**, and that is the number you used on bare metal in [module 5](./05-interrupts-timers-r5f.mdx). That is the ID in the interrupt controller, where the first 32 IDs belong to each processor's private interrupts. The device tree counts shared interrupts from zero. So:
+
+$$
+n_\text{device tree} = n_\text{GIC} - 32
+$$
+
+| Wire | GIC ID | In the device tree |
+| --- | --- | --- |
+| `pl_ps_irq0[0]` to `[7]` | 121 to 128 | 89 to 96 |
+| `pl_ps_irq1[0]` to `[7]` | 136 to 143 | 104 to 111 |
+
+<NumericAnswer
+  id="c130-irq-number"
+  title="The number for the device tree"
+  prompt="Your DMA's interrupt is wired to pl_ps_irq1[2]. Which number do you write in the device tree?"
+  answer={106}
+  tolerance={0}
+  traps={[
+    {value: 138, why: "That is the GIC's ID, 136 + 2. The device tree starts counting at 32."},
+    {value: 91, why: "That is pl_ps_irq0[2]. The second group starts at 136, not at 129: seven numbers between the groups are reserved."},
+    {value: 99, why: "You counted straight on from the first group. There is a gap of seven between them."},
+  ]}
+  explain="136 + 2 = 138, and 138 − 32 = 106."
+/>
+
+Nothing catches this mistake. Both numbers are valid. The driver asks for interrupt 121, gets it, and waits for a wire that nobody drives.
+
+<GutCheck
+  id="c130-gut-irq-153"
+  title="Everything started"
+  call="wrong"
+  callWhy={{
+    believe: "The driver did start. Look at the number next to GIC-0 and ask which wire that is.",
+    check: "The line shows it already: compare the number with the table above.",
+  }}
+  reasons={[
+    "The kernel listens to GIC ID 153, and pl_ps_irq0[0] is 121: somebody wrote the GIC's number into the device tree, and 32 was added again",
+    {text: "A count of 0 is normal before the first run", why: "It would be. But the program has been waiting for a run to finish, so there should be one. And the number is wrong whatever the count is."},
+    {text: "The interrupt is handled by CPU0 only", why: "That is the default, and it is fine."},
+  ]}
+  reason={0}
+  tell="/proc/interrupts shows the GIC's own numbers, so there I expect 121 to 128 or 136 to 143 for anything from the PL. 153 to 160 is the classic: 121 plus 32. Learn those ranges, and this fault takes three seconds."
+>
+
+A PL block's driver loads without a message, `/dev/uio0` exists, and the program that uses it times out. From `/proc/interrupts`:
+
+```text
+           CPU0       CPU1       CPU2       CPU3
+ 53:          0          0          0          0 GIC-0 153 Level     spectrum@a0000000
+```
+
+An example for this page, in the format of the captures below.
+
+</GutCheck>
+
+<GutCheck
+  id="c130-gut-three-numbers"
+  title="Three numbers, one wire"
+  call="believe"
+  callWhy={{
+    check: "Do the one subtraction that this section is about, and two of the three numbers agree.",
+    wrong: "They look different because three parties count in three ways. Which of them counts from 32?",
+  }}
+  reasons={[
+    "36 in the tree and 68 in the GIC are the same wire, 32 apart, and the 20 is only Linux's own running number",
+    {text: "The count of 9 proves that the interrupt works, so the numbers do not matter", why: "The count is good evidence. But the numbers do agree, and you should be able to show it before anything has counted."},
+    {text: "The kernel corrected a wrong number in the device tree", why: "It never does. It adds 32 to whatever you wrote, right or wrong."},
+  ]}
+  reason={0}
+  tell="I read such a line from the middle: GIC-0 68, minus 32 is 36, and that is what the tree says. The number at the very left is handed out at start-up, in the order in which the drivers come. It can be another one after the next boot, so never write it into a program or a report."
+>
+
+A beginner compares the device tree with a running system and finds that nothing matches. A capture from the kernel of the experiment below, where the device is a timer of the processor system:
+
+```text
+interrupts = <0 36 4>;
+
+           CPU0       CPU1
+ 20:          9          0 GIC-0  68 Level     good-timer@ff110000
+```
+
+</GutCheck>
+
+<Limits id="c130-gic-id" />
+
+### Level or edge
+
+The capstone core keeps `irq` high from the end of a run until the next start. That is a <Term>level-sensitive interrupt</Term>, and so are those of AMD's AXI DMA, AXI GPIO and most other IP. Write 4.
+
+If you write 1 instead, it works at first. The controller then remembers only the change from low to high. Say the line goes high again while the handler is still busy, or is high already when the driver starts. Then there is no new edge, and the driver waits for ever. Such a fault appears under load, after hours.
+
+## How a node becomes a driver
+
+Between the text in your file and a working driver there are four steps, and each of them can fail without printing anything:
+
+```mermaid
+flowchart LR
+  A["1. Node<br/>/proc/device-tree"] -->|"status okay, parent is a bus"| B["2. Device<br/>/sys/bus/platform/devices"]
+  B -->|"a loaded driver claims compatible"| C["3. Probe<br/>the driver starts"]
+  C -->|"reg and interrupts are accepted"| D["4. At work<br/>/proc/interrupts counts"]
+```
+
+We tried it. We gave a real kernel five nodes, one good and four with one fault each. It ran on QEMU's model of a Zynq UltraScale+ board, and the nodes point at its timers, because the model has no PL:
+
+<details>
+<summary>The five nodes</summary>
+
+<CodeBlock language="dts" title="labs/uio/qemu/five-nodes.dtsi">{fiveNodes}</CodeBlock>
+
+</details>
+
+This is what the kernel made of them. One line of the log, for the processor's own timer, is cut out:
+
+```text
+== devices on the bus and their drivers
+a0000000.nothing-there -> uio_pdrv_genirq
+ff110000.good-timer -> uio_pdrv_genirq
+ff120000.off-by-32 -> uio_pdrv_genirq
+ff130000.typo ->
+#address-cells          interrupt-parent        ranges
+#size-cells             name                    sleeping@ff140000
+compatible              nothing-there@a0000000  typo@ff130000
+good-timer@ff110000     off-by-32@ff120000
+```
+
+Read it like a detective:
+
+- **`typo`** has `compatible = "generic-uoi"`. It is a device, and no driver has it: the arrow points at nothing. Step 3 failed.
+- **`sleeping`** has `status = "disabled"`. It is in the tree, and there is no device for it at all. Step 2 failed.
+- **`off-by-32`** and **`nothing-there`** have a driver. Steps 1 to 3 are fine, and both are still wrong. Only step 4 shows it.
+
+And the kernel log? Not one line about any of them. **A missing line is the message.** People search the log for an error and find none, and the log has none because, for Linux, nothing went wrong.
+
+<Quiz
+  id="c130-four-steps"
+  title="Which step?"
+  questions={[
+    {
+      prompt: "`ls /proc/device-tree/pl-bus/` shows `dma@a0010000`. `ls /sys/bus/platform/devices/` shows nothing with `a0010000`. What do you check first?",
+      choices: [
+        {text: "Whether the driver is built into the kernel", why: "A device appears there without any driver. It is missing, so the problem is earlier."},
+        "`status` in the node, then whether its parent is a bus that Linux walks through, such as `simple-bus`",
+        {text: "The interrupt number", why: "Nobody has looked at it yet. That happens in the driver's start."},
+      ],
+      answer: 1,
+      explain: "The node is in the tree and was not turned into a device. Linux skips nodes that are switched off, and it only looks inside parents that it knows to be buses.",
+    },
+    {
+      prompt: "The device `a0010000.dma` exists and has no `driver` link. `compatible` is `\"xlnx,axi-dma-7.1\"`. What happened?",
+      choices: [
+        "No driver knows that string. AMD's DMA driver claims `xlnx,axi-dma-1.00.a`",
+        {text: "The DMA is not clocked", why: "Nobody has touched the hardware yet. The match is text against text."},
+        {text: "The overlay was loaded twice", why: "That gives an error when you load it."},
+      ],
+      answer: 0,
+      explain: "AMD's tools write two strings for this IP: the one with the real version, and the old one that the driver knows. If you write nodes by hand, copy the string from the driver's source or its binding, and never from the IP's name.",
+    },
+  ]}
+/>
+
+## Who writes the node
+
+Usually not you. AMD's tools read the XSA and write a node for every block that the processor can reach. For a block of your own, such as a module reference called `spectrum_core`, they write this `compatible` from its name and version:
+
+```dts
+compatible = "xlnx,spectrum-core-1.0";
+```
+
+No driver in any kernel claims that. So you change one property, in the file that is yours, `system-user.dtsi`, and leave the address and the interrupt to the tool that knows them:
+
+```dts
+&spectrum_core_0 {
+	compatible = "generic-uio";
+	linux,uio-name = "spectrum";
+};
+```
+
+Write the whole node by hand only if there is no generator in your flow. The lab prints the two lines that people get wrong:
+
+```bash
+cd courses/c130-vitis-linux/labs/pl-overlay
+python3 pl_check.py --node "pl_ps_irq0[3]" 0xA0040000 256K
+```
+
+```text
+reg = <0x0 0xa0040000 0x0 0x40000>;
+interrupt-parent = <&gic>;
+interrupts = <0 92 4>;      // pl_ps_irq0[3], GIC ID 124, level high
+```
+
+One node needs no driver and must not be changed. The RF data converter's node carries a property called `param-list` with the whole configuration of the IP, and AMD's `rfdc` driver, an ordinary program, looks for a device whose name ends in `usp_rf_data_converter`, or the same with dashes, and reads it from there. That is why a program that used the old bitstream's tree with the new bitstream can report tiles that are not there.
+
+## Overlays: change the tree while Linux runs
+
+Every new bitstream can have new addresses. Rebuilding the boot files and restarting for each one costs ten minutes. A **<Term>device tree overlay</Term>** is a small device tree that is laid over the running one:
+
+```dts
+/dts-v1/;
+/plugin/;
+
+&amba_pl {
+	spectrum_core_0: spectrum@a0000000 { ... };
+};
+```
+
+`/plugin/` says that `&amba_pl` is a label in a tree that is not here. Compile both trees with `-@`, or the labels are thrown away and nothing can be attached:
+
+```bash
+dtc -@ -I dts -O dtb -o pl.dtbo pl.dtso
+fdtoverlay -i base.dtb -o merged.dtb pl.dtbo        # try it on your computer first
+```
+
+On the board, AMD's kernel takes overlays through configfs, and `fpgautil` loads a bitstream and its overlay together:
+
+```bash
+fpgautil -b design.bin -o pl.dtbo
+fpgautil -R                         # takes the overlay out again. The PL keeps running
+```
+
+The order matters, and that is the reason to use the tool. Bitstream first, then the nodes. If the nodes come first, a driver starts and reads registers in an empty PL.<FieldNote>If you take one thing from this page, take this: an AXI read to logic that is not there, not clocked or held in reset may never be answered. The processor core waits, and with it everything else on that core. A board that freezes at the moment a driver loads has usually met an empty PL. So load the bitstream first, and when you swap it, remove the overlay before, so that the drivers let go.</FieldNote>
+
+Two things an overlay cannot do:
+
+- **Reserve memory.** The kernel sets memory aside in its first milliseconds. A `reserved-memory` node that arrives later changes nothing. If you need a fixed buffer, put it into the tree that the board boots with.
+- **Undo a driver that holds on.** A program that has `/dev/uio0` open keeps the device alive. Stop it first.
+
+## The lab: six faults
+
+`design.json` holds what the hardware designer wrote down. `dts/pl.dtso` describes the same three blocks to Linux. It compiles without an error, and six things in it are wrong:
+
+<CodeBlock language="dts" title="labs/pl-overlay/dts/pl.dtso">{starter}</CodeBlock>
+
+Find as many as you can by reading. Then ask the checker, which says what the board would do and not which line to change:
+
+```bash
+make test
+```
+
+```text
+PROBLEM  spectrum_core_0: reg covers 0x1000 bytes of 0x10000. Registers near the base work, and mapping or reading anything beyond fails.
+PROBLEM  axi_dma_0: status is "disabled". No device is created, no driver is asked, and no line is printed.
+```
+
+Two of the six. You are done when it says `PASS`.
+
+<GutCheck
+  id="c130-gut-id-works"
+  title="The ID reads back"
+  call="check"
+  callWhy={{
+    believe: "Two registers out of thousands were tried. Where do the rest live?",
+    wrong: "What he saw is real: the address is right, and the core answers. He has just not looked at the whole window.",
+  }}
+  reasons={[
+    "The ID is at offset 0 and the results start at offset 0x1000, and reg says 0x1000 bytes: the results are outside",
+    {text: "0x53504543 is not a valid ID", why: "It is the capstone's ID, \"SPEC\"."},
+    {text: "The tone should be read before the ID", why: "Order does not matter here."},
+  ]}
+  reason={0}
+  tell="Test both ends of a window, never only the start. The ID proves the base address and nothing else. I read the last register of the last page too. It takes one more line, and it finds a size that is too small, which is the most patient of all device tree faults: it waits until somebody needs the other end."
+>
+
+A colleague tests a new node by hand and reports that the device tree is correct:
+
+```text
+reg = <0x0 0xa0000000 0x0 0x1000>;
+
+ID      (offset 0x0000)   0x53504543
+STATUS  (offset 0x000c)   0x00000002
+```
+
+</GutCheck>
+
+<Ask id="c130-ask-driver-never-probes" />
+
+## Check your work
+
+- [ ] `make test` in `labs/pl-overlay` says `PASS: 3 blocks`.
+- [ ] You can turn `pl_ps_irq1[5]` into a number without looking at the table. (136 + 5 − 32 = 109.)
+- [ ] For a driver that does not start, you can name the four places to look, in order.
+- [ ] On a board: the node is in `/proc/device-tree`, the device has a `driver` link, and `/proc/interrupts` shows a GIC number between 121 and 143.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Nothing at all, no line in the log | The node is disabled, missing, or no driver claims its `compatible` | Walk the four steps from the left |
+| `/proc/interrupts` shows a GIC number of 153 or more | The GIC's ID was written into the device tree | Subtract 32 |
+| The driver works for hours and then hangs | The interrupt is declared as an edge, and the block drives a level | Write 4 |
+| `fdtoverlay` cannot find a label, or the kernel refuses the overlay | One of the two trees was compiled without `-@` | Compile both with `-@`. In PetaLinux, the *Device tree overlay* option does it |
+| The board freezes when the overlay is loaded | The PL is empty, or the block's clock does not run | Bitstream first. Then the clocks (module 7) |
+| A change in `system-user.dtsi` has no effect | The board still boots the old `.dtb` | Look at `/proc/device-tree`, which shows the tree in use |
+
+## What to remember
+
+- Linux believes the device tree. Five facts for each block, all of them from Vivado.
+- The device tree wants the GIC's number minus 32. `/proc/interrupts` shows the GIC's own.
+- Node, device, driver, interrupt: check them in this order. No message is the usual message.
+- Bitstream first, overlay second. Backwards for the way out.
+- Test the last register of a window and not only the first.
+
+<Sources
+  from={{}}
+  note={<>The <a href="https://www.devicetree.org/specifications/">Devicetree Specification</a>: reg, ranges, status, interrupts and the #-cells properties. The kernel's <a href="https://docs.kernel.org/devicetree/usage-model.html">Linux and the Devicetree</a>, its <a href="https://docs.kernel.org/devicetree/overlay-notes.html">overlay notes</a>, the bindings <code>arm,gic.yaml</code> and <code>xlnx,axi-dma.yaml</code>, and the drivers <code>xilinx_dma.c</code>, <code>gpio-xilinx.c</code> and <code>zynqmp-fpga.c</code> in <a href="https://github.com/Xilinx/linux-xlnx">linux-xlnx</a>. AMD UG1085, GIC interrupt table (PL_PS_Group0 121 to 128, PL_PS_Group1 136 to 143). AMD's device tree generator, <a href="https://github.com/Xilinx/system-device-tree-xlnx">system-device-tree-xlnx</a>: the interrupt numbers and the compatible strings it writes. <code>xrfdc_sinit.c</code> in <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a>. AMD's wiki page <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/18841847/Solution+ZynqMP+PL+Programming">ZynqMP PL Programming</a> for fpgautil. The experiment with five nodes was run for this course: <code>labs/uio/qemu/README.txt</code>.</>}
+/>

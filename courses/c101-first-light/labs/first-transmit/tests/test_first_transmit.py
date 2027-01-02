@@ -5,6 +5,7 @@ import math
 import os
 import sys
 
+import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -73,7 +74,15 @@ def test_spread_handles_the_wrap_at_180():
 
 def test_report_warns_when_the_adc_is_near_full_scale():
     assert "warning" not in ft.sweep_report({0.1: -26.0, 0.2: -20.0})
-    assert "ADC may be the one clipping" in ft.sweep_report({0.1: -8.0, 0.2: -2.0})
+    assert "ADC may be the one clipping" in ft.sweep_report({0.1: -12.0, 0.2: -6.0})
+
+
+def test_the_warning_can_fire_for_a_clipping_adc():
+    # Real samples clipped 12 dB past full scale, mixed to I and Q: the loudest a tone can look.
+    t = np.arange(4096)
+    x = np.clip(4 * np.cos(2 * np.pi * 300 / 4096 * t + 0.4), -1, 1)
+    level = 20 * math.log10(abs(np.mean(x * np.exp(-2j * np.pi * 300 / 4096 * t))))
+    assert ft.ADC_NEAR_FULL_DB < level < -3.9
 
 
 def test_cli(capsys):
@@ -82,3 +91,14 @@ def test_cli(capsys):
     assert ft.main(["--simulate"]) == 0
     out = capsys.readouterr().out
     assert "up to gain 0.80" in out and "spread 0.0 deg" in out
+
+
+def test_board_defaults_loop_dac_a_into_adc_a(monkeypatch):
+    # On the 4x2, transmitter 1 is DAC_A and receiver 3 is ADC_A (module 1's map).
+    seen = {}
+    def fake(tx, rx, freq):
+        seen.update(tx=tx, rx=rx)
+        return {g: ft.simulated_level(g) for g in ft.GAINS}
+    monkeypatch.setattr(ft, "board_sweep", fake)
+    assert ft.main(["--board"]) == 0
+    assert seen == {"tx": 1, "rx": 3}

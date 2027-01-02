@@ -1,0 +1,389 @@
+---
+title: "Closing lab: AXI GPIO, BRAM controller and AXI DMA as one system"
+sidebar_label: "16. Closing lab"
+sidebar_position: 16
+description: Registers, a stream, a DMA engine and a memory in one simulated system. You write its driver, break it in the ways real systems break, and then build the same system out of AMD's own blocks.
+tools: [python, ghdl, iverilog, cocotb, pytest, vivado, pynq]
+weight: useful
+matters: Each block in this course works. Systems fail between the blocks, and a system that loses data while it reports success is the failure you have to learn to expect.
+tool_check: pending
+board_check: pending
+engineer_review: pending
+image: /img/social/f7.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import driverPy from '!!raw-loader!./labs/pl-system/sw/driver.py';
+import systemSv from '!!raw-loader!./labs/pl-system/rtl/pl_system.sv';
+import buildTcl from '!!raw-loader!./labs/pl-system-vivado/build.tcl';
+import blocksPy from '!!raw-loader!./labs/pl-system-vivado/check_blocks.py';
+
+By the end of this lesson you can write the driver of a complete capture system, predict how long it can record before it loses data, and bring up a new block design in an order in which each step proves something.
+
+**You need:** modules [8](./08-axi4-stream.mdx) to [12](./12-ps-pl-interfaces.mdx), and the virtual environment. The second half builds the system in Vivado. Its default device needs only the free license tier. Running it needs a board with PYNQ.
+
+## The system
+
+Everything you built in the last modules, wired together:
+
+```mermaid
+flowchart LR
+  CPU["Your driver<br/>(the processor)"] -- AXI4-Lite --> DEC[axil_decode<br/>module 9]
+  DEC -- 0x0000 --> REG[axil_regs<br/>module 8]
+  DEC -- 0x1000 --> DMA
+  REG -. run, gap, length .-> GEN
+  GEN[sample_gen<br/>stands for an ADC] --> FIFO[axis_fifo<br/>64 beats] --> CNT[counts beats,<br/>adds TLAST] --> SKID[axis_skid<br/>module 8] --> DMA[s2mm_dma<br/>module 10]
+  DMA -- AXI4 --> MEM[(axi_mem<br/>module 11)]
+  CPU -- AXI4 reads --> MEM
+```
+
+Each of these has a standard counterpart in Vivado's catalog, and the second half of this lesson uses them:
+
+| In the lab | In Vivado | Its job |
+| --- | --- | --- |
+| `axil_regs` | AXI GPIO | Some wires that software can set and read |
+| `axi_mem` | AXI BRAM controller with a block RAM | Memory with an AXI4 port |
+| `s2mm_dma` | AXI DMA | Stream to memory without the processor |
+| `axil_decode` | SmartConnect | One master, several slaves |
+| `axis_fifo` | AXI4-Stream Data FIFO | Time to breathe |
+
+The source is a counter. Each beat carries four 16-bit samples that simply count up. That makes it a perfect test signal: **every lost sample shows, and you can tell which one it was.** And like a converter, it has no <Term>TREADY</Term>. It does not wait for anybody.
+
+## Before you write a line: the budget
+
+Two sides, one question. What goes in?
+
+- The source makes up to one beat of 8 bytes per clock, 800 MB/s at 100 MHz. With a `gap` of 1 it is half of that, with 2 a third.
+
+What gets out?
+
+- The memory port is also 8 bytes wide, so at first sight it fits exactly. But this DMA and this memory lose two clocks in every burst of 16 beats. 16 / 18 = **88.9 %** is all that they sustain, and only if nobody else uses the memory.
+
+So at full speed, 11 % of the data has nowhere to go. It collects in the <Term>FIFO</Term>, and then the FIFO is full.
+
+<Limits id="f7-source-load" />
+
+<NumericAnswer
+  id="f7-capture-length"
+  title="How long can it record?"
+  prompt="The source delivers one beat per clock, and the path behind it takes 16 beats in every 18 clocks. Suppose you make the FIFO 1,024 beats deep, and the DMA has room for another 64. After about how many beats is the first one lost?"
+  answer={9792}
+  tolerance={200}
+  unit="beats"
+  traps={[
+    {value: 1088, why: "That would be so if nothing at all came out. The FIFO fills only with the difference of the two rates."},
+    {value: 1224, why: "You divided by the rate that gets out. Divide by the part that does not."},
+    {value: 9216, why: "You left out the 64 beats in the DMA."},
+  ]}
+  explain="The FIFO gains 1 - 16/18 = 1/9 beat per clock, so 1,088 beats of room last for 1,088 x 9 = 9,792 beats. After that, every ninth beat is lost, for ever. A FIFO buys time in proportion to its depth. It never buys bandwidth."
+/>
+
+Play with depth and rates until this is second nature:
+
+<FifoExplorer />
+
+## Write the driver
+
+The hardware is complete. What is missing is the software:
+
+```bash
+cd ~/rfsoc-university/courses/f7-building-blocks/labs/pl-system
+make test
+```
+
+On the untouched starter, seven of the eight tests fail. The one that passes, `first_contact`, needs no driver: it only asks whether each block answers. Your part is `sw/driver.py`:
+
+<CodeBlock language="python" title="labs/pl-system/sw/driver.py (the starter)">{driverPy}</CodeBlock>
+
+It does what a PYNQ driver does, register by register. Before you start, get the order straight, because the order is most of the work:
+
+<Parsons
+  id="f7-capture-order"
+  title="One capture, step by step"
+  prompt="Order the steps of a capture. The source does not wait for anybody, and the DMA may still be in a bad state from last time. One line does not belong."
+  lines={[
+    "Stop the source",
+    "Reset the DMA, and wait until the reset bit reads 0",
+    "Clear the overflow flag and note the drop counter",
+    "Start the DMA: run bit, address, and the length last",
+    "Start the source",
+    "Read the DMA's status until it is idle or halted, but not for ever",
+    "Check the error bits, the received length and the drop counter",
+  ]}
+  distractors={[
+    {text: "Start the source first, so that data is ready when the DMA starts", why: "The FIFO holds 64 beats. By the time software has written three DMA registers, it has run over and the start of your capture is gone."},
+  ]}
+/>
+
+The tests then do to your driver what reality does:
+
+| Test | What happens | What your driver must do |
+| --- | --- | --- |
+| `no_tlast` | The packet never ends | Give up after a while, and say what the status register showed |
+| `buffer_too_small` | The packet is longer than the buffer | Report the internal error, and work again next time |
+| `address_outside_the_memory` | The DMA writes into nothing | Report the slave error |
+| `a_memory_that_is_too_busy` | Others take half of the memory | Report the beats that were lost |
+
+Three of the four end in a state from which only a reset of the DMA leads out. A driver that resets at the **start** of each capture does not have to care how the last one ended.
+
+If you want to see your own hardware in there and not the reference blocks, run `make test PARTS=rtl`. It takes the files you wrote in the earlier labs.
+
+## A report without an error
+
+This is the test that the course has been leading up to.
+
+<GutCheck
+  id="f7-gut-clean-report"
+  title="Full length, idle, no error"
+  ask="From this status, the software concludes that the capture is complete and writes it to disk. Is it?"
+  call="wrong"
+  callWhy={{
+    believe: "Everything the DMA says is true. What does the DMA not know? Look at the samples.",
+    check: "The last line of the evidence settles it. The source is a counter.",
+  }}
+  reasons={[
+    "The samples jump from 847 to 852, so a beat is missing. It was lost in front of the DMA, which counts only what reaches it",
+    {text: "The DMA has written one beat to a wrong address", why: "Then four samples would be old data, and the count would go on correctly behind them. Here the sequence itself skips."},
+    {text: "The idle bit came too early", why: "The length is complete, and the jump is near the start of the buffer, long before the end."},
+  ]}
+  reason={0}
+  tell="Ask of every 'OK' who said it and what he could see. A DMA sees the beats that arrive. Nobody tells it about those that did not. So the place where data can be lost needs its own flag, and the software has to read it. This capture lost 860 beats, and the drop counter knew it all along."
+>
+
+Simulated, with half of the memory's clocks taken by others:
+
+```text
+requested     8192 bytes
+DMASR         idle, no error bits
+LENGTH        8192 bytes received
+samples       ... 845 846 847 852 853 854 855 ...
+```
+
+</GutCheck>
+
+Now look at how the system is built, and find the two decisions behind this:
+
+1. **<Term>TLAST</Term> is added after the FIFO.** If it were added in front, one of the dropped beats could be the one that carries TLAST, and the DMA would wait for ever. This way, a loss makes the data wrong but never makes the system hang.
+2. **Drops are counted where they happen**, at the FIFO, in a register that software can read. The flag is sticky: it stays set until somebody clears it.
+
+<details>
+<summary>The whole system: <code>labs/pl-system/rtl/pl_system.sv</code> (the VHDL version is next to it)</summary>
+
+<CodeBlock language="verilog" title="labs/pl-system/rtl/pl_system.sv">{systemSv}</CodeBlock>
+
+</details>
+
+## A test that is too short
+
+One more, and it is the one that gets through reviews. The memory is now all yours.
+
+<GutCheck
+  id="f7-gut-short-test"
+  title="Three out of three"
+  ask="The system is going to record 4,096 beats at a time. Is this test enough to release it?"
+  call="check"
+  callWhy={{
+    believe: "How many beats can wait in the FIFO and in the DMA? Compare that with the length of the test.",
+    wrong: "The three results are true. What they say about 4,096 beats is the question.",
+  }}
+  reasons={[
+    "A FIFO that fills slowly hides a rate that is too high. 512 beats may simply be over before it is full",
+    {text: "A simulation does not count, only the board does", why: "This simulation is exact about clocks and beats. The same test on a board would be just as short."},
+    {text: "Zero losses three times is good statistics", why: "It is not a matter of chance. The same three runs will give the same result every time, and a longer run will give another."},
+  ]}
+  reason={0}
+  tell="For every rate test, ask whether it ran longer than all the buffers in the path together could cover. If not, you have tested the buffers and not the rate. Better still, let the hardware record how full the FIFO ever got: a peak that grows with the length of the test is the warning."
+>
+
+Full speed, 64-beat FIFO, nobody else at the memory (simulated):
+
+```text
+  beats    lost   first gap at sample
+    128       0   none
+    256       0   none
+    512       0   none
+```
+
+</GutCheck>
+
+Run the longer captures yourself:
+
+```bash
+make length
+```
+
+```text
+FIFO 64 beats, source 1 beat in 1 clock(s), memory 0 % taken by others
+  beats    lost   first gap at sample
+    128       0   none
+    256       0   none
+    512       0   none
+   1024       4   3976
+   2048     132   3976
+   4096     388   3976
+```
+
+The budget from the start of the page has come true: 11 % too much. The first loss comes after 994 beats. Your formula gives (64 + 64) x 9 = 1,152. The difference is the time the DMA takes to send its first burst, during which the FIFO fills at full speed. Within 15 % is a good result for a calculation on paper.
+
+Between 2,048 and 4,096 beats stored, 256 are lost: for 8 beats stored, 1 is gone, just as 16 in 18 predicts.
+
+What helps? `python3 length.py --fifo 8` makes the FIFO four times as deep, and the first loss moves to beat 2,722. It does not go away. `--gap 1` halves the rate, and it does.
+
+## The same question about a real design
+
+You know enough now to ask it of AMD's base overlay for the RFSoC 4x2. Its block design says, for one receive channel:
+
+- In: 2,457.6 million complex samples a second, 4 bytes each, 9,830 MB/s.
+- Out: one 128-bit port at 310 MHz, 4,960 MB/s at the very best.
+- In between: two FIFOs, one for I and one for Q, 512 beats of 16 bytes each. (ADC_B is built without them.)
+
+<NumericAnswer
+  id="f7-overlay-length"
+  title="A prediction about the base overlay"
+  prompt="With these three numbers, and no other buffer on the way, after about how many complex samples would the first loss be expected?"
+  answer={8267}
+  tolerance={90}
+  unit="samples"
+  traps={[
+    {value: 4096, why: "That is how many fit if nothing flows out meanwhile. About half of the data does."},
+    {value: 33069, why: "That is in bytes. A complex sample has 4."},
+    {value: 16535, why: "You took 2 bytes per complex sample. I and Q have 2 bytes each."},
+  ]}
+  explain="The FIFOs hold 2 x 512 x 16 = 16,384 bytes. They fill at 9,830 - 4,960 = 4,870 MB/s, so for 3.36 µs. In that time the channel makes 8,267 samples."
+/>
+
+The overlay's own introduction notebook allows captures of up to 32,768 samples. That contradicts the sum, so the sum is missing something. It is a buffer that no block diagram shows. AMD's source code for the AXI DMA contains a FIFO of its own, and its depth follows from the burst length: with the overlay's settings 2,048 beats of 16 bytes, which is 32,768 bytes, in each of the channel's two DMA engines. Now do the sum again:
+
+| Room for I and Q together | It lasts | First loss after about |
+| --- | --- | --- |
+| The FIFOs of the block design, 16,384 bytes | 3.4 µs | 8,300 samples |
+| With the FIFOs inside both DMA engines, 81,920 bytes | 16.8 µs | 41,300 samples |
+| ADC_B, which has only those in the DMA engines, 65,536 bytes | 13.5 µs | 33,100 samples |
+
+The longest capture fits on ADC_A, ADC_C and ADC_D, with a fifth of the room to spare. On ADC_B the sum says that it just fits, and one percent is not a margin. I and Q take turns at the port, 256 beats at a time, so one of them always waits for the other. A beat-by-beat model with that detail in it loses about 2,000 samples of I or Q. Up to 16,384 samples, a whole capture fits into the DMA engines and nothing can be lost on any channel.
+
+**Nobody has measured this for the course yet.** This is how engineering questions look when they are honest: a calculation, a contradiction, a better calculation, and an experiment to decide it.
+
+And the experiment is easy, if you have the board. Play a tone, capture 32,768 samples on ADC_B, and remove the tone's steady phase advance. If beats are missing, the phase jumps at that place, by the tone's phase advance over the missing samples. If the end of the packet is among them, the call does not return at all. Course 101 has everything you need for it in [its first capture](../c101-first-light/06-first-capture.mdx), with a script that does the check.<FieldNote>When a sum and a working design disagree, look for the buffer, the cache or the register nobody drew. Block diagrams show what was connected, not what is inside the blocks.</FieldNote>
+
+<Ask id="f7-ask-trust-a-capture" />
+
+## Build it from AMD's blocks
+
+:::note[Not run yet]
+This part is written from AMD's documentation and from block designs that AMD publishes. The Tcl has been checked for syntax with a stand-in for Vivado, and the Python script with stand-ins for the hardware. Neither has met the real thing yet.
+:::
+
+Three blocks carry most first designs, and you know by now what is inside each of them:
+
+- **AXI GPIO.** Up to two channels of up to 32 wires. Offset `0x0` holds the data of channel 1, `0x4` its direction (1 is an input), `0x8` and `0xC` the same for channel 2.
+- **AXI BRAM controller.** An AXI4 slave on one side, a block RAM port on the other. The block RAM itself is a block of its own.
+- **AXI <Term>DMA</Term>.** As in module 10, here with both halves. What it sends comes straight back through a FIFO.
+
+```bash
+cd ~/rfsoc-university/courses/f7-building-blocks/labs/pl-system-vivado
+make test
+```
+
+`build.tcl` creates the block design, validates it and writes it out. Then the address map checker from module 9 reads the result. For this design, it should print:
+
+```text
+0x00A0000000 to 0x00A000FFFF   64 KB  M_AXI_HPM0_FPD  gpio
+0x00A0010000 to 0x00A0017FFF   32 KB  M_AXI_HPM0_FPD  bram_ctrl
+0x00A0020000 to 0x00A002FFFF   64 KB  M_AXI_HPM0_FPD  dma
+3 segments, no overlaps, all aligned
+```
+
+<Quiz
+  id="f7-blocks-design"
+  title="Read the script before you run it"
+  questions={[
+    {
+      prompt: "build.tcl uses two SmartConnects, one for the registers and one for the DMA's data. Why not one for everything?",
+      choices: [
+        {text: "A SmartConnect can only have one master", why: "It can have several. The one for the data has two: the DMA's read half and its write half."},
+        "They connect different masters to different slaves. The processor does not need the DMA's path, and slow register reads would only get in the way of bursts",
+        {text: "AXI4 and AXI4-Lite must never meet", why: "SmartConnect converts between them. The processor's port is AXI4, and the GPIO speaks AXI4-Lite."},
+      ],
+      answer: 1,
+      explain: "Control and data on separate paths is the usual shape of a design. The address map becomes simpler as well: the DMA can reach the DDR and nothing else, so it cannot overwrite a register by mistake.",
+    },
+    {
+      prompt: "The DMA's stream output goes through a FIFO of 512 beats and back into its input. Software starts the sending half first and the receiving half a little later. What happens?",
+      choices: [
+        "The FIFO fills, the sender waits on TREADY, and everything continues once the receiver runs",
+        {text: "Samples are lost", why: "A DMA that reads from memory can wait. Only a source such as an ADC cannot."},
+        {text: "The DMA reports an internal error", why: "Waiting is not an error. Every block in this loop obeys TREADY."},
+      ],
+      answer: 0,
+      explain: "A loopback forgives the wrong order, and that is its danger as a test. The same software loses the start of every capture once an ADC takes the place of the sender. So start the receiver first, always.",
+    },
+  ]}
+/>
+
+For a bitstream, run `make bitstream`. On the RFSoC 4x2 you need its board files and a license that covers the device:
+
+```bash
+make bitstream PART=xczu48dr-ffvg1517-2-e BOARD_PART=realdigital.org:rfsoc4x2:part0:1.0
+```
+
+### First contact
+
+Copy `blocks.bit`, `blocks.hwh` and `check_blocks.py` to the board and run the script there. What it does matters less than the **order** in which it does it:
+
+1. **One register.** Write a pattern to GPIO channel 1, and read it back on channel 2. If this works, then the clock runs, the reset is released, the address map is right and the processor's port is on. All of that from one write and one read.
+2. **One memory.** Write to each word its own address, all of them, and only then read. A stuck address line would pass a test that writes and reads one word at a time.
+3. **The DMA.** Arm the receiver, start the sender, and compare. This is the first step that depends on caches, interrupts and TLAST, and you know that everything below it works.
+
+If step 3 fails, you do not have to doubt the clock. That is the whole idea of bringing up a system: **never let a test fail for two reasons at the same time.**<FieldNote>Keep such a script for every design you build, and run it first after each new bitstream. It takes a second. It also gives you something to run when a colleague says that the board "stopped working".</FieldNote>
+
+You can watch the script fail properly without any hardware. `make fake` runs it against stand-ins with a stuck wire, a dead address line, a missing TLAST and a lost word, and each of them gives a different message.
+
+<details>
+<summary>The block design: <code>labs/pl-system-vivado/build.tcl</code></summary>
+
+<CodeBlock language="tcl" title="labs/pl-system-vivado/build.tcl">{buildTcl}</CodeBlock>
+
+</details>
+
+<details>
+<summary>First contact: <code>labs/pl-system-vivado/check_blocks.py</code></summary>
+
+<CodeBlock language="python" title="labs/pl-system-vivado/check_blocks.py">{blocksPy}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes all eight tests in `labs/pl-system`.
+- [ ] You predicted the first loss for a 256-beat FIFO, before you ran `python3 length.py --fifo 8`. ((256 + 64) x 9 = 2,880, and the simulation says 2,722.)
+- [ ] You can name three things that a DMA's "idle, no error" does not tell you.
+- [ ] If you have Vivado: `make test` passes in `labs/pl-system-vivado`.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The first capture works, and the one after an error does not | The DMA is still halted | Reset it at the start of each capture |
+| The samples start at a number above 0 | The source was started before the DMA | The receiver first |
+| `no_tlast` runs for ever | Your loop has no limit | Count the polls |
+| `length.py` says that it cannot find `f7lab` | It was started without the labs folder on the path | `make length`, or `export PYTHONPATH=$PWD/..` |
+| Vivado: an unknown board part | The board files are not installed | [S2](../s2-vivado-vitis/index.md) shows where they go |
+| On a board: the script stops at the GPIO | Wrong bitstream, clock or address | Nothing behind it matters yet |
+
+## What to remember
+
+- Work out the budget before you build: what goes in, what can get out, and where the difference waits.
+- A FIFO buys time and not bandwidth. First loss = room divided by the difference of the rates.
+- A DMA's "done" speaks only for the beats that reached it. Put a sticky flag where data can be lost, and read it.
+- A rate test has to last longer than all buffers together.
+- Bring a system up one proof at a time: a register, a memory, then the DMA.
+
+## Where to go next
+
+You can now read the block diagram of an RFSoC design and ask it the right questions. [F8](../f8-numpy-to-fpga/index.md) builds one from an empty Vivado project. [Course 110](../c110-pynq/index.md) drives the finished base overlay from Python, and [course 120](../c120-vivado-rtl/index.md) puts your own logic between the converters and the memory.
+
+<Sources
+  from={{}}
+  note={<>AMD PG021 (AXI DMA), PG144 (AXI GPIO registers), PG078 (AXI BRAM controller) and UG1085 (PS-PL ports and addresses). Base overlay numbers from <code>base.tcl</code>, and the capture length from the introduction notebook, both in the RFSoC-PYNQ repository. The depth of the FIFO inside the DMA is from AMD's AXI DMA source, as shipped with Vivado. The PYNQ calls in the script follow the <code>dma</code> and <code>axigpio</code> modules of <a href="https://github.com/Xilinx/PYNQ">PYNQ</a>.</>}
+/>

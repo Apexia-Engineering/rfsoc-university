@@ -1,0 +1,328 @@
+---
+title: "Package an overlay as a Python project"
+sidebar_label: "10. Package an overlay"
+sidebar_position: 10
+description: Turn a bitstream, its .hwh, a driver and a notebook into one file that pip installs and PYNQ finds by name, and check the file before anybody else does.
+tools: [pynq, python, pytest]
+weight: reference
+matters: An overlay that only works in the folder where it was made is a demo. Packaging makes it something a colleague can use tomorrow.
+board_check: pending
+engineer_review: pending
+rfsoc_book:
+  notebooks: [A4]
+  note: The notebook shows how PYNQ loads and uses an overlay, which is the other end of what this page builds.
+image: /img/social/c110.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import pyproject from '!!raw-loader!./labs/capture-overlay/pyproject.toml';
+
+By the end of this module you can build one installable file that holds your bitstream, its .hwh, the driver and a notebook, have PYNQ find the overlay by name from any folder, and prove that the file is complete before you send it.
+
+**You need:** [module 9](./09-your-own-overlay.mdx), whose package this page takes apart, and [S4 module 4](../s4-pynq-bringup/04-update-and-packages.mdx) for installing packages on the board without breaking the image. The lab runs on a laptop.
+
+## What a user needs from you
+
+Look at it from the other end. Somebody has your overlay and a board. They want to type this, in any folder:
+
+```python
+from rfsocu_capture import open_overlay
+ol, cap = open_overlay('capture.bit')
+```
+
+For that to work, five things must be on the board, and they must belong together:
+
+1. The `.bit` and the `.hwh`, from one build, with one name.
+2. The driver, in the version written for that bitstream.
+3. A way for PYNQ to find the `.bit` by its name.
+4. A notebook that shows it working, because nobody starts with the driver's source.
+5. A statement of what it was built for: which board, which PYNQ image.
+
+Sending files by email covers the first, if you remember the `.hwh`. A Python package covers all five, with one command to install, one to remove, and a version number.
+
+## The layout
+
+`labs/capture-overlay` from module 9 is such a package already:
+
+```text
+capture-overlay/
+├── pyproject.toml                       what to install, and the hooks into PYNQ
+└── rfsocu_capture/
+    ├── __init__.py                      the version, and what users import
+    ├── driver.py
+    ├── samples.py
+    ├── overlays/
+    │   ├── __init__.py
+    │   └── capture/
+    │       ├── capture.bit              one folder for each overlay, all with one name
+    │       └── capture.hwh
+    └── notebooks/
+        ├── __init__.py
+        └── 01_capture.ipynb
+```
+
+The `__init__.py` files in `overlays` and `notebooks` are nearly empty. They are there because PYNQ finds those folders by importing them, and Python needs a package to import.
+
+Bitstreams do not belong in Git. A full one for this device is 34 MB and changes completely with every build. Build it, copy it into the package folder, and publish the finished wheel as a release. The repository holds the source and the script that makes the bitstream.
+
+## pyproject.toml, line by line
+
+<details>
+<summary>The whole file: <code>labs/capture-overlay/pyproject.toml</code></summary>
+
+<CodeBlock language="toml" title="pyproject.toml">{pyproject}</CodeBlock>
+
+</details>
+
+Three parts of it are about overlays.
+
+**The hooks.** An <Term>entry point</Term> is a line in a package's metadata that other programs can look up. PYNQ looks for these groups:
+
+| Group | Points at | What PYNQ does with it |
+| --- | --- | --- |
+| `pynq.overlays` | a package folder | searches it when you call `Overlay('name.bit')` |
+| `pynq.notebooks` | a package folder | `pynq get-notebooks` copies what is in it |
+| `pynq.lib` | a module | imports it when an overlay is loaded, so that your drivers register themselves |
+
+```toml
+[project.entry-points."pynq.overlays"]
+rfsocu-capture = "rfsocu_capture.overlays"
+```
+
+You need the third only if you wrote a driver class with a `bindto` list, as in [module 6](./06-drivers.mdx). Our capture driver is an ordinary class that the user calls, so it does not.
+
+**The data files.** A package build copies Python files and leaves everything else out, unless you name it:
+
+```toml
+[tool.setuptools.package-data]
+"rfsocu_capture.overlays" = ["*/*.bit", "*/*.hwh"]
+"rfsocu_capture.notebooks" = ["*.ipynb"]
+```
+
+Forget these lines and the build still succeeds. The result installs and imports. It just does not contain your overlay.
+
+**The dependencies, and what is not in them.** The file asks for NumPy and gives no version. It does not list `pynq`, `xrfdc` or `xrfclk` at all. They come with the board's image, built for that image, and a dependency line would invite pip to replace them with others. Put what you need in the README and check it in the code.
+
+PYNQ's own documentation describes the older way, a `setup.py` with a build step from PYNQ. That step can download bitstreams while it installs: a small file named `capture.bit.link` holds an address and a checksum for each board. It is worth knowing when your wheel gets too large or must serve several boards. For one board, a wheel with the bitstream inside is simpler and works without a network.
+
+<Parsons
+  id="c110-ship-it"
+  title="From build to colleague"
+  prompt="Put the release in order. Two steps do not belong."
+  lines={[
+    "Build the bitstream, and check that the build says timing is met",
+    "Copy the .bit and the .hwh of that build into overlays/capture/",
+    "Raise the version in __init__.py",
+    "Build the wheel",
+    "Check the contents of the wheel",
+    "Install the wheel in a clean place and run the notebook from another folder",
+    "Publish the wheel, and tag the source it was built from",
+  ]}
+  distractors={[
+    {text: "Commit the .bit to Git", why: "Every build adds another 34 MB to the history for ever. Attach the wheel to a release instead."},
+    {text: "Test with the package folder as the working directory", why: "There, Python and PYNQ find your source files even if the wheel is empty. Test from somewhere else."},
+  ]}
+/>
+
+## Check the file you will send
+
+The source folder can be perfect and the <Term>wheel</Term> empty. So look into the wheel. A wheel is a zip file, and `unzip -l` lists it. `check_package.py` does more: it reads the metadata and applies PYNQ's rules for where an overlay must be.
+
+```bash
+cd courses/c110-pynq/labs/overlay-package
+make check      # the source tree of module 9
+make wheel      # builds the wheel into dist/ and checks that
+```
+
+Before you have built a bitstream, `make check` says:
+
+```text
+   rfsocu_capture/__init__.py
+   rfsocu_capture/driver.py
+   rfsocu_capture/notebooks/01_capture.ipynb
+   rfsocu_capture/notebooks/__init__.py
+   rfsocu_capture/overlays/__init__.py
+   rfsocu_capture/samples.py
+PROBLEM: no .bit file is included: users will get `Bitstream file ... does not exist`
+6 files, 1 problem(s)
+```
+
+With the two files in place it ends with `8 files, 0 problem(s)`. It also catches a `.bit` without its `.hwh`, a folder name that does not match the overlay's, an entry point to a folder that is not there, and a NumPy version in the dependencies.
+
+<GutCheck
+  id="c110-gut-tiny-wheel"
+  title="Successfully built"
+  call="wrong"
+  callWhy={{
+    believe: "pip reports that it could build a wheel. It has no idea what was supposed to be in it.",
+    check: "The size already tells you. 10,128 bytes cannot hold a bitstream that is 34 MB before compression.",
+  }}
+  reasons={[
+    "The wheel is about 10 kB, so the bitstream is not in it",
+    {text: "The name ends in `py3-none-any`, but a bitstream only works on one board", why: "The tag is about Python versions and processor types. Pure Python with data files is always `any`. The board belongs in the documentation."},
+    {text: "The version is still 0.1.0", why: "That may be worth fixing, but a version number does not make a wheel empty."},
+    {text: "A wheel cannot hold binary files", why: "It can. It is a zip archive and holds anything you name in package-data."},
+  ]}
+  reason={0}
+  tell="Know the size of the thing you are shipping. A ZU48DR bitstream is 34 MB, and even a nearly empty design does not compress to 10 kB. Read the size first, then the list of files. Here the package-data line for the overlays folder was missing, and nothing in the build complained."
+>
+
+The bitstream is in `rfsocu_capture/overlays/capture/` and the overlay works on your board. You build a wheel for a colleague:
+
+```text
+  Created wheel for rfsocu-capture: filename=rfsocu_capture-0.1.0-py3-none-any.whl size=10128
+Successfully built rfsocu-capture
+```
+
+</GutCheck>
+
+<Limits id="c110-wheel-size" />
+
+<NumericAnswer
+  id="c110-git-history"
+  title="Bitstreams in Git"
+  prompt="A team commits its 34.4 MB bitstream after every build, 5 builds a week for 40 weeks. Assume Git's compression brings each one to half its size and that no two builds share data. How much does everybody download when they clone, in GB?"
+  answer={3.44}
+  tolerance={0.06}
+  unit="GB"
+  traps={[
+    {value: 6.88, why: "That leaves out the compression by half."},
+    {value: 0.0172, why: "That is one bitstream. A clone carries every version that was ever committed."},
+    {value: 0.0344, why: "That is the newest file, uncompressed. Git keeps the whole history."},
+  ]}
+  explain="200 builds × 17.2 MB = 3440 MB, or 3.44 GB, and it can never shrink, because history is for ever. Two builds of one design differ nearly everywhere, so Git cannot store the difference. Real designs compress more or less than half, but the growth is the point."
+/>
+
+## Which file does Overlay load?
+
+`Overlay('capture.bit')` is a search, and the order matters:
+
+1. The name as a path from the **current folder**. For a notebook, that is the folder the notebook is in.
+2. PYNQ's own overlays folder, then the folder of every package registered under `pynq.overlays`. In each, first `capture/capture.bit`, then `capture.bit`.
+
+When several files match, PYNQ warns and takes the first. `find_overlay.py` makes the same search and shows all of them. With the package installed, in an empty folder:
+
+```text
+loads   .../site-packages/rfsocu_capture/overlays/capture/capture.bit  with its .hwh
+```
+
+In a folder that still holds an old copy:
+
+```text
+loads   /home/xilinx/jupyter_notebooks/old/capture.bit  with its .hwh
+hidden  .../site-packages/rfsocu_capture/overlays/capture/capture.bit  with its .hwh
+```
+
+(The program printed these on a laptop. The folder names are shortened, and replaced with the ones you would see on a board.)
+
+That is how an upgrade can do nothing at all. The new package is installed, and a forgotten `capture.bit` beside the notebook wins every time.
+
+<GutCheck
+  id="c110-gut-old-overlay"
+  title="The fix is installed, the bug is still there"
+  call="check"
+  callWhy={{
+    believe: "You have shown that the new package is installed. You have not shown that its bitstream is the one that was loaded.",
+    wrong: "The new bitstream may well be fine. It has not been tested yet.",
+  }}
+  reasons={[
+    "A `capture.bit` beside the notebook is found before the one in the package",
+    {text: "The fix was not in the new bitstream", why: "It is possible, but you would be debugging a file that never reached the chip. First find out which one did."},
+    {text: "pip did not really install 0.2.0", why: "`pip show` reads the installed metadata. The package is there."},
+    {text: "The board has to be restarted after an upgrade", why: "Loading an overlay configures the whole fabric again. A restart would load the same wrong file."},
+  ]}
+  reason={0}
+  tell="When a fix changes nothing, ask whether it ran. Print `ol.bitfile_name` after loading: it is the full path of what was loaded. Better still, give every design an ID or version register, let the driver check it, and this question answers itself."
+>
+
+Version 0.2.0 of the package fixes a wrong sample order. A colleague upgrades and reports that nothing changed. An example of what they might send you:
+
+```text
+$ pip show rfsocu-capture | head -2
+Name: rfsocu-capture
+Version: 0.2.0
+
+$ ls ~/jupyter_notebooks/bringup
+bringup.ipynb  capture.bit  capture.hwh  notes.md
+```
+
+The notebook `bringup.ipynb` calls `Overlay('capture.bit')` and shows two lines half the band apart, as before.
+
+</GutCheck>
+
+## Install it on the board
+
+As root, in PYNQ's environment, and with the image's versions as a constraint, as in S4:
+
+```bash
+sudo -i
+pip install ./rfsocu_capture-0.1.0-py3-none-any.whl -c /home/xilinx/image-packages.txt
+cd /home/xilinx/jupyter_notebooks
+pynq get-notebooks rfsocu-capture
+```
+
+The last command copies the notebook into a folder of its own, where the user can change it without touching the package.
+
+Recent PYNQ releases have one command for both steps: `pynq install ./rfsocu_capture-0.1.0-py3-none-any.whl`. It holds `pynq` and its two helper packages at their versions and knows nothing of your constraints file. Our package asks for NumPy without a version, so nothing changes. With a package from somebody else, look at NumPy's version afterward. Leave out `--board` when you run it on the board. That option is for a laptop that drives a board over the network, and it moves the bitstream to another folder.
+
+Then test it as a stranger would: from a new folder, with a new kernel, with nothing of yours on the path. If you only ever test beside the source, you test the source.<FieldNote>Put the source revision and the build date into the package, and the same number into a register in the fabric. Half a year later somebody will have a board with an unknown bitstream on it, and two reads will tell them what it is.</FieldNote>
+
+<Quiz
+  id="c110-package-quiz"
+  title="Find it, load it"
+  questions={[
+    {
+      prompt: "Your wheel holds `rfsocu_capture/overlays/capture_v2/capture.bit` and the entry point names `rfsocu_capture.overlays`. What does `Overlay('capture.bit')` do on a board with nothing else of that name?",
+      choices: [
+        {text: "It loads the file: PYNQ searches the whole folder", why: "PYNQ tries two exact places in each registered folder. It does not search the folders below."},
+        "It raises `Bitstream file capture.bit does not exist.`",
+        {text: "It loads the file with a warning about the folder name", why: "The warning is for several matches. Here there is none."},
+      ],
+      answer: 1,
+      explain: "PYNQ looks for `overlays/capture/capture.bit` and `overlays/capture.bit`. The folder must have the name of the overlay. The checker in the lab reports this one.",
+    },
+    {
+      prompt: "You add `numpy>=2.1` to the dependencies because your laptop has it. What happens when a user installs the wheel on the board without a constraints file?",
+      choices: [
+        "pip replaces the image's NumPy, and PYNQ stops working",
+        {text: "pip sees that PYNQ needs an older NumPy and refuses", why: "pip prints a complaint about the conflict after it has already installed the new version."},
+        {text: "Nothing: the board already has NumPy", why: "It has a version below 2, which does not meet your condition. So pip fetches another."},
+      ],
+      answer: 0,
+      explain: "Ask for no more than you need. `numpy` without a version accepts what the image has. The constraints file protects users from packages whose authors were less careful.",
+    },
+  ]}
+/>
+
+<Ask id="c110-ask-ship-overlay" />
+
+## Check your work
+
+- [ ] `make test` in `labs/overlay-package` passes. One test is skipped if `setuptools` is not installed.
+- [ ] You removed the `package-data` line for the overlays, ran `make check`, and saw it complain.
+- [ ] You can say, without running it, which file `Overlay('base.bit')` loads in a folder that has a `base.bit` of its own.
+- [ ] On the board: the package installs, and the notebook runs from a folder that is not yours.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `OSError: Bitstream file capture.bit does not exist.` | The wheel has no bitstream, or its folder has another name | `check_package.py` on the wheel |
+| The overlay loads, and `ol.radio` or your IP is missing | The .hwh is not from this bitstream | Copy both from one build, and raise the version |
+| An upgrade changes nothing | A copy beside the notebook is found first | `find_overlay.py`, then delete the copy |
+| A warning about several possible matches | The same, and PYNQ tells you | Give your overlay a name nobody else uses |
+| `pynq get-notebooks` finds nothing | No `pynq.notebooks` entry point, or the folder has no `__init__.py` | Both, then build again |
+| PYNQ breaks after the install | pip changed NumPy | `pip install "numpy==1.26.4"`, and use the constraints file |
+
+## What to remember
+
+- Ship one file that holds the bitstream, the .hwh, the driver and an example.
+- PYNQ finds packages by their entry points, and overlays by folder and file name. Both must match exactly.
+- Files that are not Python have to be named in the configuration. The build does not warn you.
+- Check the wheel, not the source folder. Then test from another folder.
+- The current folder wins over every installed package. When a fix changes nothing, print `ol.bitfile_name`.
+
+<Sources
+  from={{}}
+  note={<>PYNQ documentation, <a href="https://pynq.readthedocs.io/en/latest/overlay_design_methodology/python_packaging.html">Python packaging</a> (entry points, link files, the setup.py build step), and the command line page for <code>pynq get-notebooks</code>. PYNQ source: <code>bitstream.py</code> for the search order and messages, <code>_cli/install.py</code> for <code>pynq install</code>, <code>overlay.py</code> for the <code>pynq.lib</code> group. Python Packaging User Guide: entry points specification and the wheel format. setuptools documentation: package data.</>}
+/>

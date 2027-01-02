@@ -6,6 +6,12 @@ description: Load the base overlay, drive its LEDs and switches from Python, and
 tools: [pynq]
 board_check: pending
 image: /img/social/s4.png
+weight: useful
+matters: "Everything you measure in S4 and 101 goes through this path. If you can say what each step does to a tone, you can tell a wrong result from a surprising one."
+engineer_review: pending
+rfsoc_book:
+  notebooks: [A3, A4]
+  note: "The same ideas on the same board, with more on how overlays and their drivers fit together."
 ---
 
 By the end of this module you can load the base overlay from Python, find its IP blocks, drive the board's LEDs and read its switches, and say exactly what happens to a tone between the DAC settings you write and the ADC samples you read back. Module 8's smoke test relies on every number on this page.
@@ -14,7 +20,7 @@ By the end of this module you can load the base overlay from Python, find its IP
 
 ## What an overlay is
 
-An overlay is a bitstream for the programmable logic plus a `.hwh` file that describes the hardware inside it. PYNQ reads the `.hwh`, finds every IP block, and gives each one a Python driver. The **base overlay** ships on the image and exercises most of the board: the RF data converters, the PL's DDR4, the LEDs, switches and buttons, two Pmod processors and, on the RFSoC 4x2, the SYZYGY port and the 100 Gb Ethernet core behind the QSFP28 cage. On the 4x2 the image's startup script loads it at every boot, which is why the user LEDs flash.
+An <Term>overlay</Term> is a <Term>bitstream</Term> for the programmable logic plus a `.hwh` file that describes the hardware inside it. PYNQ reads the `.hwh`, finds every <Term>IP block</Term>, and gives each one a Python driver. The **base overlay** ships on the image and exercises most of the board: the RF data converters, the PL's DDR4, the LEDs, switches and buttons, two Pmod processors and, on the RFSoC 4x2, the SYZYGY port and the 100 Gb Ethernet core behind the QSFP28 cage. On the 4x2 the image's startup script loads it at every boot, which is why the user LEDs flash.
 
 ```python
 from pynq.overlays.base import BaseOverlay
@@ -67,24 +73,77 @@ base.radio.transmitter.get_channel_description()
 base.radio.receiver.get_channel_description()
 ```
 
-`init_rf_clks()` programs the board's clock chips (an LMK04828 and LMX2594s) to 245.76 MHz and 491.52 MHz. Every converter's PLL locks to the 491.52 MHz reference, so run it once per session before you touch the radio. The two descriptions map each channel number to its RF tile: ADC tiles are numbered from 224 and DAC tiles from 228.
+`init_rf_clks()` programs the board's clock chips (an LMK04828 and LMX2594s) to 245.76 MHz and 491.52 MHz. Every converter's <Term>PLL</Term> locks to the 491.52 MHz reference, so run it once per session before you touch the radio.<FieldNote>A converter with no clock does not report an error. It sends nothing, and a `transfer()` can then wait for ever. If a capture hangs, suspect the clocks before the code.</FieldNote> The two descriptions map each channel number to its RF <Term>tile</Term>: ADC tiles are numbered from 224 and DAC tiles from 228.
 
 Here is what the base overlay does with a tone, using the settings its driver applies:
 
-1. **Transmit.** Each transmitter channel has an *amplitude controller* that feeds the DAC a constant, set by `control.gain` (0 to 1), while `control.enable` is true. The DAC's fine mixer multiplies that constant by its numerically controlled oscillator, so a constant becomes a tone at the mixer frequency, `dac_block.MixerSettings['Freq']`, in MHz. The DAC samples at 4915.2 MSPS.
+1. **Transmit.** Each transmitter channel has an *amplitude controller* that feeds the DAC a constant, set by `control.gain` (0 to 1), while `control.enable` is true. The DAC's fine mixer multiplies that constant by its <Term>numerically controlled oscillator</Term>, so a constant becomes a tone at the mixer frequency, `dac_block.MixerSettings['Freq']`, in MHz. The DAC samples at 4915.2 MSPS.
 2. **Receive.** Each ADC also samples at 4915.2 MSPS. Its fine mixer is set to −1228.8 MHz, which moves 1228.8 MHz down to 0 Hz, and a decimate-by-2 filter halves the rate.
-3. **Capture.** `transfer(n)` asks the receive path's packet generator for `n` samples (16 to 32768), moves them to memory over two DMA engines (one for I, one for Q), and returns them as complex numbers scaled so that full scale is 1.0.
+3. **Capture.** `transfer(n)` asks the receive path's packet generator for `n` samples (16 to 32768), moves them to memory over two <Term>DMA</Term> engines (one for I, one for Q), and returns them as complex numbers scaled so that the largest value a 16-bit word can hold is 1.0. A real tone keeps only half its amplitude when the mixer makes it complex, so one that just fills the ADC reaches 0.5 here, and clipping starts there.
 
 ```python
-tx = base.radio.transmitter.channel[0]
+tx = base.radio.transmitter.channel[0]         # DAC B on the 4x2
 tx.dac_block.MixerSettings['Freq'] = 900     # MHz
 tx.control.gain = 0.5
 tx.control.enable = True
 
-x = base.radio.receiver.channel[2].transfer(4096)
+x = base.radio.receiver.channel[2].transfer(4096)   # ADC B on the 4x2, cabled to DAC B
 tx.control.enable = False
 x[:4]
 ```
+
+Look at the samples themselves before you plot anything.<FieldNote>A plot scales itself to whatever it is given, so an idle channel, a clipped one and a good one can all look busy. Two lines of numbers tell them apart.</FieldNote>
+
+```python
+x[:4], max(abs(x.real).max(), abs(x.imag).max())
+```
+
+<Limits id="s4-capture-peak" />
+
+<GutCheck
+  id="s4-gut-all-zeros"
+  title="A very quiet input"
+  ask="Nothing is connected to ADC C. You capture from it and look at the numbers. Is this what an unused input should give?"
+  call="wrong"
+  callWhy={{believe: "No signal does not mean no noise. What does the converter itself add?", check: "One more capture would look the same. The numbers already say that these samples did not come from a working converter."}}
+  reasons={[
+    "A running converter always adds noise, so its samples are never all exactly zero",
+    {text: "An open input should float to full scale", why: "The input has its own termination inside the chip, so it does not float. It reads the converter's noise, a few parts in ten thousand of full scale."},
+    {text: "Four samples are too few to judge", why: "The second number covers all 4096, and it is zero as well."},
+  ]}
+  reason={0}
+  tell="Exact zeros are never a measurement. At full rate a healthy RF-ADC is never quiet: its own noise moves the last bits all the time, and here it would peak near 0.001. Zeros mean that the tile has no clock, was never started, or has switched its input off to protect itself. On a 4x2, run `base.init_rf_clks()` and capture again. On a ZCU208, think of a missing DC block first. That one can damage the chip, so switch the board off before you look for it."
+>
+
+```text
+(array([0.+0.j, 0.+0.j, 0.+0.j, 0.+0.j]), 0.0)
+```
+
+</GutCheck>
+
+<GutCheck
+  id="s4-gut-new-phase"
+  title="The same tone, twice"
+  ask="Nothing changed between these two captures, but every number is different. Is the tone steady?"
+  call="believe"
+  callWhy={{check: "Work out the size of each sample, the square root of I² + Q², and compare again.", wrong: "The values differ, but is that what steady means for a tone? Compare the sizes, and how far each sample turns from the one before."}}
+  reasons={[
+    "Every sample has the same size, 0.2. Each capture starts at its own moment, so it catches the tone at a different point of its turn",
+    {text: "The level drifts from one capture to the next", why: "It does not. All eight samples have a size of 0.200, to within the noise."},
+    {text: "The converter calibrates itself between captures", why: "Calibration corrects tiny differences inside the converter. It does not turn a signal by 150 degrees."},
+  ]}
+  reason={0}
+  tell="A complex tone is an arrow of fixed length that turns at a steady rate. Look at the length for its level and at the turn per sample for its frequency, and never at I or Q alone. Both are the same here. Where the arrow points in the first sample depends only on when you pressed Enter."
+>
+
+```text
+first capture   0.153+0.129j   0.198-0.028j   0.111-0.167j  -0.051-0.194j
+second capture -0.067-0.189j  -0.185-0.074j  -0.179+0.089j  -0.052+0.194j
+```
+
+Simulated: a 900 MHz tone at 0.2 of full scale with the noise of the S4 smoke test's model.
+
+</GutCheck>
 
 <NumericAnswer
   id="s4-complex-rate"
@@ -150,6 +209,8 @@ x[:4]
 - [ ] `base.leds[0:4].on()` lights the user LEDs and `.off()` turns them off.
 - [ ] You can explain why a 900 MHz tone appears 328.8 MHz below the centre of a capture.
 - [ ] Your notebook ends with `tx.control.enable = False`, so nothing is left transmitting.
+
+<Ask id="s4-ask-negative-frequency" />
 
 ## If it does not work
 

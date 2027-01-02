@@ -1,0 +1,362 @@
+---
+title: "Clock chips, SYSREF and RFDC constraints"
+sidebar_label: "10. Clock chips and SYSREF"
+sidebar_position: 10
+description: Look inside the register files that set the RFSoC 4x2's clocks, change a clock plan without breaking the design that depends on it, choose a legal SYSREF, and constrain and check its capture in the PL.
+tools: [vivado, ghdl, iverilog, cocotb]
+weight: useful
+matters: The bitstream says which clocks a design needs, and the clock chips decide which ones it gets. Nothing in Vivado checks that the two agree.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+image: /img/social/c120.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import monitorV from '!!raw-loader!./labs/clock-sysref/rtl/sysref_monitor.v';
+import monitorVhd from '!!raw-loader!./labs/clock-sysref/rtl/sysref_monitor.vhd';
+import clockPy from '!!raw-loader!./labs/clock-sysref/clock_file.py';
+import sysrefPy from '!!raw-loader!./labs/clock-sysref/sysref.py';
+import sysrefXdc from '!!raw-loader!./labs/clock-sysref/constraints/pl_sysref_4x2.xdc';
+
+By the end of this module you can read a clock chip's register file and say what it really makes, list everything in Vivado that has to change when a clock plan changes, pick a SYSREF frequency that obeys all the rules, and constrain and verify its capture in the PL.
+
+**You need:** [module 9](./09-rf-data-converter-ip.mdx). The RFSoC 4x2's clock tree, from the 10 MHz reference to the sample clock, is in [101 module 5](../c101-first-light/05-clock-tree.mdx). This module starts where that one ends. The lab runs without Vivado or a board.
+
+## The clock plan is not in the bitstream
+
+A design for an RFSoC comes in two parts. The bitstream holds your logic and the settings of the converter tiles. The clock plan sits in chips next to the RFSoC, an LMK04828 and two LMX2594s, and software writes it over SPI after every power-up. Load a perfect bitstream on a board with another clock plan, and the tiles wait at state 6, or run at a rate you did not ask for.
+
+The plan is a text file. TI's program <Term>TICS Pro</Term> exports it: one register write per line, 24 bits each.
+
+```text
+R0 (INIT)	0x000090
+R0	0x000010
+R2	0x000200
+```
+
+For the LMK04828, the lowest 8 bits are data and the 13 above them are the address. For the LMX2594, 16 bits are data and the 7 above them are the address. The topmost bit of both says read or write. PYNQ's `xrfclk` sends such a file to the chip, line by line. It does the LMK04828 first and the LMX2594s second, because the second is fed by the first.
+
+```python
+xrfclk.set_ref_clks(lmk_freq=245.76, lmx_freq=491.52)
+```
+
+The two numbers in this call are not calculated with. They are looked up: the driver takes `LMK04828_245.76.txt` and `LMX2594_491.52.txt`, because those are their **names**. Nobody looks inside. The lab's `clock_file.py` does:
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/clock-sysref
+python3 clock_file.py LMK04828_245.76.txt LMX2594_491.52.txt
+```
+
+```text
+LMK04828: VCO 2457.6 MHz; CLKout0 245.76, CLKout2 245.76, CLKout4 245.76, CLKout6 245.76, CLKout8 122.88, CLKout10 245.76, CLKout12 245.76, SYSREF 7.68
+LMX2594: VCO 7864.32 MHz; RFoutA 491.52, RFoutB 491.52
+```
+
+Get the files from [RFSoC-PYNQ](https://github.com/Xilinx/RFSoC-PYNQ), in `boards/RFSoC4x2/packages/tics/tics/register_txts`, or from the `xrfclk` folder in the Python packages of a board. They belong to that project, so they are not copied here.
+
+<GutCheck
+  id="c120-gut-7864"
+  title="7,864 MHz to make 491?"
+  ask="Someone looks at the second line and says that the script must be wrong: no sane design runs an oscillator at 7.86 GHz to make a 491.52 MHz clock. Do you believe the script?"
+  call="believe"
+  callWhy={{
+    wrong: "Look up the range of this chip's oscillator before you judge. What is the lowest frequency it can run at?",
+    check: "You can check it in your head: divide the two numbers. Is the result one of the dividers the chip has?",
+  }}
+  reasons={[
+    "The LMX2594's oscillator covers 7.5 to 15 GHz and nothing below, and 7864.32 / 491.52 is exactly 16",
+    {text: "A higher frequency always has less jitter", why: "Not by itself. Dividing by 16 does lower the phase noise by 24 dB, but the oscillator starts out worse by about as much."},
+    {text: "The RFSoC needs the 7.86 GHz inside", why: "It never sees it. Only the 491.52 MHz leaves the chip."},
+  ]}
+  reason={0}
+  tell="Every clock chip has an oscillator with a narrow range, and every output is that oscillator divided by a whole number. So I read such a line from the left: is the VCO inside the range on the data sheet, and is the ratio a whole number? Two times yes, and the plan is possible."
+>
+
+```text
+LMX2594: VCO 7864.32 MHz; RFoutA 491.52, RFoutB 491.52
+```
+
+`clock_file.py` on the file that PYNQ uses for the RFSoC 4x2.
+
+</GutCheck>
+
+### A name is not a frequency
+
+Now another file, from PYNQ's own `xrfclk` package. It is meant for other boards, whose LMX2594 is fed with 122.88 MHz:
+
+<GutCheck
+  id="c120-gut-737"
+  title="LMX2594_737.0.txt"
+  ask="You call set_ref_clks with lmx_freq=737.0, no error comes back, and your notebook computes every frequency from 737.0. Are the numbers on your frequency axis right?"
+  call="wrong"
+  callWhy={{
+    believe: "The driver accepted the number because a file with that name exists. What does the file make?",
+    check: "The output below is the check. Compare the name with the two output frequencies.",
+  }}
+  reasons={[
+    "The chip makes 737.28 MHz, and every frequency computed from 737.0 is low by 380 parts per million",
+    {text: "737.28 is rounded for display", why: "The script prints what the dividers give: 8847.36 / 12 = 737.28. It is the name that was rounded."},
+    {text: "0.28 MHz is within the tolerance of a crystal", why: "Crystals are good to some tens of ppm. This is 380 ppm, and a fixed mistake, not a tolerance."},
+  ]}
+  reason={0}
+  tell="Round numbers make me look twice. Radio clocks are multiples of 30.72 or 61.44 MHz, and 737.28 is 12 times 61.44, while 737.0 is nothing. At 1000 MHz the error is 380 kHz, constant in parts per million, and that is the signature of a wrong clock number in the software. I put the exact rate into the code and never the label."
+>
+
+```text
+$ python3 clock_file.py LMX2594_737.0.txt --input 122.88
+LMX2594: VCO 8847.36 MHz; RFoutA 737.28, RFoutB 737.28
+problem: the name says 737.0 MHz, and no output makes it
+```
+
+</GutCheck>
+
+There is a second trap in the lookup. The driver takes any file that exists for each chip. It does not ask whether the two belong together.
+
+<NumericAnswer
+  id="c120-mixed-files"
+  title="Two files that do not match"
+  prompt="LMX2594_491.52.txt divides its input by 10 and multiplies the result by 320. It was made for an input of 245.76 MHz. Somebody combines it with an LMK04828 file that delivers 500 MHz. At what frequency would the LMX2594's VCO have to run, in MHz?"
+  answer={16000}
+  tolerance={1}
+  unit="MHz"
+  traps={[
+    {value: 7864.32, why: "That is with the 245.76 MHz input it was made for."},
+    {value: 1000, why: "That is the output, after the divider by 16. The VCO comes before it."},
+  ]}
+  explain="500 / 10 x 320 = 16,000 MHz. The VCO ends at 15,000 MHz, so the chip never locks, and the tiles find no usable clock. PYNQ reports nothing: both files exist."
+/>
+
+## When the plan changes
+
+Two complete plans for the RFSoC 4x2 are published, and they show what belongs together:
+
+| | Base overlay | AMD's multi-tile overlay |
+| --- | --- | --- |
+| LMK04828 VCO | 2457.6 MHz | 3000 MHz |
+| To the LMX2594s | 245.76 MHz | 500 MHz |
+| Tile reference | 491.52 MHz | 500 MHz |
+| Sample rate | 4915.2 MSPS | 4000 MSPS |
+| SYSREF | 7.68 MHz | 5 MHz |
+| To the PL | 122.88 MHz | 500 MHz |
+
+Move from one column to the other, and five places have to follow:
+
+1. **The IP.** `ADCn_Refclk_Freq` and `ADCn_Sampling_Rate`, and with them the tile's PLL.
+2. **The stream clock.** It comes from the sample rate, so every filter and every FFT behind it now runs at another frequency.
+3. **The timing constraints.** The IP declares the clocks it makes, from the numbers you typed. A clock from a pin is your job: `create_clock` with the new period.
+4. **SYSREF**, if you use it.
+5. **The software.** The frequency axis, the NCO settings, and the name of the file.
+
+If you forget number 1, a tile does not start, and you notice. Number 3 is worse. The timing report says that all constraints are met, for a clock that is not the one on the board.
+
+<FieldNote>Let the design say what it was built for. Put the expected reference and sample rate into two read-only registers, and let the software compare them with the clock files before it starts a tile. Then a mismatch is an error message and not an evening.</FieldNote>
+
+## SYSREF: the rules
+
+<Term>SYSREF</Term> is a slow clock that goes to all tiles and to the PL. It gives them a common moment to start their dividers from. A design that uses one tile, or does not care about the phase between tiles, can ignore it. As soon as channels on different tiles must line up, it is the first thing to get right, and [course 201](../c201-multi-tile-sync/index.md) is all about that. Here you choose the frequency and bring it into the PL.
+
+Three rules, from AMD's guide and data sheet:
+
+1. At least 0.4 MHz, and below 10 MHz.
+2. It divides **one sixteenth of every sample rate** that has to line up. With different rates, it divides the greatest common divisor of all of them.
+3. It divides **every PL clock that samples it.**
+
+`sysref.py` puts them together:
+
+```bash
+python3 sysref.py --fs 4915.2 --pl 122.88 307.2 --check 7.68
+python3 sysref.py --fs 4915.2 --pl 307.2 --check 10
+```
+
+```text
+7.68 MHz is legal. One SYSREF period is 122.88 MHz: 16 clocks, 307.2 MHz: 40 clocks
+```
+
+```text
+problem: 10 MHz is not below 10 MHz
+problem: fs/16 of 4915.2 MSPS: 307.2 / 10 = 30.7200, not a whole number
+problem: the PL clock 307.2 MHz: 307.2 / 10 = 30.7200, not a whole number
+```
+
+Why a sixteenth? The digital part of a tile runs on divided copies of the sample clock, and SYSREF is what sets those dividers to a known position. It must come back at the same point of the slowest division every time. The guide's rule puts that at 16.
+
+<NumericAnswer
+  id="c120-sysref-4g"
+  title="A SYSREF for 4.0 GSPS"
+  prompt="All converters run at 4000 MSPS, and the PL clock is 500 MHz. What is the highest legal SYSREF that is a whole number of MHz?"
+  answer={5}
+  tolerance={0.001}
+  unit="MHz"
+  traps={[
+    {value: 7.68, why: "250 / 7.68 = 32.55. It fits the family of 122.88 MHz, and 4000 MSPS is not in it."},
+    {value: 10, why: "It divides 250 and 500, but it must stay below 10 MHz."},
+    {value: 8, why: "500 / 8 = 62.5 and 250 / 8 = 31.25. Neither is a whole number."},
+  ]}
+  explain="fs/16 is 250 MHz, and the greatest common divisor of 250 and 500 is 250. The whole numbers below 10 that divide 250 are 1, 2 and 5. AMD's multi-tile overlay for the 4x2 uses 5 MHz."
+/>
+
+<Limits id="c120-sysref-frequency" />
+
+## SYSREF in the PL
+
+The converters get SYSREF on a dedicated pair of pins, `sysref_in` of the IP. The PL gets a copy of its own, next to a clock from the same chip. On the RFSoC 4x2:
+
+| Signal | Pins | In the base overlay's plan |
+| --- | --- | --- |
+| PL reference clock | AN11, AP11 | 122.88 MHz |
+| PL SYSREF | AP18, AR18 | 7.68 MHz |
+
+Both are LVDS pairs, and both come through capacitors. A capacitor passes the edges and takes away the DC level, so the input buffer has to make a level of its own. `DQS_BIAS` and `EQUALIZATION` switch that on, and AMD's I/O guide asks for them in this case. Published designs for this board do without them. Then the level is left to chance, and what works on one desk may not work on the next. The dedicated pins of the converters need no constraint at all: their places are fixed. These two pairs do:
+
+<CodeBlock language="tcl" title="labs/clock-sysref/constraints/pl_sysref_4x2.xdc">{sysrefXdc}</CodeBlock>
+
+Everything up to `create_clock` is a fact about the board. The last two lines, the <Term>input delay</Term>, are a statement about **your** clock chip: SYSREF changes between 1.0 and 1.5 ns after the clock edge, seen at the pins. Take those numbers from the delay settings of the LMK04828 and the lengths of the traces. Made-up numbers give a made-up timing report.
+
+Vivado can tell you which numbers would be good. `report_datasheet` prints the setup and hold time that the pin needs. AMD's guide shows an example for a 500 MHz PL clock: 0.965 ns of setup and 0.285 ns of hold.
+
+<NumericAnswer
+  id="c120-sysref-window"
+  title="When may SYSREF change?"
+  prompt="With those numbers, setup 0.965 ns and hold 0.285 ns, and a clock period of 2.000 ns: how long is the part of each period in which SYSREF may change, in ns?"
+  answer={0.75}
+  tolerance={0.01}
+  unit="ns"
+  traps={[
+    {value: 1.25, why: "That is setup plus hold, the time in which it must NOT change."},
+    {value: 1.035, why: "That only takes off the setup time. It also has to hold for 0.285 ns after the edge."},
+  ]}
+  explain="SYSREF must be steady from 0.965 ns before each edge until 0.285 ns after it. 2.000 − 0.965 − 0.285 = 0.750 ns are left. The clock chip's delay setting has to put the edge of SYSREF into the middle of that window, about 0.66 ns after the clock edge."
+/>
+
+One more condition for multi-tile work, and the base plan does not meet it. AMD's guide asks for stream clocks made **from the PL reference**, not from the tiles' outputs, and with a whole-number ratio between the two. 307.2 / 122.88 is 2.5. So a synchronized design at this stream clock needs another PL reference from the LMK04828, such as 307.2 MHz. Its oscillator at 2457.6 MHz can make that, with a divider of 8.
+
+## Lab: watch it arrive
+
+How do you know that the capture is safe on your board, at your temperature? Count. Between two rising edges of SYSREF there are always the same number of fabric clocks. If the count ever changes, the edge is being sampled while it moves.
+
+`sysref_monitor` captures SYSREF, hands it on to the converter IP, counts the clocks between edges, and raises `steady` after 16 equal periods in a row. The starter has two mistakes in the counting:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/clock-sysref/rtl/sysref_monitor.vhd (the starter)">{monitorVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="Verilog">
+
+<CodeBlock language="verilog" title="labs/clock-sysref/rtl/sysref_monitor.v (the starter)">{monitorV}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+make test HDL=vhdl       # or HDL=v, in labs/clock-sysref
+```
+
+The test sends a clean SYSREF first, and then one whose edges fall right on the clock edge, with 200 ps of wander. The second case gave the numbers in this gut check:
+
+<GutCheck
+  id="c120-gut-39-41"
+  title="40 on average"
+  ask="The monitor on your board shows these counts. Their average is 40.0, which is exactly 307.2 / 7.68. Somebody says: one clock of jitter is nothing, go on. Would you?"
+  call="wrong"
+  callWhy={{
+    believe: "The average only shows that the frequency is right. What does synchronization use, the frequency or the position of an edge?",
+    check: "What else would you measure? SYSREF and the clock come from one chip. Their ratio is fixed, so any change is already the finding.",
+  }}
+  reasons={[
+    "Two clocks from one chip give 40 every time, so a count of 39 or 41 means that the edge is caught a clock early or late by chance",
+    {text: "The LMK04828 makes the SYSREF with too much jitter", why: "3.3 ns of jitter, a whole clock period? The edge only has to wander a few picoseconds if it sits right on the sampling edge."},
+    {text: "The counter in the monitor is off by one", why: "Then it would be off by one every time. This one is right half of the time."},
+  ]}
+  reason={0}
+  tell="A 39 is followed sooner or later by a 41, and the sum stays right: the edge was there on time, and the flip-flop could not decide. Synchronization built on that lands on one of two alignments at each start. I would move SYSREF with the clock chip's delay setting, by half a clock if it has that, and then leave the counter running overnight."
+>
+
+```text
+41, 39, 41, 40, 40, 39, 41, 39, 41, 40, 40, 39, 40, 40, 40, 40, 41, 39, 40, 41, 40, 40, 40, 39
+```
+
+Simulated by the lab's test: SYSREF edges within 200 ps of the clock edge.
+
+</GutCheck>
+
+<Limits id="c120-sysref-period" />
+
+<Quiz
+  id="c120-constraints-who"
+  title="Who writes the constraint?"
+  questions={[
+    {
+      prompt: "Which of these do you have to write yourself?",
+      choices: [
+        {text: "The pin locations of adc0_clk and vin0_01", why: "They are dedicated pins of the converter tiles. The base overlay's constraints file does not mention them."},
+        "A create_clock for the 122.88 MHz that arrives at AN11",
+        {text: "A clock for clk_adc0", why: "The IP declares it, from the Clock Out setting. Check it with report_clocks."},
+        {text: "An exception for the crossing inside an XPM FIFO", why: "XPM macros bring their own. A second, wider one of yours could hide a real problem."},
+      ],
+      answer: 1,
+      explain: "Clocks that enter through ordinary pins are unknown to the tools until you declare them. Without a create_clock, paths on that clock are not analyzed at all, and the report looks perfect.",
+    },
+    {
+      prompt: "A design was built and timed for a 307.2 MHz stream clock. Later, software loads a clock plan that makes it 384 MHz. What does the timing report say?",
+      choices: [
+        {text: "It shows negative slack", why: "The report was written at build time. It knows nothing about the clock chips."},
+        "Nothing new: it still says that all constraints are met, for 307.2 MHz",
+        {text: "The tile refuses to start", why: "The tile may well start. Its own limits are higher. It is your logic that fails."},
+      ],
+      answer: 1,
+      explain: "384 MHz leaves 2.60 ns where the tools checked for 3.26 ns. Constrain the design for the fastest clock that any software of yours will ever load.",
+    },
+  ]}
+/>
+
+<Ask id="c120-ask-sysref" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/clock-sysref` for the language you use.
+- [ ] You ran `clock_file.py` on the files of your board, and the numbers match the settings of your IP.
+- [ ] `sysref.py` accepts the SYSREF of your plan, with every PL clock that samples it.
+- [ ] `report_clocks` in your design lists the PL reference and the tile clocks, each with the period you expect.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `RuntimeError: Frequency ... MHz is not valid.` from `xrfclk` | There is no file with this name | Use the exact number in the file's name, or export a new file |
+| All tiles stay at state 6 after new clock files | The two files do not belong together, or the reference is not what the IP expects | `clock_file.py` on both, in order |
+| Every frequency is off by the same ratio | The software uses a rounded rate | Take it from `clock_file.py` |
+| `sysref.py` finds no whole number for a PL clock | That clock belongs to another family of rates | Make it from the same chip, in a whole-number ratio |
+| The period of SYSREF changes by one clock | The edge falls into the setup and hold window | Move it with the clock chip's delay, then count again |
+| `periods [39], expected only 40` in the lab | The clock with the edge is not counted | The counter starts again at 1, not at 0 |
+
+## What to remember
+
+- The clock plan is outside the bitstream. Nothing checks the two against each other, so you do.
+- A clock file is known by its name. Look inside before you trust it.
+- A new plan changes five things: the IP, the stream clock, the constraints, SYSREF and the software.
+- SYSREF: at least 0.4 MHz and below 10 MHz, divides fs/16 and every PL clock that samples it.
+- Count the clocks between SYSREF edges. Always the same number, or the capture is not safe.
+
+<Sources
+  from={{}}
+  note={<>TI SNAS605, LMK04828 data sheet, and TI SNAS696, LMX2594 data sheet (register maps, oscillator ranges). AMD PG269 v2.6 (SYSREF requirements, PL SYSREF capture, the report_datasheet example). AMD DS926 (SYSREF input: 0.4 to 10 MHz, pulse width). AMD UG571, <i>UltraScale Architecture SelectIO Resources</i> (bias for an LVDS input behind capacitors). Pins: Real Digital RFSoC 4x2 Reference Manual Rev A6. Capacitors and termination: Real Digital's RFSoC 4x2 schematic, drawing of 17 December 2021. Clock files: <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>, <a href="https://github.com/Xilinx/PYNQ">PYNQ</a> (<code>sdbuild/packages/xrfclk</code>) and <a href="https://github.com/Xilinx/RFSoC-MTS">RFSoC-MTS</a>. A current multi-tile design with LVDS constraints for this board: Strathclyde's <a href="https://github.com/strath-sdr/rfsoc_mts">rfsoc_mts</a>.</>}
+/>
+
+<details>
+<summary>The file reader: <code>labs/clock-sysref/clock_file.py</code></summary>
+
+<CodeBlock language="python" title="labs/clock-sysref/clock_file.py">{clockPy}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The SYSREF rules: <code>labs/clock-sysref/sysref.py</code></summary>
+
+<CodeBlock language="python" title="labs/clock-sysref/sysref.py">{sysrefPy}</CodeBlock>
+
+</details>

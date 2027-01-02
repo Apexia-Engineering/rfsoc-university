@@ -1,0 +1,430 @@
+---
+title: "Modules, ports and hierarchy: building big circuits from small ones"
+sidebar_label: "2. Modules and ports"
+sidebar_position: 2
+description: Write a module, connect copies of it by name, give it parameters, size the wires between blocks, and catch the wiring mistakes that compile without an error.
+tools: [iverilog, verilator, cocotb, yosys]
+weight: core
+matters: Most of an FPGA engineer's day is connecting blocks that already exist, and a wrong connection is the easiest bug to make and one of the slowest to find on a board.
+engineer_review: pending
+image: /img/social/f1.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import delayReg from '!!raw-loader!./labs/hierarchy/rtl/delay_reg.sv';
+import sumStarter from '!!raw-loader!./labs/hierarchy/rtl/moving_sum4.sv';
+import alarm from '!!raw-loader!./labs/fix-the-wiring/rtl/level_alarm.sv';
+import floating from '!!raw-loader!./labs/fix-the-wiring/tb/tb_floating.sv';
+
+By the end of this module you can build a design out of smaller ones, work out how wide every wire between them has to be, and find a wrong connection from what the tools say, or from what they fail to say. You will build a four-tap filter from two tiny parts and then repair a design whose parts are all correct and whose wiring is not.
+
+**You need:** [module 1](./01-how-hardware-thinks.mdx), and the virtual environment active.
+
+## Anatomy of a module
+
+A **module** is a block with a name, a list of connections and something inside. This one delays a word by one clock:
+
+<CodeBlock language="systemverilog" title="labs/hierarchy/rtl/delay_reg.sv">{delayReg}</CodeBlock>
+
+From top to bottom:
+
+- **Parameters** come first, in `#( )`. `WIDTH` is a constant that whoever uses the module can change. It is fixed when the circuit is built and never changes while it runs.
+- **Ports** come next, in `( )`. Each has a direction (`input` or `output`), a type (`logic`) and a width. Ports are separated by commas, and the last one has none.
+- **`[WIDTH-1:0]`** makes a bus. With `WIDTH` at 8 that is `[7:0]`: eight wires, numbered 7 down to 0, with bit 7 the largest. Write every bus with the large number first. The language allows `[0:7]`, and mixing the two styles reverses the bits of a word at some boundary where nobody is looking.
+- **The body** is everything up to `endmodule`.
+
+Keep one module per file, and give the file the module's name. Tools look for a module called `delay_reg` in `delay_reg.sv`, and so do people.
+
+## An instance is a copy, not a call
+
+To use a module, you place an <Term>instance</Term> of it inside another module:
+
+```systemverilog
+delay_reg #(.WIDTH(8)) u_dly1 (.clk(clk), .rst(rst), .d(x),  .q(x1));
+delay_reg #(.WIDTH(8)) u_dly2 (.clk(clk), .rst(rst), .d(x1), .q(x2));
+```
+
+Read the first line as: put one `delay_reg` here, 8 bits wide. Call this copy `u_dly1`. Connect its port `clk` to my wire `clk`, its `d` to my `x` and its `q` to my `x1`.
+
+It looks like a function call and it is not one. A function is one piece of code that many callers share. Two instances are two separate circuits, side by side, each with its own flip-flops, both working all the time. Write the line twice and you pay twice.
+
+<NumericAnswer
+  id="f1-instance-ffs"
+  title="Pay per copy"
+  prompt="A receiver has 4 channels. Each channel contains 3 instances of `delay_reg` with `WIDTH` set to 16. How many flip-flops do the delays use in total?"
+  answer={192}
+  tolerance={0.1}
+  unit="flip-flops"
+  traps={[
+    {value: 48, why: "That is one channel: 3 × 16. There are four channels, and each has its own hardware."},
+    {value: 96, why: "That uses the default WIDTH of 8. Each instance here overrides it with 16."},
+    {value: 16, why: "That is one instance. Instances are not shared: every one is a circuit of its own."},
+  ]}
+  explain="4 channels × 3 instances × 16 bits = 192 flip-flops. Multiplying widths by instance counts like this is how engineers estimate a whole design on the back of an envelope."
+/>
+
+Modules inside modules make a tree, called the **hierarchy**. The module at its root is the **top**. Every register in the chip has a name that gives its path through the tree: in a waveform you find `moving_sum4.u_dly2.q`, and Vivado's reports write the same register with slashes and `_reg` on the end, as in `u_dly2/q_reg[3]`.
+
+<FieldNote>Names are for the person who reads a timing report at the end of a long day. `u_rx/u_gain/prod_reg[17]` says where to look. `u1/u3/tmp2_reg[17]` does not. Instance names cost nothing, so make them say what the copy is for.</FieldNote>
+
+## Connect by name
+
+There are four ways to write the connections, and you will meet all of them:
+
+```systemverilog
+delay_reg u_a (.clk(clk), .rst(rst), .d(x), .q(x1));   // by name: what this course writes
+delay_reg u_b (.clk, .rst, .d(x), .q(x1));             // .clk means .clk(clk)
+delay_reg u_c (.d(x), .q(x1), .*);                     // .* joins every port to the wire with its name
+delay_reg u_d (clk, rst, x, x1);                       // by position
+```
+
+The first is the longest and the best. It can be read without opening the other file, and the order of the ports does not matter. The second is a fair shorthand for clocks and resets. The third is handy in testbenches, and in a large design it hides what goes where.
+
+The fourth is a trap. It works until somebody adds a port in the middle of the list, or until you get two ports in the wrong order. If both have the same width, no tool can know that you meant the opposite.
+
+<GutCheck
+  id="f1-gut-swapped"
+  title="Clean compile, clean lint"
+  ask="This module raises an alarm when the peak is above the limit. Icarus compiles it without a warning and Verilator finds nothing. Here is what it does in simulation. Would you accept it?"
+  call="wrong"
+  callWhy={{
+    believe: "The tools are happy, but tools check the language, not your intention. Take the first row: is 10 above 50?",
+    check: "You have all you need. Read the three rows against the sentence 'the alarm is high when the peak is above the limit'.",
+  }}
+  reasons={[
+    "The alarm does exactly the opposite: on at 10, off at 51",
+    {text: "The alarm is off when the peak equals the limit", why: "That row is right: 50 is not above 50. It only looks suspicious next to the others."},
+    {text: "The limit never changes, so the test proves nothing", why: "A better test would change it. But three rows are enough to show that this one is wrong."},
+  ]}
+  reason={0}
+  tell="Opposite behaviour with the edge case still right is the signature of two swapped inputs. `a > b` became `b > a`, and both are false when the two are equal. The line was `is_above u_above (limit, peak, alarm);`, connected by position, with two 8-bit inputs the wrong way round. No tool could have caught it. A test did, and so would `.a(peak), .b(limit)`."
+>
+
+```text
+limit  peak  alarm
+   50    10      1
+   50    50      0
+   50    51      0
+```
+
+</GutCheck>
+
+## The wires in between
+
+Inside the parent, you declare one wire for every connection between two instances. Each wire, or <Term>net</Term>, has **one** driver: one output, or one `assign`. It can have any number of readers.
+
+You also have to choose its width, and this is where hardware asks for something that software hides. Every sum needs room to grow:
+
+- Two 8-bit numbers go up to 255 + 255 = 510. That needs 9 bits.
+- Two of *those* go up to 1020. That needs 10 bits.
+- In general, adding $N$ numbers of $B$ bits needs $B + \log_2 N$ bits, with the logarithm rounded up.
+
+This is <Term>bit growth</Term>, and you will work it out for every filter you ever build.
+
+<NumericAnswer
+  id="f1-sum-bits"
+  title="Bits for a sum"
+  prompt="You add 16 unsigned samples of 12 bits each. How many bits must the result have so that it can never overflow?"
+  answer={16}
+  tolerance={0.01}
+  unit="bits"
+  traps={[
+    {value: 13, why: "One extra bit is enough for two numbers. Sixteen numbers double the largest value four times."},
+    {value: 28, why: "That adds 16 to 12. The growth is log2(16) = 4 bits, not 16."},
+    {value: 24, why: "Doubling the width is the rule for a product. A sum grows much more slowly."},
+  ]}
+  explain="12 + log2(16) = 16 bits. Check it with the largest value: 16 × 4095 = 65,520, which fits under 65,536 = 2^16."
+/>
+
+What if you choose too few? Verilog does not stop you. When the two sides of a connection differ in width, it drops the high bits, or fills in the missing ones with zeros (with copies of the sign bit, if the signal that drives the connection is signed), and carries on. Icarus mentions it if you ask with `-Wall`:
+
+```text
+rtl/level_alarm.sv:23: warning: Port 3 (x) of peak_hold expects 8 bits, got 7.
+rtl/level_alarm.sv:23:        : Padding 1 high bits of the port.
+```
+
+Take that message seriously every time. "Padding" and "pruning" mean that a bus lost its top bits or never had them, and the top bits are where the large values are. A design with this fault passes every test that uses small numbers.
+
+<Limits id="f1-sum-range" />
+
+That limit is an idea worth stealing. Before you run a test, work out the range that the output *should* cover. If the samples are random and large and the result never leaves the bottom quarter of its range, you have found a fault without comparing a single value.
+
+## What you did not connect
+
+An input you forget to connect is not an error either. It just has no driver. Here is a small block that adds or subtracts, and somebody forgot to connect `sub`:
+
+<details>
+<summary>The code: <code>labs/fix-the-wiring/tb/tb_floating.sv</code></summary>
+
+<CodeBlock language="systemverilog" title="labs/fix-the-wiring/tb/tb_floating.sv">{floating}</CodeBlock>
+
+</details>
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/fix-the-wiring
+make floating
+```
+
+```text
+Icarus Verilog:
+a=200 b=100 y=X (bits x0x10x100)
+Verilator:
+a=200 b=100 y=300 (bits 100101100)
+```
+
+Two simulators, two answers, and both follow the rules. Icarus works with four values. A wire with no driver is <Term>Z</Term>, a choice made on Z is unknown, and the result has an <Term>X</Term> in every bit where the sum and the difference disagree. Verilator works with two values to be fast. It has to choose something, here it chose 0, and 0 means "add". So the answer looks fine.
+
+Which one is like the hardware? Neither. A chip has no third value, so synthesis has to settle what the loose input is, and it may settle it any way it likes. Yosys simply keeps one of the two operations: with `sub` connected this block costs 18 LUTs, and with `sub` loose it costs 8. If the tool keeps the addition, the design works by luck. If it keeps the subtraction, your adder subtracts.
+
+<FieldNote>This is why the course runs both. Verilator is fast and a superb linter, and it can turn a missing wire into a believable number. Icarus is slower and shows you the X. "It passes in Verilator" and "it has no X in Icarus" are two different pieces of evidence, and you want both.</FieldNote>
+
+A misspelled wire is the same fault in disguise. Verilog has an old rule: if you connect a port to a name that does not exist, the compiler invents a wire for you, **one bit wide**. The cure is a line at the top of every file:
+
+```systemverilog
+`default_nettype none
+```
+
+Now an unknown name is an error. Put `` `default_nettype wire `` at the bottom if other people's files are compiled after yours, because the setting leaks from one file into the next. <FieldNote>An input is a net, and `input logic x` leaves out which kind, so it takes the default kind. You have just said that there is none. Icarus and Verilator let that pass, and a stricter tool may refuse the port. `input wire logic x` says it in full and is right everywhere, so use it if a tool complains. Nobody has tried this course's files in Vivado yet.</FieldNote>
+
+| The mistake | Icarus with `-Wall` | Verilator with `-Wall` |
+| --- | --- | --- |
+| Misspelled wire | `implicit definition of wire 'magnitud'` | `IMPLICIT`, then `UNDRIVEN` and `UNUSEDSIGNAL` |
+| The same, with `` `default_nettype none `` | Error: `Unable to bind wire/reg/memory` | Error: `Signal definition not found` |
+| Wrong width | `expects 8 bits, got 7` | `WIDTHEXPAND` or `WIDTHTRUNC` |
+| Forgotten input | `with dangling input port 2 (rst) floating` | `PINMISSING` |
+| Port left empty on purpose, `.bigger()` | Nothing | `PINCONNECTEMPTY`, which you may switch off |
+| Two inputs of the same width swapped | Nothing | Nothing |
+
+Run a <Term>lint</Term> tool on every file, every time, and get it to zero messages. When one message is wrong about your code, switch off *that* message, for *that* file, with a comment that says why. Twenty warnings that everybody ignores are where the twenty-first hides.
+
+<Quiz
+  id="f1-wiring-quiz"
+  title="Reading the messages"
+  questions={[
+    {
+      prompt: "Verilator prints three warnings about one file: `IMPLICIT 'mdoe'`, `UNDRIVEN 'mdoe'` and `UNUSEDSIGNAL 'mode'`. How many mistakes are there?",
+      choices: [
+        {text: "Three: fix each one where it is reported", why: "Look at the names. The one that is never used and the one that appeared from nowhere are nearly the same."},
+        "One: somebody typed `mdoe` for `mode`",
+        {text: "None: they are only warnings", why: "A wire with no driver feeds your logic. The design cannot work, except by luck."},
+      ],
+      answer: 1,
+      explain: "A new name that is never driven, next to a real name that is never used, is a typing mistake. Read the messages as a group before you fix anything.",
+    },
+    {
+      prompt: "A module's input is left unconnected and every test passes in Verilator. What do you know about the hardware?",
+      choices: [
+        {text: "It will work, because the tests pass", why: "Verilator replaced the loose input with a 0. Synthesis may choose something else."},
+        {text: "It will fail, because a loose input is always wrong", why: "It may work by luck. That is worse than failing, because it can change with the next build."},
+        "Nothing about that input. Connect it, or tie it to a constant on purpose",
+      ],
+      answer: 2,
+      explain: "A two-valued simulator cannot show 'unknown'. The lint message PINMISSING is the evidence that counts here.",
+    },
+  ]}
+/>
+
+## What you did not use
+
+Synthesis starts at the outputs of the top module and works backwards. Anything it never reaches is thrown away. So an unconnected *output* can remove a whole branch of your design:
+
+```systemverilog
+module rx_top (
+    input  logic       clk,
+    input  logic       rst,
+    input  logic [7:0] x,
+    output logic       led
+);
+  logic [7:0] beat;
+
+  moving_sum4 u_sum (.clk(clk), .rst(rst), .x(x), .y());   // the filter: 24 flip-flops
+
+  always_ff @(posedge clk) begin                           // a heartbeat: 8 flip-flops
+    if (rst) beat <= '0;
+    else beat <= beat + 1'b1;
+  end
+  assign led = beat[7];
+endmodule
+```
+
+<GutCheck
+  id="f1-gut-trimmed"
+  title="Where did the filter go?"
+  ask="You count 24 + 8 = 32 flip-flops. The tool says 8. Is the tool's report right?"
+  call="believe"
+  callWhy={{
+    check: "You can settle it by reading the code. Follow `led` backwards and write down every register you meet.",
+    wrong: "Your count of the code is right, and so is the report. Ask which of those 32 flip-flops can ever change something outside the chip.",
+  }}
+  reasonPrompt="Why are 24 flip-flops missing?"
+  reasons={[
+    "Nothing uses the filter's output, so removing the filter changes nothing that anyone could see",
+    {text: "The delays became shift registers inside LUTs", why: "A good thought, and it does happen to plain delay lines. But then the report would list SRLs, and it would show the adders' 25 LUTs."},
+    {text: "The tool cannot see inside instances", why: "It can. Yosys and Vivado both build every module in the tree."},
+  ]}
+  reason={0}
+  tell="Believe the number and go back to the code. When a report is smaller than your count, the tool is saying that part of the design has no effect. The quick check is to follow each output backwards. Here the cure is to connect `.y()` to something that reaches a pin, a memory or a bus. An engineer who sees a count drop after a small edit looks for a cut wire first."
+>
+
+```text
+cost: rx_top: 1 LUT, 8 flip-flops, 2 carry blocks
+```
+
+</GutCheck>
+
+The two carry blocks belong to the heartbeat counter: one for every four bits, because that is the size of the blocks Yosys counts in. An UltraScale+ slice has one carry block of eight bits (`CARRY8`), so for this counter a Vivado report would show one where Yosys shows two.
+
+## Parameters
+
+A parameter makes one module serve many sizes. Give it a sensible default, override it by name, and let widths follow from it:
+
+```systemverilog
+module fifo_level #(
+    parameter  int DEPTH = 512,
+    localparam int BITS  = $clog2(DEPTH + 1)   // enough bits to count from 0 to DEPTH
+) (
+    input logic [BITS-1:0] level
+    // ...
+);
+```
+
+`$clog2(n)` is the base-2 logarithm rounded up: how many bits you need to *number* `n` things from 0 to `n-1`. To *hold* the value `n` itself you need `$clog2(n + 1)`. A `localparam` cannot be overridden, which is what you want for a value that follows from another.
+
+<NumericAnswer
+  id="f1-clog2"
+  title="The full FIFO"
+  prompt="A FIFO holds 512 words, and a counter says how many are in it, from 0 (empty) to 512 (full). How many bits does the counter need?"
+  answer={10}
+  tolerance={0.01}
+  unit="bits"
+  traps={[
+    {value: 9, why: "9 bits count from 0 to 511. A full FIFO holds 512, which would wrap to 0 and read as empty."},
+  ]}
+  explain="`$clog2(513)` is 10. With `$clog2(512)`, which is 9, everything works until the FIFO is completely full, and then it reports that it is empty. This is a classic bug, because tests seldom fill the FIFO."
+/>
+
+Module 8 takes parameters further.
+
+## The older Verilog you will meet
+
+Before 2001, a module listed its port names first and described them afterwards. You will still find this in old cores:
+
+```verilog
+module delay_reg (clk, rst, d, q);
+  parameter WIDTH = 8;
+  input              clk, rst;
+  input  [WIDTH-1:0] d;
+  output [WIDTH-1:0] q;
+  reg    [WIDTH-1:0] q;
+  ...
+```
+
+It means the same. Each port appears three times, so the copies can disagree, and that is why the style died out. You may also meet `defparam u_dly1.WIDTH = 16;`, an old way to override a parameter from a distance. Replace it with `#(.WIDTH(16))` when you can.
+
+## Lab 1: a moving sum from small parts
+
+`moving_sum4` adds the newest four samples. That makes it a smoother, and it is also the simplest real <Term>FIR filter</Term>: four taps, each with a weight of 1.
+
+```mermaid
+flowchart LR
+  x[x] --> d1[u_dly1] -->|x1| d2[u_dly2] -->|x2| d3[u_dly3]
+  x --> a1[u_add_new]
+  d1 -->|x1| a1
+  d2 -->|x2| a2[u_add_old]
+  d3 -->|x3| a2
+  a1 -->|9 bits| a3[u_add_all]
+  a2 -->|9 bits| a3
+  a3 -->|10 bits| y[y]
+```
+
+`delay_reg` and `adder` are given. Place the instances, declare the two partial sums and delete the three stub lines.
+
+<CodeBlock language="systemverilog" title="labs/hierarchy/rtl/moving_sum4.sv">{sumStarter}</CodeBlock>
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/hierarchy
+make compile
+make test
+make cost TOPS=moving_sum4
+```
+
+Before the last command, write down both numbers you expect: flip-flops, by counting, and LUTs, at one per bit of every adder.
+
+In Python the filter is one line, and the test compares your hardware with it, sample by sample:
+
+```python
+want = np.convolve(x, [1, 1, 1, 1])[: len(x)]
+```
+
+<Parsons
+  id="f1-instance-order"
+  title="Write an instance"
+  prompt="Build the instance that adds the two 9-bit partial sums. Two lines do not belong."
+  lines={[
+    "adder #(",
+    "    .WIDTH(9)",
+    ") u_add_all (",
+    "    .a  (sum_new),",
+    "    .b  (sum_old),",
+    "    .sum(y)",
+    ");",
+  ]}
+  distractors={[
+    {text: "    .sum_new(a),", why: "That is inside out. The dot names the port of the small module. Your own wire goes in the brackets."},
+    {text: "    .WIDTH(10)", why: "WIDTH is the width of the inputs, 9 bits. The adder makes its output one bit wider by itself."},
+  ]}
+  swappable={[[3, 4]]}
+  explain="Module name, parameters, instance name, ports. `.port(wire)`: the dot belongs to the part you are placing."
+/>
+
+## Lab 2: fix the wiring
+
+Every part inside `level_alarm` is correct and tested. The wiring between them has four mistakes:
+
+<CodeBlock language="systemverilog" title="labs/fix-the-wiring/rtl/level_alarm.sv">{alarm}</CodeBlock>
+
+Try to find all four by reading. Then let the tools have a go, in this order:
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/fix-the-wiring
+make compile
+make lint TOPS=level_alarm
+make test
+```
+
+`make compile` and `make lint` find three of them between them. Fix those until both are quiet. The fourth is invisible to every tool, and only `make test` catches it. Keep that proportion in mind: lint is quick and finds a lot, and it never replaces a test.
+
+<Ask id="f1-ask-unconnected" />
+
+## Check your work
+
+- [ ] `make test` passes in both labs, and `make lint` prints `clean` for every file.
+- [ ] `make cost TOPS=moving_sum4` reports 24 flip-flops, and you predicted it.
+- [ ] You can say which of the four wiring mistakes no tool can find, and how you would write that line so that it cannot happen.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `sample 0: y=0, NumPy says 1` | The starter's stub `assign y = '0;` is still there, or `y` has no driver | Delete the three stub `assign` lines once the instances drive those wires |
+| `Unresolved net/uwire x2 cannot have multiple drivers` from Icarus | The stub `assign x2 = '0;` is still there, and now an instance drives `x2` too | One driver per wire. Delete the stub |
+| `y is XXXXXXXXXX: X means no value was ever given to it` | An input of one adder has no driver | Follow the X backwards: check `x2`, `x3` and the two partial sums |
+| `one_pulse` passes, and `full_scale` says `sample 1: y=254, NumPy says 510` | A partial sum is 8 bits wide, so it lost its top bit: 510 − 256 = 254 | Declare them `logic [8:0]` |
+| ``parameter `WDTH` not found`` from Icarus | The parameter's name is misspelled | Parameters go in `#( )`, before the instance name, spelled as in the module |
+| `peak is XXXXXXXX` in lab 2 | `peak_hold` has no reset connected | `.rst(rst)` |
+| `after x=-128, peak=0, expected 128` in lab 2 | `magnitude` is 7 bits wide, and 128 needs 8 | `logic [7:0] magnitude;` |
+| `peak 10 is not above limit 50, so alarm should be 0` in lab 2 | The two inputs of `is_above` are swapped | Connect `a`, `b` and `above` by name |
+
+## What to remember
+
+- An instance is a copy of hardware. Flip-flops and LUTs multiply with the number of instances.
+- Connect ports by name. Swapped wires of equal width are invisible to every tool.
+- Adding $N$ numbers needs $\log_2 N$ more bits. Too few bits is legal, and it only fails on large values.
+- A wire with no driver is X in Icarus, a guess in Verilator and a constant you did not choose in hardware.
+- Start files with `` `default_nettype none ``, and keep lint at zero messages.
+- Fewer flip-flops than you counted means that something is not connected to an output.
+
+<Sources
+  from={{}}
+  note={<>IEEE Std 1800, <i>SystemVerilog</i> (module definitions and instantiation, implicit nets and <code>default_nettype</code>, port connection rules, <code>$clog2</code>). The <a href="https://verilator.org/guide/latest/warnings.html">Verilator warnings guide</a>. AMD <a href="https://docs.amd.com/r/en-US/ug901-vivado-synthesis/List-of-Linter-Rules">UG901</a>, <i>Vivado Design Suite User Guide: Synthesis</i>, whose linter has rules for the same faults (unconnected instance inputs, bits never set, bits never used). Every message quoted here was printed by the labs on this page.</>}
+/>

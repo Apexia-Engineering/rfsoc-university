@@ -1,0 +1,267 @@
+---
+title: "JTAG cable drivers and udev rules"
+sidebar_label: "6. JTAG and udev"
+sidebar_position: 6
+description: Connect the board over JTAG, give your user the right to use the cable, read the chain of devices, and find the broken link when nothing answers.
+tools: [vivado, vivado_lab]
+weight: useful
+matters: "'Vivado does not see my board' is the most common hardware question there is, and there is an order of checks that always finds the answer."
+engineer_review: pending
+board_check: pending
+tool_check: pending
+image: /img/social/s2.png
+---
+
+import fig from './figures/jtag-time.json';
+
+By the end of this module Vivado or Lab Edition can see the chip on your board, and when it cannot, you know how to find the broken link in five steps. You can also say what each device in the list is and how long programming has to take.
+
+**You need:** [Vivado](./03-unified-installer.mdx) or [Lab Edition](./05-lab-edition.mdx), a board, and its USB cable. Without a board you can still do every exercise.
+
+## What is between you and the chip
+
+```mermaid
+flowchart LR
+    V[Vivado or<br/>Lab Edition] -->|network,<br/>port 3121| H[hw_server]
+    H -->|Linux USB,<br/>udev decides who may| F[FTDI chip<br/>on the board]
+    F -->|TCK, TMS,<br/>TDI, TDO| C[JTAG chain<br/>in the RFSoC]
+```
+
+- **<Term>JTAG</Term>** is a four-wire test port that nearly every chip has. Bits go in at one end and come out at the other, one per cycle of the clock, <Term>TCK</Term>.
+- **The USB chip** turns USB into those four wires. On the RFSoC 4x2 it is an FTDI chip behind the micro-USB socket marked **PROG UART**. It offers two things at once, JTAG and a serial port, and they do not disturb each other.
+- **<Term>hw_server</Term>** is AMD's program that owns the cable. Vivado never touches the USB port itself. It asks the server over a network connection, even when both run on one computer.
+- **<Term>udev</Term>** is the part of Linux that decides who may use a USB device.
+
+Each arrow can break, and each breaks in its own way. That is what makes this easy to debug.
+
+## Install the cable driver
+
+On Linux the installer cannot do this step, because it needs root. AMD gives you a script. Its place has moved between releases, so look for it:
+
+```bash
+cd "$(dirname "$(find /tools/Xilinx/2026.1 -name install_drivers -type f | head -1)")"
+sudo ./install_drivers
+```
+
+Then **unplug the USB cable and plug it in again**. The rules apply to a device at the moment it appears, not before.
+
+On Windows the driver is an option in the installer. To add it later, run `install_drivers_wrapper.bat` from `data\xicom\cable_drivers\nt64` in an administrator prompt.
+
+### What the script did
+
+It copied three small files into `/etc/udev/rules.d/`: `52-xilinx-digilent-usb.rules`, `52-xilinx-ftdi-usb.rules` and `52-xilinx-pcusb.rules`. There is no real driver in them. This is one of the lines:
+
+```text
+ACTION=="add", ATTR{idVendor}=="0403", ATTR{manufacturer}=="Digilent", MODE:="666"
+```
+
+Read it as a sentence: when a device is added, and its maker number is 0403 (FTDI), and it calls itself Digilent, then let everyone read and write it. `==` compares, and `=` or `:=` sets. Without this line the device belongs to root, and hw_server, which runs as you, is not allowed to open it.
+
+<Quiz
+  id="s2-sudo-works"
+  title="It works with sudo"
+  questions={[
+    {
+      prompt: "Vivado finds no target. You close it, start hw_server as root in another terminal, and now the board appears. What have you learned?",
+      choices: [
+        {text: "Vivado must always run as root", why: "It works, and it is a bad habit: project files end up owned by root, and licenses in the wrong home folder."},
+        "The cable, the board and the chip are fine. Only the permission on the USB device is missing",
+        {text: "The cable driver is broken and you must install Vivado again", why: "The experiment just proved that everything except the permission works."},
+      ],
+      answer: 1,
+      explain: "One test split the problem in two. Everything to the right of hw_server works, so fix the rule: run the driver script and plug the cable in again.",
+    },
+  ]}
+/>
+
+## Read the chain
+
+Set the board's **BOOT** switch to JTAG, connect **PROG UART**, and switch it on. Then, in `vivado -mode tcl` or `vivado_lab -mode tcl`:
+
+```tcl
+open_hw_manager
+connect_hw_server
+get_hw_targets
+open_hw_target
+get_hw_devices
+```
+
+In the graphical interface: **Open Hardware Manager > Open target > Auto Connect**.
+
+`get_hw_targets` lists **cables**. `get_hw_devices` lists **chips** on the cable you opened. All chips on a board are wired in a loop, the <Term>JTAG chain</Term>, and each one answers with its <Term>IDCODE</Term>, a 32-bit number that names its maker and its type.
+
+For a healthy Zynq UltraScale+ you get **two** devices:
+
+| Device | IDCODE | What it is |
+| --- | --- | --- |
+| `xczu48dr_0` | `147FB093` | The RFSoC. The first digit is the silicon revision and may differ |
+| `arm_dap_1` | `5BA00477` | The debug port of the Arm processors, in the same chip |
+
+The IDCODE names the device. It says **nothing about the speed grade or the package**, so the chip cannot tell you over JTAG whether it is a -1 or a -2. You will need that fact in [module 7](./07-board-files.mdx).<FieldNote>The last three digits are the maker. 093 is AMD's programmable chips and 477 is Arm. If you read FFFFFFFF or 00000000, nobody answered at all: the data line is stuck high or low, which means power, reset or the cable.</FieldNote>
+
+<Limits id="s2-chain-devices" />
+
+<GutCheck
+  id="s2-gut-two-devices"
+  title="One board, two devices"
+  ask="You connected one RFSoC 4x2. Vivado's list has two entries. Is this right?"
+  call="believe"
+  callWhy={{check: "There is nothing to look up once you know what arm_dap is. Both belong to one chip.", wrong: "You would be right to ask with an unknown name in the list. This one has a simple explanation."}}
+  reasons={[
+    "arm_dap is the debug port of the Arm cores in the same chip, and a Zynq UltraScale+ that has finished its boot always shows it",
+    {text: "The second one is the board's FTDI chip", why: "The FTDI chip drives the chain. It is not in it."},
+    {text: "Vivado lists every chip twice", why: "A plain FPGA without a processor shows up once."},
+  ]}
+  reason={0}
+  tell="Learn what a healthy chain looks like on your board and write it down. Two entries are normal here. One entry, or none, is what should worry you: then only half the chip is awake."
+>
+
+An example of the format:
+
+```text
+in the chain: xczu48dr_0, part xczu48dr
+in the chain: arm_dap_1, part arm_dap
+```
+
+</GutCheck>
+
+Right after power-on only the processor side answers. The chip adds its programmable logic and the Arm port to the chain while it boots. If you connect in the first second, or if the chip is held in reset, you see less. Press **POR** on the board, wait a few seconds, and run `refresh_hw_target` or open the target again.
+
+## How long programming must take
+
+JTAG carries one bit per cycle of TCK. So the shortest possible time is the number of bits divided by the frequency. Vivado uses 15 MHz with Digilent-style USB chips and 6 MHz with AMD's older platform cable.
+
+$$
+t = \frac{275{,}498{,}848\ \text{bits}}{15 \times 10^6\ \text{bits/s}} = 18.4\ \text{s}
+$$
+
+<Plot data={fig} alt="Shortest programming time against TCK frequency for three devices. The curves fall as one over the frequency. The XCZU48DR needs 18.4 seconds at 15 MHz." caption="Calculated, not measured: bits divided by frequency. Your real time is a little longer, never shorter." />
+
+<Limits id="s2-jtag-time" />
+
+<NumericAnswer
+  id="s2-slow-cable"
+  title="A long cable"
+  prompt="On a noisy bench you lower TCK to 5 MHz. What is now the shortest time to load a full XCZU48DR bitstream, in seconds?"
+  answer={55.1}
+  tolerance={0.6}
+  unit="s"
+  traps={[
+    {value: 6.9, why: "You divided bytes by the frequency. JTAG moves bits: the file is 34.4 megabytes, or 275.5 megabits."},
+    {value: 6.1, why: "Slower clock, longer time. You divided by three where you should multiply."},
+  ]}
+  explain="275,498,848 / 5,000,000 = 55.1 s. That is three times 18.4 s, for a clock three times slower."
+/>
+
+<GutCheck
+  id="s2-gut-too-fast"
+  title="Programmed in no time"
+  ask="You load a new bitstream into the RFSoC 4x2, and the script prints this. Do you believe that the new design is in the chip?"
+  call="wrong"
+  callWhy={{believe: "Divide the bits by the clock before you enjoy the speed.", check: "You can settle this on paper: 275 million bits do not fit through a 15 MHz pin in two seconds."}}
+  reasons={[
+    "At 15 MHz the data alone needs 18.4 s, so most of this file never went to this chip",
+    {text: "USB 2.0 is too slow for that", why: "USB is not the limit. 34 MB over USB 2.0 takes about a second."},
+    {text: "The bitstream must be compressed", why: "Then the file would be small. This one has its full 34.4 MB."},
+  ]}
+  reason={0}
+  tell="There is a floor under every transfer: bits divided by bits per second. A result under the floor is not luck. Find out what really happened: another board on the same server, a smaller device selected, or an error a few lines up. Then read the USERCODE back from the chip (module 11)."
+>
+
+| What | Value |
+| --- | --- |
+| File | `radio.bit`, 34,437,473 bytes |
+| TCK | 15,000,000 Hz |
+| Time from start to end of `program_hw_devices` | 2.1 s |
+
+</GutCheck>
+
+## The board is on another computer
+
+Because Vivado talks to hw_server over the network, the cable can be anywhere. This is how labs share boards, and it also solves virtual machines and Windows Subsystem for Linux, where USB is awkward.
+
+On the computer with the cable, install the small **Hardware Server** package of the **same release** and run `hw_server`. On yours:
+
+```tcl
+open_hw_manager
+connect_hw_server -url lab-pc:3121
+```
+
+hw_server has **no password**. Anyone who can reach port 3121 can reprogram your board. Inside a lab that may be fine. Otherwise keep the port closed and go through SSH, with a local port that is free:
+
+```bash
+ssh -N -L 3122:localhost:3121 you@lab-pc      # then: connect_hw_server -url localhost:3122
+```
+
+## When nothing answers
+
+Work from your computer outwards. Each step tells you which side the fault is on.
+
+Step 3 has two traps. Plain `sudo hw_server` answers `command not found`, because `sudo` does not use your `PATH`, so hand it the full path as shown. And an old hw_server that still runs as you keeps port 3121, so close Vivado first and check with `pgrep -a hw_server`.
+
+| Step | Command or look | If it fails |
+| --- | --- | --- |
+| 1. Is the board on? | Its power LED | Power switch and supply |
+| 2. Does Linux see the USB chip? | `lsusb \| grep 0403:6010` | Cable (many are for charging only), port, or hub |
+| 3. May you use it? | Close Vivado, run `sudo "$(command -v hw_server)"`, then try again | udev rule, and plug the cable in again |
+| 4. Does a target appear? | `get_hw_targets` | Another program holds the cable: an old `hw_server`, or a second Vivado |
+| 5. Does the chip answer? | `open_hw_target`, `get_hw_devices` | Press POR, set BOOT to JTAG, lower TCK |
+
+<Parsons
+  id="s2-jtag-debug-order"
+  title="Half the problem at a time"
+  prompt="Vivado says it found no target. Put the checks in the order that finds the fault fastest."
+  lines={[
+    "look at the board's power LED",
+    "lsusb | grep 0403",
+    "ls /etc/udev/rules.d/52-xilinx*",
+    "pgrep -a hw_server",
+    "get_hw_targets",
+    "get_hw_devices",
+  ]}
+  swappable={[[2, 3]]}
+  distractors={[{text: "install Vivado again", why: "It takes hours and tests nothing. None of the usual causes is inside Vivado."}]}
+  explain="From power to USB, to permission, to the server, to the cable, to the chip. Each step trusts the one before it, so the first one that fails names the fault."
+/>
+
+To lower TCK, set it before you open the target. For a cable with trouble, 5 MHz or less is a fair test:
+
+```tcl
+current_hw_target [get_hw_targets]
+set_property PARAM.FREQUENCY 5000000 [current_hw_target]
+open_hw_target
+```
+
+If it works slowly and fails fast, the signal is bad: a long cable, a hub, or a loose connector.<FieldNote>Slowing a link down is a test, not a repair. If a board needs 1 MHz where its neighbour runs at 15 MHz, something is wrong with its cable or its connector, and it will come back on the day of the demo.</FieldNote>
+
+<Ask id="s2-ask-jtag-silent" />
+
+## Check your work
+
+- [ ] `ls /etc/udev/rules.d/52-xilinx*` lists three files.
+- [ ] `get_hw_devices` shows your chip and `arm_dap`, without `sudo`.
+- [ ] You wrote down the chain of your board and your TCK frequency.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `lsusb` shows nothing new when you plug in | A charging cable, or the board is off | Another cable first. It is the most common cause |
+| Works only with `sudo` | The udev rules are missing, or the cable was not plugged in again | `sudo ./install_drivers`, then unplug and plug |
+| The target disappears in a virtual machine | The USB device belongs to the host | Pass it through to the guest, or run hw_server on the host |
+| Only one device in the chain | The chip has not finished its boot, or is held in reset | Press POR, wait, open the target again |
+| Vivado complains about the server's version | hw_server is from another release | Stop the old one, and install the same release on both sides |
+| The Linux console freezes when you program the chip | You replaced the logic under a running system | Set BOOT to JTAG when you work over JTAG |
+
+## What to remember
+
+- Vivado talks to hw_server, hw_server talks to the USB chip, and the USB chip talks to the JTAG chain. Find out which link is broken.
+- If it works as root and not as you, it is the udev rule. Plug the cable in again after you install it.
+- A healthy Zynq UltraScale+ shows two devices: the chip and `arm_dap`.
+- The IDCODE names the chip, and not its speed grade or its board.
+- Bits divided by TCK is the shortest possible time: 18.4 s for the XCZU48DR at 15 MHz.
+
+<Sources
+  from={{}}
+  note={<>AMD UG973, <a href="https://docs.amd.com/r/2026.1-English/ug973-vivado-release-notes-install-license/Install-Cable-Drivers">Install Cable Drivers</a> and <a href="https://docs.amd.com/r/2026.1-English/ug973-vivado-release-notes-install-license/Uninstall-Cable-Drivers">Uninstall Cable Drivers</a> (the three rule files). AMD UG908, <a href="https://docs.amd.com/r/en-US/ug908-vivado-programming-debugging/Connecting-to-a-Hardware-Target-Using-hw_server">Connecting to a Hardware Target Using hw_server</a> (port, TCK, versions). AMD UG1085, <a href="https://docs.amd.com/r/en-US/ug1085-zynq-ultrascale-trm/JTAG-IDCODE">JTAG IDCODE</a>, <a href="https://docs.amd.com/r/en-US/ug1085-zynq-ultrascale-trm/JTAG-Chain-Boot-States">JTAG Chain Boot States</a> and <a href="https://docs.amd.com/r/en-US/ug1085-zynq-ultrascale-trm/PL-Bitstream">PL Bitstream</a>. Real Digital, <a href="https://www.realdigital.org/hardware/rfsoc-4x2">RFSoC 4x2</a> reference manual (the PROG UART port and the BOOT switch). The quoted udev line: <a href="https://gist.github.com/nathanrossi/a41b2af6538ded6d0f2a458691cd1110">a published copy of the Digilent rule file</a>.</>}
+/>

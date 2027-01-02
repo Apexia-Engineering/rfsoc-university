@@ -1,0 +1,346 @@
+---
+title: "Self-checking tests and Python golden models"
+sidebar_label: "2. Golden models"
+sidebar_position: 2
+description: Recognize a test that checks nothing, write a golden model in exact integers, compare it with the hardware bit for bit, and learn what an error of one step is trying to tell you.
+tools: [cocotb, iverilog, ghdl]
+weight: core
+matters: Signal-processing blocks are signed off against a Python or MATLAB model. Knowing why the two differ by one count, and when that matters, is daily work.
+engineer_review: pending
+image: /img/social/f3.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import dutSv from '!!raw-loader!./labs/golden-model/rtl/round_gain.sv';
+import dutVhd from '!!raw-loader!./labs/golden-model/rtl/round_gain.vhd';
+import empty from '!!raw-loader!./labs/golden-model/empty/test_empty.py';
+import spectrum from './figures/rounding-spectrum.json';
+
+By the end of this module you can write a <Term>golden model</Term> in Python that gives exactly the numbers the hardware gives, compare the two over thousands of values, and read a mismatch of a single step as the clue that it is. You can also spot a test that passes because it checked nothing, in about two seconds.
+
+**You need:** [module 1](./01-testbench-architecture.mdx), NumPy, and a first idea of fixed-point numbers. [F4](../f4-dsp-for-fpgas/index.md) covers those in depth, but everything used here is explained on the page.
+
+## Three tests that cannot fail
+
+Start with the failure that no planted bug is needed for. This lab folder holds three tests that pass whatever the design does. Each is an honest slip. Run them:
+
+```bash
+cd ~/rfsoc-university/courses/f3-verification/labs/golden-model
+make empty
+```
+
+<GutCheck
+  id="f3-gut-zero-ns"
+  title="Three green lines"
+  ask="This is cocotb's own summary. Would you trust the three passes?"
+  call="wrong"
+  callWhy={{
+    believe: "Look past the STATUS column. What did the simulator do during the first two tests?",
+    check: "For two of the three there is nothing left to check. One column says it all.",
+  }}
+  reasons={[
+    "Two tests took 0.00 ns of simulated time, so no clock edge happened and no output can have been compared",
+    {text: "The real time is suspiciously short", why: "0.00 s of real time is normal for a small test. What matters is the time that passed inside the simulation."},
+    {text: "Three tests are too few for a design like this", why: "Perhaps, but a small number of good tests is a start. These tests are empty."},
+  ]}
+  reason={0}
+  tell="Read SIM TIME before STATUS. A clocked design cannot answer in zero time, so 0.00 ns means the test returned before it did anything. The third line is the harder one: 990 ns went by, 99 clocks, and still nothing was compared. Time alone does not prove a check. So a test should count its comparisons, print the count, and fail when the count is zero."
+>
+
+```text
+** TEST                                STATUS  SIM TIME (ns)  REAL TIME (s)  RATIO (ns/s) **
+********************************************************************************************
+** test_empty.started_but_not_awaited   PASS           0.00           0.00          0.00  **
+** test_empty.no_vectors                PASS           0.00           0.00          0.00  **
+** test_empty.checker_never_fires       PASS         990.00           0.03      35876.74  **
+```
+
+</GutCheck>
+
+How each one came to be empty:
+
+| Test | The slip | What happened |
+| --- | --- | --- |
+| `started_but_not_awaited` | `cocotb.start_soon(...)` and then the end of the function | The task was started, but the test ended before the task ran, and cocotb cancels what is left |
+| `no_vectors` | The vectors came from a filter that matched nothing | The loop ran zero times. Every `assert` inside it held, all zero of them |
+| `checker_never_fires` | Reset was never released | `out_valid` stayed 0, and the check waits for `out_valid` |
+
+<details>
+<summary>The three tests: <code>empty/test_empty.py</code></summary>
+
+<CodeBlock language="python" title="labs/golden-model/empty/test_empty.py">{empty}</CodeBlock>
+
+</details>
+
+The cure is the same for all three. Count what you compared, and end with `assert checks > 0`. Better still, assert the exact number you expect.
+
+<FieldNote>The third kind happens to everyone who adds a mode to a working test. The new mode holds the output quiet for some reason, and the checker, which only acts on valid outputs, goes to sleep. The test becomes faster and stays green. When a test suddenly runs in half the time, ask what it stopped doing.</FieldNote>
+
+## The design, and its model
+
+`round_gain` multiplies samples by a gain. It is the smallest block with the three things that make signal-processing hardware hard to compare with Python: a fixed-point scale, a rounding rule and a clip.
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/golden-model/rtl/round_gain.sv">{dutSv}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/golden-model/rtl/round_gain.vhd">{dutVhd}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Think of everything as integers. The sample $x$ stands for $x/2^{15}$ and the gain $g$ for $g/2^{14}$. The exact result, counted in steps of the output, is $xg/2^{14}$. The hardware has to drop 14 bits to get there, and the specification says how: round to the nearest step, and a tie goes up. Adding half a step and then dropping the bits does that, because dropping bits always rounds down:
+
+$$
+y = \left\lfloor \frac{x g + 2^{13}}{2^{14}} \right\rfloor, \quad \text{clipped to } -32768 \dots 32767
+$$
+
+In Python, `>>` on an integer rounds down for negative numbers too, exactly as the hardware's arithmetic shift does. So the whole model is one line of arithmetic and one clip:
+
+```python
+product = np.asarray(x, dtype=np.int64) * np.asarray(g, dtype=np.int64)
+return np.clip((product + 8192) >> 14, -32768, 32767)
+```
+
+Work one value by hand. Take $x = 3$ and a gain of 0.5, which is $g = 8192$. The product is 24,576, and 24,576 / 16,384 = 1.5: a tie. Adding 8,192 gives 32,768, and dropping 14 bits gives 2. Now $x = -3$: −24,576 + 8,192 = −16,384, which gives −1. The exact value is −1.5, and up means towards plus infinity, so −1 is right.
+
+<NumericAnswer
+  id="f3-tie-up"
+  title="A negative tie"
+  prompt="What does round_gain give for x = −5 and a gain of 0.5 (g = 8192)?"
+  answer={-2}
+  tolerance={0.1}
+  unit="steps"
+  traps={[
+    {value: -3, why: "That rounds away from zero, the way many people round by hand. This specification sends ties up, towards plus infinity."},
+    {value: -2.5, why: "That is the exact value. The output is a whole number of steps."},
+    {value: 2, why: "Check the sign: a negative sample times a positive gain is negative."},
+  ]}
+  explain="−5 × 8192 = −40,960. Plus 8,192 is −32,768. Divided by 16,384 that is exactly −2. In Python: (-5 * 8192 + 8192) >> 14."
+/>
+
+## Whose rounding?
+
+There are at least four reasonable ways to turn 2.5 into an integer, and your tools do not agree on one:
+
+| Exact value | `v >> k`, or floor | Half up (this design) | `round()` and `np.round` | `int()` |
+| --- | --- | --- | --- | --- |
+| −2.5 | −3 | −2 | −2 | −2 |
+| −1.5 | −2 | −1 | −2 | −1 |
+| −0.5 | −1 | 0 | 0 | 0 |
+| 0.5 | 0 | 1 | 0 | 0 |
+| 1.5 | 1 | 2 | 2 | 1 |
+| 2.5 | 2 | 3 | 2 | 2 |
+
+Python's `round` and NumPy's `np.round` send ties to the nearest *even* number. Over many values that is fairer than always going up, and IEEE floating point does the same. It is not what this hardware does. The lab's first model uses `np.round`.
+
+<GutCheck
+  id="f3-gut-three-ties"
+  title="Three in ten thousand"
+  ask="You compare the design with the np.round model and allow no error at all. 9,997 of 10,000 random vectors match. Three differ, each by one step. What is your call on the design?"
+  call="check"
+  callWhy={{
+    believe: "One step is small, but the rule was no error at all, and something causes these three. Look at the column with the exact value.",
+    wrong: "Something is wrong, but it may not be the design. What do the three exact values have in common, and what does the specification say about them?",
+  }}
+  reasonPrompt="What do you check?"
+  reasons={[
+    "All three exact values end in .5, so the model and the design round ties differently: read the specification to see which one is right",
+    {text: "Whether the floats in the model lost precision", why: "The product of two 16-bit numbers needs 31 bits, and a float holds 53. Nothing was lost."},
+    {text: "Whether three in ten thousand is acceptable", why: "First find out what they are. An error you can explain can be accepted or fixed. One you cannot explain is a bug you have met and let go."},
+  ]}
+  reason={0}
+  tell="Few, small and never more than one step is the signature of a rounding rule. The quick check is to print the exact value next to the two results. If every mismatch sits at .5, the two sides disagree about ties, and the specification settles it. Here the design is right and the model is wrong. That happens often, and a test must be able to end that way."
+>
+
+```text
+  vector       x     gain      exact    design   model
+    2592   26624    11396    18518.5     18519   18518
+    6028  -26624    11756   -19103.5    -19103  -19104
+    6409  -22528   -16428    22588.5     22589   22588
+```
+
+</GutCheck>
+
+Why so few? A product is a tie when its low 14 bits are exactly `10000000000000`. That needs 13 zeros at the bottom of the product, shared between $x$ and $g$. A random number ends in exactly $i$ zeros with probability $2^{-(i+1)}$. There are 14 ways to split 13 zeros over two numbers, and each way has probability $2^{-15}$. So one product in 2,341 is a tie. Half of the ties round the same way under both rules, and 15 % of the results are clipped and hide it. That leaves about one mismatch in 5,500 vectors.
+
+A test with 1,000 random vectors shows none of this five times out of six. The sixth seed shows one. Now you know why a comparison that "usually passes" is worth an hour of your time.
+
+To *test* ties, do not wait for them. With a gain of 0.5 every odd sample is a tie:
+
+```python
+x = np.arange(-999, 1000, 2)        # a thousand ties
+g = np.full_like(x, 8192)
+```
+
+## Why not just allow one step?
+
+When a float model and integer hardware disagree by one step now and then, it is tempting to write `assert error <= 1` and move on. The lab's first test does. Look at what that buys:
+
+```text
+  good design            passes  1 test, 40,060 ns simulated
+  truncates              MISSED
+  small_nudge            MISSED
+  ties_away              MISSED
+  clips_to_minus_32767   MISSED
+  wraps                  caught  random_values: error of 65527 steps
+  clips_one_step_late    MISSED
+  gain_unsigned          caught  random_values: error of 65535 steps
+  valid_early            caught  random_values: output 0: out_valid is 1 but out_data is XXXXXXXXXXXXXXXX
+  grade: FAIL, 3 of 8 planted bugs caught
+```
+
+Four of the five that got away never cause an error of more than one step. The most common of them is the first, `truncates`: somebody forgot to add the half step, so every result is rounded down. No single value is off by more than one. But they are all off in the **same direction**. Dropping 14 bits throws away something between 0 and 1 step, and on average half a step. So the whole output sits half a step too low. That is a constant, and a constant has a place in the spectrum: 0 Hz. Compare its size with full scale:
+
+$$
+20 \log_{10} \frac{0.5}{32768} = -96.3 \text{ dBFS}
+$$
+
+That counts amplitude against amplitude, as the plot does. An instrument that compares power with a full-scale sine reads 3 dB more, because a constant never passes through zero.
+
+<Plot data={spectrum} alt="Two averaged spectra of the same tone at one tenth of the sample rate. They lie on top of each other, with a floor near minus 112 dBFS per bin, except at zero frequency, where the version that is rounded down has a line at minus 96 dBFS." caption="Simulated: a −24 dBFS tone with a little noise, after a gain of 0.7071. Rounding down adds a line at 0 Hz, 16 dB above the floor, and changes nothing else you can see." />
+
+In a receiver, a line at 0 Hz sits in the middle of the band you tuned to. Somebody will spend a day looking for it in the analog hardware.
+
+<NumericAnswer
+  id="f3-dc-level"
+  title="Half a step, 12 bits"
+  prompt="Another block rounds down to 12 bits instead of 16. At what level, in dBFS, does its line at 0 Hz appear? Compare amplitude with full scale, as above."
+  answer={-72.25}
+  tolerance={0.1}
+  unit="dBFS"
+  traps={[
+    {value: -96.33, why: "That is for 16 bits, where full scale is 32,768 steps. With 12 bits it is 2,048."},
+    {value: -66.23, why: "That is a whole step. Rounding down loses half a step on average."},
+    {value: -78.27, why: "Full scale is 2^11 = 2,048 steps for a signed 12-bit number, not 4,096."},
+  ]}
+  explain="20 log10(0.5 / 2048) = −72.25 dBFS. Every bit you drop makes the line 6.02 dB stronger."
+/>
+
+So measure two things when you compare numbers: the **largest** error, and the **mean** error with its sign. The largest finds blunders. The mean finds bias, and bias is what survives averaging and filtering.
+
+<Limits id="f3-mean-error" />
+
+Is a tolerance ever right? Yes, when the specification itself allows one. A CORDIC, a square root or a vendor's floating-point core is specified as "within 2 steps", and two correct versions may differ. Then the tolerance comes from the specification, not from your patience, and you still check the mean. For a multiply, an add, a filter or an FFT with known rounding, exact is possible, so ask for exact.
+
+<Quiz
+  id="f3-float-model"
+  title="What goes in a model?"
+  questions={[
+    {
+      prompt: "A colleague says: 'We need the tolerance, because the model uses 64-bit floats and floats are not exact.' The block multiplies two 16-bit integers and divides by 16,384. Is that right?",
+      choices: [
+        {text: "Yes, floats always carry a rounding error", why: "Only when the result does not fit. A 64-bit float holds every integer up to 2^53 exactly, and dividing by a power of two only changes the exponent."},
+        "No: the product needs 31 bits and a 64-bit float holds 53, so every value in this model is exact",
+        {text: "Only for negative numbers", why: "The sign is stored separately. Negative numbers are as exact as positive ones."},
+      ],
+      answer: 1,
+      explain: "Know the limit and you can use it: floats are exact for integers up to 2^53, about 9 × 10^15. A 48-bit accumulator still fits. The product of two 32-bit numbers does not. When in doubt use Python integers, which never overflow, or np.int64, which does at 2^63.",
+    },
+    {
+      prompt: "A model does `y = (x * g + 8192) >> 14` on two NumPy arrays of type int16. For x = 30000 and g = 24576 it returns 0. The right answer before the clip is 45000. What happened?",
+      choices: [
+        "The product was computed in 16 bits and wrapped, without a warning",
+        {text: "`>>` rounds towards zero in NumPy", why: "It rounds down, and the error here is 45,000 steps, not one."},
+        {text: "g is too large for int16", why: "24,576 fits: int16 goes up to 32,767. It is the product that does not fit."},
+      ],
+      answer: 0,
+      explain: "NumPy arrays keep their type, so int16 times int16 is int16, and NumPy says nothing when an array operation wraps. The model then has the very bug the hardware is being tested for. Convert to int64 at the door, as the lab's reference model does.",
+    },
+  ]}
+/>
+
+## Make the failure message do the work
+
+Compare whole arrays, and when they differ, say where, by how much, and with which inputs:
+
+```python
+bad = np.flatnonzero(got != want)
+if len(bad):
+    i = bad[0]
+    raise AssertionError(
+        f"{len(bad)} of {len(want)} differ, by {np.abs(got - want).max()} at most; "
+        f"first at {i}: x={x[i]} gain={g[i]} got {got[i]}, expected {want[i]}")
+```
+
+One line like that often ends the search. "1671 of 4000 differ, by 1 at most" is a rounding fault. "4 of 144 differ, by 65535 at most" is a clip. "3999 of 4000 differ" would be an off-by-one in time: shift one array by one place and compare again.
+
+Before the values, compare the lengths, for the reason in module 1.
+
+## How many vectors?
+
+For a small enough input you can try **everything**, and then the question goes away. A block with one 16-bit input has 65,536 cases. A cocotb test on a small block runs something like 10,000 clocks per second, so that is a few seconds. To measure yours, take SIM TIME from the summary, divide it by the clock period, and divide by REAL TIME.
+
+Two 16-bit inputs are another matter.
+
+<NumericAnswer
+  id="f3-exhaustive"
+  title="Trying everything"
+  prompt="round_gain has a 16-bit sample and a 16-bit gain. At 10,000 vectors per second, how many days does it take to try every pair?"
+  answer={4.97}
+  tolerance={0.05}
+  unit="days"
+  traps={[
+    {value: 119.3, why: "That is hours. Divide by 24."},
+    {value: 0.0000759, why: "That is for a single 16-bit input: 65,536 vectors. Two inputs give 2^16 × 2^16 pairs."},
+  ]}
+  explain="2^32 = 4,294,967,296 pairs, at 10,000 per second, is 429,497 seconds, or 4.97 days. A testbench in C++ on Verilator ran this same design at 18 million vectors per second on our machine, and at that speed it takes four minutes. Four 16-bit inputs are out of reach for any tool."
+/>
+
+So for most blocks you choose. Use random vectors for the broad middle, and chosen vectors for the places where something changes: both sides of zero, both clips, the exact ties, the largest and smallest of each input, and one step to each side of all of those. Twelve such values for each input make 144 pairs, and in this lab those 144 vectors find the bug that 4,000 random ones miss. Module 4 turns this into a method.
+
+<FieldNote>There are two ways to connect a model to a test. You can call it from the test, as here, or you can write its inputs and outputs to files once and have the test read them. Files suit a testbench in VHDL or Verilog, a slow model, or a model that lives in MATLAB. Their weakness is age: somebody changes the model and forgets to write the files again. If you use files, store the model's version and the seed inside them.</FieldNote>
+
+## Lab: exact
+
+You have a rough model in `tests/model.py` and a tolerant test in `tests/test_round_gain.py`. Eight bugs are waiting.
+
+1. Run `make grade`. Three of eight.
+2. Make the comparison exact: `got == want`, and equal lengths, and at least one value. Run `make test`. Now the *good* design fails, on one vector of the 4,000. Look at its exact value.
+3. Fix the model. Work in integers.
+4. Add directed tests: a thousand ties, every pair of edge values, and results that land on both sides of each clip.
+5. Print the mean error before you compare, and plant `truncates` to see it move: `make bug NAME=truncates`.
+
+```bash
+make test
+make grade
+make solution     # the reference: eight of eight
+```
+
+<Ask id="f3-ask-one-lsb" />
+
+## Check your work
+
+- [ ] `make grade` ends with `8 of 8 planted bugs caught`, and so does `make grade HDL=vhdl`.
+- [ ] No tolerance is left in your test, and it fails if it compared nothing.
+- [ ] You can say why the good design failed in step 2, and which of the two was wrong.
+- [ ] You know the mean error of your design, in steps, with its sign.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The good design fails on a few vectors, by 1 | The model still rounds ties the NumPy way | Use `(product + 8192) >> 14` |
+| The good design fails on nearly every vector | The outputs are shifted in time | Collect outputs only when `out_valid` is 1, and do not count clocks yourself |
+| `output 0: out_valid is 1 but out_data is XXXXXXXXXXXXXXXX` on the good design | Reset was not applied, or too briefly | Hold `rst` at 1 for three clocks before the first sample |
+| `clips_one_step_late` stays MISSED | No vector gives a result of exactly 32,768 | Try x = −16384 with a gain of −2.0, which is −32768 |
+| `ties_away` is caught on one seed and not on another | You rely on random ties | Add the thousand ties with a gain of 0.5 |
+
+## What to remember
+
+- Read the simulated time before the status, and make every test count its checks.
+- A golden model is the specification in exact integers. Python's `round` is not your hardware's rounding.
+- Few mismatches, one step, all at .5: two rounding rules. Look up which is right.
+- A tolerance hides bias. Half a step at 16 bits is a line at −96 dBFS, at 0 Hz.
+- Report the count, the largest error, the mean error and the first bad vector.
+
+<Sources
+  from={{}}
+  note={<>The <a href="https://docs.cocotb.org/en/stable/">cocotb documentation</a> (tests, tasks and the results summary). NumPy reference, <a href="https://numpy.org/doc/stable/reference/generated/numpy.round.html">numpy.round</a> (ties go to the nearest even value) and the user guide's section on <a href="https://numpy.org/doc/stable/user/basics.types.html">data types</a> (fixed-size integers wrap). IEEE Std 754, <i>Floating-Point Arithmetic</i> (53-bit significand, round to nearest even). The mismatch rates were computed on this page and measured on 20 million random pairs. All test output came from the lab.</>}
+/>

@@ -5,8 +5,8 @@
 -- RFSoC University, F2 module 2.
 --
 -- This file has six mistakes in it. Fix them one at a time:
---   make test
--- reads the first error GHDL reports, then you fix it and run again.
+--   make compile
+-- prints the errors GHDL reports. Fix the first one and run it again.
 -- The tests expect the ports to be called data, parity_in and error_out.
 
 library ieee;

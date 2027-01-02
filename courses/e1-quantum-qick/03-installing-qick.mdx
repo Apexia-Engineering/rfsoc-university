@@ -1,0 +1,310 @@
+---
+title: "Installing QICK"
+sidebar_label: "3. Installing QICK"
+sidebar_position: 3
+description: QICK on your laptop in two minutes, QICK on an RFSoC 4x2 or ZCU216 with an SD card of its own, and how to know that the right firmware is running.
+tools: [python]
+weight: useful
+matters: QICK does not run on the PYNQ release that the rest of this university uses, and that one fact costs newcomers a day.
+board_check: pending
+engineer_review: pending
+image: /img/social/e1.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import check from '!!raw-loader!./labs/install-check/check_install.py';
+
+By the end of this module you have QICK on your laptop, good enough to compile and simulate every program in this course. If you have a board, you also have QICK there, you know which firmware is loaded, and you can read its self-description line by line.
+
+**You need:** [module 2](./02-firmware-architecture.mdx). For the board part: an RFSoC 4x2 or a ZCU216 that you have booted once, from [S4](../s4-pynq-bringup/index.md) or [S7](../s7-zcu208-216-bringup/index.md), and **a second micro-SD card** of 16 GB or more.
+
+## On your laptop: two minutes
+
+QICK is a Python package with one surprise: most of it runs without a board. The classes that describe a firmware and compile a program are plain Python. Only `QickSoc`, which talks to the hardware, needs the hardware.
+
+```bash
+python3 -m venv ~/qick-env
+source ~/qick-env/bin/activate
+pip install qick numpy scipy matplotlib pytest
+cd courses/e1-quantum-qick/labs/install-check
+python3 check_install.py
+```
+
+The last command prints the versions it found and ends like this:
+
+```text
+nothing to complain about
+```
+
+That is all you need for modules 4 and 5. They use a **simulated board** that we wrote for this course: real QICK programs, compiled by the real library for a real 4x2 firmware, played on a simulated cable or a simulated qubit.
+
+<FieldNote>On import, the library looks at the type of processor to decide whether it is on a board. On `aarch64` it assumes yes and asks for PYNQ. So the import fails in a Linux container on an Apple Silicon Mac or on an Arm server. Use a native Python there, or an x86 container.</FieldNote>
+
+### The other simulator: QickEmu
+
+The QICK project has an emulator of its own. It runs the actual firmware in Verilator, clock by clock, and it is the right tool when you want to know what the **firmware** does. Know these things about it:
+
+- It lives on the branch `qick_emu_v1.1.0` of the repository, and not on the main branch, although the documentation links to it there.
+- It can run in Google Colab without an installation. At home it needs a specific Verilator release that you build from source.
+- It models a small ZCU216, not a 4x2, and simulates about 10 to 15 µs of board time per second.
+- It has no qubit. What goes out of the DAC comes back into the ADC.
+
+Ours is the other way round: fast, with a qubit, and without a single line of the firmware. We have read QickEmu's documentation and have not run it.
+
+## On a board
+
+### Why a second SD card
+
+QICK works with <Term>PYNQ</Term> 2.6 to 3.0.1. On PYNQ 3.1 and later the import stops with a clear message:
+
+```text
+RuntimeError: Unsupported PYNQ version 4.1.0. QICK library requires PYNQ < 3.1.
+```
+
+The card from S4 is newer than that. Do not downgrade it. Keep it for the other courses, and make a second card for QICK:
+
+| Board | Image that the QICK developers recommend | Where |
+| --- | --- | --- |
+| RFSoC 4x2 | PYNQ v3.0.1 | the [boards page of PYNQ](http://www.pynq.io/boards.html) |
+| ZCU216 | PYNQ v2.7.0, built by the community | the link in [this issue](https://github.com/sarafs1926/ZCU216-PYNQ/issues/1) |
+
+AMD's own image for the ZCU216 starts at PYNQ 4.1.0, which QICK refuses, so this one comes from people in the QICK community. Write it, boot it and log in exactly as in S4.
+
+<Parsons
+  id="e1-install-order"
+  title="From a blank card to a description"
+  prompt="Put the steps in order. Two do not belong."
+  lines={[
+    "Write the recommended PYNQ image to a second SD card",
+    "Boot the board from it and log in to Jupyter",
+    "Copy the QICK repository to the board",
+    "Install the package from that folder, without internet access for pip",
+    "Restart the notebook's kernel",
+    "Load the firmware: soc = QickSoc()",
+    "Read what print(soc) says",
+  ]}
+  distractors={[
+    {text: "pip install --upgrade pynq", why: "This replaces the one package that must match the image. QICK's own notebook warns against it."},
+    {text: "Open the .bit file in Vivado and program it over JTAG", why: "QickSoc loads the firmware itself, and it needs the .hwh file beside it to know what is inside."},
+  ]}
+  explain="The order matters in two places. The kernel must restart after the installation, or Python keeps the old state. And the firmware is loaded by QickSoc(), every time you create it, so anything set up before that is gone."
+/>
+
+### The steps
+
+1. On the board, get the repository. Without internet on the board, download it on your PC and copy the folder over.
+
+   ```bash
+   cd /home/xilinx/jupyter_notebooks
+   git clone https://github.com/openquantumhardware/qick.git
+   ```
+
+2. In Jupyter, open `qick/qick_demos/000_Install_qick_package.ipynb` and run it. The important line is
+
+   ```bash
+   pip3 install --no-index --no-build-isolation -e ../
+   ```
+
+   `--no-index` forbids pip to fetch anything. That is on purpose: pip would otherwise try to "fix" PYNQ.
+
+3. Restart the kernel, and then:
+
+   ```python
+   from qick import *
+   soc = QickSoc()
+   print(soc)
+   ```
+
+This loads the firmware inside the package, which has a <Term>tProcessor</Term> of the first generation, **tProc v1**.
+
+<GutCheck
+  id="e1-gut-not-locked"
+  title="PLLs are not locked"
+  call="believe"
+  callWhy={{
+    check: "Read the last words of the message. Then run the cell a second time: it must not come back.",
+    wrong: "The library looks for lock before it has programmed the clock chips. After a power cycle they cannot be locked yet.",
+  }}
+  reasons={[
+    "The clock chips forget their settings when the power goes, so the first start must program them",
+    {text: "The board needs a 10 MHz reference on its clock input", why: "Only if you ask for one with external_clk=True. Without it, the on-board oscillator is used."},
+    {text: "The firmware is for another board", why: "Then you would not get this far: the file name is chosen by the board's name, and the programming would fail."},
+  ]}
+  reason={0}
+  tell="Once after each power-up is normal. Every time is not, and a second message, that the PLLs are still not locked after the chips were set up, never is. On the boards you can also watch it happen: the clock LEDs come on and stay on."
+>
+
+You switch on the board, start the notebook, and the first cell prints this, followed by a normal description:
+
+```text
+RFSoC PLLs are not locked, configuring reference clock chips (this is normal after power cycle)
+```
+
+</GutCheck>
+
+### Get the v2 firmware
+
+Everything in this course from here on uses tProc v2. The developers publish dated builds at [s3df.slac.stanford.edu](https://s3df.slac.stanford.edu/people/meeg/qick/tprocv2/). Each folder has a `README.txt`, a `.bit` and a `.hwh` file. Take the newest folder whose name has your board and the word `standard`. At the time of writing:
+
+| Board | Folder |
+| --- | --- |
+| RFSoC 4x2 | `2025-12-09_4x2_tprocv2r27_standard` |
+| ZCU216 | `2025-08-10_216_tprocv2r26_standard` |
+
+Put the `.bit` and the `.hwh` file together in one folder on the board, with the same base name, and load them:
+
+```python
+soc = QickSoc(bitfile='/home/xilinx/fw/qick_4x2.bit')
+```
+
+<FieldNote>Keep the README beside the bitstream, and write the folder's name into every data file you save. In half a year "the v2 firmware" will mean three different builds with different channel numbers.</FieldNote>
+
+## Read what the board says
+
+This is the start of the description for the 4x2 with v2 firmware. It is the most useful text in QICK, so go through it line by line once.
+
+```text
+Firmware configuration (built Tue Dec  9 20:12:40 2025):
+
+	Global clocks (MHz): tProc dispatcher timing 614.400, RF reference 491.520
+	Groups of related clocks: [tProc core clock, tProc timing clock, DAC tile 0, DAC tile 2], [ADC tile 0, ADC tile 2]
+
+	DAC output power mode: 20mA
+
+	2 signal generator channels:
+	0:	axis_signal_gen_v6 - fs=9830.400 Msps, fabric=614.400 MHz
+		envelope memory: 65536 complex samples (6.667 us)
+		32-bit DDS, range=9830.400 MHz
+		DAC tile 0, blk 0 is DAC_B
+	1:	axis_signal_gen_v6 - fs=9830.400 Msps, fabric=614.400 MHz
+		envelope memory: 65536 complex samples (6.667 us)
+		32-bit DDS, range=9830.400 MHz
+		DAC tile 2, blk 0 is DAC_A
+
+	3 readout channels:
+	0:	axis_dyn_readout_v1 - configured by tProc output 2
+		fs=4423.680 Msps, decimated=552.960 MHz, 32-bit DDS, range=4423.680 MHz
+		axis_avg_buffer v1.2 (has edge counter, no weights)
+		memory 16384 accumulated, 16384 decimated (29.630 us)
+		triggered by tport 0, pin 0, feedback to tProc input 0
+		ADC tile 0, blk 0 is ADC_D
+```
+
+| Line | What to take from it |
+| --- | --- |
+| `built ...` | Which build this is. The first thing to put in a bug report |
+| `tProc dispatcher timing` | The clock that counts every time in the program. In v2 the library converts to it, in v1 you do |
+| `RF reference` | 491.52 MHz here. An external reference is a different matter: see below |
+| `fabric=` | The clock of pulse lengths |
+| `decimated=` | The sample rate of traces |
+| `DAC tile 0, blk 0 is DAC_B` | **Which connector this channel number is** |
+| `configured by tProc output` | You set its frequency in the program. `configured by PYNQ` means at declaration |
+
+Look at the connector names again. On the 4x2, generator 0 is **DAC_B** and generator 1 is DAC_A. Readout 0 is **ADC_D**. It is the easiest mistake in the whole course to plug the cable into the two connectors with an A on them.
+
+<Quiz
+  id="e1-read-description"
+  title="Use the description"
+  questions={[
+    {
+      prompt: "Your script starts a pulse on generator 0 of a 4x2 and listens on readout 0. The cable goes from DAC_A to ADC_A. What does the trace show?",
+      choices: [
+        {text: "The pulse, a little weaker", why: "Generator 0 is DAC_B, so nothing comes out of DAC_A at all."},
+        "Noise, and perhaps a very weak copy that leaks inside the board",
+        {text: "An error message", why: "The software cannot know where your cable is."},
+      ],
+      answer: 1,
+      explain: "Generator 0 is DAC_B and readout 0 is ADC_D. In this firmware ADC_A does not go to a normal readout at all. A signal 50 dB too weak is the sign of a cable in the wrong place.",
+    },
+    {
+      prompt: "`AveragerProgramV2` stops with `tProc v2 programs can only be run on a tProc v2 firmware`. What is the quickest way to confirm the cause?",
+      choices: [
+        {text: "Install an older qick package", why: "Every recent package has both APIs. The firmware decides."},
+        {text: "Reboot the board", why: "It would load the same firmware again."},
+        "Look for the word after `tProc:` in `print(soc)`",
+      ],
+      answer: 2,
+      explain: "`axis_tproc64x32_x8 (\"v1\")` or `qick_processor (\"v2\")`. If it is v1, you called QickSoc() without a bitfile and got the one in the package.",
+    },
+  ]}
+/>
+
+### If you have a reference of your own
+
+`QickSoc(external_clk=True)` locks the board to a signal on its clock input. Both boards want 10 MHz: on CLK_IN of the 4x2, and on J11 of the ZCU216's clock card. QICK's documentation gives 0 to 10 dBm as a safe level.
+
+<Limits id="e1-reference-level" />
+
+You need it for two things: to compare frequencies with other instruments to better than a part per million, and to run several boards together, which is [course 220](../c220-multi-board-sync/index.md).
+
+## Let a script check it
+
+<CodeBlock language="python" title="labs/install-check/check_install.py">{check}</CodeBlock>
+
+On a board, open a terminal **inside Jupyter** for this. It runs as root, which loading a firmware needs, and it has the same environment as the notebooks:
+
+```bash
+python3 check_install.py --board --bit /home/xilinx/fw/qick_4x2.bit
+```
+
+The rules inside are short, and they are the ones to remember. Every sample rate must be the reference times a ratio of small numbers. The tProcessor's name decides which classes you may use. PYNQ must be older than 3.1.
+
+<GutCheck
+  id="e1-gut-version-mismatch"
+  title="Two versions"
+  call="check"
+  callWhy={{
+    believe: "It may work, and the message says so itself. But you should know which of the two you will change if a KeyError comes.",
+    wrong: "Different versions are common when a PC talks to a board over the network. Only some combinations fail.",
+  }}
+  reasons={[
+    "Library and description come from different releases, which is harmless until a key has a new name",
+    {text: "The firmware is damaged", why: "The firmware has loaded and described itself. Only the two Python packages differ."},
+    {text: "It is a warning, and warnings can be ignored", why: "This one names the exact error you will get if it matters. Note it, then go on."},
+  ]}
+  reason={0}
+  tell="Write both numbers down and go on. If a KeyError comes up later, you already know the cause: update the older side. Our two board files carry the version they were made for, so you may see this message in the labs once your qick package is newer than ours."
+>
+
+On your PC, with a description that came from the board:
+
+```text
+WARNING: QICK library version mismatch: 0.2.381 remote (the board), 0.2.460 local (the PC)
+                        This may cause errors, usually KeyError in QickConfig initialization.
+                        If this happens, you must bring your versions in sync.
+```
+
+</GutCheck>
+
+<Ask id="e1-ask-firmware" />
+
+## Check your work
+
+- [ ] `check_install.py` has nothing to complain about on your laptop.
+- [ ] With a board: `print(soc)` shows `qick_processor`, and you know which connectors generator 0 and readout 0 are.
+- [ ] The README of your firmware is stored beside the bitstream.
+- [ ] You have two SD cards, and each has a label.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `Unsupported PYNQ version ...` | The SD card of S4, or another new image | Boot from the QICK card |
+| `NameError: name 'QickSoc' is not defined` | You are on a PC. The class exists only on a board | Use `QickConfig` with a description file, or the simulated board |
+| `import qick` works in a terminal and fails in Jupyter | Two Python environments | Install from inside the notebook, as the demo does |
+| The description shows `v1` although you downloaded v2 | `QickSoc()` without `bitfile` | Give the full path to the `.bit` file |
+| Loading the bitstream fails and mentions the `.hwh` file | The two files have different names, or one is missing | Same folder, same base name |
+| PLLs still not locked after configuration | On a ZCU216: the clock card is missing or loose. With `external_clk=True`: no signal | Check the card, the level and the connector |
+
+## What to remember
+
+- QICK's compiler runs anywhere. Only `QickSoc` needs a board.
+- PYNQ below 3.1, on its own SD card.
+- The package brings tProc v1. For v2, download a build and give its path.
+- `print(soc)` tells you clocks, memories and **connectors**. Generator 0 of the 4x2 is DAC_B.
+- "PLLs are not locked" once after power-up is normal.
+
+<Sources
+  from={{}}
+  note={<>QICK <a href="https://docs.qick.dev/latest/quick_start.html">quick-start guide</a> (images, cabling, network), the notebook `000_Install_qick_package.ipynb`, and the library's source (version check, clock messages), from the <a href="https://github.com/openquantumhardware/qick">repository</a>, MIT license. QICK documentation on <a href="https://docs.qick.dev/latest/topics/reference_clock.html">reference clocks</a>. The README of the emulator on the <a href="https://github.com/openquantumhardware/qick/tree/qick_emu_v1.1.0/emulator">emulator branch</a>. <a href="https://s3df.slac.stanford.edu/people/meeg/qick/tprocv2/">Published tProc v2 builds</a>. The description was printed by QICK on a laptop from this course's board files. The version warning is the library's own text, with two release numbers as an example. The PYNQ and PLL messages are quoted from the library's source, because they appear only on a board. The steps on a board have not been run by us yet.</>}
+/>

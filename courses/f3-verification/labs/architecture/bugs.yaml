@@ -1,0 +1,41 @@
+# The block under test, and seven ways to get it wrong. Each bug swaps one piece of text in the
+# design. Read `needs` only after your test has missed a bug twice: it says which stimulus shows it.
+toplevel: packet_sum
+sources: [packet_sum]
+test: test_packet_sum
+bugs:
+  - name: drops_last
+    says: The last sample of a packet is left out of the total.
+    needs: Any packet whose last sample is not zero.
+    sv: {old: "m_sum   <= next_acc;", new: "m_sum   <= acc;"}
+    vhdl: {old: "m_sum   <= next_acc;", new: "m_sum   <= acc;"}
+  - name: keeps_old_sum
+    says: The accumulator is not cleared at the end of a packet.
+    needs: Two packets in one simulation, and a model that does its own adding.
+    sv: {old: "acc     <= '0;\n            end else if (take)", new: "acc     <= acc;\n            end else if (take)"}
+    vhdl: {old: "          acc     <= (others => '0');\n        elsif", new: "          acc     <= acc;\n        elsif"}
+  - name: unsigned_samples
+    says: Samples are extended with zeros instead of the sign bit.
+    needs: A negative sample.
+    sv: {old: "24'(s_data)", new: "{8'd0, s_data}"}
+    vhdl: {old: "resize(s_data, 24)", new: "signed(resize(unsigned(s_data), 24))"}
+  - name: overwrites_total
+    says: The input stays ready while a total is waiting, so the next total replaces it.
+    needs: An output that stalls for longer than a packet.
+    sv: {old: "assign s_ready  = !m_valid || m_ready;", new: "assign s_ready  = 1'b1;"}
+    vhdl: {old: "s_ready  <= not m_valid or m_ready;", new: "s_ready  <= '1';"}
+  - name: clears_on_gap
+    says: A clock with no sample on it clears the accumulator.
+    needs: A gap inside a packet.
+    sv: {old: "acc     <= next_acc;\n            end", new: "acc     <= next_acc;\n            end else if (!s_valid) begin\n                acc     <= '0;\n            end"}
+    vhdl: {old: "acc <= next_acc;\n", new: "acc <= next_acc;\n        elsif s_valid = '0' then\n          acc <= (others => '0');\n"}
+  - name: narrow_sum
+    says: The adder keeps 22 bits instead of 24.
+    needs: A long packet of large samples with the same sign. Random samples cancel too well.
+    sv: {old: "next_acc = acc + 24'(s_data);", new: "next_acc = ((acc + 24'(s_data)) <<< 2) >>> 2;"}
+    vhdl: {old: "next_acc <= acc + resize(s_data, 24);", new: "next_acc <= shift_right(shift_left(acc + resize(s_data, 24), 2), 2);"}
+  - name: loses_total
+    says: A total that arrives on the same clock as the old one leaves is thrown away.
+    needs: One-sample packets with no gaps, and a check at the end that every total arrived.
+    sv: {old: "m_valid <= 1'b1;", new: "m_valid <= !m_valid;"}
+    vhdl: {old: "m_valid <= '1';", new: "m_valid <= not m_valid;"}

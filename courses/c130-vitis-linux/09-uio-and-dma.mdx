@@ -1,0 +1,376 @@
+---
+title: UIO, kernel drivers and DMA from user space
+sidebar_label: "9. UIO, drivers and DMA"
+sidebar_position: 9
+description: Write a user-space driver for a PL block with UIO, get its interrupt right, know when a kernel driver is worth it, and choose a DMA buffer that a program can read fast.
+tools: [python, pytest, petalinux]
+weight: core
+matters: Most PL blocks in real products are driven from user space, and the difference between a clean driver and a flaky one is the order of four lines.
+board_check: pending
+tool_check: pending
+engineer_review: pending
+image: /img/social/c130.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import driver from '!!raw-loader!./labs/uio/app/spec_uio.c';
+import kernelDriver from '!!raw-loader!./labs/uio/kernel/spectrum.c';
+
+By the end of this module you can drive a PL block from an ordinary Linux program: map its registers, sleep until its interrupt arrives, and never return an old result as a new one. You can also say when that is not enough, and which kind of memory to give a DMA.
+
+**You need:** a C compiler and Python for the lab. [Module 8](./08-device-tree-for-pl.mdx) for the device tree node. For the DMA part, the caches of [module 4](./04-memory-map-caches-dma.mdx).
+
+## Three ways to reach a register
+
+Under Linux a program cannot use a physical address. The <Term>MMU</Term> stands in between. Something in the kernel has to give it a window:
+
+| Way | What it gives you | What is missing |
+| --- | --- | --- |
+| `/dev/mem` | any physical address, as root | interrupts, and any protection: one wrong digit writes into somebody else's registers |
+| **<Term>UIO</Term>** | the block's own window, and its interrupt, as one file | the kernel's help with DMA, sharing between programs |
+| a kernel driver | everything | it takes longer to write, and a mistake in it can stop the whole system |
+
+`/dev/mem` is for a quick look at a bench. For a block of your own, UIO is the usual answer. AMD's `rfdc` driver uses it too: libmetal attaches the converter to `uio_pdrv_genirq` behind your back.
+
+UIO comes in two parts. A small driver in the kernel, `uio_pdrv_genirq`, takes any device tree node you give it. The rest of the driver is your program. That kernel driver claims **no** `compatible` by itself. You tell it which one when it is loaded:
+
+```bash
+modprobe uio_pdrv_genirq of_id=generic-uio
+# or, if it is built into the kernel, on the kernel's command line:
+#   uio_pdrv_genirq.of_id=generic-uio
+```
+
+Nothing loads this module for you at the next start, because its name is in no device tree. Two small files make it permanent:
+
+```bash
+echo 'options uio_pdrv_genirq of_id=generic-uio' > /etc/modprobe.d/uio.conf
+echo uio_pdrv_genirq                             > /etc/modules-load.d/uio.conf
+```
+
+Without `of_id` it loads, prints nothing and takes nothing. We saw that on a real kernel. The lines about unsigned modules are cut out:
+
+```text
+== insmod without of_id
+ls: /dev/uio*: No such file or directory
+== insmod with of_id
+/dev/uio0  /dev/uio1  /dev/uio2
+```
+
+In AMD's default kernel configuration it is a module. `zcat /proc/config.gz | grep UIO` shows what yours has.
+
+## A file with two sides
+
+`/dev/uio0` is one file, used in two ways.
+
+**Memory.** `mmap()` at offset 0 gives you the first window of `reg`. If the node has a second window, it is at offset 1 × the page size. The size of each is in `/sys/class/uio/uio0/maps/map0/size`.
+
+```c
+volatile uint32_t *reg = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+uint32_t id = reg[0x0000 / 4];
+```
+
+`volatile` tells the compiler that each access counts. The kernel maps the window as device memory, so the processor does not cache it either.
+
+**Interrupts.** `read()` of exactly 4 bytes sleeps until an interrupt arrives and returns how many there have been in all. `write()` of a 1 switches the interrupt on. And here is the part that surprises everybody: **each interrupt switches itself off.** The kernel's handler knows nothing about your block, so it cannot quiet it. All it can do is to close the door, count, and wake you. You open the door again when you are ready.
+
+<Quiz
+  id="c130-uio-count"
+  title="The count"
+  questions={[
+    {
+      prompt: "Your program makes one run after the other and prints the count at the end of each. After one run it prints 7, and after the next 9. What does that tell you?",
+      choices: [
+        {text: "Two results are waiting in the block", why: "The count is about interrupts, not about data. What is in the block is the block's business."},
+        "In that run the interrupt was switched on twice, and one of the two was not yours. Look at the block's status before you trust the result",
+        {text: "The device has two interrupt lines", why: "UIO handles one line for each device."},
+      ],
+      answer: 1,
+      explain: "An interrupt switches itself off, so each time you switch it on, one can come in and no more. A step of 1 is normal. A step of 2 means that your program opened the door twice, and the first time the line was still high from before. The data may be fine. Your assumption about the order of events is not.",
+    },
+  ]}
+/>
+
+### Which uio is mine?
+
+The numbers are given out in the order in which devices start, and the next kernel or the next design changes them. Never write `/dev/uio0` into a program. Look for the name in `/sys/class/uio/uio*/name`. It is `linux,uio-name` from the device tree, or the node's name. Recent kernels include the address, as in `spectrum@a0000000`, so compare only the part before the `@`.
+
+## The order of four lines
+
+The capstone core has one interrupt output, `irq`, and it is the same wire as `done`. It goes high at the end of a run and stays high until the next start. So after the first run the line is high, and it is still high when you begin the second. Now look at two orders:
+
+| | Order A | Order B |
+| --- | --- | --- |
+| 1 | switch the interrupt on | write *start* |
+| 2 | write *start* | read STATUS once |
+| 3 | wait for the interrupt | switch the interrupt on |
+| 4 | read the result | wait, then check *done*, then read |
+
+In order A the door opens while the line is still high from the last run. The interrupt fires at once. You wake up, see a result, and read it. It is the old one, or a mixture.
+
+In order B the start comes first, and it lowers the line. The read in step 2 is not there for its value. Writes to a device may still be on their way when your next instruction runs. A read from the same device cannot overtake them, so when it returns, the start has arrived.
+
+This is the whole of `spec_run()` in the lab:
+
+```c
+wr(s, SPEC_REG_AVG_LOG2, avg_log2);
+wr(s, SPEC_REG_CTRL, SPEC_CTRL_START);
+(void)rd(s, SPEC_REG_STATUS);           /* the start has arrived, the line is low */
+for (;;) {
+    write(s->irq_fd, &one, 4);          /* open the door */
+    if (poll(&p, 1, left(&end)) == 0)
+        return -ETIMEDOUT;              /* a wrong interrupt number ends here */
+    read(s->irq_fd, &s->count, 4);
+    if (rd(s, SPEC_REG_STATUS) & SPEC_STATUS_DONE)
+        break;                          /* ours. Otherwise an old one: wait again */
+}
+```
+
+`poll()` before `read()` gives you a time limit. Without one, a wrong interrupt number means a program that hangs for ever, and nobody can tell it from a slow one.
+
+<Parsons
+  id="c130-uio-order"
+  title="One run"
+  prompt="Put the steps of one run in order, for a core whose interrupt stays high until the next start. Two do not belong."
+  lines={[
+    "write AVG_LOG2",
+    "write CTRL: start",
+    "read STATUS, and ignore the value",
+    "write 1 to the UIO file",
+    "poll() with a time limit, then read() 4 bytes",
+    "read STATUS: is done set?",
+    "copy the 4096 powers",
+  ]}
+  distractors={[
+    {text: "write 1 to the UIO file, before the start", why: "The line is still high from the last run, so the interrupt fires at once and you read the old result."},
+    {text: "usleep(100), to let the write arrive", why: "It works until the bus is busy. A read from the same device is a guarantee, a pause is a hope."},
+  ]}
+/>
+
+<GutCheck
+  id="c130-gut-too-fast"
+  title="It got faster"
+  call="wrong"
+  callWhy={{
+    believe: "Work out how long 256 frames of 4096 samples take at 307.2 MSPS. No program can be faster than the samples.",
+    check: "The check is one division, and you have all the numbers. What does it say about runs 2 and 3?",
+  }}
+  reasons={[
+    "256 frames are 3.41 ms of samples, and runs 2 and 3 took 0.7 ms: those are results of an earlier run",
+    {text: "The first run is too slow, so something is wrong with the clock", why: "The first run also pays for the program's start, and this is an emulator on a busy computer. Slow can have a hundred reasons. Too fast has one."},
+    {text: "The peak is in the same bin every time", why: "The tone does not move, so it should be. That is exactly why nobody notices."},
+  ]}
+  reason={0}
+  tell="Every measurement has a shortest possible time, and it is easy to work out: number of samples divided by the rate. Put it into your test and let it fail if a run is faster. Everything else on these four lines is perfect, the status, the peak, the level and the count, and two of the four results are old."
+>
+
+Four runs with 256 averages each, through UIO, on a real kernel. The core and the board are simulated:
+
+```text
+# specread -k 8 -n 4
+run 0:  227.71 ms, interrupt 1, STATUS 0x2, peak bin 949, -12.04 dBFS
+run 1:   11.39 ms, interrupt 2, STATUS 0x2, peak bin 949, -12.04 dBFS
+run 2:    0.74 ms, interrupt 3, STATUS 0x2, peak bin 949, -12.04 dBFS
+run 3:    0.69 ms, interrupt 4, STATUS 0x2, peak bin 949, -12.04 dBFS
+```
+
+</GutCheck>
+
+We did not stage that one. The first version of our simulated core noticed a start 0.1 ms late, so the old `done` was still there when the driver looked. The real core reacts within a few clocks. The log stayed in the course because a slow bus or another core could do the same to you.
+
+<GutCheck
+  id="c130-gut-count-skips"
+  title="Two interrupts for one run"
+  call="believe"
+  callWhy={{
+    check: "The count does jump, and the program has looked at STATUS after every wake-up. What else could go wrong with these four results?",
+    wrong: "A jump in the count is no fault in itself. Is any of these runs faster than its samples?",
+  }}
+  reasons={[
+    "An old interrupt came in first, the program saw that the run was not done, and it waited again. Every run took longer than 3.41 ms, so every result is its own",
+    {text: "The kernel counts each interrupt twice", why: "Then every step would be 2. Here they are 2, 1 and 2."},
+    {text: "The times differ too much for a measurement of fixed length", why: "This is an emulator on a busy computer. Slow runs cost time and nothing else."},
+  ]}
+  reason={0}
+  tell="The count is a hint and not a verdict. What decides is done, read after the wake-up, and the time. This log shows the loop in spec_run() at work: without it, the two extra interrupts would have delivered two old spectra."
+>
+
+The same program and the same kernel, with a simulated core that reacts at once:
+
+```text
+# specread -k 8 -n 4
+run 0:  111.37 ms, interrupt 1, STATUS 0x2, peak bin 949, -12.04 dBFS
+run 1:  114.41 ms, interrupt 3, STATUS 0x2, peak bin 949, -12.04 dBFS
+run 2:   42.66 ms, interrupt 4, STATUS 0x2, peak bin 949, -12.04 dBFS
+run 3:   95.91 ms, interrupt 6, STATUS 0x2, peak bin 949, -12.04 dBFS
+```
+
+</GutCheck>
+
+<Limits id="c130-run-time-k8" />
+
+## The lab
+
+`labs/uio` has the driver without its heart. Finding and mapping the device is done. `spec_run()` polls, mixes up two lines and drops half of each result:
+
+```bash
+cd courses/c130-vitis-linux/labs/uio
+make test
+```
+
+The core behind it is made of a file and a socket. It behaves like the real one in the ways that matter here: a level on the interrupt line, a door that closes by itself, and a result that disappears when the next run starts. One test takes the interrupt away and expects a timeout. One sends an interrupt when there is no result yet. One looks at the registers at the moment when you open the door, and another checks that waiting costs no processor time.
+
+`make specread` builds the program for the board, which prints lines like the ones above.
+
+<details>
+<summary>The starter: <code>labs/uio/app/spec_uio.c</code></summary>
+
+<CodeBlock language="c" title="labs/uio/app/spec_uio.c">{driver}</CodeBlock>
+
+</details>
+
+<GutCheck
+  id="c130-gut-storm"
+  title="More interrupts than events"
+  call="wrong"
+  callWhy={{
+    believe: "A timer set to 100 a second gives 300 in 3 seconds. What are the rest?",
+    check: "You could count again, and you would get another number that is too large. The setting of the timer already tells you what it should be.",
+  }}
+  reasons={[
+    "The program never clears the cause, so the line stays high and each time it opens the door the same interrupt comes in again",
+    {text: "The timer runs too fast", why: "The same timer with the same setting gave the right count in the first run. Only the program changed."},
+    {text: "Interrupts from other devices are counted too", why: "The count belongs to this device alone, and its line in /proc/interrupts says the same."},
+  ]}
+  reason={0}
+  tell="Compare the count with what you know about the source, always. Three times too many, or a thousand times, means the cause is not cleared or the door is opened too early. With a kernel driver this freezes a processor core. UIO is kinder: you only lose the time that your program takes to go round its loop."
+>
+
+A hardware timer, set to 100 interrupts a second, counted through UIO for 3 seconds. In the second run the program leaves out the line that clears the timer's interrupt. QEMU, real kernel:
+
+```text
+ack: 378 interrupts in 3.0 s
+noack: 1178 interrupts in 3.0 s
+```
+
+</GutCheck>
+
+The first line says 378 and not 300. The emulator's clock did not keep good time on a busy computer. 26% off would worry you on a board. A factor of four has another reason anywhere.
+
+## When to write a kernel driver
+
+UIO has limits, and you will meet them in this order:
+
+- **Speed of reaction.** Your program has to be woken, and on a busy system that can take tens of microseconds or much longer. A kernel handler runs almost at once.
+- **Sharing.** Two programs that open the same UIO device get the same registers, with no lock between them.
+- **DMA.** A user program cannot ask for memory at a known physical address, or tell the kernel about cache maintenance.
+- **Fitting in.** An ADC that should appear as an IIO device, or a network port, needs the kernel's own framework.
+
+A small kernel driver is not a large thing. `labs/uio/kernel/spectrum.c` does what the UIO program does, in 160 lines. Reading `/dev/spectrum` makes one run and returns 32768 bytes:
+
+```text
+spectrum-core 30000000.spectrum: spectrum core ready as /dev/spectrum
+# cat /dev/spectrum > /tmp/a; ls -l /tmp/a
+-rw-r--r--    1 0        0            32768 Jan  1 00:00 /tmp/a
+```
+
+We compiled it against a real kernel and ran it there, with the simulated core. Compare `spectrum_run()` with `spec_run()`: the four lines are the same, in the same order.
+
+Look at its interrupt handler too. It calls `disable_irq_nosync()`, because our core has no bit that lowers the line. A handler that returns while the line is high is called again at once, for ever. **If you design the block yourself, add an interrupt-clear register.** It costs one flip-flop, and every driver after you will be simpler.
+
+<details>
+<summary><code>labs/uio/kernel/spectrum.c</code></summary>
+
+<CodeBlock language="c" title="labs/uio/kernel/spectrum.c">{kernelDriver}</CodeBlock>
+
+</details>
+
+## DMA: three questions about a buffer
+
+An AXI DMA writes to physical addresses, and your program sees virtual ones. So before the first transfer, somebody has to answer:
+
+1. **Is it in one piece?** A block of `malloc` memory is scattered over many 4 KB pages. A simple DMA needs one continuous block. Linux keeps a region for such requests, the **<Term>CMA</Term>** area. AMD's default is 256 MB, PYNQ sets 512 MB on the 4x2.
+2. **Where is it?** The DMA needs the physical address, and only the kernel knows it.
+3. **Who keeps the caches right?** On the HP ports of this chip, the DMA goes past the processor's caches, as [module 4](./04-memory-map-caches-dma.mdx) showed.
+
+Here are the ways to get one from a user program:
+
+| Way | How it works | Good for |
+| --- | --- | --- |
+| A small kernel driver that uses the DMA engine and offers `mmap()` and `ioctl()` | AMD's *dma-proxy* on their wiki is an example. The kernel's DMA driver does the registers | Products |
+| `u-dma-buf` and UIO | A module from GitHub gives you the buffer and its physical address in `/sys`. Your program drives the DMA's registers through UIO | Prototypes, and understanding |
+| **<Term>dma-buf</Term>** heaps | The kernel's standard way to hand a buffer from one driver to another, as a file | Passing buffers between drivers without a copy. It gives no physical address |
+| PYNQ's `allocate()` | The same idea behind a Python call ([110 module 4](../c110-pynq/04-buffers-and-dma.mdx)) | Notebooks |
+
+### Uncached, and what it costs
+
+The simplest answer to question 3 is a buffer that is never cached. That is what `dma_alloc_coherent()` gives you on this chip unless you arrange more. It is always right, and **the processor reads it slowly**, because every read goes to the DDR for a few bytes and waits.
+
+How slowly? Here are two published measurements. The first is from a Zynq-7000, the chip family before yours. The second does not name its board:
+
+| Test | Cached | Uncached | Ratio |
+| --- | --- | --- | --- |
+| Read 200 MB byte by byte (linux-arm-kernel list, 2015) | about 1 s | about 20 s | 20 |
+| Read and check 10 MB (`u-dma-buf` documentation) | 4.34 s | 22.83 s | 5.3 |
+| Clear 10 MB (the same) | 0.713 s | 9.126 s | 12.8 |
+
+So expect a factor between 5 and 20, and measure yours. 200 MB in 20 s is 10 MB/s. A gigabit link carries twelve times that. Many people have blamed their network for it.
+
+Three ways out, from simple to hard:
+
+- **Copy once, with `memcpy`, into normal memory**, and work on the copy. It reads 16 bytes at a time instead of one, and after that everything is cached. Do this with DMA buffers only. `memcpy` may use unaligned accesses, and a register window does not allow them.
+- **Use a cached buffer and tell the kernel** before and after each transfer (`dma_sync_single_for_cpu` and its partner, or `sync_for_cpu` in `u-dma-buf`). The same 2015 post measured about 2 ms for 1 MB, so it is not free either.
+- **Let the hardware do it**, through an HPC port with coherent transactions. AMD's wiki needs a register set before Linux starts, the right `AxCACHE` signals from your design, and `dma-coherent` in the device tree. If only the last of the three is in place, the kernel stops caring for the caches and nobody else does. You get old data now and then, and no error.
+
+<NumericAnswer
+  id="c130-uncached-time"
+  title="Does it keep up?"
+  prompt="A DMA fills a 4 MB buffer every 50 ms. Your program reads it byte by byte at the 10 MB/s of the table. How long does one buffer take to read, in ms? (1 MB = 1,000,000 bytes)"
+  answer={400}
+  tolerance={1}
+  unit="ms"
+  traps={[
+    {value: 20, why: "That is at 200 MB/s, the cached speed of the table."},
+    {value: 40, why: "4 MB at 10 MB/s is 0.4 s, which is 400 ms."},
+    {value: 50, why: "That is how much time you have, not how much you need."},
+  ]}
+  explain="4 MB / 10 MB/s = 0.4 s, eight times longer than you have. The program loses 7 buffers of 8, and top shows one processor core at 100%. That combination is the sign: a loop that does nothing clever, a full core, and about 10 MB/s."
+/>
+
+<Limits id="c130-uncached-ratio" />
+
+<FieldNote>If a program is slow and you suspect the buffer, do not profile it. Change one line: memcpy the buffer into malloc memory first, and time both versions. If the version that does more work is faster, you have found it.</FieldNote>
+
+The capstone needs none of this. Its result is 32 KB in the core's own memory, at most a few hundred times a second with useful averaging, and the register window is good enough. Use a DMA when you need samples, and not because every example has one.
+
+<Ask id="c130-ask-uio-or-kernel" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/uio`.
+- [ ] You can explain the read whose value is thrown away.
+- [ ] You can say what `uio_pdrv_genirq` does when an interrupt arrives, in one sentence.
+- [ ] On a board: `specread -k 8` reports 3.4 ms or more for every run, and the count in `/proc/interrupts` grows by one each time.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| No `/dev/uio*` at all | The module is not loaded, or was loaded without `of_id`. After a restart it is usually the first | `modprobe uio_pdrv_genirq of_id=generic-uio`, and the two files above to keep it |
+| `mmap` fails with *Invalid argument* | You asked for more than the window, which comes from `reg` | Correct `reg` ([module 8](./08-device-tree-for-pl.mdx)) |
+| `read()` returns *Invalid argument* | The count was not exactly 4 bytes | Read into a `uint32_t` |
+| The first run works, the second hangs | Nobody switched the interrupt on again | Write a 1 before each wait |
+| Results are one run behind | The interrupt was switched on before the start | Use order B |
+| One processor core at 100%, and the program is slow | It polls, or it reads an uncached buffer byte by byte | `poll()`, or copy first |
+
+## What to remember
+
+- UIO is a window and a counter. The driver is your program.
+- Every interrupt closes the door behind it. Start, read back, open the door, wait, check.
+- A result that comes faster than its samples is an old one.
+- Give every wait a time limit, and say what the limit means when it is hit.
+- Uncached memory is right and slow: 5 to 20 times in published tests. Copy first.
+
+<Sources
+  from={{}}
+  note={<>The kernel's <a href="https://docs.kernel.org/driver-api/uio-howto.html">Userspace I/O HOWTO</a>, <a href="https://docs.kernel.org/core-api/dma-api.html">DMA API</a>, <a href="https://docs.kernel.org/driver-api/dma-buf.html">dma-buf</a> and <a href="https://docs.kernel.org/driver-api/dmaengine/client.html">DMA engine client</a> documents, and the source of <code>uio_pdrv_genirq.c</code>. AMD's kernel configuration, <code>xilinx_defconfig</code> in <a href="https://github.com/Xilinx/linux-xlnx">linux-xlnx</a>. AMD's wiki: <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/18842418/Linux+DMA+From+User+Space">Linux DMA From User Space</a> and <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/18842098/Zynq+UltraScale+MPSoC+Cache+Coherency">Cache Coherency</a>. Timings: the <a href="https://lists.infradead.org/pipermail/linux-arm-kernel/2015-April/338805.html">linux-arm-kernel post of April 2015</a> and the <a href="https://github.com/ikwzm/udmabuf">u-dma-buf documentation</a>. libmetal's <code>lib/system/linux/device.c</code> in <a href="https://github.com/OpenAMP/libmetal">OpenAMP</a>. The logs are captures: <code>labs/uio/qemu/README.txt</code> says how they were made.</>}
+/>

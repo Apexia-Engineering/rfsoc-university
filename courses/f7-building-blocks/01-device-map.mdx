@@ -1,0 +1,381 @@
+---
+title: "Map of a Zynq UltraScale+ RFSoC"
+sidebar_label: "1. Device map"
+sidebar_position: 1
+description: The four machines inside an RFSoC, what the XCZU48DR has of everything, and three sums that tell you whether a design can work before you write a line of it.
+tools: [python, pytest]
+weight: useful
+matters: Most RFSoC designs that fail were impossible on day one. Three short sums with these numbers would have said so.
+engineer_review: pending
+rfsoc_book:
+  chapters: [3]
+  note: The book's own tour of the device family, with more on the history and the product line.
+image: /img/social/f7.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import budgetPy from '!!raw-loader!./labs/device-budget/budget.py';
+import memoryFig from './figures/onchip-memory.json';
+
+By the end of this lesson you can name the parts of an RFSoC, say which ones you build with code and which ones you only configure, and work out on paper whether a design will fit and whether its data can get where it needs to go.
+
+**You need:** Python 3. No board, no Vivado.
+
+## Four machines on one chip
+
+An <Term>RFSoC</Term> is not one thing you program. It is four machines that share a piece of silicon, and each is set up in a different way.
+
+```mermaid
+flowchart LR
+  subgraph RF[RF data converters]
+    ADC[8 RF-ADCs<br/>up to 5.0 GSPS]
+    DAC[8 RF-DACs<br/>up to 9.85 GSPS]
+  end
+  subgraph PL[Programmable logic]
+    F[LUTs, flip-flops,<br/>block RAM, UltraRAM,<br/>DSP slices, clocks]
+  end
+  subgraph HB[Hard blocks beside the logic]
+    G[16 GTY transceivers]
+    E[2 x 100G Ethernet]
+    S[8 SD-FEC]
+  end
+  subgraph PS[Processing system]
+    A[4 x Cortex-A53]
+    R[2 x Cortex-R5F]
+    M[DDR4 controller]
+  end
+  ADC -->|AXI4-Stream| F
+  F -->|AXI4-Stream| DAC
+  F <--> G
+  F <--> E
+  F <--> S
+  F <-->|AXI4| A
+  F <-->|AXI4| M
+  A <--> M
+  R <--> M
+```
+
+| Machine | What it is | How you use it |
+| --- | --- | --- |
+| **Processing system (<Term>PS</Term>)** | An ordinary computer: four Arm Cortex-A53 cores at up to 1.3 GHz, two Cortex-R5F real-time cores at up to 533 MHz, a DDR4 controller, USB, Ethernet, SD card | You configure it once, then write software |
+| **Programmable logic (<Term>PL</Term>)** | An <Term>FPGA</Term>: a sea of small parts that become your circuit | You write HDL or connect IP cores, and a <Term>bitstream</Term> loads it |
+| **RF data converters** | <Term>ADC</Term> and <Term>DAC</Term> tiles with their own mixers and filters | You configure them through an IP core and a driver |
+| **Hard blocks** | Fixed circuits for one job: transceivers, 100G Ethernet, PCIe, error correction | You configure them through an IP core |
+
+Two small processors stay out of sight. The **platform management unit** wakes first at power-on, checks the basics, and from then on looks after power, resets and clocks. It hands over to the **configuration security unit**, which loads the first-stage boot loader. You will meet them in boot logs, not in your design.
+
+A <Term>hard block</Term> is the opposite of programmable logic: it can do one job, it is there whether you use it or not, and it does the job with far less area and power than LUTs would. The SD-FEC blocks are a good example. <Term>SD-FEC</Term> decodes the error-correcting codes of cellular and cable standards. Most designs in this course leave all eight of them idle.<FieldNote>Before you write a large block of logic, check the device table for a hard block that already does it. A 100G Ethernet MAC in LUTs would take a noticeable part of the chip, and the chip has two that cost nothing.</FieldNote>
+
+<Quiz
+  id="f7-four-machines"
+  title="Which machine?"
+  questions={[
+    {
+      prompt: "You want to change the centre frequency of a capture while the board is running, without a new bitstream. Which part do you talk to?",
+      choices: [
+        {text: "The programmable logic, by editing the HDL", why: "New HDL means a new bitstream. The mixer that sets the centre frequency is not in the logic at all."},
+        "The RF data converter tile, through its driver",
+        {text: "An SD-FEC block", why: "SD-FEC corrects bit errors. It knows nothing about frequency."},
+      ],
+      answer: 1,
+      explain: "The mixer and its NCO are inside the converter tile. Software on the PS writes its registers through the RF Data Converter driver, so the change takes effect in the running design.",
+    },
+    {
+      prompt: "Which of these can you run out of even though your code never mentions it?",
+      choices: [
+        "Carry chains, when you write `a + b`",
+        "Block RAM, when you describe a large array that is read on a clock edge",
+        {text: "Cortex-A53 cores", why: "Synthesis never uses a processor core. Cores only run software you put there."},
+        "Clock buffers, when you connect IP cores that each bring their own clock",
+      ],
+      answer: [0, 1, 3],
+      explain: "Synthesis turns patterns in your code into parts of the chip. Lessons 2 to 7 are about knowing which pattern makes which part, and how many.",
+    },
+  ]}
+/>
+
+## Read the part number
+
+AMD's and Real Digital's public build files for the RFSoC 4x2 name the part `xczu48dr-ffvg1517-2-e`. Written the way it is ordered, that is an **XCZU48DR-2FFVG1517E**. Every piece of that name changes what you can build.
+
+| Piece | Means |
+| --- | --- |
+| `XC` | Commercial grade |
+| `ZU48DR` | The device: a Gen 3 RFSoC with eight ADCs, eight DACs and eight SD-FEC blocks |
+| `-2` | <Term>speed grade</Term>. -2 is the faster one, -1 the slower one |
+| `FFVG1517` | The package: 1,517 balls, which decides how many pins reach the board |
+| `E` | Temperature range: extended |
+
+The ZCU208 has the same device in the same speed grade. The ZCU216's XCZU49DR has the same fabric and sixteen slower ADCs.
+
+The speed grade is the piece to get right in a project. If a project is set to -2 and the chip is a -1, the timing report describes a chip you do not have. It can say that everything is met, and the design can still fail on the bench. Build files say what somebody intended, and a few older documents for this board say -1. **On a real board, the marking on the package settles it.** This course gives the -2 limits first and the -1 limits beside them.
+
+The board decides what you can reach. The XCZU48DR has eight ADCs, but the RFSoC 4x2 brings only four of them to connectors.
+
+## What the logic holds
+
+These are all of the parts of an XCZU48DR that lessons 2 to 7 teach you to spend. Learn the rough sizes by heart: half a million, a million, a thousand, eighty, four thousand.
+
+| Resource | XCZU48DR | In plain words |
+| --- | --- | --- |
+| CLB LUTs | 425,280 | The logic |
+| CLB flip-flops | 850,560 | Two for each LUT |
+| <Term>distributed RAM</Term> | 13.0 Mb | The LUTs that can also be memory |
+| Block RAM | 1,080 blocks of 36 Kb, 38.0 Mb | General memory |
+| UltraRAM | 80 blocks of 288 Kb, 22.5 Mb | Big, simple memory |
+| DSP slices | 4,272 | Multiply and add |
+| Clock management tiles | 8 | One MMCM and two PLLs in each |
+| GTY transceivers | 16 | Serial links |
+
+The numbers fit together. An UltraScale+ <Term>CLB</Term> has 8 LUTs and 16 flip-flops, so 425,280 / 8 = 53,160 CLBs, and 850,560 / 16 gives the same 53,160. When a table does not pass a check like that, somebody has mixed up two devices.
+
+There is a third number in the data sheet: **930,300 system logic cells**. It is not a count of anything on the chip. It is a marketing measure that compares families with each other, and it is 2.19 times the number of LUTs. No tool reports your design in logic cells.
+
+<GutCheck
+  id="f7-gut-logic-cells"
+  title="A slide from a design review"
+  ask="The slide says the design has plenty of room. Would you accept it?"
+  call="wrong"
+  callWhy={{
+    believe: "Divide the two numbers yourself, then look at where the second one came from.",
+    check: "You can settle this one now. The table above has everything you need.",
+  }}
+  reasons={[
+    "930,300 is system logic cells. The chip has 425,280 LUTs, so this design needs 88 % of them",
+    {text: "A design can never use exactly 373,000 LUTs", why: "It can use any number. Round numbers on slides are normal at this stage."},
+    {text: "Flip-flops are missing from the table", why: "True, and worth asking for, but the design usually has twice as many of those to spend. The problem is in the numbers that are there."},
+  ]}
+  reason={0}
+  tell="The word available next to 930,300. Logic cells are not LUTs: divide by 2.19 first. 373,000 of 425,280 is 88 %, past the 70 to 80 % where AMD's timing closure guide tells you to start removing things. The ten-second check is to compare the Available column with the number you know by heart."
+>
+
+| Resource | Used | Available | Share |
+| --- | --- | --- | --- |
+| Logic | 373,000 | 930,300 | 40 % |
+| Block RAM | 410 | 1,080 | 38 % |
+| DSP | 1,650 | 4,272 | 39 % |
+
+</GutCheck>
+
+<Limits id="f7-device-luts" />
+
+### Where things are matters too
+
+The parts are not spread evenly. They stand in columns: a column of DSP slices, several columns of CLBs, a column of block RAM. The chip is cut into <Term>clock region</Term> tiles that are all 60 CLBs high, and beside those 60 CLBs fit exactly 24 DSP slices, 12 block RAMs or 16 UltraRAMs.
+
+You do not place anything by hand, but this explains two things you will see. A filter that needs 200 DSP slices in one chain has to climb through many clock regions. And a design that uses 90 % of the block RAM has logic spread along every memory column, with long wires in between, whether it likes it or not.
+
+## Three sums before any design
+
+An experienced engineer does these on a whiteboard in the first five minutes. Each one can end a project that would have taken months to fail.
+
+### Sum 1: samples per clock
+
+The fabric cannot run at the sample rate. Logic in this chip runs at a few hundred megahertz, and a converter makes billions of samples a second. So several samples arrive side by side on every clock:
+
+$$
+N = \frac{f_s}{f_\text{clk}}
+$$
+
+One RF-ADC at 4915.2 MSPS into a 307.2 MHz fabric gives $N$ = 16. Every block behind that converter has to handle 16 samples in parallel, and uses about 16 times the hardware that one sample per clock would need. This is called <Term>SSR</Term> processing.<FieldNote>The converter's own port stops at 12 words a clock. So a full-rate stream without decimation leaves the tile at 4915.2 / 12 = 409.6 MHz or faster, and a small width converter brings it to 16 samples at 307.2 MHz. The hardware behind it costs the same. Lesson 15 has the rule.</FieldNote>
+
+<NumericAnswer
+  id="f7-samples-per-clock"
+  title="Samples per clock"
+  prompt="The ADC runs at 4915.2 MSPS and decimates by 4 in the tile, with complex output. The fabric clock is 153.6 MHz. How many complex samples arrive on each clock?"
+  answer={8}
+  tolerance={0.01}
+  traps={[
+    {value: 32, why: "That is 4915.2 / 153.6, the rate before the tile's decimation by 4. Only 1228.8 MSPS leave the tile."},
+    {value: 16, why: "That counts I and Q separately: 8 complex samples are 16 numbers. The question asks for complex samples."},
+  ]}
+  explain="4915.2 / 4 = 1228.8 million complex samples a second. 1228.8 / 153.6 = 8 per clock. Each is a 16-bit I and a 16-bit Q, so the bus is 8 x 32 = 256 bits wide."
+/>
+
+### Sum 2: bits per second
+
+Multiply the sample rate by the bits in a sample, and compare the result with everything the data has to pass through.
+
+One ADC, 4915.2 MSPS of 16-bit samples, is **78.6 Gb/s**. Where can that go?
+
+- **On-chip memory.** All 1,080 block RAMs hold 39.8 million bits. At 78.6 Gb/s they are full after **506 µs**. All 80 UltraRAMs add another 300 µs.
+- **The PS memory.** The controller's best case is DDR4 at 2400 Mb/s on each of 64 wires: 153.6 Gb/s, or 19.2 GB/s. One converter takes 51 % of that peak, and no memory reaches its peak. Two converters do not fit.
+- **The network.** A 100 Gb/s Ethernet port carries one converter and not two.
+
+That is why nearly every RFSoC design does one of two things: it captures a short burst, or it decimates hard before the data goes anywhere.
+
+<Plot
+  data={memoryFig}
+  alt="Log-log plot of the time that on-chip memory can hold against total sample rate. Both lines fall with a slope of minus one. One RF-ADC at 4.9 GSPS fills block RAM and UltraRAM in 806 microseconds, four fill them in 202 microseconds."
+  caption="Computed from the device table. Every block on the chip is used for the buffer, so a real design gets a fraction of this."
+/>
+
+<NumericAnswer
+  id="f7-capture-time"
+  title="How long a capture?"
+  prompt="You set aside 64 of the 80 UltraRAMs for captures from one converter that has been decimated by 8: complex samples, 16 bits each for I and Q, at 614.4 million a second. How long a capture fits, in milliseconds?"
+  answer={0.96}
+  tolerance={0.005}
+  unit="ms"
+  traps={[
+    {value: 1.92, why: "That counts 16 bits for each complex sample. I and Q are 16 bits each, so a sample is 32 bits."},
+    {value: 1.2, why: "That uses all 80 UltraRAMs. You set aside 64."},
+    {value: 0.94, why: "That takes 288 Kb as 288,000 bits. A kilobit of memory is 1,024 bits, so each block holds 294,912."},
+  ]}
+  explain="64 x 294,912 bits = 18,874,368 bits. The stream is 614.4 million x 32 bits = 19.66 Gb/s. 18.87 Mb / 19.66 Gb/s = 0.96 ms."
+/>
+
+<GutCheck
+  id="f7-gut-half-millisecond"
+  title="A disappointing memory"
+  ask="Somebody new ran the lab script and thinks it has a bug: 1,080 block RAMs for half a millisecond. Do you believe the output?"
+  call="believe"
+  callWhy={{
+    check: "Check it in your head: 1,080 blocks x 36 Kb is about 40 million bits. Divide by 78.6 billion bits a second.",
+    wrong: "It looks far too small, and that is the lesson. Work out the bits a second first.",
+  }}
+  reasons={[
+    "40 million bits divided by 78.6 billion bits a second really is about half a millisecond",
+    {text: "The script was written by someone else, so it is probably right", why: "That is a reason to hope, not a reason to believe. You can check this one in ten seconds."},
+    {text: "The tile would decimate the data, so the number is pessimistic", why: "It might, but the script was told 4915.2 MSPS at 16 bits, and for that the answer is right."},
+  ]}
+  reason={0}
+  tell="Converter rates are so high that on-chip memory is measured in microseconds. An experienced engineer expects that and gets suspicious in the other direction: if someone claims a one-second capture at full rate without mentioning DDR or decimation, something is being left out."
+>
+
+```text
+1 x 4915.2 MSPS x 16 bits = 78.6 Gb/s on XCZU48DR
+  16 samples per clock, a 256-bit bus for each channel
+  all 1080 block RAMs hold 506 us, all 80 UltraRAMs 300 us
+  51% of the PS DDR4's peak rate
+  267 DSP slices for each sample that arrives in a clock
+```
+
+</GutCheck>
+
+<Limits id="f7-onchip-capture" />
+
+### Sum 3: multiplies per sample
+
+A filter with $T$ taps does $T$ multiplies for every sample. With $N$ samples on every clock, and one multiply per <Term>DSP slice</Term> per clock, a real filter needs $T \times N$ slices.
+
+A 64-tap filter behind one full-rate ADC needs 64 × 16 = 1,024 DSP slices, a quarter of the chip. Four channels need 4,096 of 4,272. It is possible on paper, and a bad plan: nothing is left for the mixer, the FFT or the next idea your customer has.
+
+<NumericAnswer
+  id="f7-dsp-after-decimation"
+  title="The same filter, later"
+  prompt="You move the 64-tap filter behind a decimation by 8 that happens in the converter tile. The stream is now complex at 614.4 million samples a second, and the fabric still runs at 307.2 MHz. How many DSP slices does one channel need? The coefficients are real."
+  answer={256}
+  tolerance={0.5}
+  unit="DSP slices"
+  traps={[
+    {value: 128, why: "That filters I or Q. A complex stream through real coefficients is two filters."},
+    {value: 1024, why: "That is the full-rate filter. After decimation by 8, only 2 complex samples arrive on each clock."},
+    {value: 512, why: "A complex sample times a real coefficient is 2 multiplies, not 4."},
+  ]}
+  explain="614.4 / 307.2 = 2 complex samples a clock. Each needs 64 taps x 2 (for I and Q) = 128 multiplies, so 2 x 128 = 256 slices. Where you put a filter matters more than how well you write it."
+/>
+
+Symmetric filters need about half as many, because the DSP slice can add two samples before it multiplies. [Lesson 5](./05-dsp48e2-in-practice.mdx) shows how.
+
+## Let the script do the adding
+
+`labs/device-budget/budget.py` does all three sums, and adds up a list of blocks:
+
+```bash
+cd courses/f7-building-blocks/labs/device-budget
+python3 budget.py rates --msps 4915.2 --clock 307.2 --channels 4
+python3 budget.py fit receiver.csv
+```
+
+```text
+4 x 4915.2 MSPS x 16 bits = 314.6 Gb/s on XCZU48DR
+  16 samples per clock, a 256-bit bus for each channel
+  all 1080 block RAMs hold 127 us, all 80 UltraRAMs 75 us
+  205% of the PS DDR4's peak rate  <- cannot be written to memory
+  67 DSP slices for each sample that arrives in a clock
+```
+
+```text
+block                      count      LUT       FF     BRAM     URAM      DSP
+64-tap FIR, 16 per clock       4    80000   240000        0        0     4096
+capture buffer, 16384 x 256     4      800     2400        0       64        0
+DMA and interconnect           1    15000    20000       20        0        0
+total                               95800   262400       20       64     4096
+of XCZU48DR                        22.5%    30.9%     1.9%    80.0%    95.9%
+something is past 80 %: possible, with the rest kept low and a slower clock
+```
+
+The LUT and flip-flop numbers in `receiver.csv` are planning guesses, marked as such here because that is what they are. The DSP and UltraRAM numbers are arithmetic. A good budget keeps the two kinds apart.<FieldNote>Write the budget down and keep it next to the design. When the first real utilization report arrives, the useful question is not "does it fit?" but "which line is twice what I wrote?". That line is usually a memory that did not become a memory, and lesson 3 shows how to find it.</FieldNote>
+
+<Quiz
+  id="f7-what-gives"
+  title="What gives first?"
+  questions={[
+    {
+      prompt: "The design in `receiver.csv` uses 22 % of the LUTs and 96 % of the DSP slices. Which change helps most?",
+      choices: [
+        {text: "Order a faster speed grade", why: "A faster part has exactly as many DSP slices. It helps when timing fails, not when a resource runs out."},
+        "Decimate in the converter tiles before the filters",
+        {text: "Move the filters from DSP slices into LUTs", why: "A multiplier in LUTs costs hundreds of them. Four thousand of those would not fit in the LUTs that are free."},
+      ],
+      answer: 1,
+      explain: "Decimation by 2 halves the sample rate and the DSP count with it, and the decimation filters in the tile are free hard blocks. Change the sample rate before you change the code.",
+    },
+    {
+      prompt: "A part with the same fabric comes in two packages. What can differ for you?",
+      choices: [
+        "How many converter channels and I/O pins reach the board",
+        {text: "The number of DSP slices", why: "The package goes around the same die. What is on the die does not change."},
+        {text: "The maximum size of the bitstream", why: "The bitstream describes the die, so it does not depend on the package."},
+      ],
+      answer: 0,
+      explain: "The die is the same, and the package decides which of its signals get a ball.",
+    },
+  ]}
+/>
+
+## How the machines talk
+
+The PS and the PL share the chip, not their wires. Everything between them goes through a fixed set of ports:
+
+| Ports | Direction | Typical use |
+| --- | --- | --- |
+| 3 AXI ports, PS as the manager | PS to PL | Software reads and writes your registers |
+| 4 high-performance and 2 coherent AXI ports | PL to PS | DMA engines move samples to DDR memory |
+| 1 low-latency AXI port into the real-time side | PL to PS | Access to on-chip memory |
+| ACP and ACE | PL to PS | Access that stays in step with the processor's caches |
+| 4 clocks and 4 resets | PS to PL | Starting point for control logic |
+
+Each of the six memory ports can be 128 bits wide. Module 12 connects them; here it is enough to know that there is a fixed number, and that they all end at the same DDR controller. Six ports do not give you six times the memory bandwidth.
+
+Samples take the other road. Converters, filters, FIFOs and DMA engines pass them along on <Term>AXI4-Stream</Term>, which [lesson 8](./08-axi4-stream.mdx) explains.
+
+<Ask id="f7-ask-device-budget" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/device-budget`.
+- [ ] You can write down the LUT, block RAM, UltraRAM and DSP counts of the XCZU48DR without looking.
+- [ ] You can say how long an on-chip capture of one full-rate ADC can be, and why.
+- [ ] You have run `budget.py fit` on a design of your own: edit `receiver.csv` and make it fit with every line under 70 %.
+
+## What to remember
+
+- An RFSoC is a processor, an FPGA, a set of converters and some hard blocks. Only the FPGA is built from your code.
+- XCZU48DR: 425,280 LUTs, twice as many flip-flops, 1,080 block RAMs, 80 UltraRAMs, 4,272 DSP slices. System logic cells are not LUTs.
+- Before any design: samples per clock, bits per second, multiplies per sample.
+- One full-rate ADC is 78.6 Gb/s. It fills every block RAM in half a millisecond and takes half of the DDR's theoretical peak.
+- Decimate early. It is free in the converter tile, and it shrinks everything that follows.
+
+<Sources
+  from={{}}
+  note={<>AMD DS889, <i>Zynq UltraScale+ RFSoC Data Sheet: Overview</i>, v1.14 (table 2 for every XCZU48DR count; processing system, PS-PL interface and ordering information). AMD DS926, <i>Zynq UltraScale+ RFSoC Data Sheet: DC and AC Switching Characteristics</i> (processor and PS DDR4 maximum rates). AMD DS890, <i>UltraScale Architecture and Product Data Sheet: Overview</i>, v4.10 (height of a clock region). AMD UG573, <i>UltraScale Architecture Memory Resources</i> (16 UltraRAMs in each clock region of a column). AMD PG269 (words per clock at the converter port). AMD UG1292, <i>UltraFast Design Methodology Timing Closure Quick Reference Guide</i> (the 70 to 80 % advice). Part name: the RFSoC 4x2 board files from Real Digital, and <code>base.tcl</code> and its neighbours in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>. Real Digital, <i>RFSoC 4x2 Reference Manual</i> (connectors). AMD UG1085, <i>Zynq UltraScale+ Device Technical Reference Manual</i>, is the full description of the processing system and of the boot order.</>}
+/>
+
+<details>
+<summary>The lab: <code>labs/device-budget/budget.py</code></summary>
+
+<CodeBlock language="python" title="labs/device-budget/budget.py">{budgetPy}</CodeBlock>
+
+</details>

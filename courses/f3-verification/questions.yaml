@@ -1,0 +1,57 @@
+# Interview questions for F3.
+- id: f3-ask-scoreboard
+  level: new-grad
+  question: "Draw the testbench you would write for a block with a stream going in and a stream coming out. What does each part do?"
+  answer: "A driver turns packets into pin activity and obeys the handshake, with random gaps. A sink drives ready, with random stalls. A monitor on each side records only what really crossed. A model works out the expected output from what the input monitor saw, written from the specification and never looking inside the design. A scoreboard compares in order, checks that the counts match at the end, and fails if it compared nothing. Then I would break the design in a few ways to see whether the test notices."
+  weak: "Names the boxes but not the rules. The points that matter are that the model is independent, that the monitors report real transfers and not intended ones, and that missing outputs are caught at the end."
+  follow: "Your scoreboard passes, and the block still loses the last packet on the board. How could that happen?"
+  lesson: f3-verification/testbench-architecture
+- id: f3-ask-one-lsb
+  level: engineer
+  question: "Your filter in hardware differs from the Python model by one LSB, on about 1 output in 5,000. Is that a bug?"
+  answer: "I do not know yet, and I would find out before accepting it. I would print the exact value next to the two results for each mismatch. If they all sit exactly halfway between two steps, the two sides round ties differently, and the specification says which is right. Python and NumPy send ties to even, and most hardware sends them up. If the mismatches are somewhere else, it is a real fault. I would also look at the mean error, because a small bias matters more than a rare single step: it becomes a line at 0 Hz."
+  weak: "'One LSB is just rounding error' and a tolerance in the test. That may be true, and it hides truncation, which is also never more than one LSB."
+  follow: "When would you accept a tolerance in a bit-level test?"
+  lesson: f3-verification/golden-models
+- id: f3-ask-race
+  level: engineer
+  question: "A test fails. You add a print to see what is going on, and it passes. What do you think of first?"
+  answer: "A race in the testbench. Two things happen at the same simulated instant, and the print changed the order. I would look for a signal that is written on the same clock edge on which the design reads it, with a blocking assignment in Verilog, or for two tasks that share a variable on one edge. To confirm it I would change something that cannot matter, such as the order of the files or the simulator. The cure is to drive with nonblocking assignments, or through a clocking block, or in cocotb to write after RisingEdge and let the library apply the write after the edge. I would not fix it with a small delay, because that only picks one of the orders."
+  weak: "'Simulators are like that', or a #1 added until it passes. Say what the two events are, and why the order is not defined."
+  follow: "Could a design have a race that only shows in simulation, with no problem in hardware?"
+  lesson: f3-verification/cocotb-in-depth
+- id: f3-ask-enough
+  level: engineer
+  question: "You ran ten million random vectors with no failure. How do you know whether that is enough?"
+  answer: "The number alone says nothing. I would ask for the probability of the rarest case that matters. If it is p, then N vectors miss it with probability (1 - p)^N. For two 16-bit inputs both at -32768, p is 2^-32, and ten million vectors have about one chance in 400 of hitting it. So I would write down the cases that matter as coverage bins, weight the stimulus towards them, and look at which bins were never hit. I stop when every bin is hit, or shown to be impossible, and when new seeds have stopped finding anything."
+  weak: "'Ten million is a lot', or '100 % code coverage'. Neither says which cases were reached."
+  follow: "Functional coverage is 100 % and a bug is found a week later. What went wrong?"
+  lesson: f3-verification/random-and-coverage
+- id: f3-ask-cocotb-or-vunit
+  level: engineer
+  question: "Your team designs in VHDL and wants to start testing properly. cocotb or VUnit?"
+  answer: "I would ask who will write and maintain the tests, and what the blocks do. If the blocks are DSP and somebody already has models in NumPy, cocotb puts the model next to the test and saves rewriting it. If the engineers live in VHDL and there are plain testbenches already, VUnit's runner gives them named tests, parallel runs and CI output at once, and its components and OSVVM's coverage can follow. Both are free and run on the same simulators. The architecture is the same in both, so the choice can be changed later. What matters more is that the tests check themselves and run on every push."
+  weak: "Naming a favourite without asking anything. The tool is the smaller part of the decision."
+  follow: "What would you put in the first week's work, for a team with no automatic tests at all?"
+  lesson: f3-verification/vunit-and-osvvm
+- id: f3-ask-formal
+  level: senior
+  question: "Which parts of a receiver would you check with a formal tool, and which would you simulate?"
+  answer: "Formal for control: the handshakes between blocks, FIFO counters and flags, arbiters, the state machine that starts a capture, and register access. They are small, they have a state space that random tests cover badly, and their rules are easy to state. Simulation for the data path: mixers, filters and FFTs, compared with a bit-exact model, because proving arithmetic is slow and the model is what we trust. I would check the depth of every bounded run against the deepest state, put a cover on every situation that matters, and review the assumptions as carefully as the assertions. And I would plant bugs in both to see whether either method notices."
+  weak: "'Formal proves the design is correct.' It proves the properties that were written, under the assumptions that were made."
+  follow: "A bounded check passes at depth 20 and induction says UNKNOWN. What do you do next?"
+  lesson: f3-verification/assertions-and-formal
+- id: f3-ask-flaky
+  level: engineer
+  question: "One test in your CI fails about once in twenty runs. The team presses 'run again'. What do you do?"
+  answer: "I treat the failing run as the valuable one. I save its log and look for the seed. If there is none, that is the first fix: every random number gets a recorded seed. Then I repeat the failure on my desk. If the same seed fails every time, it is a real bug that shows on about 5 % of runs, and I fix it and then run at least 60 clean seeds. If the same seed sometimes passes, something else is not under control: a race on the clock edge, a limit in real time, or two tests that share a folder. Meanwhile I move the test out of the set that blocks merging, with a name and a date on it, so that red keeps its meaning."
+  weak: "'Increase the timeout' or 'retry three times'. That hides the one signal you have."
+  follow: "How many clean runs would convince you that it is fixed, and why that number?"
+  lesson: f3-verification/regression-and-ci
+- id: f3-ask-verify-fifo
+  level: new-grad
+  question: "How would you verify a FIFO?"
+  answer: "First the specification: depth, what happens on a write when full and a read when empty, whether it can read and write on one clock, its flags, and reset. Then one test per line. A queue in the testbench is the model: push what goes in, pop and compare what comes out, and compare the level or the flags on every clock. The traffic is the hard part. I alternate stretches of filling, draining, both at full speed and stalls, because a constant mix never visits both ends, and I use coverage to make sure that full, empty, and reads and writes at both of them really happened. I run it at depth 4 as well as at the real depth, count clocks to check the throughput, and reset it in the middle. Then I plant bugs, such as accepting one word too many, to see that the test notices. For two clocks I would add a check of the crossing, which simulation alone does not prove."
+  weak: "'Write some data, read it back, compare.' That never fills it, never empties it while writing, and never checks the flags."
+  follow: "Your test passes at depth 16 and fails at depth 4. Is the design wrong, or the test?"
+  lesson: f3-verification/capstone-fifo-and-fir

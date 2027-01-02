@@ -1,0 +1,339 @@
+---
+title: "Interfaces: registers, streams and memory"
+sidebar_label: "3. Interfaces"
+sidebar_position: 3
+description: Turn function arguments into an AXI4-Lite register, an AXI4-Stream or a memory port, work out the register addresses, and send packets that a DMA can recognize the end of.
+tools: [python, vitis]
+weight: core
+matters: A kernel that computes the right thing and cannot be started, or never marks the end of its data, looks exactly like a dead board.
+engineer_review: pending
+tool_check: pending
+image: /img/social/c140.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import gainCpp from '!!raw-loader!./labs/axis-gain/src/gain.cpp';
+import gainH from '!!raw-loader!./labs/axis-gain/src/gain.h';
+import ctrlSv from '!!raw-loader!./exercises/rtl/ap_ctrl_hs.sv';
+import ctrlPuzzle from './exercises/ap-ctrl.wave.json';
+
+By the end of this module you can choose the right port for each argument of a kernel, predict the address of every register before the tool prints it, start a kernel from Python and know when it is done, and build a stream kernel whose packets a <Term>DMA</Term> accepts.
+
+**You need:** [module 2](./02-cpp-to-rtl.mdx), and the idea of a <Term>valid/ready handshake</Term>. The [PYNQ course](../c110-pynq/04-buffers-and-dma.mdx) shows the DMA side. Work in `labs/axis-gain`.
+
+## An argument is a question
+
+In C++ an argument is a value or an address. In hardware it is a set of wires, and you have to say how they behave. There are three families, and each answers a different question about the data:
+
+| The data is | Port | The pragma says | Typical use in an RFSoC design |
+| --- | --- | --- | --- |
+| a setting that changes now and then | a register on <Term>AXI4-Lite</Term> | `s_axilite` | gain, frequency, number of averages |
+| a sequence that never stops | an <Term>AXI4-Stream</Term> | `axis` | samples from the <Term>RFDC</Term>, results to a DMA |
+| a block that is read in any order | a memory port | `ap_memory`, or `m_axi` for DDR | coefficient tables, frame buffers |
+
+If you say nothing, a plain number becomes bare wires without any handshake (`ap_none`), an array becomes a memory port (`ap_memory`), and a stream becomes a <Term>FIFO</Term> port (`ap_fifo`). Those defaults are right for a block buried inside other logic. They are wrong for a block that a processor sets up. So a kernel for a real design has one `INTERFACE` pragma for each argument, and one more for the function itself.
+
+Here is such a kernel. It takes a stream of I/Q samples, multiplies each by a gain, and sends them on:
+
+<CodeBlock language="cpp" title="labs/axis-gain/src/gain.cpp">{gainCpp}</CodeBlock>
+
+It has four `INTERFACE` lines. Two make streams. One puts `g` into a register. The last one, on `port=return`, is the one people forget, and it belongs to the next section.
+
+<FieldNote>AMD's guide is a big document with many authors. For the address mode of an `m_axi` port it names three different defaults on three pages. Do not argue about which page is right. Write the option into the pragma, and then read the HW Interfaces table in the synthesis report. That table is what you will get.</FieldNote>
+
+## How a kernel starts and stops
+
+A function is called and returns. Hardware has no caller, so the tool adds four signals that stand for it. This is the <Term>block-level protocol</Term>:
+
+- **`ap_start`** goes in. High means: begin.
+- **`ap_ready`** comes out: I have taken my inputs, you may change them.
+- **`ap_done`** comes out: the results are there.
+- **`ap_idle`** comes out: nothing is going on.
+
+With `s_axilite port=return` these four become bits in a register, and software runs the kernel. Without that line they are wires on the block, and something in your design has to drive `ap_start`.
+
+Draw one. This kernel is not pipelined from call to call, so it finishes one run before it starts the next:
+
+<WaveDraw puzzle={ctrlPuzzle} />
+
+Two things in this drawing come back later. `ap_start` has to stay high until `ap_ready`. And the next run starts one clock after `ap_done`, so the interval is the latency plus one. That one clock will cost you samples in module 7.
+
+There is a third way, and it is the right one for a block between two streams that never end: **`ap_ctrl_none`**. Then there is no start and no stop. The kernel runs whenever data is there, like any other piece of a data path.
+
+```cpp
+#pragma HLS INTERFACE mode=ap_ctrl_none port=return
+```
+
+It takes away the start bit and not the pause. A kernel with a loop of 1024 turns still ends that loop and begins it again, and loses the same clocks in between. To run without gaps, the code must have no end to come to: one sample for each call of a pipelined function, as in module 8, or one loop over the whole run.
+
+<Quiz
+  id="c140-start-modes"
+  title="Who starts it?"
+  questions={[
+    {
+      prompt: "A filter sits between the RF-ADC and a DMA. The DMA waits for ever. The filter's control register reads `0x04`. What is going on?",
+      choices: [
+        "The filter is idle: nobody ever wrote `ap_start`, so it takes no samples",
+        {text: "The filter is working and its output is blocked", why: "Then it would not be idle. Bit 2 says it is not doing anything."},
+        {text: "The filter has finished and waits to be read", why: "That is `ap_done`, bit 1. Here only bit 2 is set."},
+      ],
+      answer: 0,
+      explain: "`0x04` is bit 2, `ap_idle`. On a board this looks like a dead converter. Either start the kernel and set its auto-restart bit, or build it with `ap_ctrl_none`, which suits a block that must run all the time.",
+    },
+    {
+      prompt: "You build that filter with `ap_ctrl_none`. What do you lose?",
+      choices: [
+        {text: "The gain register", why: "A register for an argument still works. Only the start and done bits are gone."},
+        "The start bit, the done bit and the interrupt that goes with them",
+        {text: "Back-pressure on the streams", why: "TVALID and TREADY belong to the streams and stay."},
+      ],
+      answer: 1,
+      explain: "A block that never starts has no beginning to signal. It also limits what co-simulation can do. AMD's guide lists the conditions, and an II of 1 or nothing but streams on the ports meets them. It also wants the function's return on AXI4-Lite as soon as any argument is, so do not count on co-simulating this filter together with its gain register.",
+    },
+  ]}
+/>
+
+## Registers, and where they are
+
+All `s_axilite` arguments share one AXI4-Lite port. The map always begins the same way:
+
+| Offset | Register |
+| --- | --- |
+| `0x00` | Control: bit 0 `ap_start`, bit 1 `ap_done`, bit 2 `ap_idle`, bit 3 `ap_ready`, bit 7 auto-restart |
+| `0x04`, `0x08`, `0x0c` | Interrupts: global enable, enable, status |
+| `0x10` and up | The arguments, in the order of the C++ function |
+
+Each argument takes as many 32-bit words as it needs, **plus one word** that is kept for its own control bits, whether it has any or not. So 16-bit and 32-bit arguments sit 8 bytes apart, and a 64-bit address takes 12 bytes. `regmap.py` applies the rule:
+
+```bash
+cd ~/rfsoc-university/courses/c140-hls/labs/axis-gain
+python3 regmap.py src:64 dst:64 count:32
+```
+
+```text
+0x00  control: bit 0 ap_start, bit 1 ap_done, bit 2 ap_idle, bit 3 ap_ready, bit 7 auto_restart
+0x04  global interrupt enable
+0x08  interrupt enable
+0x0c  interrupt status
+0x10  src[31:0]
+0x14  src[63:32]
+0x1c  dst[31:0]
+0x20  dst[63:32]
+0x28  count[31:0]
+```
+
+<NumericAnswer
+  id="c140-register-offset"
+  title="Where is count?"
+  prompt="A kernel is declared `void average(ap_uint<16> shift, ap_uint<64> base, ap_uint<32> count)`, and all three are `s_axilite`. At which offset is `count`? Give it in decimal."
+  answer={36}
+  tolerance={0.1}
+  unit="bytes"
+  hint="Start at 16. How many 32-bit words does each argument reserve?"
+  traps={[
+    {value: 24, why: "That is where `base` begins. It takes two words for the value and one more."},
+    {value: 32, why: "You gave `base` its two words but not the spare one after it."},
+    {value: 28, why: "You packed the arguments without the spare words. Each one has a word kept for control bits."},
+  ]}
+  explain="`shift` at 16 takes two words, so `base` is at 24. `base` takes three words, so `count` is at 36, which is 0x24. Then compare with the file the tool writes, `xaverage_hw.h`. That file decides."
+/>
+
+From Python on the board, a kernel with this map is a few lines. `ip` is the block as PYNQ finds it in the <Term>overlay</Term>:
+
+```python
+ip.write(0x10, 8192)            # gain 0.5 in Q2.14
+ip.write(0x00, 1)               # ap_start
+while not ip.read(0x00) & 2:    # ap_done
+    pass
+```
+
+Put a limit on that `while`. A kernel that waits for a stream with no data never sets `ap_done`. And read the register with care:
+
+<GutCheck
+  id="c140-gut-done-vanishes"
+  title="Done, and then not done"
+  call="believe"
+  callWhy={{
+    wrong: "Nothing went backwards. Look up what reading bit 1 does to it.",
+    check: "The register map explains both values. There is nothing left to measure.",
+  }}
+  reasons={[
+    "`ap_done` clears itself when it is read, so the first read takes it away and the second one shows only idle",
+    {text: "The kernel started again by itself", why: "Then it would not be idle. `0x04` says it is."},
+    {text: "The first read happened too early", why: "A read that is too early shows `ap_done` at 0. This one shows it at 1."},
+  ]}
+  reason={0}
+  tell="0xE is done, idle and ready together, which is what a finished kernel looks like. AMD's header marks ap_done as COR, clear on read, so a print statement in your polling loop can eat the flag your code waits for. If two parts of a program need it, let one of them read it and remember. Or wait for idle, which stays."
+>
+
+A kernel has just finished. You read its control register twice *(worked out from AMD's register description, not captured on a board)*:
+
+```text
+>>> hex(ip.read(0x00))
+'0xe'
+>>> hex(ip.read(0x00))
+'0x4'
+```
+
+</GutCheck>
+
+## Streams, and how they end
+
+On an AXI4-Stream, one **beat** moves when TVALID and TREADY are both high. In C++ that is one `read()` or one `write()` on an `hls::stream`. What is inside a beat is up to you, and there are two ways to say it.
+
+**A plain type**, such as `hls::stream<ap_uint<32>>`. The port has TDATA, TVALID and TREADY and nothing else. It is the smallest and it is all a continuous stream of samples needs.
+
+**A beat with its <Term>side channels</Term>**, `ap_axiu<32, 0, 0, 0>`. Now there are also TKEEP, TSTRB and **<Term>TLAST</Term>**. The three zeros are the widths of TUSER, TID and TDEST. At zero, those ports are left out.
+
+The choice matters because of who listens. A receiving DMA does not know how much you will send. It writes until it sees TLAST. If the port does not exist, or your code never sets it, the DMA waits for ever.
+
+The starter kernel has that bug. Run its test bench, which has a model of a DMA at the end:
+
+```bash
+make run
+```
+
+<GutCheck
+  id="c140-gut-no-tlast"
+  title="All the samples, and still waiting"
+  call="wrong"
+  callWhy={{
+    believe: "All the beats came out, but the receiver never finished. On a board, this program hangs.",
+    check: "The line already tells you what is missing. What ends a transfer?",
+  }}
+  reasons={[
+    "Every beat arrived, but none carried TLAST, so the receiver cannot know that the packet is over",
+    {text: "The DMA's buffer is too small", why: "A DMA stops with an error when the buffer is full. This one waits, which means it still has room."},
+    {text: "The kernel is too slow", why: "The model has no clock. The beats are all there."},
+  ]}
+  reason={0}
+  tell="The number of beats is right and the transfer does not end. That pair has one usual cause. Data that is missing and an end that is missing look the same from Python, a hang, so count the beats first. Then look at the interface table of the synthesis report: is there a TLAST at all?"
+>
+
+```text
+gain 1           1024 beats out, no TLAST: the DMA is still waiting
+gain 0.5          256 beats out, no TLAST: the DMA is still waiting
+gain 1.9, clips  1024 beats out, no TLAST: the DMA is still waiting
+one beat            1 beats out, no TLAST: the DMA is still waiting
+4 of 4 packets failed
+```
+
+</GutCheck>
+
+Here is the shape every packet kernel has. It reads until TLAST comes in, and passes it on:
+
+<Parsons
+  id="c140-packet-loop"
+  title="One packet in, one packet out"
+  prompt="Put the loop in order. Look for the end of the packet only after the data has been processed. One line does not belong."
+  lines={[
+    "bool last = false;",
+    "do {",
+    "#pragma HLS PIPELINE II=1",
+    "  beat_t b = in.read();",
+    "  b.data = process(b.data);",
+    "  out.write(b);",
+    "  last = b.last;",
+    "} while (!last);",
+  ]}
+  distractors={[{text: "} while (!in.empty());", why: "In C simulation all data is there before the kernel starts, so this works. In hardware a gap of one clock looks empty, and the kernel stops in the middle of the packet."}]}
+  swappable={[[5, 6]]}
+/>
+
+The distractor is worth a second look. `empty()` asks whether data is there *now*. In C simulation the whole input sits in the queue before your kernel runs, so the loop ends at the right place. In hardware, samples arrive with gaps. AMD's guide warns about exactly this loop. Count the samples, or wait for TLAST, and never use *empty* to mean *finished*.
+
+In this version the whole beat goes through, so TKEEP and TLAST come along for free. The lab's kernel builds a new beat, and then **you** have to fill in every field. TKEEP has one bit for each byte of TDATA, and all of them should be 1: `r.keep = -1`. AMD's own stream width converter throws away a beat whose TKEEP is 0.
+
+### What goes where in TDATA
+
+An I/Q sample is two numbers in one beat. In this course **I is in the low half and Q in the high half**. Others swap them, so write it next to the type. When you put more samples in a beat, the oldest goes lowest. On the RFSoC 4x2 and the ZCU208 an RF-ADC keeps I and Q apart, on two streams, and a small block joins them or your kernel takes two inputs. An RF-DAC wants them on one. If you use a `struct` as the stream's type, the tool packs it the same way: the first member gets the lowest bits.
+
+Two rules about widths:
+
+- TDATA is always a whole number of bytes. A 12-bit type becomes 16 bits on the port, with the sign or zeros on top.
+- A struct with members of different sizes is padded to its largest one. An `int` and a `char` together make 64 bits, not 40.
+
+<NumericAnswer
+  id="c140-tdata-width"
+  title="How wide is the port?"
+  prompt="An RF-ADC delivers complex samples at 2457.6 MSPS, with 16 bits for I and 16 bits for Q, and your kernel takes both on one stream. The fabric clock is 307.2 MHz. How many bits of TDATA does it need?"
+  answer={256}
+  tolerance={0.1}
+  unit="bits"
+  traps={[
+    {value: 128, why: "That is 8 samples of 16 bits, so only I or only Q. Both together are twice as wide."},
+    {value: 32, why: "That is one sample for each clock, which is 307.2 MSPS. This stream is eight times faster."},
+    {value: 64, why: "2457.6 / 307.2 is 8 samples in each clock, not 2."},
+  ]}
+  explain="2457.6 / 307.2 = 8 samples in each clock, each of 32 bits: 256. That is super sample rate processing, and module 11 comes back to it."
+/>
+
+<Limits id="c140-axis-rate" />
+
+## Memory ports, in short
+
+**`ap_memory`** is what an array argument becomes. The kernel puts out an address and gets the data a clock later. Use it to connect a block RAM directly. The energy kernel of module 1 has two of these ports.
+
+**<Term>m_axi</Term>** lets the kernel read and write DDR by itself, in bursts of up to 4 KB. Without a word from you a burst has at most 16 beats, which is 64 bytes on a 32-bit port: `max_read_burst_length` and `max_write_burst_length` on the pragma raise that. It is powerful and heavy. It needs buffers and address logic, and a read takes many clocks to answer. Three rules keep you out of trouble:
+
+- Copy a block from DDR into a local array in one loop, work on the array, and copy back in another. A pipelined loop over rising addresses becomes one burst. Single reads spread through the code do not.
+- Give each port its own `bundle` if two of them must be busy at the same time.
+- Set `depth` on the pragma to the number of words that you use. Hardware ignores it. Co-simulation needs it to know how much memory to model.
+
+In most RFSoC designs a kernel never touches DDR. It works on streams, and a DMA does the moving. That keeps the kernel simple, and it can be tested with nothing but a list of samples.
+
+<FieldNote>A good test for a kernel's ports: can you describe how to use it in two sentences? "Write the gain to 0x10. Every packet that goes in comes out, scaled." If the description needs a page, the ports are wrong, whatever the code inside looks like.</FieldNote>
+
+## Lab: a packet that ends
+
+`labs/axis-gain` is the gain kernel. The arithmetic is done. Fix the three fields of the outgoing beat in `src/gain.cpp`, then:
+
+```bash
+make run     # every packet should now be complete
+make test
+```
+
+The header shows the types. Note that the gain is Q2.14, so 16384 is a gain of 1:
+
+<CodeBlock language="cpp" title="labs/axis-gain/src/gain.h">{gainH}</CodeBlock>
+
+With Vitis, `make csynth K=gain` in `labs/vitis-hls` builds it. Then open the synthesis report and find the HW Interfaces section. Before you look, write down what you expect: two streams of 32 bits with TLAST, one AXI4-Lite port, and the offset of `g`.
+
+<Ask id="c140-ask-no-tlast" />
+
+## Check your work
+
+- [ ] `make test` passes, with all four packets complete.
+- [ ] You can write down the register map of a kernel with three arguments, and `regmap.py` agrees.
+- [ ] You can say when you would use `ap_ctrl_none`, and what you give up.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `no TLAST: the DMA is still waiting` | The outgoing beat has `last = 0`, always | Copy it from the incoming beat |
+| `1024 beats out, 0 samples in memory` | `keep` is still 0, so every beat is thrown away | Set it to all ones with `-1` |
+| `ERROR: read from empty stream 'in'` | The kernel reads past the end of the packet | The loop must stop at the beat with `last` |
+| Writing a register changes nothing | The offset is wrong, or the argument has no `s_axilite` pragma | Compare with the `_hw.h` file the tool wrote |
+| The kernel runs once and then never again | `ap_start` clears itself after each run | Write it again for each packet, or set bit 7 once |
+
+<details>
+<summary>The handshake of the puzzle, as RTL</summary>
+
+<CodeBlock language="verilog" title="exercises/rtl/ap_ctrl_hs.sv">{ctrlSv}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Every argument gets its own `INTERFACE` line, and so does the function, as `port=return`.
+- Settings go into registers, samples go on streams, and blocks go into memories.
+- Arguments start at `0x10`, each with one spare word. The generated header decides.
+- No TLAST, no end. Set TKEEP too.
+- *Empty* does not mean *finished*.
+- A kernel in a converter's data path should not wait for a start bit.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1399: <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Interfaces-for-Vivado-IP-Flow">Interfaces for Vivado IP Flow</a> (the defaults), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Block-Level-Control-Protocols">Block-Level Control Protocols</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/S_AXILITE-Control-Register-Map">S_AXILITE Control Register Map</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/S_AXILITE-Offset-Option">S_AXILITE Offset Option</a> (the spare word), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Controlling-Hardware">Controlling Hardware</a> (clear on read), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/AXI4-Stream-Interfaces">AXI4-Stream Interfaces</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/AXI4-Stream-Interfaces-without-Side-Channels">AXI4-Stream Interfaces without Side-Channels</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Deterministic-Behavior">Deterministic Behavior</a> (the empty loop) and <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/AXI4-Master-Interface">AXI4 Master Interface</a>. The width converter and TKEEP: the packet sender's notes in AMD's <a href="https://github.com/Xilinx/Vitis-Tutorials">Vitis-Tutorials</a>. The DMA's use of TLAST: AMD PG021, <i>AXI DMA</i>.</>}
+/>

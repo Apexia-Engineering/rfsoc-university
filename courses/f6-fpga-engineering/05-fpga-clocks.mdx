@@ -1,0 +1,390 @@
+---
+title: "FPGA clocks: jitter, skew, MMCMs and the one-clock habit"
+sidebar_label: "5. FPGA clocks"
+sidebar_position: 5
+description: Follow a clock from the board to a flip-flop, put numbers on its jitter and skew, plan an MMCM that is legal and quiet, and slow logic down without ever making a second clock.
+tools: [vivado, ghdl, iverilog, cocotb]
+weight: core
+matters: Most failures that come and go on a board are clock mistakes, and every timing number you will ever read has the clock's own imperfections inside it.
+engineer_review: pending
+tool_check: pending
+image: /img/social/f6.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import everyVhd from '!!raw-loader!./labs/clocks/rtl/every16.vhd';
+import everySv from '!!raw-loader!./labs/clocks/rtl/every16.sv';
+import mmcmPy from '!!raw-loader!./labs/clocks/mmcm.py';
+import pfdFig from './figures/wizard-pfd.json';
+
+By the end of this module you can follow a clock from the board into the chip and out to every flip-flop, say how large its jitter and skew should be, plan a clock generator setting by hand and check that it is legal, and run slow logic without creating a second clock.
+
+**You need:** [module 4](./04-rtl-paradigm.mdx), for the timing budget, and the lab `labs/clocks`. [101 module 5](../c101-first-light/05-clock-tree.mdx) follows the clocks outside the FPGA fabric; this module starts where they arrive.
+
+## The road to a flip-flop
+
+A design with 50,000 registers needs one clock edge to reach all of them at nearly the same moment. Ordinary wiring cannot do that, so the chip has a second set of wires for clocks only, the <Term>clock network</Term>.
+
+```mermaid
+flowchart LR
+  A[Board clock<br/>differential pair] --> B[Clock-capable pin<br/>and IBUFDS]
+  B --> C[MMCM or PLL<br/>optional]
+  C --> D[Global buffer<br/>BUFG]
+  B --> D
+  D --> E[Clock regions<br/>24 tracks each]
+  E --> F[Leaf buffers] --> G[Flip-flops]
+```
+
+- **The pin.** A board clock must enter on a **clock-capable pin** (AMD calls them GC pins; each I/O bank has four pairs). Only those have a direct line to the clock network. This is decided on the circuit board, and a mistake here cannot be fixed in code.
+- **The generator.** An <Term>MMCM</Term> or a <Term>PLL</Term> can make other frequencies. Not every design needs one.
+- **The buffer.** A <Term>global clock buffer</Term>, BUFG, drives the network. Vivado adds one for you on most clocks.
+- **The regions.** The chip is divided into **clock regions**. Each one is 60 CLBs high and has 24 tracks for clocks, so a region can use at most 24 different clocks.
+
+On an RFSoC there is one more way in: each converter tile can send a clock to the fabric, divided down from its own sample clock. In the base design of course 101, everything that touches samples runs at 307.2 MHz, and that clock is locked to the samples for free.
+
+There is a speed limit on this road. DS926 gives 775 MHz for the buffers in the -2 speed grade, which the RFSoC 4x2 has, and 667 MHz in the -1 grade.
+
+## Two imperfections, and how big they are
+
+### Skew: the same edge, two arrival times
+
+**<Term>Skew</Term>** is the difference between the moments when one clock edge reaches two registers. It has a sign. If the receiving register gets its edge late, the data has more time and setup gets easier; if it gets its edge early, setup gets harder. For hold it is the other way round.
+
+How much is normal? AMD's methodology guide says skew is typically **below 300 ps** between registers on the same clock and **below 500 ps** between two clocks that were made to match. When two registers sit on clock trees that have nothing in common, it can be **several nanoseconds**, and then meeting timing is nearly hopeless.
+
+<Limits id="f6-clock-skew" />
+
+### Jitter: the edge that wanders
+
+**<Term>Jitter</Term>** is the small random movement of each clock edge around its ideal place. One clock period is a little short, the next a little long. Timing analysis has to assume the worst: an early capture edge after a late launch edge.
+
+Vivado folds all of this into one number, the **clock uncertainty**, and subtracts it from every setup check. You can rebuild it yourself, and it is worth doing once, because it removes the mystery.
+
+**Step 1: the system jitter.** Noise on the supply moves every clock in the chip. AMD's default is 50 ps for each clock. A path involves two clock arrivals, launch and capture, and independent random amounts add as the root of their squares:
+
+$$
+T_\text{SJ} = \sqrt{0.050^2 + 0.050^2} = 0.071\ \text{ns}
+$$
+
+**Step 2: half of it.** Jitter is given as a peak-to-peak width. The edge can be early by half of that. So a clock that comes straight from a pin has an uncertainty of 0.071 / 2 = **0.035 ns**. You will meet that number in report after report.
+
+**Step 3: the generator's share.** An MMCM has its own jitter, which joins the root of squares. And if the path goes from one MMCM output to another, the two outputs are not perfectly aligned. That **phase error** counts in full:
+
+$$
+\text{uncertainty} = \frac{\sqrt{T_\text{SJ}^2 + D_\text{J}^2}}{2} + P_\text{E}
+$$
+
+Is that really how the tool adds it up? AMD publishes an example, a path between a 300 MHz and a 150 MHz clock from one MMCM: system jitter 0.071 ns, MMCM jitter 0.115 ns, phase error 0.120 ns, and a reported uncertainty of 0.188 ns. Try it:
+
+<NumericAnswer
+  id="f6-uncertainty-example"
+  title="Rebuild AMD's number"
+  prompt="The same path, but both clocks now come from one MMCM output through dividing buffers, so the phase error is zero. With system jitter 0.071 ns and MMCM jitter 0.115 ns, what is the uncertainty, in ns?"
+  answer={0.068}
+  tolerance={0.001}
+  unit="ns"
+  traps={[
+    {value: 0.135, why: "That is the root of squares. Only half of a peak-to-peak width can make the edge early, so divide by 2."},
+    {value: 0.093, why: "You added 0.071 and 0.115 directly. Independent random amounts add as the root of the sum of their squares."},
+    {value: 0.188, why: "That is the original case, with the phase error of 0.120 ns. Here it is zero."},
+  ]}
+  explain="√(0.071² + 0.115²) / 2 = 0.1352 / 2 = 0.068 ns, the value AMD's table gives. With the phase error, 0.068 + 0.120 = 0.188 ns, which is the other number in the table."
+/>
+
+AMD's constraints guide adds a caution: the tool does not use one single formula for every case, and the report for each path shows its own breakdown. So use this to understand the number, and the report to know it.
+
+<GutCheck
+  id="f6-gut-same-uncertainty"
+  title="0.035, everywhere"
+  ask="You look at ten different paths of a design whose clock comes straight from a pin. Every one shows a clock uncertainty of exactly 0.035 ns. Is the tool failing to analyze your clock?"
+  call="believe"
+  callWhy={{
+    wrong: "Jitter belongs to the clock, not to the path. All ten paths use the same clock, so they share the same number.",
+    check: "You can check it on paper: 50 ps twice gives 71 ps, and half of that is 35 ps. It is the built-in default, arriving where it should.",
+  }}
+  reasons={[
+    "It is half of AMD's default system jitter, and it depends on the clock, not on the path",
+    {text: "0.035 is too small to matter, so it does not need checking", why: "It is 1 % of a 307.2 MHz period. Small, but the reason to accept it is that you know where it comes from."},
+    {text: "The tool rounds all small values to 0.035", why: "It does not. Put an MMCM in the clock path and the number changes at once."},
+  ]}
+  reason={0}
+  tell="A constant that repeats is often suspicious. This one has a reason. What should make you look twice is an uncertainty of 0.2 ns or more: then find out which generator it came from, or who typed a set_clock_uncertainty."
+>
+
+| Path | Requirement | Clock uncertainty |
+| --- | --- | --- |
+| 1 | 3.255 ns | 0.035 ns |
+| 2 | 3.255 ns | 0.035 ns |
+| ... | 3.255 ns | 0.035 ns |
+| 10 | 3.255 ns | 0.035 ns |
+
+Computed from the defaults in UG835, in the form of a report's summary.
+
+</GutCheck>
+
+<Limits id="f6-clock-uncertainty" />
+
+Do not confuse this jitter with the jitter that matters to a converter. In the fabric, 100 ps costs you about 2 % of a 307.2 MHz period. At an ADC's sample clock it would be a disaster: even if that 100 ps peak-to-peak is only about 7 ps rms, a 1 GHz input would be limited to about 27 dB of signal-to-noise ratio. That is why a converter's clock comes from a dedicated chip, and never from an MMCM.
+
+## Making a frequency: M, D and O
+
+An MMCM contains an oscillator, the **<Term>VCO</Term>**, and three dividers. The input is divided by **D** and compared with the VCO divided by **M**, and the loop steers the VCO until the two match. Then the VCO is divided by **O** for the output:
+
+$$
+f_\text{VCO} = f_\text{in} \cdot \frac{M}{D} \qquad f_\text{out} = \frac{f_\text{VCO}}{O}
+$$
+
+Each part has a range. For a Zynq UltraScale+ RFSoC:
+
+| What | -2 grade | -1 grade |
+| --- | --- | --- |
+| VCO | 800 to 1600 MHz | 800 to 1600 MHz |
+| <Term>Phase detector</Term>, input / D | 10 to 500 MHz | 10 to 450 MHz |
+| Output | 6.25 to 775 MHz | 6.25 to 667 MHz |
+| M | 2 to 128, in steps of 1/8 | same |
+| D | 1 to 106, whole numbers | same |
+| O, first output | 1, or 2 to 128 in steps of 1/8 | same |
+| O, other outputs | 1 to 128, whole numbers | same |
+
+Work one through. You have 200 MHz and want the 307.2 MHz fabric clock. Try M = 24, D = 5, O = 3.125:
+
+- phase detector: 200 / 5 = 40 MHz, in range;
+- VCO: 40 × 24 = 960 MHz, in range;
+- output: 960 / 3.125 = 307.2 MHz, exactly.
+
+<NumericAnswer
+  id="f6-mmcm-o"
+  title="Plan one yourself"
+  prompt="The RFSoC 4x2 gives the fabric a 122.88 MHz clock. You want 307.2 MHz, and choose D = 1 and M = 12.5. What must O be?"
+  answer={5}
+  tolerance={0.01}
+  traps={[
+    {value: 2.5, why: "307.2 / 122.88 is 2.5, which is what M / (D × O) must be. So O = 12.5 / 2.5."},
+    {value: 4, why: "O = 4 goes with M = 10: a VCO of 1228.8 MHz. With M = 12.5 the VCO runs at 1536 MHz."},
+  ]}
+  explain="VCO = 122.88 × 12.5 = 1536 MHz. 1536 / 307.2 = 5. A whole number, so any output of the MMCM can make it."
+/>
+
+The lab's planner lists what is possible:
+
+```bash
+cd ~/rfsoc-university/courses/f6-fpga-engineering/labs/clocks
+python mmcm.py 122.88 307.2
+python mmcm.py 200 307.2
+```
+
+```text
+200 MHz to 307.2 MHz, -2 speed grade
+      M    D       O   detector(MHz)   VCO(MHz)   output(MHz)   error(ppm)
+ 24.000    5   3.125          40.000    960.000    307.200000        0.000
+ 48.000   10   3.125          20.000    960.000    307.200000        0.000
+ 72.000   15   3.125          13.333    960.000    307.200000        0.000
+ 96.000   20   3.125          10.000    960.000    307.200000        0.000
+101.375   16   4.125          12.500   1267.188    307.196970       -9.864
+```
+
+Look at the last row. It misses by 10 parts per million, which is 3 kHz at 307.2 MHz. For blinking an LED, who cares? For a sample stream, it is fatal: a FIFO fed at 307.2 MHz and emptied at 307.197 MHz fills up by one sample every 0.33 ms. **Close is not the same as equal**, and no FIFO is deep enough to hide the difference for ever.
+
+<GutCheck
+  id="f6-gut-vco-2400"
+  title="Exactly 320"
+  ask="A colleague needs 320 MHz from 200 MHz and worked out a setting by hand. Would you build it?"
+  call="wrong"
+  callWhy={{
+    believe: "The output frequency is exact. The oscillator inside is asked to run faster than it can.",
+    check: "The check is one multiplication, and it fails: 200 × 12 = 2400 MHz. The limit is 1600.",
+  }}
+  reasons={[
+    {text: "O is not a whole number", why: "The first output may divide in steps of 1/8, and 7.5 is one of those."},
+    "The VCO would run at 2400 MHz, far above its limit of 1600 MHz",
+    {text: "320 MHz is too fast for the fabric", why: "320 MHz is well below the buffer limit of 775 MHz."},
+  ]}
+  reason={1}
+  tell="Work out the VCO first, always. It must land between 800 and 1600 MHz. Here M = 8 and O = 5 give 1600 MHz and the same 320 MHz output. The output frequency alone tells you nothing about whether a setting is legal."
+>
+
+| Input | M | D | O | Output |
+| --- | --- | --- | --- | --- |
+| 200 MHz | 12 | 1 | 7.5 | 320.000 MHz, error 0 |
+
+</GutCheck>
+
+### Which setting is the quiet one?
+
+Several settings give the same frequency with different jitter. AMD's advice is to keep M and D small and the VCO fast. We can look at that advice in real hardware designs. Open-source RFSoC projects store the values that AMD's Clocking Wizard calculated for them, so here are ten wizards from four projects, plotted against the phase detector frequency:
+
+<Plot data={pfdFig} alt="Jitter and phase error of ten published clocking wizard settings, falling as the phase detector frequency rises" caption="Values calculated by AMD's Clocking Wizard and saved in RFSoC-PYNQ, RFSoC-MTS, rfsoc_sam, and QICK. Each point is one design. They differ in VCO and output frequency too, so read the trend, not the third digit." />
+
+The pattern is hard to miss. With a large D, the detector compares edges rarely, say ten million times a second, and the oscillator is free to drift in between. Jitter doubles, and phase error grows five times. So **the frequencies you start from decide how clean your clock can be.** 307.2 MHz from 122.88 MHz is a ratio of 5/2, with the detector at full speed. 307.2 MHz from 300 MHz is a ratio of 128/125, and the large D comes with it. Choose the crystal or the clock chip setting from the same family as your sample rate, and this problem never appears.
+
+<GutCheck
+  id="f6-gut-phase-error"
+  title="Two outputs of one MMCM"
+  ask="A design makes 307.2 MHz and 153.6 MHz from 300 MHz in one MMCM, and data passes directly between the two clocks. Anything to look at?"
+  call="check"
+  callWhy={{
+    believe: "0.477 ns is 15 % of the 3.255 ns period, gone before any logic. That may still be acceptable, but it deserves a decision.",
+    wrong: "The setting is legal, the frequency is exact and the two clocks are related, so paths between them can be timed. It is expensive, not broken.",
+  }}
+  reasons={[
+    "The uncertainty between the two clocks eats 15 % of the period, mostly through phase error",
+    {text: "The jitter of 190 ps breaks the MMCM's data sheet", why: "No output jitter limit is broken. The value is what the wizard calculates for this setting."},
+    {text: "Two clocks can never exchange data directly", why: "They can if they come from the same source and the tool knows their relation. That is a synchronous crossing."},
+  ]}
+  reason={0}
+  tell="Uncertainty above 0.1 ns sends me to the clock generator, which is also what AMD's guide says. Two cures: start from a frequency that allows a small D, or make the slow clock by dividing the fast one in a BUFGCE_DIV buffer, which removes the phase error."
+>
+
+| Quantity | Value |
+| --- | --- |
+| MMCM setting | M = 96, D = 25, O = 3.75 (from 300 MHz) |
+| Output jitter | 190.3 ps |
+| Phase error | 375.3 ps |
+| Uncertainty between the two outputs | 0.477 ns |
+
+Setting, jitter and phase error from a published RFSoC design; the last row is the formula above.
+
+</GutCheck>
+
+In Vivado you do not type M, D and O. The Clocking Wizard picks them, and module 6 shows how to read back what it picked. Now you can judge its choice.
+
+**LOCKED.** A generator needs time to settle, up to 100 µs. Until its `locked` output goes high, its clock may have the wrong frequency or extra edges. Hold everything that uses the clock in reset until then. Module 15 builds that circuit.
+
+## Slow logic without a slow clock
+
+Suppose one part of your design only needs a new value every 16 clocks. The obvious idea is to divide the clock:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/clocks/rtl/every16.vhd">{everyVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/clocks/rtl/every16.sv">{everySv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+It simulates perfectly, and it is the wrong thing to build. `slow_clk` is an ordinary signal, made by a register and carried by ordinary wiring. Its edge arrives late, by an amount that depends on where things were placed. Data that passes between `clk` and `slow_clk` is racing against that unknown delay. And unless you write a constraint for it, the timing tool does not even know that it is a clock.
+
+The right way keeps one clock and adds permission. A register with a **<Term>clock enable</Term>** sees every edge and loads only when it is told to:
+
+```systemverilog
+if (tick) q <= d;      // tick is high for one clock in every 16
+```
+
+Every register is on the same network, skew is small, and every path is checked. It costs nothing, because every flip-flop in the chip already has an enable pin.
+
+<GutCheck
+  id="f6-gut-hidden-clock"
+  title="One clock, or two?"
+  ask="The simulation of every16 passes. This is what the netlist check says about the same design. Ship it?"
+  call="wrong"
+  callWhy={{
+    believe: "Passing simulation only says the logic is right. Eight registers are clocked by a wire the timing tool knows nothing about.",
+    check: "There is nothing left to find. The design was meant to have one clock and has two, and one of them is unconstrained.",
+  }}
+  reasons={[
+    {text: "The fan-out of clk is too low for a global buffer", why: "Five loads is low, and harmless."},
+    "A register output drives clock pins, so there is a second clock that nobody constrained",
+    {text: "8 registers is too few for an 8-bit output", why: "It is exactly right: one register for each bit of q."},
+  ]}
+  reason={1}
+  tell="Count your clocks. Before you read any slack, list every net that drives a clock pin and say where each comes from. A name you did not expect in that list is a clock made of logic."
+>
+
+```text
+AssertionError: 2 nets drive clock pins: {'clk': 5, 'slow_clk': 8}. Use one clock and an enable
+```
+
+From `make test` in `labs/clocks`, with the starter.
+
+</GutCheck>
+
+<Quiz
+  id="f6-clock-choices"
+  title="Choose the clock"
+  questions={[
+    {
+      prompt: "A block must update an LED pattern 10 times per second. What is the best clock for it?",
+      choices: [
+        {text: "A 10 Hz clock from an MMCM", why: "An MMCM output goes down to 6.25 MHz. Chaining its dividers helps, but not by a factor of a million."},
+        {text: "A 10 Hz clock from a counter", why: "That is a clock made of logic: unknown delay, and usually unconstrained."},
+        "The clock of the logic around it, with an enable that is high once every tenth of a second",
+      ],
+      answer: 2,
+      explain: "One clock, one enable. The counter that makes the enable is an ordinary part of the design and is timed like everything else.",
+    },
+    {
+      prompt: "You want to stop a large block completely to save power. What is the right way?",
+      choices: [
+        {text: "Put an AND gate in its clock", why: "A gate in a clock path can make a short extra pulse, and it adds delay that the other clocks do not have."},
+        "Use the enable of its clock buffer, a BUFGCE",
+        {text: "Hold its reset high", why: "That stops the logic, but the clock network keeps running and burning power."},
+      ],
+      answer: 1,
+      explain: "A BUFGCE switches the clock cleanly between edges, so no short pulse gets through, and it is part of the clock network.",
+    },
+  ]}
+/>
+
+## Lab: one clock only
+
+In `labs/clocks`, change `every16` so that it uses one clock. The tests check two things: `q` changes exactly once every 16 clocks and holds the sample that was on `d` at that edge; and only one net in the netlist drives clock pins.
+
+```bash
+make test            # add HDL=sv for SystemVerilog
+```
+
+Then plan three clocks with `mmcm.py` and write down the VCO and the phase detector for each: 100 MHz to 250 MHz, 245.76 MHz to 307.2 MHz, and 100 MHz to 491.52 MHz. One of the three has no exact answer. Which one, why, and what would you do about it?
+
+<details>
+<summary>What to expect</summary>
+
+100 to 250 MHz is easy: D = 1 and a VCO of 1500 MHz. 245.76 to 307.2 MHz is a ratio of 5/4, also with D = 1. From 100 to 491.52 MHz the ratio is 4.9152, or 3072/625. Those 625 have to come from D and O together, and no legal pair supplies them, so the best setting misses. What to do: change the input. A 122.88 MHz reference gives 491.52 MHz with a plain factor of 4. If the reference cannot change, treat the two clocks as unrelated, and cross between them with a FIFO that can handle a difference in rate (module 9).
+
+</details>
+
+<FieldNote>When a system behaves differently from one power-up to the next, suspect the clocks before the logic. Logic is either right or wrong. Clocks can be nearly right.</FieldNote>
+
+<Ask id="f6-ask-clock-enable" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/clocks`, in your language.
+- [ ] You can rebuild 0.035 ns from AMD's default jitter without looking.
+- [ ] Given an input and an output frequency, you can find one legal M, D and O and name its VCO.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `gaps of [8]` or `[32] clocks` | The enable comes at the wrong count | Make it high for one clock in each full turn of the 4-bit counter |
+| `q is 41, but d was 200 at this edge` | `q` loads one clock before or after the enable | Use the enable in the same clocked process, on the same clock |
+| Vivado: a path group between two clocks fails by a lot | The two clocks are not related, or their relation is a tiny time step | [Module 8](./08-first-timing-analysis.mdx) shows how to read the requirement |
+| The MMCM's `locked` never goes high | The input clock is missing or has another frequency than you told the wizard | Measure the input with a heartbeat LED ([module 2](./02-top-level-and-constraints.mdx)) |
+
+<details>
+<summary>The planner: <code>labs/clocks/mmcm.py</code></summary>
+
+<CodeBlock language="python" title="labs/clocks/mmcm.py">{mmcmPy}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Clocks enter on clock-capable pins, travel on their own network, and stop at 775 MHz in a -2 part, 667 MHz in a -1.
+- Skew below 0.3 ns is normal inside one clock. Above 0.5 ns, find out why.
+- 0.035 ns of uncertainty is a clock straight from a pin. More than 0.1 ns means a generator worth a look.
+- VCO first: 800 to 1600 MHz. Then a small D for low jitter.
+- A frequency that is off by 10 ppm is a different clock. Streams need exact ratios.
+- Never make a clock with logic. Use an enable.
+
+<Sources
+  from={{}}
+  note={<>AMD UG572, <i>UltraScale Architecture Clocking Resources</i> (clock regions, buffers, MMCM attributes and programming, LOCKED); DS926 (MMCM and buffer limits); UG949, <i>UltraFast Design Methodology Guide</i> (typical skew, the 100 ps rule for uncertainty, the jitter and phase error example, BUFGCE_DIV, avoiding local clocks); UG835 (<code>set_system_jitter</code>, the 71 ps derivation); UG903 (clock uncertainty); PG065, <i>Clocking Wizard</i>. Wizard values: <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>, <a href="https://github.com/Xilinx/RFSoC-MTS">RFSoC-MTS</a>, <a href="https://github.com/strath-sdr/rfsoc_sam">rfsoc_sam</a> and <a href="https://github.com/openquantumhardware/qick">QICK</a>.</>}
+/>

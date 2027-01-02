@@ -1,0 +1,356 @@
+---
+title: "Measuring coherence"
+sidebar_label: "6. Measuring coherence"
+sidebar_position: 6
+description: Derive the smallest phase scatter that noise allows, use the coherence function without fooling yourself, and read from an Allan deviation how long to average and how soon to calibrate again.
+tools: [python, pytest]
+weight: core
+matters: Every customer and every reviewer asks how well the channels are aligned. This module gives you the number, its lower limit, and the time for which it is true.
+engineer_review: pending
+rfsoc_book:
+  chapters: [5]
+  note: Spectral analysis, which the coherence function builds on.
+image: /img/social/c210.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import scatter from './figures/scatter.json';
+import coherenceFig from './figures/coherence.json';
+import allanFig from './figures/allan.json';
+import coh from '!!raw-loader!./labs/coherence/work/coherence.py';
+
+By the end of this module you can say how much phase scatter your SNR *must* give, and recognize a measurement that claims less. You can use the coherence function and know when its answer is worthless. And you can read from one curve how long to average and when to calibrate again.
+
+**You need:** Python 3 with NumPy. The lab is in `labs/coherence`.
+
+## The floor: what noise does to an angle
+
+Take $N$ complex samples of a tone with amplitude $A$ and noise of power $P_n$. To find its phase, you turn every sample back by the tone's own rotation and average. The tone adds up to $A$. The noise, which is different in every sample, averages down to the power $P_n/N$.
+
+So you end up with a long arrow of length $A$ and a short noise arrow at its tip. Split the noise arrow into two parts, each with half of its power. The part that points along the long arrow changes its length. Only the part that stands **across** it changes its angle:
+
+$$
+\sigma_\varphi = \frac{\sqrt{P_n/(2N)}}{A} = \frac{1}{\sqrt{2\,\text{SNR}\,N}}\ \text{radians}, \qquad \text{SNR} = \frac{A^2}{P_n}
+$$
+
+That is the scatter of one channel. You compare two channels, each with noise of its own, so the difference scatters by $\sqrt2$ more:
+
+$$
+\sigma_{\Delta\varphi} = \frac{1}{\sqrt{\text{SNR}\,N}}\ \text{radians}
+$$
+
+No method does better. This is the <Term>Cramer-Rao bound</Term> for a tone of known frequency, and simple averaging reaches it.
+
+<NumericAnswer
+  id="c210-scatter-limit"
+  title="The floor in degrees"
+  prompt="Two channels, a tone at 20 dB SNR per sample in each, 4096 complex samples. What is the smallest possible scatter of their phase difference, in degrees rms?"
+  answer={0.0895}
+  tolerance={0.0006}
+  unit="degrees"
+  traps={[
+    {value: 0.0633, why: "That is one channel. The difference of two channels contains the noise of both: √2 more."},
+    {value: 0.283, why: "20 dB is a power ratio of 100, not of 10."},
+    {value: 5.73, why: "That is the scatter for a single sample. Averaging 4096 of them divides it by 64."},
+    {value: 0.00156, why: "That is the answer in radians."},
+  ]}
+  explain="1 / √(100 × 4096) = 1/640 = 0.00156 rad = 0.0895 degrees. A handy one to remember: 20 dB and 4096 samples give a tenth of a degree."
+/>
+
+Three details decide whether you use the formula correctly:
+
+- **SNR per sample means in the full bandwidth of those samples.** If you read the SNR from a spectrum, per bin, you have already averaged. Then the formula is $1/\sqrt{2\,\text{SNR}_\text{bin}}$ for one channel, with no $N$.
+- **Real samples hold half as much.** With raw ADC samples, SNR being the tone's power over the noise power, one channel scatters by $1/\sqrt{\text{SNR}\,N}$. The version with $\text{SNR}_\text{bin}$ is true for both.
+- **A window costs something.** A Hann window lets 1.5 times more noise into the tone's bin, which makes the scatter 1.22 times larger. If your tones sit on bins, you do not need one.
+
+<NumericAnswer
+  id="c210-samples-needed"
+  title="How many samples?"
+  prompt="You want a phase difference good to 0.01 degrees rms at 30 dB SNR per complex sample. How many samples do you need at least?"
+  answer={32828}
+  tolerance={200}
+  unit="samples"
+  traps={[
+    {value: 16414, why: "That is enough for one channel. The difference of two needs twice as many."},
+    {value: 10, why: "Use radians: 0.01 degrees is 0.0001745 rad."},
+    {value: 1038100, why: "That takes 30 dB as a factor of 31.6. For powers it is 1000."},
+  ]}
+  explain="N = 1 / (SNR σ²) = 1 / (1000 × (1.745×10⁻⁴)²) = 32828. At 614.4 MSPS that is 53 microseconds."
+/>
+
+The lab checks the formula against simulated captures:
+
+```bash
+cd courses/c210-coherence/labs/coherence
+make solution
+C210_SRC=solution python3 drift.py --snr
+```
+
+```text
+phase difference of two channels, 400 captures each (simulated)
+     SNR  samples      measured       formula
+    0 dB      256    3.6072 deg    3.5810 deg
+   10 dB      256    1.1400 deg    1.1324 deg
+   20 dB      256    0.3605 deg    0.3581 deg
+   20 dB     4096    0.0927 deg    0.0895 deg
+   40 dB     1024    0.0187 deg    0.0179 deg
+```
+
+<Plot data={scatter} alt="Phase scatter against SNR from 0 to 60 dB on a logarithmic scale, for 256 and 4096 samples. The measured points lie on two straight lines that fall by a factor of ten for every 20 dB." caption="Measured scatter and the limit (simulated). No point lies clearly below its line, and none ever should." />
+
+### Less than the limit
+
+When a scatter comes out *below* the limit, something is wrong, and it is nearly always one of these:
+
+1. **The two channels hold the same data.** One converter read twice, one stream connected to two memories, a copy and paste error. Then the noise is the same as well, and it cancels.
+2. **The SNR is wrong.** Noise measured over the full band and the tone over one bin, or the other way round.
+3. **There is averaging you do not know about.** A decimation filter behind the point where you measured the SNR, a smoothed readout, a driver that returns the mean of several captures.
+
+And one innocent reason: **you took too few captures**. A standard deviation from $K$ values is itself uncertain by about $1/\sqrt{2(K-1)}$. From 100 captures you know it to 7%, from 10 only to 24%.
+
+<GutCheck
+  id="c210-gut-below-limit"
+  title="Better than the noise"
+  call="wrong"
+  callWhy={{
+    believe: "The noise alone must give 0.0895 degrees. With 200 captures the result is certain to 5%, and it is seven times too small.",
+    check: "You will have to look for the reason, yes. But the number itself cannot be the phase scatter of two independent channels at this SNR.",
+  }}
+  reasons={[
+    "20 dB and 4096 samples cannot give less than 0.09 degrees between channels with independent noise",
+    {text: "A scatter of 0.012 degrees is too small for any receiver", why: "With a stronger signal it is quite normal. It is too small for this SNR."},
+    {text: "The phase should not be stable over 200 captures", why: "Two channels on one clock are stable. That is what coherent means."},
+  ]}
+  reason={0}
+  tell="I know this floor by heart: 20 dB, 4096 samples, a tenth of a degree. Seven times better means that the noise of the two channels is not independent. The ten-second check is to subtract the raw samples of one from the other. If you get zeros, you have one channel twice."
+>
+
+From a coherence test with 200 captures (an example):
+
+```text
+SNR per sample      20 dB in both channels
+samples             4096 complex, no window
+phase difference    mean 12.41 deg, standard deviation 0.012 deg
+```
+
+</GutCheck>
+
+<GutCheck
+  id="c210-gut-ten-captures"
+  title="A little better than the noise"
+  call="believe"
+  callWhy={{
+    check: "More captures would settle it, and cost nothing. But there is no sign of a fault here: ten values cannot tell 0.071 from 0.0895.",
+    wrong: "Below the limit by a fifth would be alarming with a thousand captures. With ten it happens all the time.",
+  }}
+  reasons={[
+    "From ten captures a standard deviation is only known to about 24%, and 0.071 is 21% below the limit",
+    {text: "The limit is only an estimate and can be beaten", why: "It cannot be beaten on average. A single short test can come out lucky."},
+    {text: "The channels share part of their noise", why: "That could be, but a single result within one standard error of the limit is no evidence for it."},
+  ]}
+  reason={0}
+  tell="Before I call something impossible I ask how many readings are behind it. One over the square root of two times nine is 24 percent, so 0.071 sits comfortably inside the spread around 0.0895. I would take 100 captures, because it takes a second, and I expect to see 0.09."
+>
+
+The same test on another day, with **ten** captures (an example):
+
+```text
+SNR per sample      20 dB in both channels
+samples             4096 complex, no window
+phase difference    mean 12.43 deg, standard deviation 0.071 deg
+```
+
+</GutCheck>
+
+<Limits id="c210-phase-scatter" />
+
+### When noise is not the limit
+
+With a strong signal the floor is very low. At −12 dBFS, an RF-ADC decimated to 614.4 MSPS has about 54 dB of SNR per sample. (Both levels are meant at the ADC's input. In the complex samples a real tone and the noise around it both read 6 dB lower, so their ratio stays the same.) With 4096 samples that allows 0.002 degrees. You will not see it, because other things are larger:
+
+- **Jitter that the channels do not share.** Most of the clock's jitter is common to all channels on one clock, and it cancels in the difference. A small part is made in each converter. On a ZCU208, two ADCs fed with the same 3 GHz signal agreed to 10 fs from capture to capture, while each of them alone moved by 40. At 2 GHz, 10 fs in each channel is 0.010 degrees in the difference. (Each of those captures lasted 131 µs. Shorter ones average less, so expect a little more.)
+- **Drift.** It has no floor at all. It just grows.
+
+## The coherence function
+
+Phase scatter needs a tone. What if the signal is wide, and you want to know for every frequency how closely two channels follow each other? That is what the <Term>coherence function</Term> is for. Cut both records into $K$ segments, transform each, and compare the averaged <Term>cross spectrum</Term> with the two averaged power spectra:
+
+$$
+\gamma^2(f) = \frac{\left|\langle Y(f)\,X^*(f)\rangle\right|^2}{\langle |X(f)|^2\rangle\,\langle |Y(f)|^2\rangle}
+$$
+
+It is 1 if one channel is a fixed, filtered copy of the other, and near 0 if they have nothing in common. A constant phase, a delay or a gain between the channels does not lower it. Noise does: with the same SNR per bin in both channels,
+
+$$
+\gamma^2 = \left(\frac{\text{SNR}}{1 + \text{SNR}}\right)^2
+$$
+
+There are two traps, and nearly everyone walks into the first.
+
+**With one segment the coherence is always 1.** Look at the formula without the averages: the same number stands above and below the line. It is 1 for two unrelated radios on different continents.
+
+**Unrelated channels never give 0.** With $K$ averages they give about $1/K$.
+
+<Plot data={coherenceFig} alt="Coherence against frequency from 1700 to 2300 MHz. The dashed line for one segment is exactly 1 everywhere. The line for 32 segments is about 0.8 between 1900 and 2100 MHz, where the channels share a signal, and near 0.03 elsewhere." caption="Two channels that share a signal only between 1900 and 2100 MHz (simulated). The dashed line is the same data with one segment." />
+
+<GutCheck
+  id="c210-gut-perfect-coherence"
+  title="Perfect everywhere"
+  call="wrong"
+  callWhy={{
+    believe: "Outside the signal's band there is only the noise of two separate converters. It cannot be coherent.",
+    check: "You can look at the script, and you should. The result itself is already impossible.",
+  }}
+  reasons={[
+    "Coherence of exactly 1.000, even where there is no signal, means that nothing was averaged",
+    {text: "0.98 would be impossible too", why: "0.98 is what 20 dB of SNR gives. It is a perfectly good value."},
+    {text: "The channels have a phase difference, which should lower it", why: "A constant phase does not change the coherence. That is one of its strengths."},
+  ]}
+  reason={0}
+  tell="I look at the frequencies where there should be nothing. If the coherence is 1.000 there, it was computed from a single segment. Many tools do that by default when the record is no longer than the FFT. The check: use half the FFT length, and the floor must drop to one half."
+>
+
+Signal between 1900 and 2100 MHz, two channels, coherence at five frequencies (from the script behind the figure):
+
+```text
+  1750 MHz   1850 MHz   2000 MHz   2150 MHz   2250 MHz
+     1.000      1.000      1.000      1.000      1.000
+```
+
+</GutCheck>
+
+<Limits id="c210-coherence-value" />
+
+Coherence also tells you how far to trust the phase of the cross spectrum at that frequency:
+
+$$
+\sigma_\varphi \approx \sqrt{\frac{1 - \gamma^2}{2K\gamma^2}}\ \text{radians}
+$$
+
+<NumericAnswer
+  id="c210-phase-from-coherence"
+  title="Trust in a bin"
+  prompt="You averaged 50 segments, and at one frequency the coherence is 0.5. How uncertain is the phase there, in degrees rms?"
+  answer={5.73}
+  tolerance={0.05}
+  unit="degrees"
+  traps={[
+    {value: 0.1, why: "That is in radians."},
+    {value: 8.1, why: "The factor 2 is missing. Only the part of the noise across the arrow turns it."},
+    {value: 40.5, why: "That is one segment. Fifty of them divide it by √50."},
+  ]}
+  explain="√(0.5 / (2 × 50 × 0.5)) = 0.1 rad = 5.73 degrees. For a line through a hundred such bins that is plenty. For a statement about one bin it is not."
+/>
+
+## How long is it true?
+
+You have measured the phase, and it is good to 0.01 degrees. How good will it be in ten minutes? And would it be better if you averaged longer?
+
+Look at a long record: one reading per second for two hours. Its standard deviation is 0.185 degrees. That number is nearly useless, because it depends on how long you waited. A record of a day would give more.
+
+The right tool is the <Term>Allan deviation of phase</Term>. Average the readings in blocks of length $T$. Then look at how much **neighbouring** blocks differ:
+
+$$
+\sigma_A(T) = \sqrt{\tfrac12\left\langle(\bar\varphi_{k+1} - \bar\varphi_k)^2\right\rangle}
+$$
+
+and do that for many values of $T$. (Clock engineers use the same formula on the *frequency* of a clock. Here we put the phase readings straight in. The idea is theirs, the unit is degrees.)
+
+```bash
+C210_SRC=solution python3 drift.py
+```
+
+```text
+two hours, one reading a second: standard deviation 0.185 deg (simulated)
+  average over   Allan deviation   noise alone
+           1 s        0.0499 deg    0.0500 deg
+           2 s        0.0354 deg    0.0354 deg
+           5 s        0.0225 deg    0.0224 deg
+          10 s        0.0165 deg    0.0158 deg
+          20 s        0.0126 deg    0.0112 deg
+          50 s        0.0152 deg    0.0071 deg
+         100 s        0.0266 deg    0.0050 deg
+         200 s        0.0483 deg    0.0035 deg
+         500 s        0.0761 deg    0.0022 deg
+        1000 s        0.0596 deg    0.0016 deg
+        2000 s        0.1070 deg    0.0011 deg
+smallest at about 30 s
+```
+
+<Plot data={allanFig} alt="Allan deviation against averaging time on logarithmic axes. It falls from 0.05 degrees at 1 second along the noise line to 0.012 degrees near 30 seconds, then rises to 0.08 near 600 seconds, dips near 900 seconds and rises again." caption="One curve, three regimes (simulated). Left: noise, and averaging helps. Bottom: the best you can do. Right: drift, and averaging makes it worse." />
+
+Read it from left to right:
+
+- **It falls as $1/\sqrt{T}$.** Noise dominates. Average longer.
+- **It reaches a minimum**, here at 30 s and 0.012 degrees. This is the best phase you can ever get from this receiver, and how long it takes.
+- **It rises.** The phase moves while you average. A steady drift of $D$ degrees per second rises as $D\,T/\sqrt2$. A bump and a dip are the sign of something periodic. Here it is a swing with a period of 20 minutes, which looks like the air conditioning, because it is: the record was made with one.
+
+Now the practical use. Two neighbouring blocks of length $T$ typically differ by $\sqrt2\,\sigma_A(T)$. If you calibrate by averaging over $T$ and then use the result for the next $T$, that is your error. At 200 s it is 0.07 degrees. If you can accept that, calibrate every 200 seconds. If you cannot, calibrate more often, down to the minimum of the curve. Below that there is nothing to win.
+
+<Quiz
+  id="c210-average-longer"
+  title="Average longer?"
+  questions={[
+    {
+      prompt: "A colleague averages the phase of the receiver above for 15 minutes instead of 30 seconds, to get rid of the noise. What happens to the error of his calibration?",
+      choices: [
+        {text: "It falls by a factor of √30", why: "The noise does. The phase moved by far more than the noise while he was averaging."},
+        "It rises, by about four times",
+        {text: "Nothing, because 30 seconds already reached the noise floor", why: "There is no floor in this curve. To the right of the minimum it goes up again."},
+      ],
+      answer: 1,
+      explain: "At 30 s the Allan deviation is 0.012 degrees, and at 900 s it is about 0.05. The noise became tiny, and the drift took over. More averaging is only better on the left side of the minimum.",
+    },
+  ]}
+/>
+
+<FieldNote>Record this curve once for every receiver you build, over a whole night. It costs you one evening and answers most of the questions people will ask you later: how accurate, for how long, and is the air conditioning visible? It usually is.</FieldNote>
+
+<Ask id="c210-ask-phase-limit" />
+
+## The lab
+
+Complete `labs/coherence/work/coherence.py`: the limit for one channel and for two, the number of samples, the coherence, and the Allan deviation.
+
+```bash
+make test
+python3 drift.py
+python3 drift.py --snr
+```
+
+<details>
+<summary><code>labs/coherence/work/coherence.py</code> (starter)</summary>
+
+<CodeBlock language="python" title="labs/coherence/work/coherence.py">{coh}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes in `labs/coherence`.
+- [ ] You can say the noise limit for 20 dB and 4096 samples without looking it up.
+- [ ] You can explain to somebody why a coherence of 1.000 is usually a mistake.
+- [ ] You can point at an Allan deviation curve and say: average this long, calibrate this often.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The scatter is √2 or 2 times off the formula | One channel against two, or real against complex samples | Use the SNR in the tone's FFT bin: $1/\sqrt{2\,\text{SNR}_\text{bin}}$ per channel works for both |
+| The coherence is 1 everywhere | One segment, or the square is taken before the average | Average the complex cross spectrum first, and only then take its magnitude |
+| The coherence is low, although both channels see the same strong signal | The delay between them is a good part of a segment, so the segments hold different parts of the signal | Align to the nearest sample first, or use longer segments |
+| The Allan deviation does not fall at all | The readings are already smoothed, or they are not independent | Look for an averaging setting in the readout |
+| The Allan deviation of a pure ramp is 0 | The difference was taken between blocks that overlap completely | Compare each block with the next one |
+
+## What to remember
+
+- One channel scatters by $1/\sqrt{2\,\text{SNR}\,N}$ radians, and the difference of two by $1/\sqrt{\text{SNR}\,N}$. 20 dB and 4096 samples: a tenth of a degree.
+- Less than the limit is not good luck. It is the same data twice, a wrong SNR, averaging you did not count, or too few captures.
+- Coherence needs averages. One segment gives 1 for anything, and $K$ segments give $1/K$ for nothing.
+- Averaging helps until drift takes over. The Allan deviation shows where.
+- State a phase accuracy together with a time. Without the time it means little.
+
+<Sources
+  from={{}}
+  note={<>D. C. Rife and R. R. Boorstyn, <i>Single-tone parameter estimation from discrete-time observations</i>, IEEE Transactions on Information Theory, 1974 (the bound on phase). J. S. Bendat and A. G. Piersol, <i>Random Data</i> (coherence and the phase error that follows from it). G. C. Carter, C. H. Knapp and A. H. Nuttall, <i>Estimation of the magnitude-squared coherence function via overlapped fast Fourier transform processing</i>, IEEE Transactions on Audio and Electroacoustics, 1973. W. J. Riley, <a href="https://www.nist.gov/publications/handbook-frequency-stability-analysis"><i>Handbook of Frequency Stability Analysis</i></a>, NIST Special Publication 1065 (Allan deviation, drift and periodic terms). V. Moore and others, <a href="https://arxiv.org/abs/2611.10476">arXiv:2611.10476</a>, 2026 (residual noise between two ADCs of a ZCU208). AMD DS926 (converter noise density). All records are simulated by <code>drift.py</code>.</>}
+/>

@@ -74,3 +74,14 @@ def test_cli(capsys):
     assert "not a harmonic: 1699.9 MHz, -69.7 dBc" in out
     assert m.main(["--calibrate", "-20", "-23.4"]) == 0
     assert "add +3.4 dB" in capsys.readouterr().out
+
+
+def test_board_defaults_loop_dac_a_into_adc_a(monkeypatch):
+    # On the 4x2, transmitter 1 is DAC_A and receiver 3 is ADC_A (101 module 1's map).
+    seen = {}
+    def fake(tx, rx, f, gain, n):
+        seen.update(tx=tx, rx=rx)
+        return m.simulate(f, n=n)
+    monkeypatch.setattr(m, "capture_board", fake)
+    assert m.main(["--board"]) == 0
+    assert seen == {"tx": 1, "rx": 3}

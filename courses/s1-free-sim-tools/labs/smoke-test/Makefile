@@ -27,7 +27,7 @@ vhdl-tb:
 	@# Lesson 8 and the landing page quote this exact line. If it moves, update both.
 	grep -q "tb/tb_counter.vhd:78:5:@226ns:(report note): tb_counter PASS" build/vhdl-tb.txt
 
-# GHDL writes one waveform format per run, so the testbench runs three times.
+# One waveform format per run: GHDL 4.1 crashes when --wave and --fst are in the same run.
 waves:
 	mkdir -p build/ghdl-tb
 	$(GHDL) -a $(GHDL_FLAGS) rtl/counter.vhd tb/tb_counter.vhd

@@ -1,0 +1,416 @@
+---
+title: "Testbenches: tests that can fail"
+sidebar_label: "9. Testbenches"
+sidebar_position: 9
+description: Write a self-checking SystemVerilog testbench with tasks, a model and corner cases, make a failure reach the exit status, and find out what coverage and planted bugs say about your tests.
+tools: [iverilog, verilator]
+weight: core
+matters: A bug that a test misses turns up later on the board, where you cannot see inside the design and each guess costs a whole build.
+engineer_review: pending
+image: /img/social/f1.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import dut from '!!raw-loader!./labs/testbench/dut/avg4.sv';
+import starter from '!!raw-loader!./labs/testbench/rtl/tb_avg4.sv';
+import corners from './figures/corner-odds.json';
+
+By the end of this module you can write a testbench that checks a design against its specification on its own, fails loudly when something is wrong, and survives the best test of a test: someone plants bugs, and it has to find them.
+
+**You need:** modules 1 to 8.
+
+## The question to ask first
+
+The labs so far came with their tests. From now on, you write them. Before you trust any test, yours or anyone's, ask one question:
+
+> What would have to be wrong with the design for this test to fail?
+
+If you cannot name anything, a pass means nothing. Testbenches that cannot fail are common. They run, they print, they turn the build green, and they protect nobody. This module shows four ways to end up with one, and how to avoid each.
+
+## The shape of a testbench
+
+A <Term>testbench</Term> is a module with no ports. It holds the design under test, makes a clock, drives the inputs and looks at the outputs. Here is the design for this module:
+
+<CodeBlock language="systemverilog" title="labs/testbench/dut/avg4.sv">{dut}</CodeBlock>
+
+And here is a testbench that runs it:
+
+<CodeBlock language="systemverilog" title="labs/testbench/rtl/tb_avg4.sv">{starter}</CodeBlock>
+
+Most of it is standard furniture:
+
+- **`` `timescale 1ns / 1ps ``** says that `#5` means 5 ns, and that the simulator rounds times to 1 ps.
+- **The clock** is one line: `always #5 clk = ~clk;` inverts it every 5 ns, which makes 100 MHz.
+- **Starting values** (`logic clk = 1'b0;`) matter here. Without one, the clock starts as <Term>X</Term>, and the inverse of X is X, so it never ticks.
+- **`.clk, .rst`** in the instance is short for `.clk(clk), .rst(rst)`.
+- **`$finish`** ends the simulation. Without it, the clock would run forever.
+
+A **task** is a named piece of test code that may take simulated time. `send(100)` puts a sample on the inputs, waits one clock, and takes `in_valid` away. Mark tasks and functions `automatic`, so that each call gets its own variables. Without it, two calls that overlap in time share one copy and overwrite each other's values.
+
+Notice when the inputs change: at `negedge clk`, half a clock away from the rising edge that samples them. If you change an input at the same instant as the rising edge, whether the flip-flop sees the old or the new value depends on the order in which the simulator runs two blocks. That is the <Term>race</Term> of module 4, now in your test. Drive on the falling edge, check on the falling edge, and the question never comes up.
+
+This testbench prints PASS. Ask it the question, and the answer is poor: it would notice if four equal samples gave the wrong average. It knows nothing of rounding, negative numbers, gaps, resets or `out_valid`.
+
+## Way one: failing without telling anyone
+
+`$error` prints a message, with the file and the line. It looks like a failure. Look at what comes after it.
+
+<GutCheck
+  id="f1-gut-loud-pass"
+  title="The build is green"
+  ask="This ran as part of `make test`, and make reported success. Do you believe the success?"
+  call="wrong"
+  callWhy={{
+    believe: "Read the first line. The test found a difference. Now look at the last line, which is all that make ever sees.",
+    check: "There is nothing left to check. The log holds a mismatch and a success at the same time.",
+  }}
+  reasons={[
+    "The testbench printed an error and then ended with exit status 0, so no script can know that it failed",
+    {text: "2 is close enough to 3 for an average", why: "The specification says 2.5 rounds up to 3. And if 2 were fine, the test should not expect 3."},
+    {text: "`$finish` was called too early", why: "It was called after the check, which is the right place. The trouble is what status it leaves behind."},
+  ]}
+  reason={0}
+  tell="Scripts do not read. make, CI and your colleagues' scripts look at one number: the exit status. On the course's Icarus Verilog, `$error` leaves it at 0. The ten-second check on any testbench is to break it on purpose, once, and see whether the build turns red."
+>
+
+```text
+$ vvp -n build/run.vvp
+ERROR: rtl/tb_avg4.sv:14: y = 2, expected 3
+       Time: 60000  Scope: tb_avg4
+avg4 test finished
+rtl/tb_avg4.sv:16: $finish called at 60000 (1ps)
+$ echo $?
+0
+```
+
+</GutCheck>
+
+This is what each way of ending a test does, tried on both simulators:
+
+| In the testbench | Icarus: exit status | Verilator: exit status |
+| --- | --- | --- |
+| `$finish;` | 0 | 0 |
+| `$error("...");` then `$finish;` | **0** | 134, it stops at the first error |
+| `$stop;`, run with `vvp -n` | **0** | 134 |
+| `$fatal(1, "...");` | 1 | 134 |
+
+So the safe pattern is to count errors, and end with `$fatal` if there were any:
+
+```systemverilog
+if (errors != 0) $fatal(1, "FAIL: %0d errors in %0d clocks", errors, checks);
+$display("PASS: %0d clocks, %0d averages checked", checks, averages);
+$finish;
+```
+
+Print how much was checked, too. "PASS: 4042 clocks, 744 averages checked" is a claim you can judge. "PASS" alone would look the same if the loop had run zero times. <FieldNote>Add a floor: if fewer results were checked than you planned, fail. Tests rot quietly. Someone changes a parameter, the loop bound becomes 0, and the test goes on passing for years.</FieldNote>
+
+<Limits id="f1-sim-length" />
+
+## Way two: comparing with X
+
+Module 7 ended with a log that said `PASS: dout is xxxx`. The reason is in the comparison operators.
+
+| Expression | When `y` is 5 | When `y` is X |
+| --- | --- | --- |
+| `y != 5` | 0 | X, which counts as false in an `if` |
+| `y !== 5` | 0 | **1** |
+
+`!=` is the comparison hardware does. If one side is unknown, so is the answer, and an `if` treats an unknown answer as false. So `if (y != 5) errors++;` never counts an X. `!==` compares the four simulation values 0, 1, X and Z literally, and it always gives 0 or 1. **In a testbench, compare with `===` and `!==`.** In a design, use `==` and `!=`, because there is no X in hardware to compare with.
+
+<Parsons
+  id="f1-check-order"
+  title="One clock of a self-checking test"
+  prompt="Put the lines of `step` in order: predict, drive, let one rising edge pass, compare. Two lines do not belong."
+  lines={[
+    "want = model(value);",
+    "x = 12'(value);",
+    "@(negedge clk);",
+    "if (y !== want) errors++;",
+  ]}
+  distractors={[
+    {text: "if (y != want) errors++;", why: "If y is X, this comparison is X, the if treats it as false, and the error is not counted."},
+    {text: "@(posedge clk);", why: "At the rising edge itself, the design's registers and your comparison run at the same instant. Which goes first is a race. Half a clock later, everything has settled."},
+  ]}
+  swappable={[[0, 1]]}
+  explain="The model and the input can be set in either order, since both happen before the edge. The wait puts exactly one rising edge between driving and checking."
+/>
+
+## Way three: no second opinion
+
+A self-checking test needs to know the right answer. There are three common sources:
+
+- **Work it out by hand** for a few cases, and write the number in the test. Best for corners. It is also what the specification's examples are for.
+- **Write a model**: the specification once more, in the plainest code you can. It is never synthesized, so it may use real numbers, loops and division.
+- **Compare with Python**. For signal processing, NumPy is the model, and [cocotb](../s1-free-sim-tools/04-python-and-cocotb.mdx) runs Python inside the simulator. This course's own labs do that.
+
+For `avg4`, the model of rounding is one line:
+
+```systemverilog
+want_y = int'($floor($itor(sum) / 4.0 + 0.5));   // $itor turns an integer into a real
+```
+
+The design adds 2 and shifts right by 2. The model divides in floating point, adds a half and takes the floor, which is how a mathematician defines rounding to nearest with halves up. They share no code and no trick, and that is the point. **If you copy the design's expression into the model, they will agree on every mistake.**
+
+<NumericAnswer
+  id="f1-divide-toward-zero"
+  title="Division is not a shift"
+  prompt="A colleague writes `(total + 2) / 4` where the design has `(total + 2) >>> 2`. The four samples are −3, −2, −2 and −2. What does the colleague's version give?"
+  answer={-1}
+  tolerance={0.01}
+  traps={[
+    {value: -2, why: "That is the right average, and what the shift gives. Division in SystemVerilog throws the fraction away, which moves a negative result toward zero."},
+    {value: -1.75, why: "Both operands are integers, so the result is an integer."},
+    {value: -2.25, why: "That is the exact average. Now follow the integer arithmetic."},
+  ]}
+  hint="The sum is −9. Add 2, then divide by 4 and drop the fraction."
+  explain="−9 + 2 = −7, and −7 / 4 is −1.75, which loses its fraction and becomes −1. The right answer is −2, because −2.25 is nearest to −2. The shift rounds down instead, so −7 >>> 2 is −2. For positive sums the two agree, so a test with no negative samples cannot tell them apart."
+/>
+
+## Way four: inputs that never ask the hard question
+
+Go through the specification one line at a time, and write a stimulus for each. For `avg4`:
+
+| The specification says | What to send | Why |
+| --- | --- | --- |
+| Halves round up | 1, 2, 3, 4 and −1, −2, −3, −4 | Exactly 2.5 and −2.5, where one rounding rule differs from another |
+| No overflow | four of 2047, four of −2048 | The largest and the smallest sum that can exist |
+| `in_valid` low means ignore | gaps, with `x` changing during them | If `x` stayed still, an accidental sample might do no harm and not be seen |
+| `out_valid` for exactly one clock | a pause after the fourth sample | In a steady stream the next sample can hide a stuck output |
+| Reset forgets a half-finished group | a reset after two samples | A reset at the start only shows that it does nothing to an idle design |
+
+These are **corner cases**: inputs at the edge of what is allowed, where the arithmetic or the control does something special. Almost every bug lives in one.
+
+Then add random stimulus. Random inputs find the combinations that you did not think of. They are bad at finding corners, and the arithmetic says how bad. If a corner comes up with probability $p$ on each try, the chance that $N$ tries hit it at least once is
+
+$$
+P = 1 - (1 - p)^N
+$$
+
+<Plot data={corners} alt="Probability of hitting a corner at least once against the number of random tries, for three corners of different rarity" caption="The chance that uniform random stimulus has hit a corner at least once. Computed from 1 − (1 − p)^N. After a million random samples, one particular 12-bit value has surely come up, and two particular values in a row probably have not." />
+
+<NumericAnswer
+  id="f1-random-corner"
+  title="Waiting for the worst case"
+  prompt="You feed `avg4` uniform random 12-bit samples and wait for a group of four that are all −2048. On average that takes 4,096 to the fourth power groups. Your simulator gets through a million groups per second. How many years is that?"
+  answer={8.92}
+  tolerance={0.05}
+  unit="years"
+  traps={[
+    {value: 0.00218, why: "That is for 4096³ groups, three samples in a row. Four samples must each hit one value in 4,096, so the count is 4096⁴."},
+    {value: 281, why: "281 million is the number of seconds. Divide by about 31.6 million seconds per year."},
+  ]}
+  hint="4096⁴ = 2⁴⁸ ≈ 2.81 × 10¹⁴ groups."
+  explain="2.81 × 10¹⁴ groups at 10⁶ per second is 2.81 × 10⁸ seconds, or 8.9 years. Writing group(-2048, -2048, -2048, -2048); takes ten seconds. Send corners on purpose, and use random inputs for what is between them."
+/>
+
+Simulators use the same random numbers on every run unless you give them a seed, so a failure repeats and you can debug it. Two different simulators make different numbers: with the same testbench, Icarus checked 744 averages and Verilator 731.
+
+## What coverage tells you, and what it does not
+
+<Term>Code coverage</Term> records which lines ran and which signals changed. Verilator can measure it, and `make coverage` in the lab does. This is the starter testbench, the one that sends 100 four times:
+
+```text
+Total coverage (38/44) 86.00%
+        module avg4 (
+ 000012     input  logic               clk,
+ 000002     input  logic               rst,
+ 000002     input  logic               in_valid,
+%000000     input  logic signed [11:0] x,
+ 000001     output logic               out_valid,
+%000000     output logic signed [11:0] y
+        );
+...
+ 000006   always_ff @(posedge clk) begin
+ 000006     out_valid <= 1'b0;
+ 000002     if (rst) begin
+ 000002       acc   <= '0;
+ 000002       count <= '0;
+%000000     end else if (in_valid) begin
+ 000004       count <= count + 2'd1;
+ 000001       if (count == 2'd3) begin
+ 000001         y         <= 12'((total + 14'sd2) >>> 2);
+ 000001         out_valid <= 1'b1;
+ 000001         acc       <= '0;
+ 000003       end else begin
+ 000003         acc <= total;
+              end
+            end
+          end
+```
+
+The number on the left says how often something happened, and `%` marks what never did. Read the marks:
+
+- **Every assignment ran at least once.** Statement coverage is complete.
+- `%000000` beside `else if (in_valid)` counts the case where neither branch was taken. There was never a clock with no reset and no sample, which means the test never had a gap.
+- `%000000` beside `x` and `y` says that at least one of their bits never changed. With 0 and 100 as the only values, most of them could not.
+
+<GutCheck
+  id="f1-gut-full-coverage"
+  title="Every line has run"
+  ask="A colleague says: all tests pass, and every statement in the design has been executed. Ship it?"
+  call="check"
+  callWhy={{
+    believe: "Coverage says that the lines ran. Does anything say that somebody looked at the result?",
+    wrong: "The report is true, and it is a good thing to have. It just answers a smaller question than the one being asked.",
+  }}
+  reasons={[
+    "Coverage counts what ran, not what was checked. The same numbers come out if every check is deleted",
+    {text: "86% is too low, and at 100% it would be fine", why: "A test with no checks at all can reach 100% of everything. A higher number would not change the argument."},
+    {text: "Coverage tools cannot be trusted", why: "The counts are exact. The mistake is in what people read into them."},
+  ]}
+  reason={0}
+  tell="This testbench ran every statement and catches 0 of the 8 planted bugs. Low coverage proves that something is untested. High coverage proves nothing by itself. Ask for the other number: how many deliberate bugs do these tests catch?"
+>
+
+The coverage report above, from a testbench that sends one group of four equal samples and checks `y` once.
+
+</GutCheck>
+
+Use coverage the way it works: as a list of what your tests **missed**. Each `%` line is either a test you still have to write or a line of code that can go.
+
+## Planted bugs: the honest measure
+
+To find out whether a test can fail, give it something to fail on. Change one thing in the design, run the tests, and see whether they notice. Each changed copy is called a **mutant**, and the method is <Term>mutation testing</Term>. This module's lab has eight, each a mistake that people make: an accumulator one bit too narrow, a fraction dropped instead of rounded, a reset that forgets the counter.
+
+Here is the lab's reference testbench against all eight:
+
+```text
+the correct design   passes   PASS: 4042 clocks, 744 averages checked
+divides              caught   FAIL at 190 ns: y is -1, expected -2
+ignores_valid        caught   FAIL at 310 ns: out_valid is 1, expected 0
+keeps_old_sum        caught   FAIL at 110 ns: y is 103, expected 3
+narrow_sum           caught   FAIL at 230 ns: y is -1, expected 2047
+never_valid          caught   FAIL at 70 ns: out_valid is 0, expected 1
+reset_keeps_count    caught   FAIL at 410 ns: out_valid is 1, expected 0
+truncates            caught   FAIL at 110 ns: y is 2, expected 3
+valid_sticks         caught   FAIL at 340 ns: out_valid is 1, expected 0
+```
+
+All were caught within 410 ns, by the directed cases. The 4,000 random clocks that follow are insurance. Look at `narrow_sum`: four samples of 2047 average to **−1**. A large positive input with a small negative output is what two's complement overflow looks like, and it is worth remembering the shape of it.
+
+<Limits id="f1-bugs-caught" />
+
+<GutCheck
+  id="f1-gut-equivalent-mutant"
+  title="One that got away"
+  ask="A reviewer replaced `>>>` with `>>` in avg4, which shifts in zeros instead of the sign. The reference testbench still passes, with all its negative samples. Do you believe the pass?"
+  call="believe"
+  callWhy={{
+    wrong: "Work through it. total is 14 bits, and the result is cut to 12. Which bits of the shifted value survive?",
+    check: "A fair first instinct. You can finish the check on paper in a minute: follow the two top bits.",
+  }}
+  reasons={[
+    "The two bits that differ are the top two of 14, and the cast to 12 bits throws exactly those away",
+    {text: "The testbench has no negative samples", why: "It has many, among them four of −2048."},
+    {text: "`>>` and `>>>` always do the same thing", why: "On a signed value they differ: one fills with zeros, the other with the sign. Here the difference is cut off afterwards."},
+  ]}
+  reason={0}
+  tell="When a planted bug survives, there are two explanations: the tests have a hole, or the change is not a bug. This one makes the same hardware. Engineers call it an equivalent mutant. Settle it by reasoning about the bits, and write down why. Never settle it by shrugging."
+>
+
+```text
+y <= 12'((total + 14'sd2) >> 2);     // was >>> 2, total is 14 bits and signed
+
+PASS: 4042 clocks, 744 averages checked
+```
+
+</GutCheck>
+
+## Finding the cause
+
+When a check fails, resist editing the code. Get the waveform first (`make waves` writes `build/tb_avg4.fst`; open it in the viewer from [S1](../s1-free-sim-tools/03-waveform-viewers.mdx)).
+
+1. Go to the time of the **first** failure. Later ones are often its echoes.
+2. Look at the output that was wrong, and step back one clock at a time through the signals that feed it, until you meet one that is right.
+3. The bug is between the last right signal and the first wrong one.
+4. Before you fix it, add the case to the testbench if it was not there. Then the bug can never return unseen.
+
+<Quiz
+  id="f1-testbench-habits"
+  title="Would it notice?"
+  questions={[
+    {
+      prompt: "A testbench waits with `wait (out_valid);` before it checks y. Somebody breaks the design so that out_valid never rises. What happens?",
+      choices: [
+        {text: "The check fails, because y is wrong", why: "The check is never reached. The test is still waiting for out_valid."},
+        "The simulation runs forever, unless the testbench has a timeout",
+        {text: "The simulator notices that nothing can happen any more, and stops", why: "The clock keeps running, so there is always something left to happen."},
+      ],
+      answer: 1,
+      explain: "Give every testbench a second initial block that calls `$fatal` after longer than the test can possibly take. A hang in CI wastes an hour and says nothing about the cause.",
+    },
+    {
+      prompt: "Which change most improves a testbench that passes?",
+      choices: [
+        {text: "Ten times more random samples", why: "If the checks are weak, ten times more of them stay weak. And corners are almost never random."},
+        {text: "Printing every signal on every clock", why: "Somebody has to read it, every time. Nobody will."},
+        "Breaking the design on purpose to see whether it fails",
+      ],
+      answer: 2,
+      explain: "It takes a minute and it tests the test. This course does it with every lab: each one has been seen to fail.",
+    },
+  ]}
+/>
+
+## Lab: write a testbench that can fail
+
+The design `avg4` is given and correct. You write the testbench. It is graded with the correct design, which it must pass, and with eight broken ones, which it must not.
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/testbench
+make test
+```
+
+The starter gets this:
+
+```text
+the correct design   passes   PASS
+divides              MISSED
+ignores_valid        MISSED
+keeps_old_sum        MISSED
+narrow_sum           MISSED
+never_valid          MISSED
+reset_keeps_count    MISSED
+truncates            MISSED
+valid_sticks         MISSED
+
+grade_tb: FAIL: 0 of 8 broken designs caught
+```
+
+Work from the five points of the specification at the top of `avg4.sv`, and do not open `dut/mutants/` until you are done. A good order:
+
+1. Turn `send` into a task `step(reset, valid, value)` that predicts, drives, waits and compares, as in the exercise above.
+2. Count the errors, and end with `$fatal` if there are any. Until you do, the grader will tell you that your test "printed an error and still exited with status 0".
+3. Add the corner cases from the table.
+4. Add random stimulus last.
+
+## Check your work
+
+- [ ] `make test` catches all eight, and the correct design passes.
+- [ ] `make coverage TB=rtl/tb_avg4.sv` shows no `%` inside the `always_ff` block.
+- [ ] You have broken `avg4` yourself, in a way the lab did not think of, and your testbench noticed. Undo it with `git restore dut/avg4.sv`.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `grade_tb: your testbench fails the correct design` | The model and the specification disagree, or the check looks one clock too early or too late | Run `make run`, and read the first FAIL line against the specification |
+| `it printed '...' and still exited with status 0` | `$error` or `$display` with no `$fatal` | Count errors, and call `$fatal(1, ...)` at the end |
+| `it never finished: add a timeout` | The test waits for an event that the broken design never produces | Count clocks instead of waiting, or add a timeout block |
+| `reset_keeps_count` is the only one missed | You only reset an idle design | Accept one, two or three samples, then reset, then send a full group |
+
+<Ask id="f1-ask-test-the-test" />
+
+## What to remember
+
+- Ask of every test: what would have to be wrong for this to fail?
+- Scripts see the exit status and nothing else. Count errors and end with `$fatal`.
+- Compare with `===` and `!==` in tests. An X is a failure, not a match.
+- Write the model differently from the design, or they will share mistakes.
+- Send corners on purpose, and use random inputs for the rest.
+- Low coverage proves a hole. High coverage proves nothing. Planted bugs measure the test itself.
+
+<Sources
+  from={{}}
+  note={<>IEEE Std 1800-2017, <i>SystemVerilog</i> (the severity tasks, case equality, and rounding of integer division toward zero). The <a href="https://verilator.org/guide/latest/">Verilator User's Guide</a> (coverage). The exit statuses, logs and coverage counts on this page were produced by running the lab's files.</>}
+/>

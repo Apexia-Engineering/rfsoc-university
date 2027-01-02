@@ -1,0 +1,264 @@
+---
+title: "Lab: a pulse sequence on a loopback"
+sidebar_label: "6. Lab: loopback sequence"
+sidebar_position: 6
+description: Play the timing of a T1 measurement through a cable, on a simulated board and then on a real one, and let four measurements tell you whether delay, phase, amplitude and time are right.
+tools: [python]
+weight: useful
+matters: A controller that passes these four tests can be trusted with a real qubit. One that has not been tested will blame the qubit for its own faults.
+board_check: pending
+engineer_review: pending
+image: /img/social/e1.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import v2 from '!!raw-loader!./labs/loopback/loopback_v2.py';
+import verdict from '!!raw-loader!./labs/loopback/verdict.py';
+
+By the end of this lab you have one <Term>loopback</Term> cable, one script and four numbers: how long a pulse takes to come back, how well its phase repeats, how straight the gain is, and whether a microsecond in the program is a microsecond in the air. With those four you can sign for a controller before anybody cools down a chip.
+
+**You need:** [module 4](./04-pulse-programs.mdx), and QICK on your laptop from [module 3](./03-installing-qick.mdx). For the board part: an RFSoC 4x2 or a ZCU216 with its QICK card and the tProc v2 firmware, one SMA cable, and an attenuator of 6 or 10 dB. No board? Parts 1 and 3 run on the simulated cable, and they teach most of the lesson.
+
+## The four measurements
+
+The script plays two small programs. The first is a single pulse. The second is pulse, wait, pulse: **the timing of a T1 measurement**, with both pulses on one generator so that one cable can show them.
+
+| | Measurement | What it proves | Good result |
+| --- | --- | --- | --- |
+| 1 | trace of one pulse | the window is in the right place, the pulse has the right length | one clean step up, one down |
+| 2 | the same program 8 times | pulse and readout are at the same frequency | phase within 2 degrees |
+| 3 | sweep of the gain, 0 to 1 | nothing clips or compresses | a straight line, within 0.5 dB at the top |
+| 4 | sweep of the wait, 0.1 to 1 µs | the time line is in real microseconds | slope 1.000 |
+
+<CodeBlock language="python" title="labs/loopback/loopback_v2.py">{v2}</CodeBlock>
+
+Each measurement has one line in `verdict.py` that says what is wrong if it fails. The limits in there are the ones from this course. Read it before you run anything, and change the limits if you can defend better ones.
+
+<CodeBlock language="python" title="labs/loopback/verdict.py">{verdict}</CodeBlock>
+
+## Part 1: on the simulated cable
+
+```bash
+cd courses/e1-quantum-qick/labs/loopback
+python3 loopback_v2.py --sim
+```
+
+```text
+1. time of flight 0.350 us, pulse length 0.298 us, height 1232, before it 1.8
+2. phase over 8 runs spreads by 0.03 degrees
+3. slope 613 per unit of gain, at the top -0.00 dB from the straight line
+4. measured against programmed delay: slope 1.0000, scatter 0.5 ns
+every measurement agrees with what was programmed
+```
+
+Check the numbers by hand before you trust them. The simulated cable has 0.35 µs of delay and 6 dB of loss, and the gain is 0.3. So the height should be $0.3 \times 8192 \times 10^{-6/20} = 1232$. It is. The pulse length is 0.298 and not 0.300, because the edges are found between samples that are 1.8 ns apart, and because the hardware plays 184 whole ticks, which is 0.2995 µs.
+
+<GutCheck
+  id="e1-gut-phase-too-good"
+  title="Three hundredths of a degree"
+  call="believe"
+  callWhy={{
+    check: "Here is the check. Each value is an average over 200 × 1106 samples. That turns a noise of 12 into 0.026, against an amplitude of 184.",
+    wrong: "It looks far too good for RF, but work out what averaging does before you say so.",
+  }}
+  reasons={[
+    "Averaging 221,200 samples leaves 0.008 degrees of noise, and 8 values of that spread by two to four times as much",
+    {text: "A simulation has no noise, so the phase must be perfect", why: "This one has noise, 12 units in every sample. And then the spread would be 0.00."},
+    {text: "The phase was reset before each run", why: "It was not. The oscillators keep running between the runs, which is why unmatched frequencies show up in this test."},
+  ]}
+  reason={0}
+  tell="Noise divided by the root of the number of samples, over the amplitude, is the phase noise in radians. Do this sum whenever a number looks too good. On a real board you will see more, perhaps some tenths of a degree, because cables and converters move with temperature. If you see *less* than the sum gives, you are comparing a file with itself."
+>
+
+```text
+2. phase over 8 runs spreads by 0.03 degrees
+```
+
+The trace from the same script has a noise of 12 units RMS in each sample. Every one of the eight values is an average of 200 windows of 2 µs, and the mean of the window is 184.
+
+</GutCheck>
+
+## Part 2: on a board
+
+:::caution[Not yet run by us]
+The script runs to the end on the simulated board, and the library accepts its programs for the real firmware. Nobody has run it on hardware for this course yet. If you do, please [tell us what you saw](https://github.com/Apexia-Engineering/rfsoc-university/issues/new), good or bad.
+:::
+
+### Cable first
+
+| | RFSoC 4x2 | ZCU216 |
+| --- | --- | --- |
+| tProc v2 firmware: generator 0, readout 0 | DAC_B to ADC_D | DAC 0_228 (JHC1) to ADC 0_226 (JHC7), each through a balun of the XM655 |
+| tProc v1 firmware from the package | DAC_B to ADC_D, generator 0 | DAC 2_231 (JHC3) to ADC 0_226, generator 6 |
+| Baluns | on the board | use the pair for 10 MHz to 1 GHz |
+
+1. Put the attenuator at the ADC end. Then the DAC and the cable see a good match, and the ADC is safe from your next idea.
+2. On the ZCU216, cover the loose ends of the breakout cables with their caps, and keep metal tools away from the header pins. Shorting some of those pins destroys the board.
+3. Switch on, and open a terminal **inside Jupyter**.
+
+```bash
+cd /home/xilinx/jupyter_notebooks/rfsoc-university/courses/e1-quantum-qick/labs/loopback
+python3 loopback_v2.py --bit /home/xilinx/fw/qick_4x2.bit
+```
+
+<NumericAnswer
+  id="e1-pick-attenuator"
+  title="Pick the attenuator"
+  prompt="You have measured −1 dBm at the DAC connector for gain 1. Your experiment needs an amplifier with 20 dB of gain in the path. The ADC's full scale is +1 dBm, and you want the strongest pulse at −6 dBFS. How many dB of attenuation do you need?"
+  answer={24}
+  tolerance={0.5}
+  unit="dB"
+  traps={[
+    {value: 18, why: "That brings you exactly to full scale. You asked for 6 dB of room."},
+    {value: 4, why: "You left out the amplifier's 20 dB."},
+    {value: 12, why: "Check the sign of the −6 dBFS: the target is 1 − 6 = −5 dBm."},
+  ]}
+  explain="−1 + 20 = 19 dBm arrives without attenuation. The target is +1 − 6 = −5 dBm. The difference is 24 dB. Put most of it after the amplifier, and make sure that the amplifier itself can deliver 19 dBm without compressing. If it cannot, move some of the attenuation in front of it."
+/>
+
+### Read the four lines
+
+**Line 1.** The <Term>time of flight</Term> on your board is a property of this firmware, this cable and this frequency plan. Write it down: it is the `trig` or `flight` setting of every later program.
+
+<Limits id="e1-time-of-flight" />
+
+<NumericAnswer
+  id="e1-flight-from-sample"
+  title="From a sample number to a delay"
+  prompt="You look at the raw trace. The pulse rises at sample 138. The window was triggered at t = 0.1 µs, the pulse was played at t = 0, and the trace has 552.96 million samples per second. What is the time of flight, in µs?"
+  answer={0.35}
+  tolerance={0.002}
+  unit="µs"
+  traps={[
+    {value: 0.2496, why: "That is the time since the window opened. The window opened 0.1 µs after the pulse was played."},
+    {value: 0.3246, why: "You divided by 614.4 MHz, the generator's clock. The trace is counted in readout samples."},
+    {value: 0.1496, why: "You took the trigger time away. Sample 0 is at 0.1 µs, so add it."},
+  ]}
+  explain="138 / 552.96 = 0.2496 µs after the window opened, plus 0.1 µs. QICK's get_time_axis() starts at 0 with the window, so you always have to add the trigger time yourself."
+/>
+
+**Line 2.** Expect more than the simulation, but less than 2 degrees over the few seconds that this takes.
+
+**Line 3.** The slope on your board is not 613. The simulation's scale is an estimate, and your attenuator is different. What counts is that the top stays within 0.5 dB of the line. If it does not, add 10 dB and run it again. If the bend goes away, it was the ADC. If it stays, it is in front of the attenuator: the DAC or your amplifier.
+
+**Line 4.** A slope of 1.000 and a scatter of a nanosecond or so. This is the line that protects your T1.
+
+<GutCheck
+  id="e1-gut-faster-today"
+  title="A faster cable"
+  call="check"
+  callWhy={{
+    believe: "The same board and firmware, with a metre of cable, should give the same number to a few nanoseconds. It changed by exactly 0.100.",
+    wrong: "One of the two numbers is wrong, but these lines do not say which. The pulse, its length and its height are fine. Only the zero of the time axis has moved, so find out where each script puts it.",
+  }}
+  reasons={[
+    "The difference is exactly the trigger time, so one of the two scripts does not add it to the axis",
+    {text: "The new cable is 20 m shorter", why: "That would fit 0.1 µs, and nobody has 20 m of spare cable on a bench without noticing. Besides, the difference is round to three digits."},
+    {text: "The clock is faster today", why: "Then the pulse length would change too. It is 0.298 both times."},
+  ]}
+  reason={0}
+  tell="A difference that equals a setting in your program to three digits comes from the program. Look for a number of that size in cfg before you look at the bench. The cure is a habit: store the trigger time with each trace, and plot against time since the start of the shot, never since the start of the window."
+>
+
+```text
+last week, loopback_v2.py     time of flight 0.350 us, pulse length 0.298 us, height 1232
+today, a student's script     time of flight 0.250 us, pulse length 0.298 us, height 1232
+```
+
+Both scripts use `trig = 0.1`. "Great, the new cable is faster."
+
+</GutCheck>
+
+### With the firmware from the package
+
+If you have only the bitstream that comes with `pip install`, use `loopback_v1.py`. It makes the same four measurements with the older API and hands them to the same judge. On a laptop, `python3 loopback_v1.py --asm` compiles it and prints the program, so that you can compare the two languages. Look for the numbers 184 and 41: 0.3 µs in the generator's clock, and 0.1 µs in the tProcessor's.
+
+## Part 3: break it
+
+A test that has never failed is not worth much. Make each of these fail, and say before you press Enter which line will complain:
+
+| Do this | On the simulator | On a board |
+| --- | --- | --- |
+| Let pulse and readout round their frequencies separately | `--sim --unmatched` | `--unmatched` |
+| Overdrive the ADC | `--sim --loss -3` | take the attenuator out, and add an amplifier |
+| Lose the signal | `--sim --loss 80` | unplug the cable |
+
+The first gives this:
+
+```text
+1. time of flight 0.350 us, pulse length 0.298 us, height 193, before it 1.8
+2. phase over 8 runs spreads by 272.25 degrees
+3. slope 540 per unit of gain, at the top -0.00 dB from the straight line
+4. measured against programmed delay: slope 0.9999, scatter 0.5 ns
+PROBLEM: the phase changes from run to run: are pulse and readout matched to each other (ro_ch and gen_ch)?
+1 problem(s)
+```
+
+Look at line 1 as well. The height has fallen from 1232 to 193, although nothing about the amplitude has changed. The trace is an average over 50 rounds, and averages of a turning arrow go to zero.
+
+<Quiz
+  id="e1-which-line"
+  title="Which line will complain?"
+  questions={[
+    {
+      prompt: "You port this script to v1 and write `t=self.us2cycles(length + wait, gen_ch=0)` for the second pulse, where the tProcessor's own clock belongs. Which measurement notices?",
+      choices: [
+        {text: "1, the trace of a single pulse", why: "The single pulse starts at t = 0, and zero is zero in every clock."},
+        {text: "2, the phase", why: "All runs are wrong in the same way, so the phase repeats perfectly."},
+        {text: "3, the gain", why: "The heights of the pulses do not change."},
+        "4, the sweep of the wait, with a slope of 1.50",
+      ],
+      answer: 3,
+      explain: "614.4 / 409.6 = 1.50. Only a measurement that compares a programmed time with a measured one can see it. The real waits are 1.5 times longer than your axis says, so a T1 from this program would come out 1.5 times too short, with a beautiful fit.",
+    },
+    {
+      prompt: "With the cable unplugged you still see a pulse, 55 dB weaker, with the right length. What does it tell you?",
+      choices: [
+        {text: "The cable was not really unplugged", why: "Then the pulse would be at full height."},
+        "How much leaks from the DAC side to the ADC side inside the board and its connectors",
+        {text: "The ADC remembers the last signal", why: "An ADC has no memory that lasts for a microsecond."},
+      ],
+      answer: 1,
+      explain: "That is your isolation, and it is worth a line in the logbook. A readout tone that comes back from a refrigerator 60 dB weaker will compete with exactly this leak.",
+    },
+  ]}
+/>
+
+## Part 4: from the cable to a qubit
+
+Look at `programs.py` in `labs/tune-up` again. It differs from this lab in one thing: the two pulses are on two generators, one for the qubit and one for the resonator. In `tune_up.py`, `SimSoc(...)` stands where a board would be. With a real device you would put `QickSoc(bitfile=...)` there, give it your own starting values, and begin with a rest time of 500 µs.
+
+Before you connect a real refrigerator, know these three things that the simulation leaves out. A third energy level, which short strong pulses reach. A readout power above which the tone disturbs the qubit. And a second person, who knows what the lines can take.
+
+<Ask id="e1-ask-sign-off" />
+
+## Check your work
+
+- [ ] Part 1 ends with `every measurement agrees with what was programmed`.
+- [ ] You predicted the complaining line for all three faults in part 3.
+- [ ] With a board: you have written down time of flight, phase spread, bend and slope, with the name of the firmware folder and the date.
+- [ ] `out/loopback.npz` of your good run is stored where you will find it again. `python3 verdict.py` can judge it at any time.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `no clear pulse in the window: ...` | Cable on the wrong connectors, or not connected | On the 4x2: DAC_**B** and ADC_**D** |
+| `two pulses should give 4 edges, this window shows 2` | Your time of flight is long, and the second pulse falls out of the window | Make `window` in `CFG` longer, up to the size of the buffer |
+| `this firmware has tProc v1` | No `--bit`, or the wrong file | Give the full path of the v2 bitstream |
+| Line 3 complains although the signal is small | The low end is buried in noise, or a mixer or amplifier compresses | Raise the repetitions. Then move the attenuator from the end to the start of the chain and compare |
+| Line 4 shows a slope of 1.000 with a scatter of many ns | The edges are noisy | More rounds in `trace()`, or a larger gain |
+| The script stops with a `KeyError` in `QickConfig` | Library and firmware versions differ too much | See the end of [module 3](./03-installing-qick.mdx) |
+
+## What to remember
+
+- Four numbers sign off a controller: delay, phase, straightness, time.
+- Check the good result by hand once. Then you know what the script's "good" means.
+- Time since the start of the shot, not since the start of the window.
+- Put the attenuator at the ADC, and know how much room you have.
+- Break the test on purpose. Then believe it.
+
+<Sources
+  from={{}}
+  note={<>QICK <a href="https://docs.qick.dev/latest/quick_start.html">quick-start guide</a> (cabling for each board, and the warning about the header pins). Build notes of the <a href="https://s3df.slac.stanford.edu/people/meeg/qick/tprocv2/">published tProc v2 firmware</a> (which converter belongs to which channel). L. Stefanazzi et al., <a href="https://arxiv.org/abs/2110.00557">The QICK</a> (90 to 117 ns from DAC to ADC). All output on this page was produced by the scripts on the simulated cable. AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a> (ADC full scale of +1 dBm).</>}
+/>

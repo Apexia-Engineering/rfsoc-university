@@ -1,0 +1,317 @@
+---
+title: "xrfclk: the reference clocks"
+sidebar_label: "8. xrfclk"
+sidebar_position: 8
+description: Follow the reference clock from crystal to converter, read and make the register files that program the clock chips, and prove the sample rate with a measurement that does not trust them.
+tools: [pynq, pytest]
+weight: useful
+matters: A wrong reference clock locks, passes every status check, and moves every frequency you measure.
+board_check: pending
+engineer_review: pending
+image: /img/social/c110.png
+---
+
+import errorFig from './figures/reference-error.json';
+
+By the end of this module you can say what each clock chip on the board does to the frequency, decode a clock register file and check it against its own name, make a file for another reference, and catch a wrong sample rate with a measurement.
+
+**You need:** [module 7](./07-xrfdc.mdx), and [101 module 5](../c101-first-light/05-clock-tree.mdx) for the clock tree. The lab works on register files and needs no board. To load a file you made, you need the board.
+
+## What init_rf_clks does
+
+The RF data converter has no clock of its own. On the RFSoC 4x2, two kinds of chip make its reference, and both forget everything when the power goes off:
+
+```mermaid
+flowchart LR
+  X["160 MHz VCXO"] --> K["LMK04828<br/>PLL2, VCO 2457.6 MHz"]
+  K -->|"245.76 MHz"| M["two LMX2594<br/>VCO 7864.32 MHz, /16<br/>both get the same file"]
+  M -->|"491.52 MHz"| A["ADC tiles 224, 226<br/>DAC tiles 228, 230"]
+  K -->|"122.88 MHz and SYSREF 7.68 MHz"| F["fabric and tiles"]
+```
+
+`base.init_rf_clks()` calls `xrfclk.set_ref_clks(lmk_freq=245.76, lmx_freq=491.52)`, and that function is simpler than its name suggests:
+
+1. It looks in its own package folder for text files named `CHIP_frequency.txt`, such as `LMX2594_491.52.txt`.
+2. It reads the number out of the file name, and the register values out of the lines.
+3. It picks the file whose name carries the frequency you asked for, and sends its words to the chip over SPI, in the order they stand in the file. First the LMK, then every LMX, all with the same file.
+
+That is all. It does no arithmetic, so it cannot make a frequency that has no file, and asking for one raises `RuntimeError: Frequency 500.0 MHz is not valid.` It never reads anything back, so it cannot tell you whether a chip locked. And it believes the file name.<FieldNote>The LMX2594's data sheet asks for a pause of 10 ms before the last write that starts the VCO calibration. PYNQ's code sends that word at once. If a synthesizer fails to lock on some power-ups and not on others, call `init_rf_clks()` a second time before you look for anything harder. It costs nothing and runs the calibration again.</FieldNote>
+
+## Decode the file
+
+A register file is 100 or so hexadecimal words. TI's TICS Pro program exports it, and nobody can read it by eye. Six numbers in it decide the output frequency. For an LMX2594:
+
+$$f_{\text{PD}} = f_{\text{in}} \times \frac{\text{doubler} \times \text{multiplier}}{\text{pre-divider} \times \text{R divider}} \qquad f_{\text{VCO}} = f_{\text{PD}} \times N \qquad f_{\text{out}} = \frac{f_{\text{VCO}}}{\text{CHDIV}}$$
+
+`labs/clock-files/tics.py` picks those fields out of the words, using the register maps in TI's data sheets. Here are the two files that PYNQ ships for the RFSoC 4x2:
+
+```bash
+cd courses/c110-pynq/labs/clock-files
+python3 tics.py LMK04828_245.76.txt LMX2594_491.52.txt
+```
+
+```text
+LMK04828_245.76.txt: 160.0 MHz VCXO -> phase detector 6.400 -> VCO 2457.60
+  clock outputs (MHz)  0: 245.76, 4: 245.76, 6: 245.76, 8: 122.88, 12: 245.76;  SYSREF 7.680
+LMX2594_491.52.txt: 245.76 MHz in -> phase detector 24.576 -> N 320 -> VCO 7864.32 -> /16 -> A 491.5200 MHz, B 491.5200 MHz
+```
+
+Check the second line by hand once. 24.576 × 320 = 7864.32, and 7864.32 / 16 = 491.52. Then ask the two questions a data sheet answers: does the <Term>VCO</Term> reach that frequency (7.5 to 15 GHz, yes), and may it run that fast with this divider (up to 11.5 GHz when dividing by 8 or more, yes)?
+
+The files are part of the PYNQ installation on the board, in the folder `xrfclk` of its Python environment. On the board, `make board` decodes all the files it knows there. Expect `PROBLEM` lines: PYNQ also installs four LMX2594 files for older boards such as the ZCU111. They are made for a 122.88 MHz input, and your board has 245.76. On a laptop, they are in the RFSoC-PYNQ repository under `boards/RFSoC4x2/packages/tics`.
+
+### A file that does not make its name
+
+The same program on a file that PYNQ ships for an older board, the ZCU111, whose synthesizers get 122.88 MHz:
+
+```bash
+python3 tics.py LMX2594_737.0.txt --osc 122.88
+```
+
+```text
+LMX2594_737.0.txt: 122.88 MHz in -> phase detector 122.880 -> N 72 -> VCO 8847.36 -> /12 -> A 737.2800 MHz, B 737.2800 MHz
+  PROBLEM: the name says 737.0 MHz, output A makes 737.2800 MHz (+380 ppm)
+  PROBLEM: the name says 737.0 MHz, output B makes 737.2800 MHz (+380 ppm)
+```
+
+737.28 is a sensible frequency, 6 × 122.88. Somebody shortened the name. But if you then tell the RF data converter that its reference is 737.0 MHz, every frequency you measure is wrong by 380 ppm. At 1300 MHz that is 494 kHz, and everything still locks.
+
+<GutCheck
+  id="c110-gut-380ppm"
+  title="Half a megahertz"
+  call="wrong"
+  callWhy={{
+    believe: "No crystal is 380 ppm off. Good ones are within a few ppm, and poor ones within 50 to 100.",
+    check: "Two readings at two frequencies already tell you what kind of error it is. What is left is to find which number is wrong.",
+  }}
+  reasons={[
+    "The error grows with frequency and is the same 380 ppm both times, so the sample rate is not what the software thinks",
+    {text: "The generator is not locked to a 10 MHz reference", why: "Worth doing, but an unlocked generator is a few ppm off at worst. This is a hundred times more."},
+    {text: "The bins are too wide to measure this", why: "The bins are 75 kHz. Half a megahertz is more than six of them."},
+    {text: "The NCO is off by half a megahertz", why: "An NCO error shifts every tone by the same number of kHz. Here the shift at 2000 MHz is larger than at 1300."},
+  ]}
+  reason={0}
+  tell="Turn kHz into ppm before you think. −494 kHz at 1300 MHz and −760 kHz at 2000 MHz are the same −380 ppm, and a constant ppm means a clock. A few ppm is a crystal. Tens is an unlocked, cheap one. Hundreds is a configuration error, and then the number itself is a clue: 737.28 against 737.0."
+>
+
+A board with a 737 MHz reference setting. The signal generator is on its own good reference. Peak readings from a capture with 75 kHz bins, interpolated between bins:
+
+| Generator | Reading | Difference |
+| --- | --- | --- |
+| 1300.000 MHz | 1299.506 MHz | −494 kHz |
+| 2000.000 MHz | 1999.240 MHz | −760 kHz |
+
+`PLLLockStatus` is 2 for every tile. The readings were computed with the lab's `clock_error.py`.
+
+</GutCheck>
+
+## Make another file
+
+Say you need 409.6 MHz at the tiles. The safe way is TICS Pro: enter the plan, let it compute the loop, export the registers, and name the file after the frequency it really makes. When only the N divider and the output divider change, you can edit the file you have.
+
+Do the plan first. Keep the 24.576 MHz phase detector, since the loop filter on the board was designed with it:
+
+- 409.6 × 24 = 9830.4 MHz, inside the VCO's range and below 11.5 GHz.
+- 9830.4 / 24.576 = 400, a whole number.
+
+So N = 400 and CHDIV = 24. `tics.py` does the same search and writes the file:
+
+```bash
+python3 tics.py LMX2594_491.52.txt --retune 409.6
+```
+
+```text
+LMX2594_409.6.txt: 245.76 MHz in -> phase detector 24.576 -> N 400 -> VCO 9830.40 -> /24 -> A 409.6000 MHz, B 409.6000 MHz
+```
+
+Two words out of 113 changed:
+
+```text
+< R75	0x4B0940
+> R75	0x4B0980
+< R36	0x240140
+> R36	0x240190
+```
+
+R36 is N: `0x140` is 320 and `0x190` is 400. R75 holds the code of the output divider. Reading such a difference is a good way to review a clock change: two fields moved, and they are the two you meant.
+
+Ask for 500 MHz and it refuses: `no integer setting makes 500.0 MHz from a 24.576 MHz phase detector; use TICS Pro`. 500 MHz needs a fractional N or a different input, and both change more than the program edits.
+
+Now look before you copy. The `xrfclk` folder on the board **already has** a file called `LMX2594_409.6.txt`. It is one of those for older boards. This is what it would do with your 245.76 MHz:
+
+```text
+LMX2594_409.6.txt: 245.76 MHz in -> phase detector 245.760 -> N 80 -> VCO 19660.80 -> /24 -> A 819.2000 MHz, B 819.2000 MHz
+  PROBLEM: the VCO would have to run at 19660.80 MHz; its range is 7500 to 15000. Is the input really 245.76 MHz?
+  PROBLEM: dividing by 24 needs a VCO at or below 11500 MHz, not 19660.80
+  PROBLEM: the name says 409.6 MHz, output A makes 819.2000 MHz (+1000000 ppm)
+  PROBLEM: the name says 409.6 MHz, output B makes 819.2000 MHz (+1000000 ppm)
+```
+
+No VCO reaches 19.7 GHz, so the chip would not lock. And `set_ref_clks` would not complain, because a file with the right name was there. So put yours in its place, as root in PYNQ's environment, and keep the old one under an ending that PYNQ does not read:
+
+```bash
+cd "$(python3 -c 'import os, xrfclk; print(os.path.dirname(xrfclk.__file__))')"
+mv LMX2594_409.6.txt LMX2594_409.6.orig
+cp /path/to/your/LMX2594_409.6.txt .
+```
+
+Then load it:
+
+```python
+import xrfclk
+xrfclk.set_ref_clks(lmk_freq=245.76, lmx_freq=409.6)
+```
+
+Restart the notebook's kernel first if you have already called `set_ref_clks`, because the package reads its folder once. Then tell the converter about its new reference, with `DynamicPLLConfig(1, 409.6, 4915.2)` on every tile. 4915.2 / 409.6 = 12, which the tile's PLL can make.
+
+Two traps in the file format, both in how PYNQ reads it:
+
+- **Lower-case hexadecimal.** PYNQ's pattern accepts `0-9` and `A-F`. On `0x4b0980` it stops at the `b` and keeps `0x4`. No error is raised. Keep the digits in capitals.
+- **Order and count.** For an LMX2594 the file must hold R112 down to R0, 113 words. PYNQ sends the last one a second time to start the calibration, and it finds it by position, not by name.
+
+`tics.py` checks for both before it decodes anything.
+
+<Parsons
+  id="c110-new-clock"
+  title="A new reference, start to finish"
+  prompt="Bring up a 409.6 MHz reference on the board. Put the steps in order. Two do not belong."
+  lines={[
+    "Write the plan: input, phase detector, N, VCO, output divider, each against the data sheet",
+    "Make the register file and decode it again with tics.py",
+    "Put it into the xrfclk folder in place of PYNQ's file of that name, and restart the kernel",
+    "xrfclk.set_ref_clks(lmk_freq=245.76, lmx_freq=409.6)",
+    "tile.DynamicPLLConfig(1, 409.6, 4915.2) on every tile",
+    "Measure a signal that has its own reference",
+  ]}
+  distractors={[
+    {text: "Rename LMX2594_491.52.txt to LMX2594_409.6.txt", why: "The name is the only thing that changes. The chip still makes 491.52 MHz, and the software now believes 409.6."},
+    {text: "Check PLLLockStatus, and finish if it says 2", why: "A tile locks to whatever arrives. Lock is worth checking, but it is not the proof."},
+  ]}
+/>
+
+## Prove the rate
+
+Suppose the chip makes 500 MHz while the software was told 491.52. The tile's PLL multiplies by 10 whatever it gets, so the converters run at 5000 MSPS instead of 4915.2. `clock_error.py` works out what you would see:
+
+```text
+reference 500.0 MHz instead of 491.52: the converters run at 5000.0 MSPS
+  loopback, DAC set to 1300.0 MHz:   it really sends 1322.43 MHz, and the capture reads 1300.00 MHz
+  signal generator at 1300.0 MHz:   the capture reads 1277.95 MHz
+  16000000 samples take 51.20 ms instead of 52.08 ms
+```
+
+**The loopback sees nothing.** The DAC and the ADC share the wrong clock. The DAC sends 1300 × 500 / 491.52 = 1322.43 MHz. The ADC's axis is stretched by the same factor and reads 1300.00. Two errors that always cancel look exactly like no error.
+
+**A second clock sees it at once.** A generator with its own reference sends a true 1300 MHz, and the capture reads 1300 × 491.52 / 500 = 1277.95. The error is proportional to frequency:
+
+<Plot data={errorFig} alt="Reading error against generator frequency. With a 500 MHz reference it falls to about minus 41 MHz at 2400 MHz. With a 10 ppm error it stays at zero on this scale." caption="Computed. A wrong clock tilts the axis about zero. A real crystal's error is invisible on this scale." />
+
+**No generator? Use time.** The processor's clock does not pass through the chips you just programmed. On the 4x2 it starts from the same Si5395, but takes its own output and its own PLL, so a wrong LMK or LMX file leaves it alone. Capture a long record and time it. 16,000,000 samples at 307.2 MSPS take 52.08 ms. At the wrong rate they take 51.20 ms. Python's timing adds some tenths of a millisecond now and then, so repeat ten times and keep the **shortest**. Software can delay you, but it cannot make samples arrive early.
+
+<NumericAnswer
+  id="c110-rate-from-time"
+  title="The rate, from a stopwatch"
+  prompt="On the capture overlay of module 9, the best of ten runs of 16,000,000 samples takes 52.10 ms. What sample rate is that, in MSPS?"
+  answer={307.1}
+  tolerance={0.15}
+  unit="MSPS"
+  traps={[
+    {value: 4913.6, why: "That is the converter's own rate. The samples in memory come after decimation by 16."},
+    {value: 614.2, why: "You counted I and Q as two samples. A complex sample is one sample, however many bytes it takes."},
+    {value: 312.5, why: "That is what 51.20 ms would mean: a 500 MHz reference."},
+  ]}
+  explain="16,000,000 / 0.05210 s = 307.1 MSPS, 0.04 % below 307.2. The remaining 20 µs is the time Python took to notice. It is easily good enough to rule out a wrong clock file, and far too coarse to measure a crystal."
+/>
+
+<Limits id="c110-capture-time" />
+
+<Limits id="c110-tone-error" />
+
+<GutCheck
+  id="c110-gut-loopback-rate"
+  title="Everything agrees"
+  call="check"
+  callWhy={{
+    believe: "It may be right. But every line here would look the same with a wrong reference, so none of it is evidence.",
+    wrong: "Nothing in it is wrong either. There is simply no measurement here that does not come from the same clock.",
+  }}
+  reasons={[
+    "All of it comes from one clock: the DAC, the ADC and the configured numbers would agree at any sample rate",
+    {text: "A loopback reading should not be exact", why: "It should. Transmitter and receiver share a reference, so the only error left is the width of a bin."},
+    {text: "SamplingFreq should read 4.915200 with more digits", why: "It is the configured number, in GSPS. More digits would not make it a measurement."},
+  ]}
+  reason={0}
+  tell="Ask of every check: if the clock were 2 % fast, would this number change? Lock, tile state, the reported rate and the loopback tone all stay the same. A generator with its own reference, a broadcast carrier you know, or a timed capture would move. Do one of them once after every change to a clock file."
+>
+
+After a new clock file, a colleague shows this and wants to go on:
+
+```text
+ADC tile 226: state 15, done
+ADC tile 226: PLLLockStatus 2
+BlockStatus['SamplingFreq']     4.9152
+loopback, DAC_A at 1300.00 MHz  capture reads 1300.00 MHz
+```
+
+</GutCheck>
+
+<Quiz
+  id="c110-clock-quiz"
+  title="Clock reasoning"
+  questions={[
+    {
+      prompt: "You rename `LMX2594_491.52.txt` to `LMX2594_500.0.txt` and call `set_ref_clks(245.76, 500.0)`. What comes out of the synthesizer?",
+      choices: [
+        {text: "500 MHz", why: "The name selects the file. The registers inside decide the frequency, and they did not change."},
+        "491.52 MHz",
+        {text: "Nothing: the call raises an error", why: "The call finds a file with the name you asked for and sends it. Nothing compares the contents with the name."},
+      ],
+      answer: 1,
+      explain: "xrfclk matches a name and sends the words. That is why tics.py decodes the words and compares them with the name.",
+    },
+    {
+      prompt: "The board has no signal generator. Which of these can show a reference that is 2 % high?",
+      choices: [
+        {text: "A DAC_A to ADC_A loopback at three frequencies", why: "All three read right, since DAC and ADC share the wrong clock."},
+        {text: "`BlockStatus['SamplingFreq']`", why: "That is the number the driver was configured with."},
+        "The time a 16,000,000 sample capture takes",
+      ],
+      answer: 2,
+      explain: "The processor's timer does not run from the chips that the clock file programs. 2 % of 52 ms is about 1 ms, which Python can see.",
+    },
+  ]}
+/>
+
+<Ask id="c110-ask-clock-file" />
+
+## Check your work
+
+- [ ] `make test` in `labs/clock-files` passes.
+- [ ] You decoded the two RFSoC 4x2 files and checked the LMX2594 line by hand.
+- [ ] You can say what `tics.py --retune 614.4` will choose for N and the divider before you run it. (614.4 × 16 = 9830.4, so N is 400 and the divider 16.)
+- [ ] On a board: a timed capture agrees with the rate you believe, to within a percent.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `RuntimeError: Frequency ... MHz is not valid.` | No file with that number in its name, or the kernel read the folder before you added it | Check the name, restart the kernel |
+| A tile stays in state 6 | The synthesizer does not run or did not lock | `init_rf_clks()` again, then decode the file |
+| No error from `set_ref_clks`, and the tiles stay in state 6 after you made a new file | PYNQ's own file of that name was sent, made for another board | `make board` shows what is in the folder. Replace the file, restart the kernel |
+| It locks on most power-ups, not on all | Possibly the VCO calibration, which PYNQ starts without the pause TI asks for | Call `init_rf_clks()` a second time |
+| Everything reads a constant number of ppm off | The reference is not the frequency you told the tile | Decode the file, compare it with `DynamicPLLConfig` |
+| A new file does nothing at all | Lower-case digits, or lines in another order | `tics.py` names the line |
+| A carrier reads some kHz off, in ppm a single digit | The board's crystal, and that is normal | Lock the board and the source to one 10 MHz |
+
+## What to remember
+
+- PYNQ sends a file and believes its name. Decode the file before you trust it.
+- A wrong reference locks, and the loopback cannot see it, because both ends share the clock.
+- Convert every frequency error to ppm. A constant ppm is a clock. A constant kHz is an NCO or a bin.
+- Timing a long capture measures the sample rate with no extra equipment. Keep the shortest run.
+- After a clock change, make one measurement that a different clock takes part in.
+
+<Sources
+  from={{}}
+  note={<>PYNQ's <a href="https://github.com/Xilinx/PYNQ/tree/master/sdbuild/packages/xrfclk">xrfclk package</a>: file search, the pattern for register values, the order of the SPI writes. The register files of the RFSoC 4x2 and ZCU111 in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> and PYNQ. TI LMX2594 data sheet (SNAS696) and LMK04828 data sheet (SNAS605) for register fields, VCO ranges and the recommended start-up sequence. Real Digital's RFSoC 4x2 Reference Manual for the clock tree. AMD PG269 for the tile PLL and <code>XRFdc_DynamicPLLConfig</code>.</>}
+/>

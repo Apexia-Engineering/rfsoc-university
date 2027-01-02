@@ -1,0 +1,64 @@
+# Interview questions for modules 8 to 16.
+- id: f7-ask-axis-stall
+  level: new-grad
+  question: "A stream works in simulation but loses one sample now and then in hardware, only when the next block stalls. Where do you look first?"
+  answer: "At the source side of the handshake. Somebody is treating valid alone as a transfer, or has registered ready without a place to put the beat that is already on its way. I would simulate that block with a sink that stalls at random and compare every beat, because a testbench that always holds ready high cannot show this bug."
+  weak: "Saying \"add a FIFO\". A FIFO makes the loss rarer and the bug harder to find. A strong answer names the rule that is broken and the test that exposes it."
+  follow: "Why can a registered ready not simply be `ready <= downstream_ready`?"
+  lesson: f7-building-blocks/axi4-stream
+- id: f7-ask-decerr-or-hang
+  level: engineer
+  question: "Software reads a register in your new block. In one build the read comes back with a bus error, in another the processor hangs. What does each tell you?"
+  answer: "An error means the interconnect did its job: with DECERR no slave owns that address, so the address map or the base address is wrong, and with SLVERR the block was reached and refused. A hang means the address did reach something that never answers, so I would check that block's clock and reset before anything else."
+  weak: "Treating both as \"AXI is broken\" and reaching for a logic analyzer. The kind of failure already says which half of the system to look at."
+  follow: "Which of the two can a wrong clock enable cause?"
+  lesson: f7-building-blocks/interconnect
+- id: f7-ask-dma-never-ends
+  level: engineer
+  question: "An AXI DMA receive never completes. The data is in memory and it is correct. What is wrong, and how do you prove it?"
+  answer: "TLAST never came, or it came somewhere the DMA was not listening. The status register settles it: running, not idle and no error bit means it is still waiting for the end of the packet. I would count beats and TLASTs at the DMA's stream input with an ILA. The fix belongs in the block that makes the packet, and the transfer needs a DMA reset before the next one."
+  weak: "Raising the timeout, or calling it slow. Slow means the byte count still moves. Here nothing moves any more."
+  follow: "What changes if the source keeps sending past the end of the buffer?"
+  lesson: f7-building-blocks/dma
+- id: f7-ask-stale
+  level: engineer
+  question: "A captured buffer shows pieces of the previous capture, each a multiple of 64 bytes long. Is the FPGA at fault?"
+  answer: "Almost certainly not. 64 bytes is the processor's cache line, and nothing in the PL cares about that number. The DMA wrote new data to DDR through a port that does not look into the caches, and the processor read its old cached lines. Invalidate the buffer before the transfer starts and again after it ends, or use a coherent port and set it up fully."
+  weak: "\"Flush the cache.\" For received data a flush is the wrong direction: it can push old lines on top of the new data."
+  follow: "Why invalidate before the transfer as well as after it?"
+  lesson: f7-building-blocks/ddr-and-coherency
+- id: f7-ask-lost-interrupt
+  level: engineer
+  question: "Your block raises an interrupt for one clock when it finishes. Most of the time software sees it, sometimes it does not. Why, and what is the right design?"
+  answer: "A pulse of a few nanoseconds has to be caught by a controller on another clock, and if the event comes while software is still handling the last one, there is nothing left to see. I would latch the event in a status bit, drive the line from that bit as a level, let software clear it by writing a 1, and make the event win if both happen in one clock."
+  weak: "Making the pulse longer. That helps the controller catch it, but an event during the handler is still lost."
+  follow: "In the handler, do you clear the bit before or after doing the work?"
+  lesson: f7-building-blocks/ps-pl-interfaces
+- id: f7-ask-ila-clock
+  level: new-grad
+  question: "An ILA shows a counter that jumps by three at every step. What do you check before you debug the counter?"
+  answer: "The ILA's clock. If the ILA runs at a third of the counter's clock, it sees every third value, and everything it shows is a selection of what happened. The probe clock has to be the clock of the logic it watches, and a design with two clocks needs two ILAs."
+  weak: "Starting with the counter's code. The instrument is the newest and least tested thing in the picture, so check it first."
+  follow: "What else can an ILA on the wrong clock show you that never happened?"
+  lesson: f7-building-blocks/debug-cores
+- id: f7-ask-100g
+  level: engineer
+  question: "Can one 100 Gb/s Ethernet port carry one receiver channel of 2.4576 GSPS complex, 16 bits for I and 16 for Q, without loss?"
+  answer: "The samples need 2.4576 G times 32 bits, which is 78.6 Gb/s. UDP with 8192-byte payloads has 66 bytes of overhead each, so the port carries 99.2 Gb/s of payload and it fits with 20 percent to spare. With 128-byte payloads only 66 Gb/s are left and it does not. Then I would ask whether the host can take in 1.2 million packets a second, because that is usually the harder half."
+  weak: "Comparing 78.6 with 100 and stopping there. Packet size decides the answer, and the receiving computer decides whether it works."
+  follow: "Two such channels do not fit. What would you do?"
+  lesson: f7-building-blocks/gty-and-ethernet
+- id: f7-ask-adc-tready
+  level: engineer
+  question: "Your block lowers TREADY towards the RF data converter for ten clocks. What happens to the samples?"
+  answer: "They are lost. The converter cannot stop, and the IP's receive stream does not use TREADY at all. So the block behind it must take a beat on every clock, or a FIFO must cover the longest stall, or the design must drop samples on purpose and say so with a flag."
+  weak: "\"The data waits in the converter.\" It is the one source in the system that never waits."
+  follow: "How large a FIFO does a stall of 2 microseconds need at 9.8 GB/s?"
+  lesson: f7-building-blocks/rf-data-converter-tiles
+- id: f7-ask-trust-a-capture
+  level: senior
+  question: "A capture path reports success: full length, no error, interrupt received. How do you convince yourself that no sample is missing?"
+  answer: "None of those three can show a loss that happens before the DMA. I would send a counter instead of samples and check that it never skips, at full rate, for much longer than any buffer in the path. I would also build in a sticky overflow flag at the point where data can be lost, and run the test while other masters use the memory."
+  weak: "Looking at a spectrum and finding it clean. A few lost beats in a million barely move the noise floor, and they wreck the phase."
+  follow: "How would you find a loss with only a sine wave as input?"
+  lesson: f7-building-blocks/closing-lab

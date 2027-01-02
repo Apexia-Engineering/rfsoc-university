@@ -1,0 +1,122 @@
+# Left and right limits for S3. STYLE.md, "Judging results", describes the fields.
+
+# ---------------------------------------------------------------- module 1
+- id: s3-build-disk
+  quantity: Free disk before a first build
+  context: "PetaLinux, or the Yocto series it is built on. One board, one build folder, nothing else on the disk"
+  unit: GB
+  zones:
+    - {upto: 50, verdict: wrong, says: "Under the 50 GB that AMD gives as the least the build's temporary folder needs. It will stop part way, and the message will blame whatever it was writing at the time."}
+    - {upto: 100, verdict: check, says: "Under the 100 GB that AMD asks for. One small image may fit. Turn on rm_work, which deletes each package's work folder once it is built."}
+    - {upto: 200, verdict: normal, says: "Enough for one project. Start a second one and you are back to checking. The newest Yocto series asks for 140 GB."}
+    - {verdict: normal, says: "Room for several builds and for shared caches outside them, which is what makes the second build fast."}
+  basis: datasheet
+  why: "A build runs more than ten thousand tasks and keeps the result of every one: source, objects, packages and logs. The image you wanted is well under 1% of it."
+  source: "AMD UG1144, Installation Requirements and Creating a Project from a BSP; Yocto Project Reference Manual, System Requirements"
+  lesson: s3-petalinux-yocto/why-a-vm
+- id: s3-build-ram
+  quantity: Memory of the build machine
+  context: "What `free -g` or the VM's settings show"
+  unit: GB
+  zones:
+    - {upto: 7, verdict: wrong, says: "Under every published minimum. The kernel kills compilers to save itself, and the build reports a failed package that has nothing wrong with it."}
+    - {upto: 30, verdict: check, says: "Meets the 8 GB minimum for PetaLinux and the Yocto series under it. Keep an eye on memory per core: below about 1 GB each, run fewer jobs."}
+    - {verdict: normal, says: "Meets the 32 GB minimum that the newest Yocto series asks for, and leaves room for one large link per core."}
+  basis: datasheet
+  why: "BitBake starts one job per core, and each job can be a compiler or a linker with a gigabyte or more of its own. Cores multiply the memory you need."
+  source: "AMD UG1144, Installation Requirements; Yocto Project Reference Manual 5.0 and 6.0, Minimum System RAM"
+  lesson: s3-petalinux-yocto/why-a-vm
+
+# ---------------------------------------------------------------- module 3
+- id: s3-memtotal-4gb
+  quantity: Memory that Linux reports
+  context: "MemTotal in /proc/meminfo divided by 1024, on a board with 4 GB of PS DDR such as the RFSoC 4x2"
+  unit: MB
+  zones:
+    - {upto: 2048, verdict: wrong, says: "One bank of two. The device tree describes the 2 GB below address 0x80000000 and not the 2 GB at 0x800000000."}
+    - {upto: 3500, verdict: check, says: "More is missing than the kernel takes for itself. Look in the boot log for a large reserved-memory region."}
+    - {upto: 4096, verdict: normal, says: "All of it, less what the kernel keeps. About 3900 MB is typical."}
+    - {verdict: wrong, says: "More than is soldered to the board. The device tree still has the generator's default for the high bank. Linux will crash when it first uses an address that has no memory behind it."}
+  basis: arithmetic
+  why: "4 GB is 4096 MB. AMD's log of a 4 GB ZCU102 shows 4193280 kB found and 180052 kB kept by the kernel, which leaves 3919 MB."
+  lesson: s3-petalinux-yocto/project-from-xsa
+
+# ---------------------------------------------------------------- module 4
+- id: s3-sstate-match
+  quantity: Shared state match on a first build
+  context: "The percentage BitBake prints after 'Sstate summary', in a new build folder that can reach the vendor's cache"
+  unit: "%"
+  zones:
+    - {upto: 5, verdict: wrong, says: "Nothing came from the cache. The mirror is blocked by a proxy, or its address is for another release. The build still works, and compiles everything."}
+    - {upto: 50, verdict: check, says: "Much less reuse than usual. Something low down changed, such as the compiler or the machine's processor flags, and everything built on it must be rebuilt."}
+    - {upto: 95, verdict: normal, says: "AMD's own example shows 73%. What is left is your board's share: device tree, boot files, packaging."}
+    - {verdict: check, says: "Right for a second build. On a first build it says you asked for something already built, so check MACHINE and the image name."}
+  basis: rule-of-thumb
+  why: "A step is reused only if everything that went into it is the same. The closer your build is to the vendor's, the more matches."
+  lesson: s3-petalinux-yocto/yocto-and-edf
+
+# ---------------------------------------------------------------- module 5
+- id: s3-boot-bin-size
+  quantity: Size of BOOT.BIN
+  context: "XCZU48DR, with FSBL, PMU firmware, TF-A, a device tree and U-Boot inside"
+  unit: MB
+  zones:
+    - {upto: 1.5, verdict: wrong, says: "Too small to hold U-Boot, which alone is about 1.7 MB. The package step left something out, or the copy to the card was cut short."}
+    - {upto: 3, verdict: check, says: "Everything except a bitstream. Right if Linux loads the PL later. If you expected DONE at power-on, this is why it stays dark."}
+    - {upto: 34, verdict: normal, says: "A compressed bitstream inside. Its size follows how much of the chip the design uses, so it changes from build to build."}
+    - {upto: 40, verdict: normal, says: "A full, uncompressed bitstream: 34.4 MB for the XCZU48DR, and the same for an empty design as for a full one."}
+    - {verdict: check, says: "More than one bitstream's worth. Was the kernel put in as well, or a second bitstream?"}
+  basis: arithmetic
+  why: "It is a sum of parts. We measured them by building the file with AMD's open source bootgen: 2.1 MB without a bitstream, 11.3 MB with a compressed one, 36.5 MB with a full one."
+  lesson: s3-petalinux-yocto/boot-bin-and-sd-card
+- id: s3-image-ub-size
+  quantity: Size of image.ub
+  context: "A 64-bit Arm kernel, one device tree and an initramfs in one FIT image"
+  unit: MB
+  zones:
+    - {upto: 5, verdict: wrong, says: "No room for a general-purpose 64-bit kernel. Look inside: the kernel part is missing, or the file was cut short."}
+    - {upto: 10, verdict: check, says: "Possible for a kernel you have stripped down yourself, and not for a default one."}
+    - {upto: 60, verdict: normal, says: "A kernel and a small initramfs. Most of it is the kernel, and how it is compressed sets where in this range you land."}
+    - {upto: 128, verdict: check, says: "A whole root file system is probably inside. It boots, slowly, and every change you make on the board is lost at power-off."}
+    - {verdict: wrong, says: "Past 128 MB U-Boot needs its own limits raised, and AMD tells you to keep the root file system on the card instead."}
+  basis: arithmetic
+  why: "AMD's kernel is about 32 MB unpacked. The 37.7 MB kernel in our QEMU lab gzips to 13.7 MB. Add 0.1 MB of device tree and 1 MB or more of initramfs."
+  source: "The 128 MB figure: AMD UG1144, Steps for Managing Image Size"
+  lesson: s3-petalinux-yocto/boot-bin-and-sd-card
+- id: s3-sd-read-speed
+  quantity: Speed U-Boot reports when it reads the card
+  context: "The MiB/s in brackets after 'bytes read', on the RFSoC 4x2, whose card slot stays at 3.3 V"
+  unit: MiB/s
+  zones:
+    - {upto: 2, verdict: check, says: "Very slow. A worn or fake card, or the controller fell back to its identification clock. Try another card."}
+    - {upto: 12, verdict: normal, says: "Default-speed mode: a 25 MHz clock and four wires make 12.5 MB/s at the very best."}
+    - {upto: 23.9, verdict: normal, says: "High-speed mode. AMD's ZCU102 log shows 14.7 MiB/s."}
+    - {verdict: wrong, says: "Faster than four wires at 50 MHz can carry. Faster modes need 1.8 V signals, which this slot does not have, so the file did not come from this card."}
+  basis: physics
+  why: "High-speed mode moves four bits at 50 MHz: 25 MB/s, which is 23.8 MiB/s. Commands and gaps bring it down from there."
+  lesson: s3-petalinux-yocto/boot-bin-and-sd-card
+
+# ---------------------------------------------------------------- module 6
+- id: s3-baud-error
+  quantity: Speed difference between the two ends of a serial line
+  context: "8 data bits, no parity, 1 stop bit"
+  unit: "%"
+  zones:
+    - {upto: 2, verdict: normal, says: "Every byte arrives. Crystal clocks with whole-number dividers land here."}
+    - {upto: 4, verdict: check, says: "It may work on your desk and fail on a cold day. Both ends share the same budget."}
+    - {verdict: wrong, says: "The last bits of each byte are read from the wrong place. You see garbage, or text with some letters changed."}
+  basis: arithmetic
+  why: "The receiver lines up on the start bit, then has to hit the middle of the stop bit 9.5 bit times later. It may drift half a bit in that time: 0.5 / 9.5 is 5.3%, less what it lost finding the edge."
+  lesson: s3-petalinux-yocto/serial-network-nfs
+- id: s3-network-copy
+  quantity: Speed of a large copy over the board's Ethernet
+  context: "Gigabit port, one large file, NFS or scp, measured over at least 10 seconds"
+  unit: MB/s
+  zones:
+    - {upto: 9, verdict: check, says: "Slower than a 100 Mb/s link. Loss on the cable, or the processor is busy encrypting: scp on a small Arm core is limited by the cipher, so try NFS."}
+    - {upto: 11.8, verdict: check, says: "Exactly what a 100 Mb/s link gives. One pair in the cable is broken, or the switch port is slow. Look at the speed that ethtool reports."}
+    - {upto: 118, verdict: normal, says: "A gigabit link. Where you land in this range depends on the card or disk at each end."}
+    - {verdict: wrong, says: "More than gigabit Ethernet can carry. You timed a copy into memory, or the file was already there."}
+  basis: arithmetic
+  why: "A full-size frame carries 1448 bytes of data in 1538 bytes on the wire, so 1000 Mb/s becomes 941 Mb/s, or 117.7 MB/s. A tenth of that for 100 Mb/s."
+  lesson: s3-petalinux-yocto/serial-network-nfs

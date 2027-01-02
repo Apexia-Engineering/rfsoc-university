@@ -1,0 +1,443 @@
+---
+title: "Snapshots, shared BRAM and Ethernet blocks"
+sidebar_label: "5. Snapshots and shared memory"
+sidebar_position: 5
+description: Catch raw samples inside the FPGA with a snapshot, read spectra from shared memories without mixing two of them, turn the bytes into numbers in the right order, and know when only Ethernet will do.
+tools: [casper, python]
+tool_check: pending
+board_check: pending
+weight: useful
+matters: A design can be perfect and its plot wrong, because of three lines of Python. Reading memories correctly, and being able to prove it, is daily work in every FPGA lab.
+engineer_review: pending
+image: /img/social/c150.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import halfWords from './figures/half-words.json';
+import lateSnapshots from './figures/late-snapshots.json';
+import fourAndFour from './figures/four-and-four.json';
+import starter from '!!raw-loader!./labs/decode/starter/decode.py';
+import compare from '!!raw-loader!./labs/decode/compare.py';
+
+By the end of this module you can place a snapshot block and trigger it, decode every byte of CASPER's published spectrometer, recognise five ways of decoding it wrongly from the plot alone, and choose between a memory and an Ethernet block.
+
+**You need:** [module 3](./03-casperfpga.mdx), and Python 3 with NumPy for the lab in `labs/decode`. It reads the memories of the simulated board from module 3. The byte order comes from CASPER's source code, and CASPER's own script for the 4x2 unpacks these memories the same way. Nobody has confirmed it on a real board for this course yet, and below is a ten-second test with which you can.
+
+## Four ways out of the chip
+
+| Way out | Good for | Not for |
+| --- | --- | --- |
+| `software_register` | One number: a count, a flag, a level | Anything with more than 32 bits that belongs together |
+| `shared_bram` | A result that the FPGA has finished: a spectrum, a histogram | Raw samples. It would be overwritten long before you have read it |
+| `snapshot` | A short stretch of anything, exactly as it was on the wires | Continuous recording |
+| Ethernet | Everything, without gaps | A quick look |
+
+The first was module 2. This module is about the two in the middle, and when they are no longer enough.
+
+## The snapshot: a look at the wires
+
+A `snapshot` is a memory with a small state machine in front. It waits for a trigger, writes one word on each clock until the memory is full, and stops. Then the data stays put for as long as you like. It is the oscilloscope that you can build into any design.
+
+Three inputs matter:
+
+- **`din`**: what you want to see, 8 to 128 bits wide, a power of two.
+- **`we`**: a word is stored only on clocks when this is high.
+- **`trig`**: starts the capture, once the block is *armed*.
+
+The mask wants the depth as an exponent, *No. of Samples*, and the width. Three options cost a little logic and are worth knowing: a start delay, a circular capture that runs until you stop it (so you see what happened *before* an event), and an extra value that is stored at the first word. Use the block `bitfield_snapshot` instead if you want several signals with names in one memory. That is what CASPER's spectrometer does.
+
+Connect `trig` with some thought. Tied to 1, the block starts as soon as you arm it. Or connect it to the sync. By the wiring of the block, the first word that it stores is the one on the clock *after* the trigger. A sync comes one clock before word 0. So they fit, every capture begins with word 0 of a frame, and you can take an FFT's output apart channel by channel.
+
+Software controls it through two registers:
+
+| Register | Bit | Meaning |
+| --- | --- | --- |
+| `..._ctrl` | 0 | A change from 0 to 1 arms the block |
+| | 1 | 1: do not wait for `trig` |
+| | 2 | 1: ignore `we`, store every clock |
+| | 3 | 1: circular capture |
+| `..._status` | 31 | 1: armed or running, not finished |
+| | the others | Bytes stored so far |
+
+`casperfpga` does this for you:
+
+```python
+snap = fpga.snapshots.bitfield_snapshot_ss
+snap.arm()                                              # wait for trig
+raw = snap.read_raw(arm=False, timeout=2)[0]['data']    # bytes, as soon as it is full
+raw = snap.read_raw(man_trig=True)[0]['data']           # both in one, and do not wait for trig
+```
+
+Give it a `timeout`. Without one, it waits forever for a trigger that never comes, and your program hangs without a word. With one, the library tells you quite exactly what is going on. This is its real message:
+
+```text
+RuntimeError: Snap bitfield_snapshot_ss error: Returned 0 bytes after timeout 0.50 seconds.
+Addr at stop time: 0. Now: Still running :yes, addr: 0.
+```
+
+*Running, and address 0.* So the block is armed, and not one word was stored. Either no trigger came, or `we` is never high. Try `man_trig=True` first. If that still gives 0, try `man_valid=True` as well. The one that helps names the culprit.
+
+<Limits id="c150-snapshot-bytes" />
+
+### How much do you see?
+
+CASPER's spectrometer has two snapshots of $2^{14}$ words of 128 bits. Each word holds four I/Q samples, so together they store all eight samples of each clock:
+
+$$
+\frac{2^{14}}{245.76\ \text{MHz}} = 66.7\ \mu\text{s}, \qquad 2^{14} \times 8 = 131{,}072\ \text{samples}
+$$
+
+Two snapshots cost 128 of the chip's 1,080 <Term>BRAM</Term> blocks, for 67 microseconds.
+
+<NumericAnswer
+  id="c150-seen-share"
+  title="What share do you see?"
+  prompt="A script takes both snapshots twice a second, and stores them. What share of the signal does it see, in per cent?"
+  answer={0.01333}
+  tolerance={0.0003}
+  unit="%"
+  traps={[
+    {value: 0.0001333, why: "Right, as a fraction. Times 100 for per cent."},
+    {value: 0.02667, why: "The two snapshots cover the same 66.7 µs, each half of the samples. They do not follow each other."},
+    {value: 0.00667, why: "That is one capture a second."},
+  ]}
+  explain="2 × 66.7 µs = 133 µs in each second, 0.0133 %. Think of a burst that lasts 1 ms and comes once a second: one capture hits it with a chance of about 1 in 940, so you would catch one in eight minutes. A snapshot shows you what is always there, and not what is rare."
+/>
+
+## From bytes to numbers
+
+Now the part where most wrong plots are made. A word leaves the accumulator with 64 bits. Say it is `0x00000000_0083D1DF`. Follow it to your screen:
+
+| Where | What | Bytes, lowest address first |
+| --- | --- | --- |
+| In the memory | The block puts the *upper* 32 bits at the lower address | `00000000`, then `0083D1DF` |
+| The processor | Sends each 32-bit word with its lowest byte first | `00 00 00 00`, `DF D1 83 00` |
+| `casperfpga` | Turns each group of four bytes round | `00 00 00 00`, `00 83 D1 DF` |
+
+So `fpga.read()` gives you the highest byte first, for the whole 64-bit word. That is called <Term>big-endian</Term>, and in Python its sign is `>`:
+
+```python
+import numpy as np
+raw = fpga.read('q1', 2048)                 # 256 words of 8 bytes
+q1 = np.frombuffer(raw, dtype='>u8')        # > big-endian, u unsigned, 8 bytes
+```
+
+For a memory of signed numbers you would write `>i8`, and divide by $2^{\text{bin\_pt}}$ afterwards. Nothing in the bytes tells you where the binary point is. It is in your drawing, and in the `.fpg`.
+
+What if you get it wrong? These are the same 16 bytes of the simulated board, in three readings:
+
+```text
+q1, first 16 bytes: 00 00 00 00 00 83 d1 df 00 00 00 00 00 83 9b 19
+  '>256Q'  right           (8638943, 8624921, 8654820, 8653253)
+  '<256Q'  wrong end first (16127815776613695488, 1845212508361588736)
+  '>512I'  half a word     (0, 8638943, 0, 8624921, 0, 8654820, 0, 8653253)
+```
+
+Learn to see the difference without knowing the right answer. Neighbouring channels of noise are nearly equal: 8.64, 8.62, 8.65, 8.65 million. In the second row, neighbours differ by a factor of nine, because the byte that changes most has become the most important one. And the values are *impossible*. The sum of 262,144 spectra, each below 1, with 34 bits behind the point, is less than $2^{18+34} = 2^{52} = 4.5 \times 10^{15}$. The first value is about 3,600 times larger than that.
+
+That is the ten-second test for your board. Print the first 16 bytes. **The zeros come first** if the order is as we say. If they come last, it is the other way round, and we would like to know.
+
+## Eight memories, one spectrum
+
+The FFT delivers eight channels on each clock, and each of its outputs has its own accumulator and its own memory. So `q1` does not hold the first eighth of the spectrum. It holds channels 0, 8, 16 and so on. In general, word $m$ of memory $q_{j+1}$ is
+
+$$
+\text{channel} = 8m + j
+$$
+
+Put them together the way you deal out cards, one from each pile in turn:
+
+```python
+ports = [np.frombuffer(fpga.read(f'q{i}', 2048), dtype='>u8') for i in range(1, 9)]
+spectrum = np.stack(ports, axis=1).reshape(-1)      # q1[0], q2[0] ... q8[0], q1[1] ...
+```
+
+<NumericAnswer
+  id="c150-one-channel"
+  title="Just one channel"
+  prompt="You want to watch channel 1857 only, and read 8 bytes instead of 16,384. It is in q2. What is the offset in bytes that you give to fpga.read('q2', 8, offset=...)?"
+  answer={1856}
+  tolerance={0.1}
+  unit="bytes"
+  traps={[
+    {value: 232, why: "That is the number of the word. Each has 8 bytes."},
+    {value: 928, why: "That would be right for words of 4 bytes. These have 8."},
+    {value: 14856, why: "1857 × 8 would be right if one memory held all channels. Each has every eighth."},
+    {value: 1857, why: "That is the channel. First divide by 8 memories, then multiply by 8 bytes."},
+  ]}
+  explain="1857 = 8 × 232 + 1: word 232 of q2. 232 × 8 bytes = 1856. That it looks like the channel number is an accident of 8 memories and 8 bytes."
+/>
+
+Here are two plots from scripts that got this part wrong. Look first, and read afterwards.
+
+<GutCheck
+  id="c150-gut-gaps"
+  title="Where are the other channels?"
+  ask="A script reads the eight memories and plots the first 96 points. Half of them are zero, in groups of eight. Are four of the eight FFT outputs dead?"
+  call="wrong"
+  callWhy={{
+    believe: "Dead outputs would leave gaps inside each group of eight. Here whole groups are missing.",
+    check: "You need no new data. Count how many points the plot has in all, and compare with the number of channels.",
+  }}
+  reasons={[
+    "The 64-bit words were read as 32-bit ones. Their upper halves are zero, and every value appears next to one",
+    {text: "Every second clock is lost in the accumulator", why: "Then the memory would hold old or random values there, and not exact zeros. And the good values would be half as many."},
+    {text: "The FFT halves at every stage, and small values are rounded to zero", why: "That depends on the signal and not on the position. It does not count to eight."},
+  ]}
+  reason={0}
+  tell="Zeros in a strict rhythm come from software, and here the rhythm tells you the cause. Eight memories, so eight points for each word, and every second word is the empty upper half of a 64-bit number. The plot has 4096 points for 2048 channels. Before you believe any plot, check the length of the array: np.frombuffer gives you twice as many numbers, and no error."
+>
+
+<Plot data={halfWords} alt="96 points. Points 0 to 7 are zero, points 8 to 15 are about 8.6 million, points 16 to 23 are zero again, and so on, in strict alternation of eight and eight." caption="From the simulated board: q1 to q8 read with dtype '>u4' and dealt out." />
+
+</GutCheck>
+
+<Quiz
+  id="c150-name-the-mistake"
+  title="Name the mistake"
+  questions={[
+    {
+      prompt: "The generator is at 800 MHz. Your plot is smooth, and the peak is at 1451.52 MHz. What did the script do?",
+      choices: [
+        {text: "It read the words with the wrong end first", why: "Then no value would be believable, and there would be no clean peak."},
+        "It put the eight memories end to end, and did not deal them out",
+        {text: "It forgot that channels above 1023 lie below the centre frequency", why: "Then 799.68 MHz would read 1966.08 MHz higher, as 2765.76."},
+      ],
+      answer: 1,
+      explain: "Word 232 of q2 became point 256 + 232 = 488, and 983.04 + 488 × 0.96 = 1451.52. All eight pieces are smooth, so nothing looks broken. Only a tone at a known frequency finds this mistake.",
+    },
+    {
+      prompt: "Another plot is nearly flat, between 160 and 193 dB, where 10 log10 of the raw sums should be around 70. What did this script do?",
+      choices: [
+        "It read the words with the wrong end first",
+        {text: "It forgot to divide by the number of spectra", why: "That would explain 54 dB. And the sums themselves cannot be above 2^52, which is 156.5 dB."},
+        {text: "It read the upper halves only", why: "Those are zero. The logarithm would complain."},
+      ],
+      answer: 0,
+      explain: "With the lowest byte on top, every number is between 2^56 and 2^64, or 169 and 193 dB, unless that byte happens to be 0. A spectrum that is higher than the accumulator can count is a decoding error, whatever it looks like.",
+    },
+    {
+      prompt: "You sent a tone to check your script. At which frequency does a tone prove the least?",
+      choices: [
+        {text: "At 800 MHz", why: "It moves visibly with most mistakes."},
+        "At 983.04 MHz, the centre",
+        {text: "At 1271.04 MHz", why: "That is channel 300, word 37 of q5. Every mistake in the order moves it."},
+      ],
+      answer: 1,
+      explain: "The centre is channel 0: word 0 of q1. It stays at 0 whether you deal out or join end to end. Test with something that has no symmetry, and with two tones if you can.",
+    },
+  ]}
+/>
+
+## A picture from two moments
+
+The accumulator writes a new spectrum every 273 ms, and it does not ask whether you have finished reading. If it writes while you read, some of your eight memories are old and some new. The result is <Term>torn</Term>.
+
+How often does that happen? If one pass over the memories takes $T_\text{read}$ and a new spectrum comes every $T_\text{acc}$, a pass is hit with a chance of $T_\text{read} / T_\text{acc}$. With 5 ms and 273 ms, that is 1.8 %. So in a test of ten plots you will not see it. In a night of recording you have thousands.
+
+<GutCheck
+  id="c150-gut-four-and-four"
+  title="Four up, four down"
+  ask="One spectrum from a long recording. You are looking at plain noise. Would you throw this spectrum away?"
+  call="check"
+  callWhy={{
+    believe: "The steps have the rhythm of the eight memories. No signal knows how many memories you have.",
+    wrong: "Very likely. But there are two causes, and they need different repairs. What tells them apart?",
+  }}
+  reasons={[
+    "q1 to q4 and q5 to q8 disagree. Another read shows whether it was two spectra mixed, or four outputs with another scale",
+    {text: "It is the ripple of the filter bank", why: "Every channel has the same shape. Ripple looks the same in each channel, and not four and four."},
+    {text: "These are spurs of the ADC", why: "Spurs are single lines at fixed frequencies. Here the whole floor has two levels."},
+  ]}
+  reason={0}
+  tell="Read again. If the next spectrum is clean, this one was torn: the noise went up by 1.5 dB between two accumulations, and the read fell right into the change. Then add a test to the script: acc_cnt before, acc_cnt after, and read again if they differ. If the pattern stays, look into the drawing at the blocks behind outputs 5 to 8. A binary point that is off by one would give 3.01 dB, and 1.5 is no such number, so I would bet on the first. But I would read again before I bet."
+>
+
+<Plot data={fourAndFour} alt="Level of channels 600 to 648. Four channels lie at minus 81.2 dBFS, the next four at minus 79.7, then four at minus 81.2 again, and so on, with almost no scatter." caption="Simulated: q1 to q4 from one accumulation, q5 to q8 from the next." />
+
+</GutCheck>
+
+The cure in software is the one from the explanation: read `acc_cnt`, then the memories, then `acc_cnt` again. [Module 7](./07-spectrometer.mdx) builds it into a reader. The cure in the drawing is a **double buffer**. Make each memory twice as deep, and let the lowest bit of `acc_cnt` drive the top address bit. Then the FPGA writes one half while you read the other, and you have a whole accumulation time for it. It costs twice the memory, and it still needs the check if your computer can fall behind.
+
+<Limits id="c150-retry-share" />
+
+## Two snapshots, one moment
+
+The I/Q samples of one clock need 256 bits, and a snapshot is at most 128 wide. So CASPER's design has two: one for samples 0 to 3 of each clock and one for samples 4 to 7. In each word the oldest sample is at the top, I before Q, 16 bits each. So the bytes, highest first, are simply in time order, and the decoder is short:
+
+```python
+halves = [np.frombuffer(raw, dtype='>i2').reshape(-1, 4, 2) for raw in (hi, lo)]
+iq = np.concatenate(halves, axis=1).reshape(-1, 2) / 32768      # signed 16 bits, full scale is 1
+x = iq[:, 0] + 1j * iq[:, 1]
+```
+
+CASPER's page on the snapshot block calls its format little-endian. That is how the memory looks from the processor. After `casperfpga` has turned the bytes round, you read big-endian here as well.
+
+Decoding is the easy half. The two memories must also have been filled *at the same time*.
+
+<GutCheck
+  id="c150-gut-two-triggers"
+  title="Four lines that should not be there"
+  ask="One tone at 800 MHz goes in. The spectrum of the samples from the two snapshots shows five strong lines. Is the generator dirty?"
+  call="wrong"
+  callWhy={{
+    believe: "Measure the distances between the lines before you blame the generator. They are 245.76 and 737.28 MHz from the tone.",
+    check: "A second generator would show the same. Ask what in your system repeats 245.76 million times a second.",
+  }}
+  reasons={[
+    "The two snapshots were started at different moments, so samples 4 to 7 of each clock do not belong to samples 0 to 3",
+    {text: "The generator has spurs at multiples of 245.76 MHz", why: "It knows nothing of your fabric clock. That number exists only on the board."},
+    {text: "These are harmonics of the tone", why: "The second harmonic of 800 MHz is at 1600 MHz, and the third folds to 1532.16. The nearest line is at 1537.92, and harmonics do not explain the other three at all."},
+  ]}
+  reason={0}
+  tell="Lines at a distance of the fabric clock from a tone mean that something is wrong inside each clock, again and again. Here the phase jumps twice in every clock, when the samples change from one memory to the other. And only the odd multiples appear, 1 and 3 but not 2, because the pattern is half and half. The real tone has lost 6.6 dB as well. Arm both snapshots, and then give one trigger."
+>
+
+<Plot data={lateSnapshots} alt="Two spectra from 0 to 1966 MHz. With one trigger there is a single line at 800.64 MHz and minus 20.6 dBFS over a floor near minus 84. With two triggers the line at 800.64 is at minus 27.2, and there are four more: at 554.88 and 1046.4 MHz and minus 25.4, and at 63.36 and 1537.92 MHz and minus 33.1." caption="From the simulated board. Each point is the highest of 128 bins." />
+
+</GutCheck>
+
+<Parsons
+  id="c150-both-at-once"
+  title="Both at the same moment"
+  prompt="Read samples 0 to 7 of the same clocks. In this design, both trig inputs come from the field start of the register snapshot_ctrl. hi and lo are the two snapshot objects. Two lines do not belong."
+  lines={[
+    "hi.arm()",
+    "lo.arm()",
+    "fpga.registers.snapshot_ctrl.write(start='pulse')",
+    "raw_hi = hi.read_raw(arm=False, timeout=2)[0]['data']",
+    "raw_lo = lo.read_raw(arm=False, timeout=2)[0]['data']",
+  ]}
+  distractors={[
+    {text: "raw_lo = lo.read_raw(man_trig=True)[0]['data']", why: "That arms this one again and starts it by itself, at another moment than the other."},
+    {text: "time.sleep(66.7e-6)", why: "No need. read_raw waits until the status says that the memory is full."},
+  ]}
+/>
+
+## Check one instrument with the other
+
+You now have two independent views of the same signal. The FPGA made one spectrum with its integers. From the raw samples you can make the other, with NumPy. If they agree, then your decoding, your scale and the FPGA's arithmetic are all right at once. There is hardly a better test for a spectrometer, and it costs one snapshot.
+
+```bash
+cd courses/c150-casper/labs/decode
+python3 compare.py
+```
+
+<GutCheck
+  id="c150-gut-ragged-twin"
+  title="A ragged twin"
+  ask="Python's spectrum from one snapshot has a floor that is 70 times more ragged than the one from the memories. Tone and mean floor agree. Do you accept this as proof that the two agree?"
+  call="believe"
+  callWhy={{
+    check: "What you would check is the last column. How much should 61 spectra scatter?",
+    wrong: "Before you look for a fault, ask how many spectra went into each row.",
+  }}
+  reasons={[
+    "61 spectra scatter by 4.34/√61 = 0.56 dB, and 262,144 by 0.008 dB. Both rows are as smooth as they can be",
+    {text: "A snapshot has fewer bits than the accumulator, so it is noisier", why: "Its 16-bit samples are what the FPGA itself began with. And the mean floor would be higher, not only its scatter."},
+    {text: "Python's filter bank is less accurate", why: "It works in floating point. If anything, it is the better one."},
+  ]}
+  reason={0}
+  tell="Level and scatter are two different things. The level says how much power there is, and the scatter says how long you looked. So compare the means, to a tenth of a decibel, and compare each scatter with its own number of spectra. All four come out right here. What would worry me is a snapshot whose floor is as smooth as the accumulator's: then somebody has compared a file with itself."
+>
+
+```text
+                     channel     tone     floor   scatter   spectra
+q1 to q8               1857    -21.76    -81.18    0.008    262144
+Python, 1 snapshot     1857    -21.74    -81.17    0.576        61
+```
+
+Real output of the lab, for the simulated board. Scatter in dB.
+
+</GutCheck>
+
+On a real board (`python3 compare.py --board 192.168.2.140`), expect a few tenths of a decibel between the two, because the signal itself moves a little between the two looks. A difference of exactly 6.0 dB is the filter bank's factor of two that somebody forgot. One difference we do expect: with *nothing* connected, the floor from the memories should be several decibels too low. That is the accumulator, and [module 7](./07-spectrometer.mdx) explains why.<FieldNote>Write the comparison of raw samples with the finished product on the first day, and keep it. Later, when a spectrum looks odd, it takes a minute to know on which side of the FFT the fault is. Without it, you argue.</FieldNote>
+
+## When a memory is not enough
+
+Two snapshots showed 0.013 % of the signal. To keep *all* of it, the samples have to leave as fast as they arrive:
+
+$$
+8 \times 32\ \text{bits} \times 245.76\ \text{MHz} = 62.9\ \text{Gb/s}
+$$
+
+The chip cannot hold that: all its 1,080 BRAM blocks together, 36,864 bits each, would be full after 0.63 ms. That is what the Ethernet blocks are for. CASPER's library has several, for 1, 10, 40 and 100 Gb/s. Which of them you can use is decided by the board. For the RFSoC 4x2, CASPER's platform file knows one, **`onehundred_gbe`**, on the <Term>QSFP28</Term> connector.
+
+From the drawing it looks like a memory without an address. You hand it 512 bits with `tx_valid`, mark the last word of a packet with `tx_end_of_frame`, and name a destination with `tx_dest_ip` and `tx_dest_port`. It adds all headers. Nothing tells you whether anybody received the packet. So the three rules of this module change a little:
+
+- **Order.** In the 512-bit word, the lowest bytes leave first. If you want the receiver to see the oldest sample first, you have to put it at the *bottom*. In a BRAM it was at the top.
+- **Torn data.** A packet is whole or it is missing. So each needs a number in its first bytes, or you will not notice a missing one.
+- **Proof.** Send a counter before you send samples. A counter has a right answer.
+
+Packets, the receiver and its traps are the subject of [module 8](./08-100gbe.mdx).
+
+<Quiz
+  id="c150-which-way-out"
+  title="Which way out?"
+  questions={[
+    {
+      prompt: "You want to know whether the samples were ever at full scale during the last hour. What do you build?",
+      choices: [
+        {text: "A snapshot, read once a second", why: "It sees 67 µs of each second. Clipping that comes and goes would escape it."},
+        "A flag in the fabric that stays at 1 once it was set, and a register",
+        {text: "An Ethernet block. Record everything, and search afterwards", why: "It would work, and make 28 terabytes an hour to answer a question with one bit."},
+        {text: "A shared BRAM with the last 2048 samples", why: "You would see the last microsecond, and not the last hour."},
+      ],
+      answer: 1,
+      explain: "Let the FPGA look at every sample, and send only the answer. That is what an FPGA is good at. 62.9 Gb/s for an hour is 28 TB.",
+    },
+  ]}
+/>
+
+<Ask id="c150-ask-half-spectrum" />
+
+## The exercise
+
+`starter/decode.py` wants five functions: the words of a memory, eight memories in one spectrum, a spectrum that is never torn, the samples of two snapshots, and the frequency of a channel. The tests use the simulated board. In one of them the network is so slow that about every second pass is torn.
+
+```bash
+make mistakes
+make test
+```
+
+## Check your work
+
+- [ ] `make test` passes with your own `decode.py`.
+- [ ] Show someone the three readings of the same 16 bytes, and let them find the right one without your help.
+- [ ] On a board: the first 16 bytes of `q1`. Are the zeros first?
+- [ ] On a board: the tone in the two rows of `compare.py --board`, within a few tenths of a decibel. Then the floors, with an amplifier or an antenna and with a terminator.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `read()` of a snapshot never returns | No trigger, and no `timeout` | `timeout=2`, then `man_trig=True` |
+| `Returned 0 bytes`, still running, also with `man_trig` | `we` is never high, or the clock stands still | `man_valid=True`. Then `sys_clkcounter` |
+| All values are huge, neighbours differ wildly | Wrong end first | `'>u8'` |
+| Every second value, or every second group, is 0 | Half a word | The width in the `dtype` |
+| A smooth spectrum, tones in the wrong place | Memories joined end to end | `np.stack(..., axis=1)` |
+| Steps in groups of eight, now and then | A torn read | `acc_cnt` before and after |
+| Lines at the clock's frequency from every tone | Two snapshots with two triggers, or samples in the wrong order | One trigger for both. Then the decoder |
+| `RuntimeError: Additional kwargs to snapshot read_raw() will have no effect` | `arm=False` together with `man_trig` or `offset` | Give those to `arm()` |
+
+<details>
+<summary>The exercise and the comparison: <code>labs/decode</code></summary>
+
+<CodeBlock language="python" title="labs/decode/starter/decode.py">{starter}</CodeBlock>
+
+<CodeBlock language="python" title="labs/decode/compare.py">{compare}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- What `casperfpga` hands you is big-endian. The zeros come first.
+- Ask what the largest possible value is. A number above it is a decoding error.
+- Deal the memories out like cards. Test with a tone at an odd place, never at the centre.
+- A spectrum is whole only if `acc_cnt` is the same before and after. Two snapshots belong together only with one trigger.
+- Raw samples and NumPy are your second instrument. Compare means, and judge scatter by the number of spectra.
+
+<Sources
+  from={{}}
+  note={<>CASPER's <a href="https://github.com/casper-astro/mlib_devel">mlib_devel</a>, commit 0b8150e: <code>shared_bram_mask.m</code> (the order of the 32-bit halves), <code>snapshot_init.m</code> and the page on the <a href="https://casper-toolflow.readthedocs.io/en/latest/src/blockdocs/Snapshot.html">snapshot block</a>, <code>onehundred_gbe.py</code>, <code>rfsoc4x2.yaml</code>. <a href="https://github.com/casper-astro/casperfpga">casperfpga</a>, branch py38, commit f083e0b: <code>snap.py</code>, <code>casperfpga.py</code>, <code>transport_katcp.py</code>. The error message was seen by running that version on the simulated board. The names, widths and order of the snapshots and memories come from <code>rfsoc4x2_tut_spec_cx.slx</code> and its <code>.fpg</code> in <a href="https://github.com/casper-astro/tutorials_devel">tutorials_devel</a>, commit d14b793. The size of the chip's memory is from AMD DS889, <i>Zynq UltraScale+ RFSoC Data Sheet: Overview</i>, as in F7 module 1.</>}
+/>

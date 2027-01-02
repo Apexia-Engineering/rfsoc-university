@@ -23,6 +23,8 @@ Take them in order: each builds on the one before.
 
 **How the labs work:** module 2 explains the layout once. In short: edit the files in `rtl/`, run `make test`, and compare with `make solution` when you are done. Labs need the virtual environment from [S1 module 4](../s1-free-sim-tools/04-python-and-cocotb.mdx) to be active.
 
+**How to judge a result:** every module also trains the eye. *Gut checks* show you a waveform, a log or a report, and you decide whether to believe it before you read why. *Left and right limits* say which values are normal, suspicious or impossible. The output in the gut checks is real. `labs/gut-checks` takes the finished designs, makes one mistake in each and runs them, and you can do the same: `make show CASE=latch` prints one case and leaves the broken file in `build/` for you to look at.
+
 **Already know some VHDL?** Do the labs for modules 5, 8, 9 and 13 first. If they are easy, go straight to [module 15](./15-modern-vhdl.mdx) and the capstone.
 
 ## Credits
@@ -30,5 +32,5 @@ Take them in order: each builds on the one before.
 Modules 1 to 14 and 17 adapt *Free Range VHDL* by Bryan Mealy and Fabrizio Tappero (CC BY-SA 3.0) and *FPGAs with VHDL: First Steps* by Helen DeBlumont, used and adapted with her permission. Each page names the chapters it draws on. The examples, labs and exercises are new, and the course updates both books to VHDL-2008, current Vivado and Zynq UltraScale+. Modules 15 and 16 are Apexia additions.
 
 :::note[Status]
-**In review.** Every lesson is written, and CI runs every lab and proves every puzzle answer on each change. If something did not work for you, [report it](https://github.com/Apexia-Engineering/rfsoc-university/issues/new?template=lesson-error.yml) with the message you saw.
+**In review.** Every lesson is written. On each change, CI runs every simulation lab, proves every puzzle answer, and checks that most of the gut checks still show what the tools print. The VUnit summary in module 16 and the LUT and flip-flop counts came from real runs that CI does not repeat. Two things are still open: a run of module 17's Vivado build, and a read-through by an engineer. If something did not work for you, [report it](https://github.com/Apexia-Engineering/rfsoc-university/issues/new?template=lesson-error.yml) with the message you saw.
 :::

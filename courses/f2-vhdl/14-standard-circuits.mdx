@@ -5,6 +5,9 @@ sidebar_position: 14
 description: The circuits every design is built from (registers, counters, shift registers, comparators, decoders, multiplexers, tick generators), each in its standard VHDL form.
 tools: [ghdl]
 image: /img/social/f2.png
+weight: useful
+matters: "Engineers talk and sketch in these blocks. With them in your head you can guess the size of a design before you write it."
+engineer_review: pending
 ---
 
 import CodeBlock from '@theme/CodeBlock';
@@ -12,6 +15,8 @@ import regVhd from '!!raw-loader!./labs/circuits/rtl/reg_en.vhd';
 import cmpVhd from '!!raw-loader!./labs/circuits/rtl/comparator.vhd';
 import decVhd from '!!raw-loader!./labs/circuits/rtl/decoder3to8.vhd';
 import tickVhd from '!!raw-loader!./labs/circuits/rtl/tick_gen.vhd';
+import evTick from '!!raw-loader!./labs/gut-checks/expected/late-tick.txt';
+import evZero from '!!raw-loader!./labs/gut-checks/expected/time-zero.txt';
 
 Module 1's second golden rule was to know what hardware you want before you write it. This module is the vocabulary for that: a small set of circuits that almost every design is made of, each written the standard way. When you sketch a design, sketch it in these blocks; when you read someone else's code, look for them.
 
@@ -37,7 +42,7 @@ Every circuit here is in the lab with a test, and all are written with a generic
 
 <CodeBlock language="vhdl" title="labs/circuits/rtl/tick_gen.vhd">{tickVhd}</CodeBlock>
 
-The answer is: you do not. First Steps explains why at length. The FPGA's clock generators cannot go down to a few hertz; dividing a clock with logic and using the result as a clock means extra clock buffers, extra timing constraints and a new clock domain whose crossings must be handled (F6). A **tick** avoids all of that. It is an ordinary signal, high for one cycle every `DIVIDE` cycles of the fast clock, and slow logic uses it as an enable:
+The answer is: you do not. First Steps explains why at length. The FPGA's clock generators cannot go down to a few hertz; dividing a clock with logic and using the result as a clock means extra clock buffers, extra timing constraints and a new <Term>clock domain</Term> whose crossings must be handled (F6). A **<Term id="tick-enable">tick</Term>** avoids all of that. It is an ordinary signal, high for one cycle every `DIVIDE` cycles of the fast clock, and slow logic uses it as an enable:
 
 ```vhdl
 if rising_edge(clk) then        -- the one fast clock, everywhere
@@ -47,7 +52,7 @@ if rising_edge(clk) then        -- the one fast clock, everywhere
 end if;
 ```
 
-The tick is as accurate as the clock it came from, needs no constraints, and keeps the whole design in one clock domain. The capstone's UART times its bits with the same idea. First Steps calls it a toggle.
+The tick is as accurate as the clock it came from, needs no constraints, and keeps the whole design in one clock domain. The capstone's <Term>UART</Term> times its bits with the same idea. First Steps calls it a toggle. <FieldNote>Look at the range of `count` in the code. It is a free safety net. If the comparison is wrong by one and the count runs past the end of its range, GHDL stops with `bound check failure at tick_gen.vhd:44`. The tempting fix is to widen the range. The error goes away, and the bug stays and can no longer be seen. Treat a message like that as a question and not as an obstacle.</FieldNote>
 
 <NumericAnswer
   id="f2-tick-divide"
@@ -62,6 +67,30 @@ The tick is as accurate as the clock it came from, needs no constraints, and kee
   explain="100,000,000 cycles per second × 0.001 s = 100,000 cycles between ticks."
 />
 
+<GutCheck
+  id="f2-gut-late-tick"
+  title="As regular as a clock"
+  ask="`tick_gen` with `DIVIDE => 100` and a 100 MHz clock. The ticks come at perfectly regular intervals. Would you use them to keep time?"
+  call="wrong"
+  callWhy={{
+    believe: "They are regular. Subtract two neighbours and compare with what was asked for.",
+    check: "One subtraction decides it. How far apart are two ticks, and how far apart should they be?",
+  }}
+  reasons={[
+    {text: "The first tick should come at 1,000 ns and not at 1,015 ns", why: "The start depends on when reset ends. Only the distance between ticks counts."},
+    {text: "1% is close enough", why: "An analog part may be 1% off. A counter is either exact or wrong, and this error adds up with every tick."},
+    "The ticks are 1,010 ns apart, and 100 cycles of 10 ns are 1,000 ns",
+  ]}
+  reason={2}
+  tell="Subtract two times. 1,010 instead of 1,000 is one clock too many, so the counter runs from 0 to 100 and not from 0 to 99: it compares with `DIVIDE` where `DIVIDE - 1` belongs. With `DIVIDE = 100` that is 1%, and you see it at once. With `DIVIDE = 100_000` the same mistake is 10 parts per million. An ordinary crystal may be further off than that, so no measurement on the board will show it. Catch it in simulation, with a small `DIVIDE`, by counting the cycles exactly."
+>
+
+<CodeBlock language="text">{evTick}</CodeBlock>
+
+</GutCheck>
+
+<Limits id="f2-tick-spacing" />
+
 ## Moving data
 
 **The shift register** moves its contents one place per clock, taking a new bit in at one end and passing a bit out at the other. It turns serial data into parallel and back, delays signals, and builds pseudo-random sequences. Adding a **parallel load** lets you start it from a whole word, which is how a UART transmitter turns a byte into bits. That one is this module's exercise.
@@ -75,6 +104,28 @@ The tick is as accurate as the clock it came from, needs no constraints, and kee
 <CodeBlock language="vhdl" title="labs/circuits/rtl/comparator.vhd">{cmpVhd}</CodeBlock>
 
 The comments say why it converts to `unsigned` first: module 6's dictionary-order trap.
+
+<GutCheck
+  id="f2-gut-time-zero"
+  title="Three warnings and a pass"
+  ask="A testbench for the comparator sets its first inputs at 10 ns and then tries 256 values of `a`. This is all it prints. Do you accept the result?"
+  call="believe"
+  callWhy={{
+    check: "Look at the time in the three warnings. What do `a` and `b` hold at that moment?",
+    wrong: "The test's own checks all passed. Look at the time in the three warnings before you blame the design.",
+  }}
+  reasons={[
+    {text: "Warnings never matter in simulation", why: "They do. The same message at 500 ns would mean that an undefined value had reached the comparator in the middle of the test."},
+    "All three warnings are at 0 ns, before the inputs have a value, and none comes after that",
+    {text: "The comparator returned FALSE, which is right", why: "FALSE is only a guess. With undefined inputs there is no right answer."},
+  ]}
+  reason={1}
+  tell="Read the time stamp before you read the text. A metavalue is a value such as U or X that stands for neither 0 nor 1, and at `@0ms` nobody has driven the inputs yet, so the comparisons look at U. Simulations that use `numeric_std` often print a few of these at time zero. They must stop once the inputs have values. One that comes later is serious, and you follow it back to the first signal that went U or X. If you give the testbench's signals starting values, as in module 13, these three go away as well, and the next one is easier to notice."
+>
+
+<CodeBlock language="text">{evZero}</CodeBlock>
+
+</GutCheck>
 
 **The decoder** turns a binary code into one active line, one line per value. Address decoding, register selects and one-hot state machines all use one:
 
@@ -115,6 +166,8 @@ All five circuits are in the lab, with a test each. Four are given. Write the fi
 cd ~/rfsoc-university/courses/f2-vhdl/labs/circuits
 make test
 ```
+
+<Ask id="f2-ask-slow-clock" />
 
 ## What to remember
 

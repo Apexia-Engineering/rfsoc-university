@@ -1,0 +1,344 @@
+---
+title: "Converter specs: SNR, SFDR, ENOB and NSD"
+sidebar_label: "3. Converter specs"
+sidebar_position: 3
+description: Derive the SNR of an ideal converter, read the noise and spur tables of a real Gen 3 RF-ADC, and turn them into the SNR, SINAD and ENOB you should measure.
+weight: core
+matters: These four numbers are how engineers compare converters and how you prove a capture is healthy. Interviewers ask for ENOB because it shows whether you know what the bits are worth.
+engineer_review: pending
+rfsoc_book:
+  chapters: [12]
+  notebooks: [B2]
+  note: The chapter goes through each figure of merit for the RF data converters. Notebook B2 quantizes a signal at several word lengths and plots what rounding does to it.
+image: /img/social/f5.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/adc-specs/work/specs.py';
+import idealAndReal from './figures/ideal-and-real.json';
+
+By the end of this module you can work out what SNR, SINAD and ENOB a Gen 3 RF-ADC should give for any input, from AMD's data sheet alone, and look at a measured number and say whether the converter, the measurement or the arithmetic is at fault. [Module 8 of course 101](../c101-first-light/08-measuring.mdx) shows how to measure these figures. This one is about where they come from and where their limits are.
+
+**You need:** Python 3 with NumPy, and the lab in `labs/adc-specs`. No board.
+
+## The ideal converter
+
+An ideal N-bit converter does one thing wrong: it rounds. Its output moves in steps of one least significant bit, or LSB, and the error it makes is somewhere between −½ and +½ of a step. For a busy signal the error is spread evenly over that range, and the mean square of an even spread of width $\Delta$ is
+
+$$
+\frac{1}{\Delta} \int_{-\Delta/2}^{\Delta/2} e^2 \, de = \frac{\Delta^2}{12}
+$$
+
+That is the power of the <Term>quantization noise</Term>. The largest sine that fits has an amplitude of $2^{N-1}$ steps, so its power is $\left(2^{N-1} \Delta\right)^2 / 2$. The ratio of the two is the best SNR an N-bit converter can have:
+
+$$
+\text{SNR} = \frac{2^{2N-2} \Delta^2 / 2}{\Delta^2 / 12} = \frac{3}{2}\, 2^{2N} \quad\Rightarrow\quad 6.02\,N + 1.76 \text{ dB}
+$$
+
+Each bit is worth 6.02 dB, and the 1.76 dB is $10 \log_{10} 1.5$. For 14 bits that is **86.0 dB**. Remember the number. It is the ceiling for anything 14-bit, and we are about to find out that a real RF-ADC does not come near it.
+
+Try it: set 12 bits, read the SNR, then take one bit away. Then make the sine 60 dB smaller and see what rounding does when the signal is only a few steps high.
+
+<QuantizeExplorer />
+
+## Noise has a width
+
+SNR on its own is an incomplete number, because noise is spread over frequency. The same converter looks better if you look at less of the band. So data sheets give **noise spectral density**, <Term>NSD</Term>: the noise in each hertz, in dBFS/Hz. Converter noise is close to flat from 0 to $f_s/2$, so total noise and density are related by the width:
+
+$$
+\text{noise (dBFS)} = \text{NSD} + 10 \log_{10} \frac{f_s}{2}
+$$
+
+<NumericAnswer
+  id="f5-ideal-nsd"
+  title="The density of an ideal converter"
+  prompt="What is the NSD of an ideal 14-bit converter at 5.0 GSPS, in dBFS/Hz?"
+  answer={-180.0}
+  tolerance={0.1}
+  unit="dBFS/Hz"
+  traps={[
+    {value: -183.0, why: "That spreads the noise over fs. Real samples cover 0 to fs/2, so divide by 2.5 GHz."},
+    {value: -86.0, why: "That is the total noise. Spread it over 2.5 GHz: take off 10 log10(2.5×10⁹) = 94.0 dB."},
+    {value: 7.9, why: "Check the sign: −86.0 − 94.0. Spreading the noise makes each hertz quieter."},
+  ]}
+  explain="The noise is 86.0 dB below a full-scale sine, and 10 log10(2.5×10⁹) = 93.98 dB. −86.04 − 93.98 = −180.0 dBFS/Hz."
+/>
+
+Now the physics. Any source at room temperature delivers <Term>thermal noise</Term> of $kT$, which is **−174 dBm in every hertz**. A Gen 3 RF-ADC reaches full scale at about +1 dBm, so thermal noise is −175 dBFS/Hz. An ideal 14-bit converter at 5 GSPS would be quieter than the cable connected to it. Any claim below −175 dBFS/Hz at the input of this part is not a good result. It is a mistake.
+
+## What AMD's data sheet says
+
+DS926 is AMD's data sheet for the RFSoC. Its table for the parts with dual RF-ADC tiles, such as the XCZU48DR on the RFSoC 4x2 and ZCU208, gives typical noise density of:
+
+- **−154 dBFS/Hz** with a tiny input, which is the converter's own floor;
+- **−151 dBFS/Hz** with a tone at 3.5 GHz, 1 dB below full scale, on a clean external clock;
+- **−147 dBFS/Hz** with the same tone at 5.9 GHz.
+
+So the real floor is 26 dB above the ideal 14-bit one. The noise comes from transistors and the clock, not from rounding.
+
+<Plot data={idealAndReal} alt="Two spectra of the same 3500 MHz tone: an ideal 14-bit converter with its floor near minus 117 dBFS per bin, and a model of a Gen 3 RF-ADC with its floor near minus 87 and harmonics at 670 and 2085 MHz" caption="Simulated. The Gen 3 model uses DS926's typical noise and harmonics. Both are 14-bit." />
+
+That sounds disappointing until you put it in volts. Over 2457.6 MHz the idle noise is −60.1 dBFS, or an rms of **5.7 steps** of the 14-bit converter. From the lowest code to the highest that is some 40 steps, so the bottom five bits never sit still. That is healthy: it is what keeps rounding errors random, and it lets you recover signals smaller than one step by filtering.
+
+<GutCheck
+  id="f5-gut-idle-codes"
+  title="A quiet input that is not quiet"
+  ask="A new board arrives. With a 50 ohm terminator on the input, you capture 16384 raw samples at 4915.2 MSPS and print some statistics in 14-bit counts. Is this converter healthy?"
+  call="believe"
+  callWhy={{wrong: "Turn the spread into dBFS/Hz before you send the board back, and compare it with the data sheet.", check: "You have everything you need: 5.77 counts rms, 8192 counts is full scale, and the band is 2457.6 MHz wide."}}
+  reasons={[
+    "5.8 counts rms is −154 dBFS/Hz over 2457.6 MHz, which is the data sheet's typical idle noise",
+    {text: "The mean is close to zero", why: "That is good, but a dead converter also has a mean of zero. The spread is what shows it is alive and as quiet as it should be."},
+    {text: "The codes stay inside ±30", why: "True of any small signal. The number to compare is the standard deviation."},
+  ]}
+  reason={0}
+  tell="Nobody expects a 14-bit gigasample converter to sit still. The suspicious result is the one that looks perfect: all zeros, or a spread below one count, means the tile never started or the data path is stuck."
+>
+
+```text
+samples 16384   min -21   max 23   mean -0.02   std 5.77
+first twelve: -5 1 -9 4 7 -3 2 1 -2 -5 -12 8
+```
+
+*Simulated with the model RF-ADC from the labs.*
+
+</GutCheck>
+
+<Limits id="f5-idle-counts" />
+
+## From density to SNR, SINAD and ENOB
+
+Look through DS926 and you will not find a row for SNR or for <Term>ENOB</Term>. You have to work them out, and now you can. One condition in the table makes it safe: AMD gives the noise density *averaged across the first Nyquist zone*. So multiplying by the width of that zone, 2.5 GHz at 5.0 GSPS, gives the total noise even if it is not perfectly flat. For the 3.5 GHz tone at −1 dBFS:
+
+$$
+\begin{aligned}
+\text{noise} &= -151 + 10\log_{10}(2.5 \times 10^9) = -57.0 \text{ dBFS} \\
+\text{SNR} &= -1 - (-57.0) = 56.0 \text{ dB}
+\end{aligned}
+$$
+
+The table also gives the second harmonic, −59 dBc, and the third, −71 dBc. Add those to the noise as powers to get <Term>SINAD</Term>:
+
+$$
+\text{SINAD} = -10 \log_{10}\left(10^{-5.60} + 10^{-5.9} + 10^{-7.1}\right) = 54.2 \text{ dB}
+$$
+
+And ENOB turns the ideal formula round: which ideal converter would give this SINAD?
+
+$$
+\text{ENOB} = \frac{54.2 - 1.76}{6.02} = 8.7 \text{ bits}
+$$
+
+One detail belongs in every report. The ideal formula is for a tone at **full scale**, and this tone is 1 dB below it. IEEE 1241 compares the error with full scale, which gives the decibel back: (54.2 + 1 − 1.76) / 6.02 = 8.9 bits. At −1 dBFS the two differ by 0.17 bit, and it is common to skip the correction there, as the tables on this page do. At −20 dBFS they differ by more than three bits. Say which one you used.
+
+Here is the whole range, worked out by the lab from the data sheet's typical values:
+
+| Input, −1 dBFS | Noise density | SNR | SINAD | ENOB |
+| --- | --- | --- | --- | --- |
+| 240 MHz | −154.0 dBFS/Hz | 59.0 dB | 58.9 dB | 9.5 |
+| 1900 MHz | −152.5 | 57.5 dB | 56.6 dB | 9.1 |
+| 2400 MHz | −152.0 | 57.0 dB | 56.0 dB | 9.0 |
+| 3500 MHz | −151.0 | 56.0 dB | 54.2 dB | 8.7 |
+| 4900 MHz | −149.0 | 54.0 dB | 51.8 dB | 8.3 |
+| 5900 MHz | −147.0 | 52.0 dB | 48.5 dB | 7.8 |
+
+A 14-bit RF-ADC that measures 9 effective bits is working correctly. One that measures 13 is not being measured correctly.
+
+<NumericAnswer
+  id="f5-snr-from-nsd"
+  title="Your turn: 4.9 GHz on the internal PLL"
+  prompt="With the sample clock made by the tile's own PLL, the data sheet gives −147 dBFS/Hz at 4.9 GHz, for a tone at −1 dBFS and 5.0 GSPS. What SNR is that over the first Nyquist zone, in dB?"
+  answer={52.02}
+  tolerance={0.1}
+  unit="dB"
+  traps={[
+    {value: 53.02, why: "The tone is at −1 dBFS, not 0. Its level counts."},
+    {value: 49.0, why: "That uses 5.0 GHz of bandwidth. The first zone is half of that."},
+    {value: 146, why: "That is the tone minus the density in one hertz. Multiply the noise up to the full 2.5 GHz first."},
+  ]}
+  explain="−147 + 93.98 = −53.02 dBFS of noise, and −1 − (−53.02) = 52.02 dB. The clean external clock gives 54.0, so at this frequency the PLL costs 2 dB. Module 4 explains why."
+/>
+
+<Limits id="f5-adc-snr" />
+
+### The mistake everyone makes once
+
+<GutCheck
+  id="f5-gut-snr-95"
+  title="A very good converter"
+  ask="A test script reports this for an RF-ADC on a 3500 MHz tone. Would you put it in the report?"
+  call="wrong"
+  callWhy={{believe: "Compare it with the best any 14-bit converter can do: 6.02 × 14 + 1.76.", check: "No need to run anything. One number you already know rules it out."}}
+  reasons={[
+    "It is above 86 dB, the limit for 14 bits: the script compared the tone with the noise in one FFT bin",
+    {text: "The tone should be at 0 dBFS", why: "−1 dBFS is the normal test level, and it would only change the answer by 1 dB."},
+    {text: "The tone is at the wrong frequency", why: "3500 MHz folds to 1415.2 MHz at 4915.2 MSPS. That is right."},
+  ]}
+  reason={0}
+  tell="95 dB from a 14-bit part is impossible over the whole band. The script subtracted the level of one bin from the tone. The same capture has 16384 bins of noise, so the real figure is about 56 dB. Ten-second check: double the FFT length. A real SNR stays put. This one goes up by 3 dB."
+>
+
+```text
+samples 32768 at 4915.2 MSPS, bins 150.0 kHz, Blackman-Harris window
+tone   1415.2 MHz    -1.0 dBFS
+floor                -96.2 dBFS
+SNR                   95.2 dB
+```
+
+*Simulated with the model RF-ADC from the labs.*
+
+</GutCheck>
+
+The floor you see in an FFT is the noise in one <Term>bin</Term>, and a bin is narrow. Its level is the density plus the width of the bin, and the <Term>window</Term> makes the bin a little wider:
+
+$$
+\text{floor per bin} = \text{NSD} + 10 \log_{10} \frac{f_s}{n} + 10 \log_{10} (\text{noise bandwidth of the window, in bins})
+$$
+
+For the capture above: −150.94 + 51.76 + 3.02 = −96.2 dBFS, where the 3.0 dB is the Blackman-Harris window's noise bandwidth of 2.0 bins. This is why a plot with no FFT length on it says nothing about noise. In the explorer, choose the Gen 3 RF-ADC and change the FFT length. The floor moves, and the SNR and the noise density stay where they are.
+
+<FloorExplorer />
+
+<NumericAnswer
+  id="f5-floor-per-bin"
+  title="Where should the floor be?"
+  prompt="Your RF-ADC idles at −154 dBFS/Hz. You take 8192 real samples at 4915.2 MSPS with a Hann window, whose noise bandwidth is 1.5 bins. What floor do you expect, in dBFS per bin?"
+  answer={-94.46}
+  tolerance={0.2}
+  unit="dBFS"
+  traps={[
+    {value: -96.2, why: "That leaves out the window. A Hann window lets in 1.5 bins' worth of noise, 1.76 dB more."},
+    {value: -58.3, why: "That is the noise of the whole band plus the window. Use one bin, 600 kHz."},
+    {value: -97.5, why: "That uses bins of fs/2n. An n-point FFT has bins fs/n apart."},
+  ]}
+  explain="The bins are 4915.2 MHz / 8192 = 600 kHz: 57.78 dB. −154 + 57.78 + 1.76 = −94.46 dBFS per bin. Work this out before you look at a capture, and a wrong scale factor cannot hide."
+/>
+
+<Limits id="f5-adc-nsd" />
+
+## SFDR, and how to read a condition
+
+<Term>SFDR</Term> is the distance from the tone to the biggest unwanted line. DS926 gives 82 dBc typical at 3.5 GHz. Before you quote that, read the words beside it: *excluding second- and third-order harmonic distortion*. The same table gives the second harmonic as −59 dBc. If a customer asks "how far down is the biggest spur?", the honest answer at 3.5 GHz is 59 dB, not 82.
+
+Neither number is a trick. The harmonics are left out because you can plan around them: you know where they fold, so module 6 keeps them out of your band. The 82 dBc is the worst of what is left **in** a well-planned band. But you have to know which question each number answers.<FieldNote>The second harmonic depends on things outside the chip. The data sheet says so itself: the balance between the P and N sides of the input, in the balun, the connector and the board, has a strong effect. A board with a skewed balun can show a poor second harmonic with a perfect RFSoC on it.</FieldNote>
+
+The second condition to watch is the level. Here are three rows of the same table, 3.5 GHz, typical:
+
+| Tone level | SFDR without harmonics | Biggest spur, absolute |
+| --- | --- | --- |
+| −1 dBFS | 82 dBc | −83 dBFS |
+| −10 dBFS | 75 dBc | −85 dBFS |
+| −20 dBFS | 66 dBc | −86 dBFS |
+
+<GutCheck
+  id="f5-gut-sfdr-falls"
+  title="Worse when it should be easier"
+  ask="You turn the input down to be gentle on the converter, and the SFDR gets worse: 82, 75, then 66 dBc. Do you believe the table?"
+  call="believe"
+  callWhy={{wrong: "Work out where the biggest spur is in dBFS at each level, instead of comparing it with a tone that is moving.", check: "The check is one subtraction per row: tone level minus SFDR."}}
+  reasons={[
+    "The spur itself hardly moves, −83 to −86 dBFS. The tone fell, so the distance between them fell",
+    {text: "Converters are less linear at low levels", why: "The opposite holds here: the harmonics do fall with level. What stays is a spur that does not come from the signal."},
+    {text: "The noise floor hides the spurs", why: "Then the result would depend on the FFT length. These spurs stand clear of the noise."},
+  ]}
+  reason={0}
+  tell="Whenever a dBc figure surprises you, convert it to dBFS. A spur at a fixed dBFS level belongs to the converter and not to your signal. Here it is mostly offset interleaving, which module 5 explains."
+>
+
+```text
+tone  -1 dBFS   SFDR 82 dBc
+tone -10 dBFS   SFDR 75 dBc
+tone -20 dBFS   SFDR 66 dBc
+```
+
+</GutCheck>
+
+<Quiz
+  id="f5-reading-specs"
+  title="Read the small print"
+  questions={[
+    {
+      prompt: "A colleague quotes the RF-ADC's SFDR as 82 dB at 3.5 GHz and plans a band in which the second harmonic lands. What should you tell them?",
+      choices: [
+        {text: "Nothing, 82 dB covers all spurs", why: "The data sheet's SFDR row leaves out the second and third harmonics, and says so."},
+        "The second harmonic is not in that number. Expect a line at about −59 dBc in the band, or move the plan",
+        {text: "Use the minimum column instead, 74 dBc", why: "Good habit, but the minimum column leaves out the harmonics as well."},
+      ],
+      answer: 1,
+      explain: "The condition is part of the specification. A number without its conditions is a rumour.",
+    },
+    {
+      prompt: "Which column of a data sheet do you design to?",
+      choices: [
+        {text: "Typical", why: "Typical is measured at nominal supply and a 40 °C junction. Your part, on a hot day, may be worse."},
+        "The guaranteed column, minimum or maximum, where there is one. Where there is only a typical value, add your own margin and measure",
+        {text: "The best of the two", why: "That is how a design meets its specification on one bench and nowhere else."},
+      ],
+      answer: 1,
+      explain: "For the 3.5 GHz noise density on the internal PLL, typical is −149 and the guaranteed limit is −146 dBFS/Hz. That is 3 dB of SNR you must not promise.",
+    },
+  ]}
+/>
+
+## The lab: predict, then measure
+
+`labs/adc-specs/work/specs.py` has four functions for you to write: noise in a bandwidth, SNR, SINAD and ENOB. Each is a line or two. Then it predicts the table above from DS926 and measures a model RF-ADC against it.
+
+```bash
+cd courses/f5-rf-sampling/labs/adc-specs
+make test                            # until all seven pass
+python3 work/specs.py --measure
+```
+
+With the functions written, the right-hand columns come from sampling a simulated tone with noise, jitter and harmonics, and measuring it from its FFT. They know nothing of the formulas on the left:
+
+```text
+Gen 3 dual RF-ADC tile, 5.0 GSPS, tone at -1 dBFS, external sample clock
+   f in      NSD       SNR   SINAD    ENOB   |  model: SNR   SINAD    ENOB
+  240 MHz  -154.0    59.0    58.9    9.50   |          59.0    58.9    9.49
+ 1900 MHz  -152.5    57.5    56.6    9.12   |          57.9    57.0    9.17
+ 2400 MHz  -152.0    57.0    56.0    9.01   |          57.3    56.2    9.05
+ 3500 MHz  -151.0    56.0    54.2    8.70   |          56.0    54.1    8.70
+ 4900 MHz  -149.0    54.0    51.8    8.31   |          54.3    52.0    8.34
+ 5900 MHz  -147.0    52.0    48.5    7.76   |          53.2    49.0    7.84
+```
+
+The model has two noise settings only: −154 dBFS/Hz of its own, and 51 fs of clock jitter. Two numbers follow the data sheet within half a dB up to 4.9 GHz. At 5.9 GHz the real part is 1.2 dB worse than the model, so something else is joining in up there. That is what a good model is for: it fits where it should, and where it does not fit it tells you something.
+
+<Ask id="f5-ask-enob" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/adc-specs`.
+- [ ] You can go from any NSD to an SNR in your head, to within a dB. Learn that 10 log10 of 2.5 GHz is 94 dB.
+- [ ] You can say what FFT floor to expect before you take a capture.
+- [ ] You can name the two conditions that change an SFDR figure most: what it leaves out, and the tone's level.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `NotImplementedError: noise_dbfs` | The starter functions are still empty | Write them in `work/specs.py`; the docstrings say what each returns |
+| `test_sinad_adds_powers_not_decibels` fails | Decibels were added or averaged | Convert each to a power ratio, add, convert the sum back |
+| SNR is 3 dB too low everywhere | Bandwidth of `fs` instead of `fs/2` | The noise of real samples fills 0 to `fs/2` |
+| A measured SNR on your own data changes with FFT length | The floor of one bin was used as the noise | Sum the noise over all bins, as `rfs.py` does |
+
+<details>
+<summary>The starter: <code>labs/adc-specs/work/specs.py</code></summary>
+
+<CodeBlock language="python" title="labs/adc-specs/work/specs.py">{starter}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- An ideal N-bit converter gives 6.02 N + 1.76 dB. 14 bits is 86 dB, and no measurement over the full band can beat it.
+- A Gen 3 RF-ADC idles at −154 dBFS/Hz, or about 6 counts rms. Expect 52 to 59 dB of SNR and 7.8 to 9.5 effective bits, falling with frequency.
+- Thermal noise at −174 dBm/Hz is the hard floor. Here that is −175 dBFS/Hz.
+- The floor in an FFT is the noise in one bin. Without the FFT length it means nothing.
+- AMD's SFDR leaves out the second and third harmonics. Read the conditions before you quote a number.
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc/RF-ADC-Performance-Characteristics">DS926, RF-ADC performance characteristics</a>, the table for the dual RF-ADC tiles of ZU4xDR devices: NSD, SFDR, HD2, HD3 at 5.0 GSPS, AutoCal, DSA at 0 dB, and its notes on test conditions. DS926, RF-ADC electrical characteristics (full scale). IEEE Std 1241-2010 for the definitions of SNR, SINAD, SFDR and ENOB. W. Kester, <a href="https://www.analog.com/media/en/training-seminars/tutorials/MT-001.pdf">MT-001</a>, Analog Devices, for another derivation of 6.02 N + 1.76, and <a href="https://www.analog.com/media/en/training-seminars/tutorials/MT-003.pdf">MT-003</a> for the correction of ENOB below full scale. SNR, SINAD and ENOB in the table are computed here from DS926's typical values, not quoted from it.</>}
+/>

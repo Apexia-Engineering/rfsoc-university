@@ -1,0 +1,339 @@
+---
+title: "Full-rate capture to DDR"
+sidebar_label: "4. Capture to DDR"
+sidebar_position: 4
+description: Work out whether a full-rate stream fits the memory on a ZCU208, a ZCU216 or an RFSoC 4x2, size the FIFO in front of it, capture bursts on the chip when it does not, and check that what you captured is what the converter sent.
+tools: [python, iverilog]
+weight: useful
+matters: An ADC cannot wait, and a memory sometimes must. Every capture design is an answer to that, and the wrong answer loses samples without telling you.
+board_check: pending
+engineer_review: pending
+image: /img/social/c230.png
+---
+
+import fifoPlot from './figures/m04-fifo.json';
+import repeatPlot from './figures/m04-repeat.json';
+import pingpong from './exercises/pingpong.wave.json';
+
+By the end of this lesson you can say, with a page of arithmetic, whether a stream fits the memory on your board, how deep the FIFO in front of it must be, and how long you can record. You can also run three checks on a capture that catch most of the ways it can lie.
+
+**You need:** [lesson 1](./01-ssr-at-gsps.mdx), and the modules on DMA and DDR memory of [F7](../f7-building-blocks/index.md). The planner runs on a laptop. The one section on a real board is marked.
+
+## Two rates that must fit
+
+The input side is simple. One RF-ADC at 4915.2 MSPS, 16 bits a sample:
+
+$$
+4915.2 \times 10^6 \times 16 = 78.64 \text{ Gb/s} = 9.83 \text{ GB/s}
+$$
+
+The same stream after the converter's mixer and decimate-by-2 is 2457.6 MSPS of I and Q, twice 16 bits each, and that is again 78.64 Gb/s. We will call it **one full band**. Remember the number. It decides everything in the rest of this course.
+
+The memory side needs the board's guide. The programmable logic has its own <Term>DDR</Term> memory on all three boards, separate from the processor's:
+
+| Board | Interfaces | Width | Speed | Raw rate | Size |
+| --- | --- | --- | --- | --- | --- |
+| RFSoC 4x2 | 1 | 64 bits | 2400 MT/s | 153.6 Gb/s | 4 GB |
+| ZCU208 | 2 | 32 bits each | 2666 MT/s | 85.3 Gb/s each, 170.7 together | 4 GB each |
+| ZCU216 | 2 | 32 bits each | 2666 MT/s | 85.3 Gb/s each, 170.7 together | 4 GB each |
+
+MT/s counts transfers, two per clock. The raw rate is width times transfers.<FieldNote>Trust parts more than summaries. The feature lists of both AMD guides give 2 GB for each interface. The detailed sections give 4 GB, built from four 8 Gb chips, and 4 × 8 Gb is 4 GB. On the 4x2, Real Digital's manual gives 4 GB, while PYNQ's base overlay sets up the controller for parts twice as large. Before you rely on the upper half, write a different value to address 0 and to the 4 GB mark, and read both back.</FieldNote>
+
+Nobody gets the raw rate. The memory must be **refreshed**, the controller reads once every microsecond to keep its timing even if you only write, and rows must be opened and closed. AMD's memory guide measures its controller with long streams:
+
+| Traffic | Efficiency, DDR4 with x8 parts |
+| --- | --- |
+| Sequential read | 94 % |
+| Sequential write | 89 % |
+| 64 reads, then 64 writes, repeated | 90 % |
+| Random addresses, reads and writes mixed | 24 % |
+
+Read the last line twice. The same memory can give you 150 Gb/s or 40, and the only difference is the order of the addresses. A capture engine writes one long sequential stream, so plan with 89 %. The 4x2 uses x16 parts, which have half as many bank groups, and AMD advises against them for the highest efficiency. Measure before you go near the limit there.
+
+## Does it fit?
+
+The lab's planner does the sums:
+
+```bash
+cd courses/c230-wideband-datapaths/labs/bandwidth-planner
+python3 planner.py --board rfsoc4x2 --streams 1
+```
+
+```text
+RFSoC 4x2: 1 x 4915.2 MSPS real, 16 bits
+  samples       78.64 Gb/s = 9.830 GB/s
+
+  DDR4         153.60 Gb/s raw, 136.70 practical (1 x 64 bits at 2400 MT/s)
+             fits; needs 51.2% of raw
+             a full memory holds 437 ms; all the UltraRAM 300 us
+```
+
+One band fits the 4x2 with room to spare. Two do not: $2 \times 78.64 = 157.3$ Gb/s is more than the bus can carry even if it never paused. Packed to 12 bits a sample they need 118 Gb/s, and that fits. A Gen 3 ADC gives 14 bits, so packing to 14 loses nothing. Two streams at 14 bits need 137.6 Gb/s, which is just over the practical limit.
+
+<NumericAnswer
+  id="c230-ddr-one-if"
+  title="One band, one interface"
+  prompt="On a ZCU208 you write one full band, 78.64 Gb/s, to the first of its two DDR4 interfaces. What efficiency would that interface need, in percent of its raw 85.33 Gb/s?"
+  answer={92.2}
+  tolerance={0.2}
+  unit="%"
+  traps={[
+    {value: 46.1, why: "That divides by both interfaces together. The stream goes to one of them."},
+    {value: 51.2, why: "That is the 4x2, with its 64-bit bus."},
+    {value: 108.5, why: "Turn the division over: what you need divided by what there is."},
+  ]}
+  explain="78.64 / 85.33 = 92.2 %. AMD measures 89 % for sequential writes, so this does not fit, by a little. It is the worst kind of misfit: it works in a short test and loses samples in a long one. Send alternate blocks to the two interfaces, or pack the samples to 14 bits."
+/>
+
+This one surprises people who move from a 4x2 to the more expensive board. The ZCU208 has more memory bandwidth in total, but it comes in two halves, and one stream does not fit into one half.
+
+<Limits id="c230-ddr-write" />
+
+<GutCheck
+  id="c230-gut-ddr-eff"
+  title="A very fast memory"
+  call="wrong"
+  callWhy={{
+    believe: "97.8 % leaves 2.2 % for everything else. Refresh alone takes about 4.5 %.",
+    check: "You can go further without the board: refresh is 350 ns in every 7.8 µs, so nothing that lasts a quarter of a second can beat 95.5 %.",
+  }}
+  reasons={[
+    {text: "A well-tuned design with long bursts can reach this", why: "Long bursts remove the cost of opening rows. They do not remove refresh, which the chips need to keep their contents."},
+    "The time is too short: the counter stopped when the last beat entered the FIFO, or it runs on another clock than the one used in the sum",
+    {text: "The memory runs faster than 2400 MT/s", why: "The memory controller's clock sets the speed exactly, and the board runs it at 2400. It does not run a few percent fast."},
+    {text: "AMD's figure of 89 % is out of date", why: "It may be beaten a little. The refresh time comes from the DRAM standard and applies to every controller."},
+  ]}
+  reason={1}
+  tell="Every memory has a tax it cannot avoid. For 8 Gb parts it is tRFC over tREFI, 350 ns / 7.8 µs, or 4.5 %. So above 95 % I stop looking at the memory and look at the stopwatch. Which clock counts, when does it start, and when does it stop?"
+>
+
+```text
+RFSoC 4x2, PL DDR4, sequential write test
+
+bytes written        4294967296
+clocks               68616960
+clock                300.000 MHz
+rate                 18.778 GB/s
+efficiency           97.8 % of 19.200 GB/s
+```
+
+(An example of a report such a test might print. The sums in it are right.)
+
+</GutCheck>
+
+## The FIFO that hides the pauses
+
+Averages are not enough. During a refresh the memory takes nothing for about a third of a microsecond, and the ADC keeps going. Something must hold those samples: a <Term>FIFO</Term>. Its depth follows from the longest pause:
+
+$$
+\text{depth} \ge R_\text{in} \times t_\text{pause}, \qquad t_\text{recover} = \frac{\text{depth used}}{R_\text{memory} - R_\text{in}}
+$$
+
+For one band and a 350 ns refresh: $9.83 \text{ bytes/ns} \times 350 = 3.4$ kB, or 54 beats of 512 bits. The lab simulates the whole thing, with the periodic reads added:
+
+<Plot data={fifoPlot} alt="FIFO level against time: short spikes of 3.6 kilobytes every 7.8 microseconds for one band, larger ones that take longer to drain at 130 Gb/s" caption="Data waiting in the FIFO in front of a 4x2's DDR4. Simulated with the lab's model of refresh and periodic reads, not measured." />
+
+<GutCheck
+  id="c230-gut-fifo-spikes"
+  title="Spikes in the FIFO level"
+  call="believe"
+  callWhy={{
+    wrong: "Nothing overflows: 58 beats out of 512. What would the plot look like if the memory could not keep up?",
+    check: "Divide two numbers from the plot: the height of a spike by the input rate gives the length of the pause. 3.7 kB at 9.83 bytes per ns is 370 ns, close to what a refresh takes.",
+  }}
+  reasons={[
+    {text: "Another master is stealing bandwidth from the memory", why: "Other traffic is rarely this regular. Every 7.8 µs is the refresh interval of DDR4."},
+    "The large spikes come every 7.8 µs and drain at once: that is refresh, and the FIFO is doing its job",
+    {text: "The ADC sends its data in bursts", why: "A converter's stream is perfectly even. If it were not, you would have a clocking fault."},
+    {text: "The FIFO is too shallow", why: "It is filled to 11 %. A FIFO is too shallow when its peak comes near its depth."},
+  ]}
+  reason={1}
+  tell="Healthy looks like this: a flat line near zero, and short spikes of the same few heights that fall back before the next. The small ones are the controller's periodic reads. What would worry me is a baseline that climbs between the spikes. That means the average does not fit, and then no depth is enough. It only decides how long you wait for the overflow."
+>
+
+```text
+FIFO level in front of the memory, one full band, FIFO of 512 beats
+
+small peaks          10 beats, every 1 us
+large peaks          58 beats, every 7.8 us
+back to zero after   0.4 us
+```
+
+(From the lab's model, `python3 fifo.py`.)
+
+</GutCheck>
+
+<NumericAnswer
+  id="c230-fifo-depth"
+  title="A longer pause"
+  prompt="Somebody else's read burst holds the memory for 2 µs. One full band keeps arriving at 9.83 GB/s. How many 64-byte beats pile up?"
+  answer={307}
+  tolerance={2}
+  unit="beats"
+  traps={[
+    {value: 19661, why: "That is bytes. Divide by 64 for beats."},
+    {value: 54, why: "That is a refresh of 350 ns. This pause is 2 µs."},
+    {value: 2458, why: "That counts 64 bits per beat. A beat of a 512-bit bus is 64 bytes."},
+  ]}
+  explain="9.83 bytes/ns × 2000 ns = 19,661 bytes = 307 beats. A 512-deep FIFO survives it, but only if it was nearly empty when the pause began, so the drain between two pauses matters as much as the depth."
+/>
+
+Put the FIFO in <Term>BRAM</Term>: 512 beats of 512 bits fill 8 blocks of 36 Kb. Then give it a **sticky overflow flag**: one bit that goes high when a beat is refused and stays high until software clears it. Without it you will never know.
+
+Behind the FIFO, an AXI master writes bursts. Make them long. An AXI burst may not cross a 4 KB boundary, which on a 512-bit bus is 64 beats, and 64 beats is long enough for the controller to run near its best. Let several bursts be outstanding at once, or the bus idles while each one is acknowledged.
+
+## When it does not fit: bursts on the chip
+
+Eight ADCs of a ZCU208 make 629 Gb/s. No DDR4 on any of these boards comes close. On-chip memory does, for a short time. The XCZU48DR and XCZU49DR have 80 blocks of <Term>UltraRAM</Term>, each 4096 words of 72 bits, or 36,864 bytes.
+
+A stream of 12 samples is 192 bits wide, so three UltraRAMs side by side take one word per clock. They hold $4096 \times 12 = 49{,}152$ samples, and that is 10 µs at 4915.2 MSPS.
+
+<NumericAnswer
+  id="c230-uram-time"
+  title="A burst on eight channels"
+  prompt="You spend 72 UltraRAMs on a ZCU208 to capture all 8 ADCs at 4915.2 MSPS, 3 blocks wide as above. How long is the burst, in µs?"
+  answer={30}
+  tolerance={0.1}
+  unit="µs"
+  traps={[
+    {value: 240, why: "That is the total for one channel. Eight channels share the blocks."},
+    {value: 33.75, why: "That divides all the bits by the data rate. Each row of three blocks has 216 bits and your word has 192, so a ninth of the memory stays empty."},
+    {value: 10, why: "That is one group of three blocks per channel. With 72 blocks each channel gets three groups."},
+  ]}
+  explain="72 / 8 = 9 blocks per channel, or 3 groups of 3. Each group holds 10 µs, so 30 µs. Packing 13.5 samples into 216 bits would recover the last ninth, and is rarely worth the trouble."
+/>
+
+The pattern is the same as in an oscilloscope: write at full rate into fast memory, stop, and read out slowly. What you give up is the time between bursts, and [lesson 3](./03-wideband-ffts.mdx) puts a price on that.
+
+## Two buffers that take turns
+
+To record without a gap, let the converter fill one buffer while something else empties the other. This is the **<Term>ping-pong buffer</Term>**, and it has one rule: the reader must finish before the writer comes back. If a buffer holds $B$ bytes, the reader has $B / R_\text{in}$ seconds for everything, including starting late.
+
+<WaveDraw puzzle={pingpong} />
+
+<Quiz
+  id="c230-pingpong-quiz"
+  title="Bigger buffers"
+  questions={[
+    {
+      prompt: "A ping-pong design overruns about once a minute. The reader needs 0.9 ms on average for each buffer, and a buffer fills in 1.0 ms. Will buffers of twice the size help?",
+      choices: [
+        "Yes: the average fits, so the overruns come from the odd late reader, and a longer buffer gives it more slack",
+        {text: "No: the reader is too slow", why: "On average it is fast enough, 0.9 against 1.0. If it were too slow, it would overrun within milliseconds, not once a minute."},
+        {text: "Yes, and they would also help if the reader needed 1.1 ms", why: "Then the average does not fit. Larger buffers would need 2.2 ms against 2.0, and fail just as surely, a little later."},
+      ],
+      answer: 0,
+      explain: "Buffers absorb variation. They cannot absorb a wrong average. Work out first which of the two you have: overruns that are rare and random, or overruns that are regular.",
+    },
+    {
+      prompt: "What should the writer do when the other buffer is still being read?",
+      choices: [
+        {text: "Wait", why: "It cannot. The converter sends the next word in the next clock."},
+        "Carry on by a rule you chose, such as dropping whole buffers, and record that it happened",
+        {text: "Overwrite the buffer and say nothing", why: "The reader then gets a mixture of two times. It is the hardest kind of corruption to see, because each half looks right."},
+      ],
+      answer: 1,
+      explain: "Losing data is sometimes unavoidable. Losing it silently never is. Drop a whole buffer, count it, and number the buffers, so that whoever reads the data later can see the hole.",
+    },
+  ]}
+/>
+
+## Never trust a capture you have not checked
+
+Three faults are so common that you should test for them every time. `capture_check.py` looks for exact repeats, for lanes that never change and for samples at full scale. With a counter as the test pattern, it also finds holes.
+
+<GutCheck
+  id="c230-gut-repeat"
+  title="A noise floor with holes in it"
+  call="wrong"
+  callWhy={{
+    believe: "Noise fills every bin. In capture B seven bins of every eight hold nothing at all.",
+    check: "You can already say what it is. Exactly every eighth bin means the capture repeats eight times.",
+  }}
+  reasons={[
+    {text: "Capture B has a better noise floor", why: "It has no noise floor at all in seven bins of eight. No amplifier and no converter can do that."},
+    {text: "The FFT is scaled wrongly", why: "A wrong scale moves every bin by the same number of dB."},
+    "Capture B is one block of 8192 samples, read eight times: a signal that repeats exactly has power only at multiples of its repeat rate",
+    {text: "A window was applied to B and not to A", why: "A window widens peaks and fills the gaps between them. It never empties bins."},
+  ]}
+  reason={2}
+  tell="Real noise never repeats. If two stretches of a capture are identical to the last bit, the same memory was read twice: the address did not advance, or the cache gave you old data. It is nasty because a short FFT of it looks perfect. Compare the first 512 samples with the rest, every time."
+>
+
+<Plot data={repeatPlot} alt="Two sets of points over 81 FFT bins. Capture A is scattered around −100 dBFS in every bin. Capture B has points about 9 dB higher in every eighth bin and nothing in the bins between" caption="Part of a 65,536-point FFT of two captures of the same tone and noise, no window. Points at the bottom are zero to within rounding. Simulated." />
+
+</GutCheck>
+
+```bash
+python3 capture_check.py --demo repeat
+python3 capture_check.py --demo counter
+```
+
+```text
+65536 samples
+  repeats exactly every 8192 samples: the same buffer was read more than once
+  every lane moves
+  nothing at full scale
+65536 samples
+  1 hole(s) in the counter: 4096 samples missing at 40000
+```
+
+The counter is the strongest test there is. Put a multiplexer after the converter, and feed the capture path a counter that goes up by one for every sample instead of ADC data. A spectrum hides a hole. A counter shows its position and its length, and the length tells you what broke: 4096 samples of 16 bits is 8 kB, two AXI bursts. It has one blind spot. A 16-bit counter wraps after 65,536 samples, so a hole of exactly that length, or of a multiple, leaves no trace. Lost blocks often are powers of two, so count words in 32 bits if you can.
+
+<Parsons
+  id="c230-capture-order"
+  prompt="Put the steps of bringing up a new capture design in order."
+  lines={[
+    "wait for the memory controller's calibration-done signal",
+    "feed the capture path with a counter instead of the ADC",
+    "capture, and check that the counter never skips",
+    "repeat with the longest capture, and read the overflow flag",
+    "switch the input to the ADC, with a tone you know",
+    "check for repeats, stuck lanes and full scale, then look at the spectrum",
+  ]}
+  swappable={[[0, 1]]}
+  distractors={[
+    {text: "raise the level until the tone looks strong", why: "A strong tone in a spectrum proves very little about the capture path. Prove the path with a counter first."},
+  ]}
+/>
+
+## Measure it on your board
+
+These steps are written from AMD's memory guide and have not yet been run on a board.
+
+1. Build a design with the DDR4 controller, a traffic source that writes a counter, and two counters on the **controller's own clock**: one for clocks, one for beats that the memory accepted (`WVALID` and `WREADY` both high).
+2. Write at least 100 ms without a break, so that refresh and periodic reads are all in the average.
+3. Divide. Beats by clocks is the efficiency directly, when the AXI bus has the controller's full width: 512 bits at 300 MHz on the 4x2 is exactly the raw rate.
+4. Compare with 89 %. Then start a reader at the same time, which is what your real system will do, and measure again.
+
+The second number is the one to design with.
+
+## Check your work
+
+- [ ] The planner says what you expected for your board, and you can repeat its sums by hand.
+- [ ] You can explain why two bands fit the 4x2's memory at 12 bits and not at 16.
+- [ ] You know where the overflow flag of your design is, and that somebody reads it.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Short captures are perfect, long ones have holes | The average does not fit, or the FIFO only just covers one pause | Look at the FIFO's baseline: climbing means the average, flat means the depth |
+| Holes of exactly 4 KB or a multiple | Whole AXI bursts were dropped, or written to the wrong address | Check the address counter and the response channel |
+| The same data twice | The address did not advance, or the processor read its cache | Write a counter, and invalidate the cache before reading |
+| Full rate works until the processor reads | Reads and writes now share one memory | Measure with both running; give the FIFO more depth or the reader less |
+
+<Ask id="c230-ask-ddr" />
+
+## What to remember
+
+- One full band is 78.64 Gb/s, whether as 4915.2 MSPS real or 2457.6 MSPS of I and Q.
+- Plan for 89 % of the raw rate with sequential writes. Above 95 % the measurement is wrong.
+- A FIFO covers pauses. It cannot fix an average that does not fit.
+- The ZCU208 and ZCU216 have two narrow memories, not one wide one.
+- Prove the path with a counter, and make every loss set a flag that stays set.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1410 and UG1390, <i>ZCU208</i> and <i>ZCU216 Evaluation Board User Guides</i> (PL DDR4 interfaces). Real Digital, <i>RFSoC 4x2 Reference Manual</i>, revision A6 (memories), and the base overlay in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (its DDR4 controller settings). AMD DS926 (DDR4 rates by speed grade). AMD PG150, <i>UltraScale Architecture-Based FPGAs Memory IP</i> (efficiency, periodic reads, bank groups). JEDEC JESD79-4, <i>DDR4 SDRAM</i> (tRFC and tREFI). Arm IHI 0022, <i>AMBA AXI Protocol Specification</i> (the 4 KB rule).</>}
+/>

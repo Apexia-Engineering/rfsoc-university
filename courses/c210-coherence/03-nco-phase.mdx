@@ -1,0 +1,312 @@
+---
+title: "Per-channel NCO phase control"
+sidebar_label: "3. NCO phase"
+sidebar_position: 3
+description: Set each channel's NCO phase to a thousandth of a degree, apply the settings to every channel on one event, recognize a missed SYSREF edge by its angle, and know what the QMC block can and cannot do for a channel.
+tools: [python, ghdl, iverilog, cocotb, pynq]
+weight: useful
+matters: The NCO phase is the one alignment knob that is already built into every RFSoC channel and costs no logic, and a badly synchronized reset is the classic reason for channels that change after every restart.
+board_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [7, 9]
+  note: Quadrature modulation and complex exponentials, and the mixers inside the RF-ADC.
+image: /img/social/c210.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import runs from './figures/runs.json';
+import armFire from './exercises/arm-fire.wave.json';
+import ncoVhd from '!!raw-loader!./labs/nco-sync/rtl/nco_ch.vhd';
+import ncoSv from '!!raw-loader!./labs/nco-sync/rtl/nco_ch.sv';
+
+By the end of this module you can turn the phase of any channel by a chosen angle with its own <Term>NCO</Term>, change all channels at one instant, and prove that it happened. When a receiver comes up with a different phase after a restart, you can tell from the angle alone which counter slipped.
+
+**You need:** Python 3 and the simulators from [S1](../s1-free-sim-tools/index.md). The lab is in `labs/nco-sync`. MTS and SYSREF are explained in [course 201](../c201-multi-tile-sync/index.md).
+
+## What an NCO phase can do, and what it cannot
+
+The digital mixer in each RF-ADC multiplies the samples by $e^{j(2\pi f_\text{NCO} t + \theta)}$. The offset $\theta$ is a setting of its own, and it simply turns every output sample by that angle. Every frequency in the band is turned by the **same** angle.
+
+So an NCO phase repairs a constant phase completely, for free. It repairs a delay at one frequency only.
+
+<NumericAnswer
+  id="c210-nco-edge"
+  title="A delay hidden under a phase"
+  prompt="A channel is 300 ps late. You set its NCO phase so that the error at 2000 MHz is zero. How large is the error at 2200 MHz, in degrees? Give its size."
+  answer={21.6}
+  tolerance={0.1}
+  unit="degrees"
+  traps={[
+    {value: 216, why: "That is the whole phase of 300 ps at 2000 MHz, which the NCO phase has removed. What is left grows with the distance from 2000 MHz."},
+    {value: 237.6, why: "That is 300 ps at 2200 MHz with no correction at all."},
+  ]}
+  explain="360 × 200 MHz × 300 ps = 21.6 degrees at 200 MHz from the centre, with one sign at the top of the band and the other at the bottom. For a signal 2 MHz wide the error at its edges would be 0.1 degrees and you could stop here."
+/>
+
+That gives a rule of thumb you can work out for any design: after a correction at the centre, the error at the edge of a band of width $B$ is $180 \times B \times \tau$ degrees. With narrow signals, the NCO is all you need. With wide ones, you also need [module 4](./04-fractional-delay.mdx).
+
+## The numbers in the register
+
+The phase offset is an 18-bit signed number that covers −180 to +180 degrees. One step is $180/2^{17} = 0.00137$ degrees, far finer than anything else in the receiver. AMD's driver converts your degrees with a C cast, which cuts and does not round:
+
+```bash
+cd courses/c210-coherence/labs/nco-sync
+python3 nco_words.py 41.0
+```
+
+```text
+41.0 deg -> word 29855 (0x0749f) -> 40.99960 deg, step 0.001373 deg
+```
+
+### Get the sign right once
+
+You measured a channel at +41 degrees against channel 0. You want to take 41 degrees away, so you set its `PhaseOffset` to −41. Is that the right sign on your board? Do not argue about it, measure it: add +10 degrees to one channel, and see whether your reading goes up or down by 10.
+
+There is one case where the sign really surprises people. In an **even** Nyquist zone the sampled signal is a mirror image. A tone at $f$ between $f_s/2$ and $f_s$ appears at $f_s - f$, and a phase of $+\varphi$ at the connector becomes $-\varphi$ in the samples:
+
+$$
+\cos(2\pi f t + \varphi)\Big|_{t = n/f_s} = \cos\!\left(2\pi (f_s - f)\frac{n}{f_s} - \varphi\right)
+$$
+
+The 2000 MHz band of this course lies in the first zone of a ZCU208 at 4915.2 MSPS, and in the **second** zone of a ZCU216 at 2457.6 MSPS. A longer cable makes the phase fall on the first board and rise on the second. As long as you measure in the samples and correct in the samples, the sign takes care of itself. It bites when you predict a correction from a cable length.
+
+<Quiz
+  id="c210-zone-sign"
+  title="Second zone"
+  questions={[
+    {
+      prompt: "ZCU216, 2457.6 MSPS, a tone at 2000 MHz. You add 1 mm of cable (4.3 ps) in front of one channel. What does the phase of that channel do in the captured samples?",
+      choices: [
+        {text: "It falls by 3.1 degrees", why: "That is what happens at the connector, and in the samples of an ADC that works in its first zone."},
+        "It rises by 3.1 degrees",
+        {text: "It rises by 0.7 degrees, because the tone is at 457.6 MHz after sampling", why: "The delay acts on the 2000 MHz signal before it is sampled. 4.3 ps at 2000 MHz is 3.1 degrees, wherever the tone ends up."},
+      ],
+      answer: 1,
+      explain: "The size is set by the RF frequency, and the sign is flipped by the even Nyquist zone. A delay inside the fabric, after sampling, acts at the low frequency instead. That difference matters in module 4.",
+    },
+  ]}
+/>
+
+## Changing every channel at one instant
+
+Suppose you have new phases for eight channels. A processor writes them one after another over AXI4-Lite. While it is busy, some channels have the new phase and some the old one, and for a phase *offset* that may not even matter. But now suppose you also want to set the phase accumulators to zero, so that all NCOs start together. If they are reset one after another, they end up with random phases, because each NCO turns many times between two writes.
+
+The RF data converter solves this the way every serious instrument does: <Term>arm and fire</Term>. You write the new settings to each channel. They wait. Then one event applies them all. The product guide calls it a dynamic update event, and each channel has an *event source* that decides what it listens to:
+
+| Event source | What fires it | Reaches |
+| --- | --- | --- |
+| Immediate | The register write itself | One channel. Not available in dual ADC tiles |
+| Slice ("Block" in the guide) | A register write to one block | One channel. Not available in dual ADC tiles |
+| Tile | A register write to the tile | All channels of one tile, together |
+| PL | An input of the converter from your logic | Several tiles, but not guaranteed to be at the same moment |
+| **SYSREF** | The next SYSREF edge at the converter's own pins | **All tiles of the chip, and of several chips, together** |
+| Marker | The `user_sysref_dac` input | DAC tiles only. Not recommended with MTS |
+
+An update happens **once**. The first event after arming uses it up.
+
+<WaveDraw puzzle={armFire} />
+
+## The missed edge
+
+Here is the fault that this table is meant to prevent. SYSREF runs all the time at 7.68 MHz, one edge every 130 ns. Your program arms sixteen channels, which takes microseconds. So the first channels catch one edge, later channels the next, and so on. Every NCO is reset properly. They are just not reset at the same time.
+
+Two NCOs at frequency $f$ that are reset a time $T$ apart differ by $360 f T$ degrees for ever after. With $T$ equal to one SYSREF period and an NCO at 2000 MHz:
+
+$$
+\frac{2000}{7.68} = 260.4167\ \text{cycles} \qquad\Rightarrow\qquad 0.4167 \times 360 = 150\ \text{degrees}
+$$
+
+A channel that is two edges late is off by 300 degrees, three edges by 450, which is 90, and so on. Because 2000 / 7.68 is 260 and 5/12, the pattern repeats after twelve edges: however late a channel was armed, it can only land on one of twelve angles, all multiples of 30 degrees.
+
+<NumericAnswer
+  id="c210-sysref-slip"
+  title="One edge late"
+  prompt="The NCOs run at 1500 MHz and SYSREF at 7.68 MHz. One channel was reset one SYSREF edge after the others. How large is its phase error, in degrees, between 0 and 180?"
+  answer={112.5}
+  tolerance={0.2}
+  unit="degrees"
+  traps={[
+    {value: 70312.5, why: "Right so far: 195.3125 cycles are 70312.5 degrees. Take away the 195 whole turns."},
+    {value: 109.9, why: "That is one sample at 4915.2 MSPS. The reset waits for a SYSREF edge, and those are 640 samples apart."},
+    {value: 150, why: "That is the answer for 2000 MHz."},
+  ]}
+  explain="1500 / 7.68 = 195.3125 cycles. The fraction is 0.3125, and 0.3125 × 360 = 112.5 degrees."
+/>
+
+<Plot data={runs} alt="Phase of channel 4 against channel 0 after each of 30 restarts. With SYSREF gated while arming, all readings lie at 41 degrees. With SYSREF running, they jump between 41, minus 169 and minus 19 degrees." caption="Thirty restarts of the same receiver with the NCOs at 2000 MHz (simulated). Channel 4 is armed a little after channel 0. With SYSREF running it catches the same edge, the next one, or the one after that." />
+
+<GutCheck
+  id="c210-gut-three-values"
+  title="Random phase?"
+  call="wrong"
+  callWhy={{
+    believe: "Random would give any angle. These readings take only three values, to a tenth of a degree. Something is counting.",
+    check: "More restarts will give you the same three values. You already have enough to name the counter, so do the division.",
+  }}
+  reasons={[
+    "Without the jump at 180 degrees the values are 41, 191 and 341: steps of exactly 150, which is one SYSREF period at 2000 MHz",
+    {text: "The values are one ADC sample apart", why: "Close, and worth checking: one sample at 4915.2 MSPS is 146.5 degrees at 2000 MHz. The readings repeat to 0.1 degrees, so 150.0 and 146.5 are easy to tell apart."},
+    {text: "The PLLs lock at different phases", why: "Then you would see the steps of a divider, such as half a sample, 73.2 degrees. None of these fits."},
+  ]}
+  reason={0}
+  tell="A short list of values is a counting problem, and the distance between them names the counter. I divide: 150 degrees is 0.4167 of a turn, and 2000/7.68 has exactly that fraction. To be sure it is not a sample slip, which is only 3.5 degrees away, I move the NCO by a few megahertz: the two candidates move apart at once. Then I stop SYSREF while arming."
+>
+
+A log of ten restarts, phase of channel 4 against channel 0, NCOs at 2000 MHz, SYSREF at 7.68 MHz, 4915.2 MSPS (simulated). The note says: *the NCO phase is random after every restart, MTS does not work.*
+
+```text
+-169.0    -19.1    -18.9    41.0    41.2   -169.0   -169.0   -169.2   -168.8   -169.0
+```
+
+</GutCheck>
+
+The cure is to keep SYSREF away from the converters while you arm:
+
+1. Run MTS, with SYSREF running.
+2. Switch the SYSREF receiver in the converter off.
+3. Set the event source of every channel to SYSREF, write the new settings, and arm the NCO reset.
+4. Check that every call returned without an error.
+5. Switch the SYSREF receiver on and wait for one edge. Every channel fires on it.
+6. Switch it off again.
+
+In C, steps 2 to 6 look like this. It follows AMD's "use case 1" for one chip (written from the product guide, not run on a board):
+
+```c
+XRFdc_MTS_Sysref_Config(&RFdc, &DacSync, &AdcSync, 0);          /* receiver off */
+for (tile = 0; tile < 4; tile++) {
+    for (block = 0; block < 2; block++) {                       /* dual tiles: blocks 0 and 1 */
+        XRFdc_GetMixerSettings(&RFdc, XRFDC_ADC_TILE, tile, block, &Mixer);
+        Mixer.PhaseOffset = phase[tile][block];
+        Mixer.EventSource = XRFDC_EVNT_SRC_SYSREF;
+        status |= XRFdc_SetMixerSettings(&RFdc, XRFDC_ADC_TILE, tile, block, &Mixer);
+        status |= XRFdc_ResetNCOPhase(&RFdc, XRFDC_ADC_TILE, tile, block);
+    }
+}
+if (status == XRFDC_SUCCESS) {
+    XRFdc_MTS_Sysref_Config(&RFdc, &DacSync, &AdcSync, 1);      /* the next edge fires all */
+    usleep(10);                                                 /* many SYSREF periods */
+    XRFdc_MTS_Sysref_Config(&RFdc, &DacSync, &AdcSync, 0);
+}
+```
+
+Do not call `XRFdc_UpdateEvent` when the source is SYSREF. The driver refuses, because it cannot make that event happen.
+
+From PYNQ you can do the same **within one tile**, with the tile event:
+
+```python
+import xrfdc
+tile = rf.adc_tiles[0]
+for block, deg in zip(tile.blocks[:2], (0.0, -41.0)):
+    m = block.MixerSettings
+    m.update({'PhaseOffset': deg, 'EventSource': xrfdc.EVNT_SRC_TILE})     # one write, both values
+    block.ResetNCOPhase()                                                  # arms the reset
+tile.blocks[0].UpdateEvent(xrfdc.EVENT_MIXER)                              # fires the whole tile
+```
+
+For **several tiles** you need the SYSREF steps. PYNQ's `xrfdc` package has the call for them in the release named at the top of this page, but not in older ones. `dac_cfg` and `adc_cfg` are the two configurations that MTS returned:
+
+```python
+import time
+rf.MTS_Sysref_Config(dac_cfg, adc_cfg, xrfdc.MTS_SYSREF_DISABLE)           # receiver off
+for tile, phases in zip(rf.adc_tiles, phase_table):
+    for block, deg in zip(tile.blocks[:2], phases):
+        block.MixerSettings.update({'PhaseOffset': deg, 'EventSource': xrfdc.EVNT_SRC_SYSREF})
+        block.ResetNCOPhase()
+rf.MTS_Sysref_Config(dac_cfg, adc_cfg, xrfdc.MTS_SYSREF_ENABLE)            # the next edge fires all
+time.sleep(0.01)
+rf.MTS_Sysref_Config(dac_cfg, adc_cfg, xrfdc.MTS_SYSREF_DISABLE)
+```
+
+On an older image, use a newer one or the C driver. Gen 3 converters can also gate SYSREF with an input from the fabric, `sysref_gate`.<FieldNote>There is a way to make this whole class of faults harmless: choose NCO frequencies that are whole multiples of the SYSREF frequency. At 1996.8 MHz, which is 260 × 7.68, every SYSREF edge finds the NCO at the same phase, so it does not matter which edge each channel caught. It costs you nothing if your filters have a little room.</FieldNote>
+
+<Limits id="c210-restart-step" />
+
+## The other knobs in the converter
+
+The NCO is not the only per-channel setting. All of these can be armed and fired together:
+
+| Knob | Range | Step | Use it for | Do not use it for |
+| --- | --- | --- | --- | --- |
+| NCO phase | Between −180 and +180 degrees; the driver refuses exactly ±180 | 0.0014 degrees | A constant phase | A delay, in a wide band |
+| QMC gain | 0 to just under 2 | 1/8192, or 0.001 dB at a gain of 1 | Level differences between channels | A level that changes across the band |
+| QMC phase | ±26.5 | 0.013 | I/Q imbalance of an external analog mixer | **The phase of a channel** |
+| Coarse delay (Gen 3) | 0 to 40 | One ADC sample: 203 ps at 4915.2 MSPS | Whole samples | The last few picoseconds |
+
+The third row deserves a second look, because the name misleads many people. The <Term>QMC</Term> phase corrects the angle between the I and the Q converter of an analog I/Q receiver, by adding a little of Q to I. It needs two converters that form a pair. A channel that samples RF directly has one converter, so there is nothing to correct, and AMD's driver answers with a warning and switches the phase correction off.
+
+<Quiz
+  id="c210-which-knob"
+  title="Which knob?"
+  questions={[
+    {
+      prompt: "One channel of a directly sampling receiver reads +15 degrees at every frequency in the band, and 0.3 dB low. Which settings repair it, inside the converter?",
+      choices: [
+        "NCO phase −15 degrees and QMC gain 1.035",
+        {text: "QMC phase −15 degrees and QMC gain 1.035", why: "QMC phase needs an I/Q pair of converters. With a single real input it is switched off."},
+        {text: "Coarse delay of 1 sample and QMC gain 1.035", why: "A delay makes a phase that changes with frequency. This one is the same everywhere."},
+        {text: "NCO phase −15 degrees and DSA +0.3 dB", why: "The DSA moves in steps of 1 dB, and it changes the analog path, which may change the phase again."},
+      ],
+      answer: 0,
+      explain: "A constant phase is the NCO's job. 0.3 dB is a factor of 10^(0.3/20) = 1.035. The QMC gain multiplies the samples, so check that the larger signal still fits: the block has an overflow flag for that.",
+    },
+  ]}
+/>
+
+## Build it: one NCO that waits for its event
+
+The fastest way to understand arming is to write it. `labs/nco-sync` has a bank of four NCOs behind one host port, one SYSREF and a gate. You complete the NCO itself: hold the new settings when `arm` comes, use them on the next event, and disarm.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/nco-sync/rtl/nco_ch.vhd (starter)">{ncoVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/nco-sync/rtl/nco_ch.sv (starter)">{ncoSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+make test HDL=vhdl        # or HDL=verilog
+```
+
+Read the tests as well, in `tests/tb_nco_bank.py`. Two of them are experiments rather than checks. One arms four channels across a running SYSREF, and the group splits by exactly the angle that the formula predicts. The next one repairs the split group with a gated reset.
+
+<Ask id="c210-ask-nco-reset" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/nco-sync` in at least one language.
+- [ ] You can compute the slip angle for your own NCO and SYSREF frequencies.
+- [ ] You know whether your band lies in an odd or an even Nyquist zone, and you have planned a +10 degree test.
+- [ ] You can say why the QMC phase does nothing for a directly sampled channel.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| "a setting was applied before the event" | The settings go straight to the active registers | Keep a second set of registers, and copy it on the event |
+| "armed in the event's own cycle" | The event uses the arm of the same cycle | Look at the stored flag, not at the input. Set the flag last, so a new arm survives |
+| "a reset must put a running accumulator back to zero" | The reset is stored and never used | On the event, clear the accumulator if `arm_rst` came with the arm |
+| On a dual tile, `SetMixerSettings` fails with "event source is not supported in 4GSPS ADC" | Immediate or Slice was selected | Use Tile or SYSREF |
+| A new phase has no effect on the board | It is armed, and nobody fired | `UpdateEvent` for Tile, or let a SYSREF edge through |
+
+## What to remember
+
+- An NCO phase turns the whole band by one angle. It hides a delay at one frequency and leaves it everywhere else.
+- Arm every channel, then fire once. SYSREF is the only event that reaches all tiles at the same moment.
+- Stop SYSREF while you arm. A channel that misses an edge is wrong by 360 times the NCO frequency times the SYSREF period.
+- A few repeating phase values mean a counter slipped. The step tells you which one.
+- In an even Nyquist zone the phase in your samples has the opposite sign.
+- QMC gain is a good level control. QMC phase is for analog I/Q receivers only.
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269 v2.6</a>: RF-ADC mixer and NCO, NCO frequency hopping (the 18-bit phase and its mapping), dynamic update events, quadrature modulator correction, coarse delay, and the multi-tile section "Synchronize digital features using SYSREF for single device". AMD's <code>rfdc</code> driver in <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a>: XRFdc_SetMixerSettings, XRFdc_ResetNCOPhase, XRFdc_UpdateEvent, XRFdc_SetQMCSettings and XRFdc_MTS_Sysref_Config (ranges, conversions and error messages). The <code>xrfdc</code> package in <a href="https://github.com/Xilinx/PYNQ">PYNQ</a> (its MTS calls). The Python sequence for several tiles follows <a href="https://github.com/strath-sdr/rfsoc_mts">strath-sdr/rfsoc_mts</a>.</>}
+/>

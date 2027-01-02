@@ -63,6 +63,8 @@ const KIND_LABEL = {
   problem: 'Problem',
   puzzle: 'Timing puzzle',
   arrange: 'Arrange the code',
+  gut: 'Gut check',
+  ask: 'Interview question',
 } as const;
 
 export type Kind = keyof typeof KIND_LABEL;

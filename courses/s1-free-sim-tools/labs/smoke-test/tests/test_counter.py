@@ -57,6 +57,7 @@ async def holds_when_disabled(dut):
     assert int(dut.count.value) == held, "count changed while en = 0"
     await RisingEdge(dut.clk)
     dut.rst.value = 1
+    dut.en.value = 1  # reset must win over enable
     await RisingEdge(dut.clk)
     await ReadOnly()
     assert int(dut.count.value) == 0, "reset did not clear count"

@@ -1,0 +1,291 @@
+---
+title: "QICK's firmware architecture"
+sidebar_label: "2. Firmware architecture"
+sidebar_position: 2
+description: The tProcessor, the signal generators and the readouts, the two versions of the tProcessor, and the three clocks in which a time can be counted wrong.
+tools: [python]
+weight: useful
+matters: Nearly every strange result in a first month with QICK comes from one of three places, a wrong clock, a wrong amplitude scale, or a memory that is shorter than you thought.
+engineer_review: pending
+rfsoc_book:
+  chapters: [9, 11]
+  note: What the ADC and DAC tiles do before and after QICK's own blocks.
+image: /img/social/e1.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import boardMap from '!!raw-loader!./labs/board-map/board_map.py';
+import loopback from './figures/loopback.json';
+
+By the end of this module you can draw QICK's signal path from memory and read the description that a board prints about itself. You can also convert a time into the right number of ticks for each part of the chip, and tell from a wrong time which clock was mixed up with which.
+
+**You need:** [module 1](./01-what-a-qubit-controller-does.mdx), and [clock domains](../f2-vhdl/index.md) from F2. The lab is plain Python on a laptop.
+
+## Three kinds of block
+
+Everything in QICK's firmware is one of three things, and one processor tells the others when to act:
+
+```text
+             +------------------ tProcessor ------------------+
+             |  program, loops, and a queue for every output  |
+             +----+-----------------+-------------------+-----+
+         "play    |        "open    |                   |  digital pins
+          this    |         the     |                   v
+          at t"   v         window" v
+          signal generator          readout
+   envelope x sine x gain           x sine, filter, decimate
+              |                         |          |
+              v                         v          v
+             DAC ~~~ your hardware ~~~ ADC    sum / trace  -> Python
+```
+
+**The signal generator** makes pulses. It has a memory for the <Term>envelope</Term>, an oscillator, and a gain. It waits for a command that says: this envelope, this frequency, this phase, this gain, this long, at this time.
+
+**The readout** is a <Term>DDC</Term>: it multiplies the ADC samples with a sine at the frequency you ask for, filters, and decimates by 8. Behind it are two memories. The <Term>accumulated readout</Term> adds up all samples in the window and keeps one I and one Q per trigger. The <Term>decimated readout</Term> keeps every sample, so that you can look at the pulse. An experiment uses the first. Setting up uses the second.
+
+**The <Term>tProcessor</Term>** runs your program. It is a small processor with a few registers, no interrupts and no cache. Its one special skill is time. Each output instruction carries a time stamp, and goes into a queue in front of its generator, readout or pin. The queue releases it when a counter reaches the stamp. So the program may run a little ahead or behind, and the pulse still starts on its exact clock cycle. All it has to do is stay ahead.
+
+<Quiz
+  id="e1-queue"
+  title="What the queue is for"
+  questions={[
+    {
+      prompt: "A loop body takes the tProcessor 0.4 µs to execute, but in the last round a multiplication made it take 0.5 µs. The pulse in that round was stamped 2 µs ahead. When does it start?",
+      choices: [
+        {text: "0.1 µs late", why: "That would happen without a queue. Here the command waited in the queue for more than a microsecond."},
+        "On exactly the same cycle as in every other round",
+        {text: "0.1 µs early, because the program catches up", why: "Nothing leaves the queue before its time stamp."},
+      ],
+      answer: 1,
+      explain: "The time stamp decides, not the moment of execution. Only a command that reaches the queue after its stamp is late, and then the pulse starts late without any message.",
+    },
+    {
+      prompt: "Which part of the chip multiplies the ADC samples with a sine at your readout frequency?",
+      choices: [
+        {text: "The RF data converter's own digital mixer", why: "The chip has one, but QICK's single-tone readouts take the full-rate samples and do it in the fabric, in step with the generators."},
+        "QICK's readout block in the fabric",
+        {text: "Python, after the data have arrived", why: "At 4.4 GSPS that would be 9 GB per second."},
+      ],
+      answer: 1,
+      explain: "Doing it in the fabric gives QICK control over the phase of that sine, so it stays locked to the phase of the pulses.",
+    },
+  ]}
+/>
+
+## Two tProcessors
+
+There are **two generations**, and you must know which one you have. They need different firmware, and programs for one do not run on the other:
+
+| | tProc v1 | tProc v2 |
+| --- | --- | --- |
+| Name in the firmware | `axis_tproc64x32_x8` | `qick_processor` |
+| Python base class | `AveragerProgram`, `RAveragerProgram` | `AveragerProgramV2` |
+| Times | whole clock cycles | microseconds |
+| Gain | whole number, up to 32766 | fraction, −1 to 1 |
+| Sweeps in hardware | you write the register arithmetic | `add_loop()` and `QickSweep1D()` |
+| Comes with `pip install qick` | yes | no, you download the firmware |
+
+The project's own documentation is of two minds here. One page calls v2 a beta feature. Another says that v1 has been superseded by v2 on all current firmware. What you can check yourself is this: the three bitstreams inside the installed package all contain v1, and the developers publish dated builds with v2 for the same boards. New work goes into v2, and its programs are much easier to read. **This course teaches v2, and shows the v1 form where you will meet it in other people's code.**
+
+## The boards
+
+QICK supports three boards, and its developers recommend the two newer ones for a purchase today:
+
+| | RFSoC 4x2 | ZCU216 |
+| --- | --- | --- |
+| Generators in the standard v2 build | 2 | 16: 4 at full rate, 11 with a shorter range, 1 for several tones |
+| Readouts | 3 | 10: 2 tunable, 8 behind a filter bank |
+| DAC rate | 9830.4 MSPS | 9584.64 MSPS, and 6881.28 MSPS for the other twelve |
+| ADC rate | 4423.68 MSPS | 2457.6 MSPS |
+| Converters | DC-blocked SMA connectors | raw pairs, through the XM655 card |
+| A qubit and its readout need | both generators | 2 of 16 |
+
+The third is the older ZCU111. The code also knows the RFSoC 2x4, a newer relative with four DACs and two ADCs. The package has no bitstream for it, but the developers publish one with v2. The ZCU208 is **not** on the list.
+
+One thing to notice: these sample rates are not the ones from PYNQ's base overlay. QICK is another firmware with its own clock plan. Do not carry numbers over from [course 101](../c101-first-light/index.md).
+
+## Three clocks, three kinds of tick
+
+Here is the trap of this module. Inside the fabric, time is counted in clock cycles, and there are three clocks:
+
+| Part | Clock on the 4x2 | One microsecond is |
+| --- | --- | --- |
+| Generators: pulse lengths | 614.4 MHz | 614 ticks |
+| Readouts: window lengths, samples in a trace | 552.96 MHz | 553 ticks |
+| tProcessor v2: every time in the program | 614.4 MHz | 614 ticks |
+| tProcessor v1: every time in the program | **409.6 MHz** | 410 ticks |
+
+With v2 you write microseconds and the library converts. With v1 you convert, and you must say for whom: `us2cycles(1.0)` for the tProcessor, `us2cycles(1.0, gen_ch=0)` for a generator, `us2cycles(1.0, ro_ch=0)` for a readout. Leave out the channel and you get a valid number for the wrong clock. No error, no warning. The result is simply off by a factor.
+
+There are only a few such factors, and they are worth learning:
+
+| Clocks mixed up | Times come out wrong by |
+| --- | --- |
+| generator and readout | 1.11 or 0.90 |
+| readout and tProcessor v1 | 1.35 or 0.74 |
+| generator and tProcessor v1 | 1.50 or 0.67 |
+
+<Limits id="e1-time-ratio" />
+
+<GutCheck
+  id="e1-gut-wrong-clock"
+  title="The qubit got better overnight"
+  call="wrong"
+  callWhy={{
+    believe: "T1 of a real qubit does wander, and a change by half has been seen. But the fringe is the offset that you set yourself. It has no reason to follow T1, and it changed by the same factor.",
+    check: "For T1 alone that would be the right call. The second row settles it: two different times, stretched by the same factor.",
+  }}
+  reasons={[
+    "T1 grew by 1.49 and the fringe slowed down by 1.50, and 614.4 MHz / 409.6 MHz = 1.50: the delays were counted in another clock than the plot assumes",
+    {text: "The refrigerator is colder today", why: "That may move T1. It would not slow down the fringe by the very same factor."},
+    {text: "The new fit is better", why: "Both fits have small error bars. The data themselves have a stretched time axis."},
+  ]}
+  reason={0}
+  tell="When a time changes by a large factor, divide new by old and look at your list of clock ratios before you think about physics. 1.11, 1.35, 1.50 and their inverses are clocks. A factor of exactly 2 is often a decimation. Then look for something that only the time axis can change. A fringe with a known offset is the best ruler you have: 0.15 MHz must read 0.15 MHz."
+>
+
+Simulated. Both times the drive of the Ramsey experiment was set 0.15 MHz beside the qubit, on purpose:
+
+```text
+                         T1                 Ramsey fringe
+last week, old script    61.5 +- 1.9 us     0.1503 +- 0.0002 MHz
+today, new script        91.5 +- 3.7 us     0.1001 +- 0.0001 MHz
+```
+
+"The chip must have annealed. Let us order more of them."
+
+</GutCheck>
+
+## Two amplitude scales
+
+Look at the generator once more. A plain square pulse, style `const`, is the oscillator times the gain. A shaped pulse, style `arb`, is the oscillator times the envelope, and then times the gain. Each factor is a 16-bit number, and the hardware keeps the upper 16 bits of the 32-bit product. The largest value there is $32766^2 / 2^{16} = 16382$, which is **half of full scale**. The gain multiplier behind it takes its 16 bits one position lower, so a gain of 1 loses nothing.
+
+So at the same gain, a shaped pulse peaks at half the amplitude of a square one. That is 6 dB.
+
+<Plot data={loopback} alt="Two pulses in a simulated loopback trace: a square one 2050 units high and a Gaussian one that peaks at 1025 units" caption="Simulated cable with 6 dB of loss. Both pulses have a gain of 0.5." />
+
+<GutCheck
+  id="e1-gut-half-height"
+  title="Six decibels are missing"
+  call="believe"
+  callWhy={{
+    check: "The check is a look into the source, and someone has done it for you above: the product of two 16-bit numbers keeps its upper half.",
+    wrong: "Nothing is wrong with the envelope or the cable. A square and a shaped pulse have different scales in this generator.",
+  }}
+  reasons={[
+    "The shaped pulse goes through one more multiplier, which keeps half",
+    {text: "The Gaussian is so short that the readout's filter flattens it", why: "50 ns of sigma is 28 samples of the readout. The filter does not touch it."},
+    {text: "The envelope was made with half of the allowed amplitude", why: "The built-in shapes use the full range, 32766. You can print the envelope to see it."},
+  ]}
+  reason={0}
+  tell="A factor of 2.00 that is the same at every gain is arithmetic, not a fault. Keep it in mind when you change a pulse from square to shaped: the gain of the pi pulse does not carry over, even for equal areas. The third style, flat_top, takes care of this by itself: it plays its flat part at half gain to match its edges."
+>
+
+```text
+same program, same cable, gain 0.5 in both
+style const     plateau        2053
+style arb       highest point  1025
+```
+
+</GutCheck>
+
+## Three memories that fill up
+
+| Memory | Size on the 4x2 | In time |
+| --- | --- | --- |
+| Envelope, per generator | 65,536 samples at the DAC rate | 6.7 µs |
+| Decimated trace, v2 build | 16,384 samples | 29.6 µs |
+| Decimated trace, v1 build in the package | 4,096 samples | 7.4 µs |
+| Accumulated values | 16,384 | one per trigger; the software empties it while the program runs |
+
+A 20 µs shaped pulse does not fit. You do not need it: use `flat_top`, whose flat part comes from the oscillator and takes no memory. On the ZCU216 the sizes differ from channel to channel, and some channels hold only 1.7 µs.
+
+<NumericAnswer
+  id="e1-trace-length"
+  title="How long is the trace?"
+  prompt="On an RFSoC 4x2 with the v1 firmware from the package, the decimated buffer holds 4,096 samples. You want to record 5 repetitions in one run, each with the same window. What is the longest window, in µs? The sample rate of the trace is 552.96 MHz."
+  answer={1.48}
+  tolerance={0.01}
+  unit="µs"
+  traps={[
+    {value: 7.41, why: "That is the whole buffer. Five windows have to share it."},
+    {value: 1.333, why: "You divided by the generator's clock, 614.4 MHz. The trace is counted in readout samples."},
+    {value: 0.185, why: "You divided by the ADC rate. The buffer holds decimated samples, 8 times fewer."},
+  ]}
+  explain="4096 / 5 = 819 samples, and 819 / 552.96 = 1.48 µs. Ask for more and QICK refuses with a message that shows this very multiplication. To see more repetitions, average instead: give `acquire_decimated` more rounds."
+/>
+
+## The lab: read a board's description
+
+On a board, `print(soc)` shows all of this, and `soc.get_cfg()` returns it as a dictionary. The folder `labs/simboard/boards` holds two such dictionaries for the RFSoC 4x2, one per tProcessor version. Write six short functions that answer the questions of this page for any QICK firmware:
+
+<CodeBlock language="python" title="labs/board-map/board_map.py (your starting point)">{boardMap}</CodeBlock>
+
+```bash
+cd courses/e1-quantum-qick/labs/board-map
+make test
+```
+
+The last function is the interesting one. The generator's oscillator has steps of 2.29 Hz and the readout's has steps of 1.03 Hz. To be at **exactly** the same frequency, both must sit on a step that they share.
+
+<NumericAnswer
+  id="e1-common-step"
+  title="A step that both can take"
+  prompt="The generator's step is 9830.4 MHz / 2³². The readout's step is 4423.68 MHz / 2³². What is the smallest step that is a whole number of both, in Hz?"
+  answer={20.6}
+  tolerance={0.05}
+  unit="Hz"
+  traps={[
+    {value: 2.29, why: "That is the larger of the two steps. It is not a whole number of readout steps: 2.29 / 1.03 = 2.22."},
+    {value: 0.1144, why: "That is the largest step which divides both. You need the smallest one that both divide."},
+    {value: 2.36, why: "You multiplied the two steps. Their least common multiple is what you need."},
+  ]}
+  explain="9830.4 / 4423.68 = 20 / 9. So 9 generator steps equal 20 readout steps, and 9 × 2.289 Hz = 20.6 Hz. Every frequency that pulse and readout share must be a multiple of that. You give up nothing: no resonance is 20 Hz wide."
+/>
+
+When all tests pass, run the finished script:
+
+```text
+rfsoc4x2_tprocv1: axis_tproc64x32_x8
+  one microsecond:     410 tproc ticks, 614 gen ticks, 553 ro ticks
+  longest envelope:    6.667 us
+  longest trace:       7.407 us
+  frequency step:      generator 2.29 Hz, readout 1.03 Hz, both 20.6 Hz
+rfsoc4x2_tprocv2: qick_processor
+  one microsecond:     614 tproc ticks, 614 gen ticks, 553 ro ticks
+  longest envelope:    6.667 us
+  longest trace:       29.630 us
+  frequency step:      generator 2.29 Hz, readout 1.03 Hz, both 20.6 Hz
+```
+
+<FieldNote>The two dictionaries were written by hand for this course, from the developers' published build notes and hardware description files. QICK prints both as the developers' notes show them, apart from the number of the library version. They are good for compiling programs. On a board, always use what the board says about itself.</FieldNote>
+
+<Ask id="e1-ask-tproc" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/board-map`.
+- [ ] You can draw the path from the tProcessor to the DAC, and from the ADC to Python.
+- [ ] You can say which of your results would change if `us2cycles` got no channel, and by which factor.
+- [ ] You know which tProcessor your firmware has, and how to find out.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| A test says that 1 µs is 409.600 cycles and you returned 409 | You cut off instead of rounding | Use `round()`, as QICK does |
+| `common_step_hz` is almost right, but not a whole number of steps | Floating-point numbers | Use fractions: `Fraction("9830.4")` is exact |
+| `RuntimeError: tProc v2 programs can only be run on a tProc v2 firmware` | Firmware and program are from different generations | Load the other firmware, or port the program |
+
+## What to remember
+
+- One processor with a clock, generators and readouts. A queue with time stamps makes the timing exact.
+- Two generations of tProcessor. v1 comes with the package, v2 is a download, and programs do not cross over.
+- Three clocks. When a time is off by 1.11, 1.35 or 1.50, suspect the clocks before the physics.
+- A shaped pulse peaks at half the amplitude of a square pulse with the same gain.
+- Traces are short. Accumulated readout is for experiments.
+
+<Sources
+  from={{}}
+  note={<>QICK source code, MIT license, from the <a href="https://github.com/openquantumhardware/qick">project's repository</a>: the generator's Verilog (`signal_gen.v`, the 16-bit product), the Python classes, and the hardware description files of the bitstreams in the package. QICK documentation: <a href="https://docs.qick.dev/latest/quick_start.html">quick-start guide</a> (supported boards) and <a href="https://docs.qick.dev/latest/beta.html">beta features</a>. Build notes of the <a href="https://s3df.slac.stanford.edu/people/meeg/qick/tprocv2/">published tProc v2 firmware</a> for the RFSoC 4x2 (December 2025) and the ZCU216 (August 2025): clocks, rates and memory sizes in the tables. The ZCU216's description is also printed in the first tutorial of the repository. J. J. Burnett et al., <a href="https://arxiv.org/abs/1901.04417">Decoherence benchmarking of superconducting qubits</a> (T1 that varies by more than a factor of 2 within days).</>}
+/>

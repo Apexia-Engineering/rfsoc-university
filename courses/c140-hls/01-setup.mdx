@@ -1,0 +1,355 @@
+---
+title: "Setup: Vitis HLS, and a first kernel without it"
+sidebar_label: "1. Setup"
+sidebar_position: 1
+description: Write a hardware kernel in C++, test it with the free compiler you already have, and prepare the four Vitis commands that turn it into a block for the RFSoC 4x2.
+tools: [python, vitis, vivado]
+weight: reference
+matters: Most HLS work happens before any synthesis run, in a C++ file and its test bench, and that part needs no license.
+engineer_review: pending
+tool_check: pending
+rfsoc_book:
+  chapters: [13]
+  note: Where HLS sits among the other ways to design for an RFSoC.
+image: /img/social/c140.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import header from '!!raw-loader!./labs/energy/src/energy.h';
+import kernel from '!!raw-loader!./labs/energy/src/energy.cpp';
+import bench from '!!raw-loader!./labs/energy/tb/tb_energy.cpp';
+import cfg from '!!raw-loader!./labs/vitis-hls/energy.cfg';
+import tcl from '!!raw-loader!./labs/vitis-hls/run_hls.tcl';
+
+By the end of this module you have written a small signal-processing kernel in C++, found and fixed a bug in it with an ordinary compiler, and prepared the files that turn it into a hardware block for the RFSoC 4x2. You also know which steps need Vitis, which need a Vivado license, and which need neither.
+
+**You need:** `g++` and the Python environment from [S1](../s1-free-sim-tools/index.md), and [F4](../f4-dsp-for-fpgas/01-number-formats.mdx) up to Q formats. For the last part, Vitis from [S2](../s2-vivado-vitis/03-unified-installer.mdx). If you have no Vitis, you can still do every lab of modules 1 to 7.
+
+## What HLS does, and what it does not
+
+<Term>HLS</Term> takes one C++ function and builds a block of hardware that computes the same thing. You write what to compute. The tool decides in which clock each operation happens, which multiplier does it, and how the block starts and stops.
+
+It is not a way around knowing hardware. The same ten lines of C++ can become a block that takes one sample in every clock or one in every twenty, and the difference is in details that look harmless to a programmer. That is good news for you: modules 2 to 6 teach those details, and they are few.
+
+Five steps lead from C++ to a block you can use. Each answers one question:
+
+```mermaid
+flowchart LR
+  A["C++ function<br/>and test bench"] --> B["C simulation"]
+  B --> C["C synthesis"]
+  C --> D["C/RTL<br/>co-simulation"]
+  D --> E["Place and route"]
+  E --> F["IP block<br/>for Vivado"]
+  C -.->|"too slow or too big"| A
+  B -.->|"wrong answer"| A
+```
+
+| Step | The question it answers | Roughly, for a small kernel | What it needs |
+| --- | --- | --- | --- |
+| <Term>C simulation</Term> | Is the arithmetic right? | seconds | any C++ compiler, or Vitis |
+| <Term>C synthesis</Term> | How many clocks, how much hardware, roughly? | minutes | Vitis |
+| <Term>C/RTL co-simulation</Term> | Does the RTL give the same answers, and does it stall? | minutes to hours | Vitis and a simulator: Vivado's needs a license |
+| Place and route | What clock and what size does it really reach? | many minutes | Vivado with a license for the part |
+| Package | none: it makes the block | a minute | Vitis |
+
+AMD's guide also asks for a free *Vitis HLS license* for the graphical views of the results, such as the Schedule Viewer. [S2 module 4](../s2-vivado-vitis/04-licensing.mdx) sorts out the rest.
+
+The order matters. A wrong answer found in the first step costs you a minute. The same wrong answer found on the board costs a day. <FieldNote>People new to HLS run synthesis after every change, because the report looks like progress. People who have done it for a while stay in C simulation until the function is right, and only then ask how fast it is. A fast wrong answer is worth nothing.</FieldNote>
+
+<Quiz
+  id="c140-which-step"
+  title="Which step finds it?"
+  questions={[
+    {
+      prompt: "Your filter's output has the wrong sign. Which is the first step that can show it?",
+      choices: [
+        "C simulation",
+        {text: "C synthesis", why: "Synthesis never looks at values. It turns the wrong function into hardware without a complaint."},
+        {text: "Co-simulation", why: "It would show it, if the test bench checks. But the C++ is already wrong, so you can know much earlier."},
+      ],
+      answer: 0,
+      explain: "A sign is arithmetic, and C simulation runs the arithmetic.",
+    },
+    {
+      prompt: "Your kernel takes two clocks for each sample, and you need one. Which is the first step that can show it?",
+      choices: [
+        {text: "C simulation", why: "There are no clocks in it. A loop that will take two clocks for each turn looks the same as one that takes one."},
+        "C synthesis",
+        {text: "Place and route", why: "It knows how long a clock must be. How many clocks the loop takes was decided before."},
+      ],
+      answer: 1,
+      explain: "The report of C synthesis lists the initiation interval of every loop. Module 2 works it out by hand.",
+    },
+    {
+      prompt: "A buffer between two parts of your kernel is too small, and the block stops for ever. Which is the first step that can show it?",
+      choices: [
+        {text: "C simulation", why: "Its buffers have no limit. This is the most expensive surprise in HLS, and module 5 is about it."},
+        {text: "C synthesis", why: "It warns in some cases only. It does not run the design."},
+        "Co-simulation",
+      ],
+      answer: 2,
+      explain: "Only the RTL has real buffers, and co-simulation is the first step that runs the RTL.",
+    },
+  ]}
+/>
+
+## The first kernel
+
+The kernel measures the energy of a block of 1024 I/Q samples: it adds up $I^2 + Q^2$. A power meter, a squelch and the averager of a spectrum analyzer all start with this loop. Look at the function first:
+
+<CodeBlock language="cpp" title="labs/energy/src/energy.cpp">{kernel}</CodeBlock>
+
+There is no clock in it, no reset and no state machine. Three things are not ordinary C++:
+
+- **`ap_int<16>`** is a signed integer of exactly 16 bits. `ap_uint` is the unsigned version, and the width can be anything. In software you take the next size up. Here every bit is a wire, so you say what you mean.
+- **The name in front of the loop**, `SAMPLES:`, is a label. C++ does not need it. The synthesis report uses it, and a report that says *SAMPLES* is easier to read than one that says *Loop 1*.
+- **`#pragma HLS PIPELINE II=1`** is a <Term>pragma</Term>: a request to the tool, here to start a new turn of the loop on every clock. `g++` ignores it.
+
+The function that becomes the block is called the <Term>top function</Term>, and its arguments become ports. Module 3 is about them.
+
+The types live in the header, and the header has a bug for you to find:
+
+<CodeBlock language="cpp" title="labs/energy/src/energy.h">{header}</CodeBlock>
+
+## The test bench decides
+
+A test bench is a `main()` that calls the function and checks what comes back. Three habits make a good one, and this one has them:
+
+- It works out the right answer **another way**, here in 64-bit integers.
+- It tries the **ends**: silence, full scale, and the largest value there is.
+- `main()` returns **0 only if everything was right**. That return value is the only thing Vitis HLS looks at.
+
+Run it. The first time, this downloads AMD's `ap_int` headers:
+
+```bash
+cd ~/rfsoc-university/courses/c140-hls/labs/energy
+make run
+```
+
+```text
+silence                expected              0   got              0   ok
+tone at -40 dBFS       expected      109945288   got      109945288   ok
+tone at -26 dBFS       expected     2748657480   got     2748657480   ok
+tone at -20 dBFS       expected    10994629412   got     2404694820   WRONG
+tone at  -6 dBFS       expected   274861648720   got     4278709072   WRONG
+tone at   0 dBFS       expected  1099441704012   got     4225043532   WRONG
+every sample -32768    expected  2199023255552   got              0   WRONG
+4 of 7 blocks wrong
+```
+
+Weak signals pass and strong ones fail. Before you change anything, look at the numbers the way you would meet them on a board, without the *expected* column:
+
+<GutCheck
+  id="c140-gut-louder-is-less"
+  title="Louder, but less energy"
+  call="wrong"
+  callWhy={{
+    believe: "The tone got 6 dB stronger, which is four times the power. A reading that goes down cannot be right.",
+    check: "You do not need to look further to know that one of the two is wrong. Four times the power has to read four times as much.",
+  }}
+  reasons={[
+    "6 dB more signal must give four times the energy, and the reading fell, so the sum has run out of bits",
+    {text: "The converter is clipping at −20 dBFS", why: "Clipping starts at 0 dBFS. At −20 dBFS the samples use a tenth of the range."},
+    {text: "The window or the tone's frequency costs some energy", why: "There is no window here, and the same tone was used for both readings."},
+  ]}
+  reason={0}
+  tell="Work out what the second reading should be: 2748657480 × 4 is 10994629920. Subtract the reading, 2404694820, and you get 8589935100, which is 2 × 4294967296 and a small remainder from rounding the samples. Two whole turns of a 32-bit counter. When a level meter goes down as the signal goes up, suspect a number that wrapped before you suspect the signal."
+>
+
+The same tone at two levels, as the kernel reports it *(values from the lab)*:
+
+```text
+tone at -26 dBFS    energy = 2748657480
+tone at -20 dBFS    energy = 2404694820
+```
+
+</GutCheck>
+
+Now size the sum. [F4](../f4-dsp-for-fpgas/01-number-formats.mdx) gives the two rules: a product needs as many bits as its two factors together, and adding $K$ numbers needs $\log_2 K$ more. For the exact limit, use the largest values:
+
+- The largest $I^2$ comes from $I = -32768$: $2^{15} \times 2^{15} = 2^{30}$.
+- $I^2 + Q^2$ is at most $2^{31}$.
+- 1024 of those are at most $2^{31} \times 2^{10} = 2^{41}$.
+
+<NumericAnswer
+  id="c140-energy-bits"
+  title="How many bits does the sum need?"
+  prompt="The largest possible sum is exactly 2^41. How many bits must an unsigned type have to hold it?"
+  answer={42}
+  tolerance={0.1}
+  unit="bits"
+  traps={[
+    {value: 41, why: "41 bits count from 0 to 2^41 − 1. The largest sum is one more than that, and it would read as 0."},
+    {value: 32, why: "That holds one I² + Q². There are 1024 of them."},
+    {value: 74, why: "Signed growth rules on top of 64-bit types overshoot. Use the largest value the sum can take, and count."},
+    {value: 43, why: "A signed type would need 43. A sum of squares is never negative, so it can be unsigned."},
+  ]}
+  explain="2^41 is a 1 followed by 41 zeros, which is 42 bits. You may argue that a block of nothing but −32768 never happens. Then 41 bits do, and the comment should say why. What you may not do is leave it to chance."
+/>
+
+Change `energy_t` in `src/energy.h` and run `make test`. All seven blocks should be right, the last one included. <FieldNote>One bit too many costs a flip-flop and a little carry logic. One bit too few costs a field trip. When a width depends on an argument about what the signal will never do, write the argument next to the type.</FieldNote>
+
+### Where the headers come from
+
+`ap_int` and `ap_fixed` are part of Vitis HLS. AMD also published an older set of the same headers as open source, under the Apache license, so that code can be tested anywhere. The lab fetches them from one fixed commit and compares a checksum. Two things to know about them:
+
+- They are **for simulation only**. AMD's own notes say not to use them in a design you synthesize. Vitis brings its own.
+- They are from 2019. AMD's guide lists one change since then that you may meet: what happens to an array of `ap_int` that is only partly initialized. The labs set every element, so that it makes no difference.
+
+The labs also use a stand-in for `hls_stream.h` that we wrote for this course. With Vitis installed you can use the real headers in the labs. The one exception is the run with bounded streams in module 5, which needs ours:
+
+```bash
+HLS_INCLUDE=/path/to/your/Vitis/include make test
+```
+
+## From C++ to a block, with Vitis
+
+*These steps follow AMD's documentation. Nobody has run them on this page yet, so compare what you see and tell us.*
+
+Vitis HLS reads one configuration file for each kernel. Ours is short:
+
+<CodeBlock language="ini" title="labs/vitis-hls/energy.cfg">{cfg}</CodeBlock>
+
+Two lines deserve attention.
+
+**`part`** is the chip, in full: an XCZU48DR in the FFVG1517 package, speed grade −2. It stands above the `[hls]` line. The delays the tool counts with are those of this part.
+
+**`clock`** is the period. On the RFSoC 4x2 the data path of most designs runs at 307.2 MHz, so a clock lasts $1000 / 307.2 = 3.255$ ns. Leave the line out and the tool uses 10 ns. It will not warn you, and everything after that is a design for 100 MHz.
+
+The tool does not fill the whole period with logic. It keeps a share for the wires, whose length it cannot know yet. That share is the <Term>clock uncertainty</Term>, and it is 27 % unless you set `clock_uncertainty`.
+
+<NumericAnswer
+  id="c140-usable-clock"
+  title="What is left for logic?"
+  prompt="The clock is 245.76 MHz and the uncertainty is the default, 27 %. How many nanoseconds may the tool fill with logic?"
+  answer={2.97}
+  tolerance={0.01}
+  unit="ns"
+  traps={[
+    {value: 4.069, tolerance: 0.01, why: "That is the whole period. Take the 27 % for the wires off."},
+    {value: 1.099, tolerance: 0.01, why: "That is the part kept for the wires. The rest is for logic."},
+    {value: 2.376, tolerance: 0.01, why: "That is for 307.2 MHz."},
+  ]}
+  explain="1000 / 245.76 = 4.069 ns, and 73 % of that is 2.970 ns."
+/>
+
+<Limits id="c140-hls-clock-period" />
+
+Now the four commands. The Makefile in `labs/vitis-hls` runs them for you and names each one as it goes. Pick the way you like to work:
+
+<Tabs groupId="hls-flow">
+<TabItem value="cli" label="Command line" default>
+
+```bash
+cd ~/rfsoc-university/courses/c140-hls/labs/vitis-hls
+make csim   K=energy      # vitis-run --mode hls --csim  ...
+make csynth K=energy      # v++ -c --mode hls            ...
+make cosim  K=energy      # vitis-run --mode hls --cosim ...
+make impl   K=energy      # vitis-run --mode hls --impl  ...
+```
+
+Each command gets `--config energy.cfg --work_dir build/energy/hls`. The second one has another name because C synthesis is a compiler and the others run something. To make the block for Vivado's IP catalog, add `vitis-run --mode hls --package` with the same two options.
+
+</TabItem>
+<TabItem value="tcl" label="Tcl script">
+
+Older projects use Tcl, and the commands still work:
+
+```bash
+make sources K=energy
+K=energy vitis-run --mode hls --tcl run_hls.tcl
+```
+
+<CodeBlock language="tcl" title="labs/vitis-hls/run_hls.tcl">{tcl}</CodeBlock>
+
+</TabItem>
+<TabItem value="ide" label="Vitis IDE">
+
+1. Run `make sources K=energy`, then start `vitis -w build/workspace`.
+2. Choose **File**, **New Component**, **HLS**.
+3. On the **Configuration File** page choose **Existing File** and give it `energy.cfg`.
+4. Use the **Flow** panel: **C Simulation**, **C Synthesis**, **C/RTL Cosimulation**, **Implementation**. Each has **Run**, and its reports below.
+
+The IDE runs the same commands as the first tab and shows them in its output window. Use it to read reports. Use the command line for anything you will do twice.
+
+</TabItem>
+</Tabs>
+
+A C simulation that passes ends with this line, according to AMD's guide:
+
+```text
+INFO: [SIM 211-1] CSim done with 0 errors.
+```
+
+It means that `main()` returned 0. It does not mean that anything was checked. Module 7 makes that painful.
+
+<GutCheck
+  id="c140-gut-lazy-clock"
+  title="Timing met"
+  call="wrong"
+  callWhy={{
+    believe: "The tool met the clock it was given. Look for the clock in the file it was given.",
+    check: "You have the file in front of you, and what is missing in it is enough to decide.",
+  }}
+  reasons={[
+    "The file sets no clock, so the kernel was scheduled for 10 ns, which is 100 MHz",
+    {text: "The part name has the wrong speed grade", why: "−2 is what the board files of the RFSoC 4x2 use."},
+    {text: "Timing cannot be known before place and route", why: "True, and a good reason to check later. But here even the estimate is for another clock."},
+  ]}
+  reason={0}
+  tell="Read the target before the result. A report always says which period it was asked for, and 10.00 ns in that place nearly always means that nobody asked. The tool then packs up to 7.3 ns of logic into each clock instead of 2.4 ns, and Vivado will report the failure a day later, in a file full of names you did not write."
+>
+
+A colleague says: *"The energy kernel is ready for the 307.2 MHz data path. C synthesis met timing with room to spare."* This is the configuration file:
+
+```ini
+part=xczu48dr-ffvg1517-2-e
+
+[hls]
+syn.top=energy
+syn.file=energy.cpp
+tb.file=tb_energy.cpp
+```
+
+</GutCheck>
+
+<Ask id="c140-ask-what-hls-does" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/energy`, and you can say why 41 bits are one too few.
+- [ ] You can explain what `main()` returning 0 proves, and what it does not.
+- [ ] With Vitis: `make csim K=energy` ends with 0 errors, and the synthesis report shows a target of 3.255 ns.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `fatal error: ap_int.h: No such file or directory` | You called `g++` yourself, without the headers | Use `make run`, or add `-isystem` and the folder that `python3 ../get_headers.py` prints |
+| `could not download include/ap_int.h` | No way to `raw.githubusercontent.com` from your network | Clone AMD's `HLS_arbitrary_Precision_Types` elsewhere and set `AP_TYPES_DIR` to it |
+| `make test` still fails on the last block only | The sum has 41 bits | It needs 42: see the exercise above |
+| `vitis-run: command not found` | The shell does not know Vitis | Source `settings64.sh` of your Vitis installation (S2) |
+| The tool does not know the part | The RFSoC device files were not installed | Add the device family with the installer (S2 module 3) |
+| `ERROR: [SIM 211-100] 'csim_design' failed: nonzero return value.` | `main()` returned something other than 0 | That is the test bench doing its job. Read what it printed above this line |
+
+<details>
+<summary>The test bench: <code>labs/energy/tb/tb_energy.cpp</code></summary>
+
+<CodeBlock language="cpp" title="labs/energy/tb/tb_energy.cpp">{bench}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- HLS builds one C++ function into a block. You keep the widths, the memories, the ports and the proof.
+- C simulation checks arithmetic and nothing else. It is fast, free and comes first.
+- `main()` returning 0 is the only thing the tool sees. Make it mean something.
+- Size every sum for its largest value, and write the reason beside the type.
+- Always set the clock. Without it you get a design for 100 MHz.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1399, <i>Vitis High-Level Synthesis User Guide</i>: <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Creating-HLS-Components-from-the-Command-Line">Creating HLS Components from the Command Line</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/HLS-General-Options">HLS General Options</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Specifying-the-Clock-Frequency">Specifying the Clock Frequency</a> (10 ns and 27 %), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Writing-a-Test-Bench">Writing a Test Bench</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Running-C-Simulation">Running C Simulation</a> (the messages), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Obtaining-a-Vitis-HLS-License">Obtaining a Vitis HLS License</a> and <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Initialization-and-Assignment-from-Constants-Literals">Initialization and Assignment from Constants</a>. AMD's <a href="https://github.com/Xilinx/HLS_arbitrary_Precision_Types">HLS_arbitrary_Precision_Types</a> (Apache-2.0), commit 200a9aec. The Tcl script follows the migration example in AMD's <a href="https://github.com/Xilinx/Vitis-HLS-Introductory-Examples">Vitis-HLS-Introductory-Examples</a>.</>}
+/>

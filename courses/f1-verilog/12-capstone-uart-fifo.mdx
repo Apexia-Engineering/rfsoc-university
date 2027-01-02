@@ -1,0 +1,387 @@
+---
+title: "Capstone: a UART with a FIFO in each direction"
+sidebar_label: "12. Capstone: UART with a FIFO"
+sidebar_position: 12
+description: Build a serial port that loses nothing. Write a FIFO and a receiver from their specifications, work out how wrong the baud rate may be and confirm it in simulation, and close the holes that planted bugs find in the tests.
+tools: [iverilog, verilator, cocotb, yosys]
+weight: useful
+matters: A UART with a FIFO is a small design with every part that a large one has, and a working serial port is how most new boards say their first words.
+engineer_review: pending
+image: /img/social/f1.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import rxStarter from '!!raw-loader!./labs/uart/rtl/uart_rx.sv';
+import fifoStarter from '!!raw-loader!./labs/uart/rtl/fifo_sync.sv';
+import txSv from '!!raw-loader!./labs/uart/rtl/uart_tx.sv';
+import topSv from '!!raw-loader!./labs/uart/rtl/uart_fifo.sv';
+import fifoPuzzle from './exercises/fifo-full-and-empty.wave.json';
+import baudPlot from './figures/uart-baud.json';
+
+By the end of this module you have a working serial port: a transmitter, a receiver that you wrote, and a FIFO in each direction. You also know, from your own calculation and your own simulation, how far its baud rate may be off before it breaks, and what its tests do and do not prove.
+
+**You need:** modules 1 to 11. Everything here runs in simulation.
+
+## What you are building
+
+A <Term>UART</Term> sends bytes over one wire, with no clock. It is slow and old, and it is on nearly every board ever made, because it needs so little to work.
+
+```mermaid
+flowchart LR
+  H1[Your logic] -- in_data, in_valid, in_ready --> TF[TX FIFO]
+  TF --> TX[uart_tx] -- tx --> FAR((Far end))
+  FAR -- rx --> SY[2 flip-flops] --> RX[uart_rx]
+  RX --> RF[RX FIFO] -- out_data, out_valid, out_ready --> H2[Your logic]
+  RX -. frame_err .-> H2
+  RF -. rx_lost .-> H2
+```
+
+Two of these blocks are given: `uart_tx` and the top level `uart_fifo`. You write **`fifo_sync`** and **`uart_rx`**, and then the tests that are missing.
+
+### The frame
+
+The line idles at 1. To send a byte, the sender pulls it to 0 for one bit time, the **start bit**. Then it sends the eight data bits, **lowest first**. Then it lets the line go to 1 for at least one bit time, the **stop bit**. That is 10 bits for 8 bits of data, and it is called 8N1: eight data bits, no parity bit, one stop bit.
+
+How long is a bit? Both ends agree on a <Term>baud rate</Term> beforehand, and each measures the bits with its own clock. In our design, a bit lasts a whole number of clocks:
+
+```python
+def clocks_per_bit(f_clk, baud):
+    n = round(f_clk / baud)
+    return n, 100 * (f_clk / n / baud - 1)      # and the error of the rate that we really get, in %
+```
+
+| Clock | Baud rate | CLKS_PER_BIT | Error of our rate |
+| --- | --- | --- | --- |
+| 100 MHz | 115,200 | 868 | +0.006% |
+| 100 MHz | 921,600 | 109 | −0.45% |
+| 100 MHz | 3,000,000 | 33 | +1.01% |
+| 100 MHz | 12,000,000 | 8 | +4.17% |
+| 307.2 MHz | 115,200 | 2667 | −0.012% |
+
+The error comes from rounding. It grows with the baud rate, because fewer clocks fit in a bit. Is 1% bad? Is 4%? You need to know the limit before you can say.
+
+<NumericAnswer
+  id="f1-uart-throughput-max"
+  title="How fast is 115,200?"
+  prompt="How many bytes per second can a UART at 115,200 baud deliver, at most, with 8N1?"
+  answer={11520}
+  tolerance={1}
+  unit="bytes/s"
+  traps={[
+    {value: 14400, why: "That is 115,200 / 8. Each byte also costs a start bit and a stop bit, so divide by 10."},
+    {value: 115200, why: "That is bits per second on the wire."},
+    {value: 12800, why: "That is 9 bits per byte. You counted the start bit or the stop bit, and not both."},
+  ]}
+  explain="10 bits per byte: 115,200 / 10 = 11,520 bytes per second, or one byte every 86.8 µs."
+/>
+
+<Limits id="f1-uart-throughput" />
+
+## The receiver
+
+Receiving is the hard half. Nothing on the wire says "sample now". There is one event to hold on to: the falling edge at the beginning of the start bit. From that moment, you know where every bit should be.
+
+```mermaid
+stateDiagram-v2
+  [*] --> LINE_LOW: reset
+  LINE_LOW --> IDLE: line is high
+  IDLE --> START: line is low
+  START --> DATA: half a bit later, still low
+  START --> IDLE: high again, it was a glitch
+  DATA --> STOP: eighth bit sampled
+  STOP --> IDLE: stop bit is 1, byte is good
+  STOP --> LINE_LOW: stop bit is 0, frame_err
+```
+
+1. In `IDLE`, wait for the line to go low.
+2. Wait **half** a bit, and look again. Still low: a real start bit, and you are now in the middle of it. High: it was a glitch, so forget it.
+3. Wait one **whole** bit, and sample. You are in the middle of data bit 0. Repeat for all eight bits.
+4. One more bit, and you are in the middle of the stop bit. It must be 1. If it is 0, the frame is broken: a <Term>framing error</Term>.
+5. After a framing error, wait until the line is high before you look for a new start bit. If the far end loses power and the line stays low, you want to report one error, and not another one every ten bits.
+
+The line comes from another chip, so it changes at any moment, also in the instant when a flip-flop samples it. That flip-flop can then hover between 0 and 1 for a while, which is called <Term>metastability</Term>. Two flip-flops in a row, a <Term>synchronizer</Term>, give it a whole clock to settle before any logic looks at it. That works only if the two sit next to each other in the chip, because a long wire between them eats the time to settle. So the code marks both with `(* async_reg = "true" *)`. Vivado then keeps the pair and places it together. Simulators ignore the mark. [F6](../f6-fpga-engineering/index.md) puts numbers on it.
+
+<Quiz
+  id="f1-uart-receiver"
+  title="Finding the middle"
+  questions={[
+    {
+      prompt: "Why does the receiver wait half a bit first, and whole bits after that?",
+      choices: [
+        "To put every sample in the middle of its bit, as far as possible from both edges",
+        {text: "Because the start bit lasts half as long as the others", why: "All ten bits last equally long."},
+        {text: "To give the synchronizer time to settle", why: "The synchronizer needs two clocks, whatever the baud rate. Half a bit is hundreds of clocks at low rates."},
+      ],
+      answer: 0,
+      explain: "The two clocks are never equal, so the samples drift. Starting from the middle leaves the same room on both sides.",
+    },
+    {
+      prompt: "The logic reads `rx` itself in one place, and `rx_sync` everywhere else. What can go wrong?",
+      choices: [
+        {text: "Nothing, the two are equal apart from a delay", why: "In simulation they are. In hardware, rx can change just before a clock edge and reach two flip-flops of the state register at different times."},
+        "Now and then the state register lands in a state that no line of the code describes",
+        {text: "The simulator reports a race", why: "It sees a clean 0 or 1 at every moment. Nothing in this fault shows in simulation."},
+      ],
+      answer: 1,
+      explain: "Each flip-flop decides for itself whether it saw the old or the new value. If they disagree, the next state is a mixture of two states. One synchronizer, and only its output may be used.",
+    },
+  ]}
+/>
+
+## How wrong may the baud rate be?
+
+This is worth deriving once, because then you never have to remember it.
+
+The receiver lines up once per frame, at the start edge. Its last look at the line is the stop bit, **9.5 of its own bits** after that edge. At that moment, the sender must be somewhere inside its stop bit, which runs from **9 to 10 of the sender's bits**. If the sender's bit is $r$ times as long as ours:
+
+$$
+9\,r \;\le\; 9.5 \;\le\; 10\,r
+\qquad\Rightarrow\qquad
+0.95 \;\le\; r \;\le\; 1.0556
+$$
+
+People quote the error of the rate and not of the bit length. The sender's rate is $1/r$ of ours, so it may lie between $9/9.5 = 0.9474$ and $10/9.5 = 1.0526$. That is **5.26% either way**. All the earlier samples are safer, because the drift grows with every bit.
+
+Our clock takes a little off. We see the start edge only at a clock edge, so up to one clock late. Everything that follows is late by the same amount. With 16 clocks per bit, one clock is 0.0625 bits, and the sender's shortest bit becomes $(9.5 + 0.0625)/10 = 0.956$. So the limit on the fast side drops to 4.58%. At 868 clocks per bit, it is 5.25%.
+
+Now ask the real design. `baud_sweep.py` runs the receiver in simulation, with a far end that has its own bit length, and counts the bytes that arrive correctly:
+
+<Plot data={baudPlot} alt="Percentage of bytes received correctly against baud rate error from minus 7 to plus 7 percent, with and without gaps between frames. Both curves are at 100 percent between about minus 5.2 and plus 4.5 percent." caption="The lab's uart_rx in simulation, 200 random bytes per point. The shaded band is the calculation above, for frames with no gap. At −5.2% and +4.5% every byte arrives. At −5.3% and +4.6%, they start to fail." />
+
+The calculation and the simulation agree to a tenth of a percent. When two independent ways of finding a number meet like that, you can build on it.
+
+Look at the dashed curve, too. With two idle bits between frames, the fast side holds on until 5.1%. The stop-bit sample then lands after the stop bit, and finds the idle line, which is also 1. So **a fast sender gets away with more if it pauses.**
+
+<GutCheck
+  id="f1-gut-typed-or-pasted"
+  title="Works when you type, fails when you paste"
+  ask="A colleague concludes: the receiver is fine, since typing works, and the RX FIFO must be too small for pasted text. Do you agree?"
+  call="wrong"
+  callWhy={{
+    believe: "What does an overflowing FIFO do to the bytes that it does accept? And which counter would it move?",
+    check: "The second column already tells the two causes apart. A full FIFO drops bytes. Does it also break stop bits?",
+  }}
+  reasons={[
+    "There are 93 framing errors, and a FIFO that overflows loses good bytes without causing any",
+    {text: "A FIFO of 16 words is always enough at this speed", why: "It is not, if nobody reads it. But that would show as lost bytes and no framing errors."},
+    {text: "Typing would fail too if the baud rate were wrong", why: "It is tempting to think so. With a pause after each byte, a fast sender stays inside the limit a little longer, as the dashed curve shows."},
+  ]}
+  reason={0}
+  tell="Framing errors mean that the receiver looked at the wrong moment: suspect the baud rate. Missing bytes with no framing errors mean that somebody did not read in time: suspect the buffer. Here the sender is 5% fast. The ten-second check is to send 0x55, which alternates on the wire, and measure the length of one bit at both ends."
+>
+
+The same receiver, and the same 200 random bytes, sent twice:
+
+```text
+                         bytes right   frame_err pulses
+typed, pauses between        200              0
+pasted, no gaps               17             93
+```
+
+</GutCheck>
+
+<NumericAnswer
+  id="f1-parity-limit"
+  title="One bit more"
+  prompt="Some links add a parity bit after the data: 11 bits per frame, with the stop bit last. By what percentage may the sender's rate be too slow now? Ignore the one-clock uncertainty."
+  answer={4.76}
+  tolerance={0.02}
+  unit="%"
+  traps={[
+    {value: 5.26, why: "That is for 10 bits. The stop bit has moved one place further from the start edge."},
+    {value: 5, why: "The sender's bit may be 5% longer: 10.5 / 10 = 1.05. As a rate, that is 1 / 1.05 = 0.952."},
+    {value: 9.09, why: "That would let the last sample move by a whole bit. It has only half a bit."},
+  ]}
+  hint="The stop bit is sampled 10.5 of our bits after the start edge, and begins 10 of the sender's bits after it."
+  explain="10 r ≤ 10.5, so r ≤ 1.05, and the rate may be as low as 1 / 1.05 = 0.9524 of ours: 4.76% slow. Longer frames need better clocks. That is why frames are short."
+/>
+
+<Limits id="f1-baud-error" />
+
+The limit is for both ends together, on a perfect line. A real line has slow edges, which eat into both sides of each bit. An Analog Devices article works the same sum with that included, and arrives at 3.3% for an ordinary line and 2% for a bad one. So **plan for 2%, and share it between the two ends**. In the table at the top, 3 Mbaud from a 100 MHz clock uses half of that budget before the other end has made any error at all. And 12 Mbaud needs a better clock. <FieldNote>A crystal is typically good to a hundredth of a percent, so between two boards with crystals the rounding of `CLKS_PER_BIT` is usually the largest error. The link that works in the morning and not after lunch tends to have a microcontroller with an internal RC oscillator at one end, which drifts with temperature.</FieldNote>
+
+## The FIFO
+
+Why does a serial port need a <Term>FIFO</Term>? The line does not wait. A byte arrives every 86.8 µs at 115,200 baud, and if the logic behind the receiver is busy, the byte is gone. In the other direction, software wants to hand over a whole line of text and go on with something else.
+
+<CodeBlock language="systemverilog" title="labs/uart/rtl/fifo_sync.sv">{fifoStarter}</CodeBlock>
+
+It is a memory (module 7), a write index, a read index and a count. Most of the work is in the word *unless*. Work through a small one before you write it:
+
+<WaveDraw puzzle={fifoPuzzle} />
+
+Two things to decide, and to write down:
+
+- **Full and a read at the same time.** Here the write is refused, because the FIFO was full when the clock began. Another design could accept it. Either is fine. A specification that does not say is not.
+- **`dout` has no clock.** The oldest word is there as soon as `empty` is low. So the memory becomes LUT RAM, which is right for 16 words of 8 bits: 8 LUTs. For 2,048 words it is the wrong form, and what you get depends on the tool. Kept in LUTs, the storage alone takes about 500 of them. Yosys finds a way out: it sees that `head` is a register, uses it as the address register of half a block RAM, and adds a bypass for the read that meets a write (module 7). Do not build on that kindness. [F7](../f7-building-blocks/index.md) shows the FIFO that asks for block RAM openly.
+
+<NumericAnswer
+  id="f1-fifo-time"
+  title="How long may software sleep?"
+  prompt="The RX FIFO holds 16 bytes and is empty. Bytes start to arrive at 115,200 baud with no gaps, and nobody reads. After how many milliseconds is it full?"
+  answer={1.39}
+  tolerance={0.01}
+  unit="ms"
+  traps={[
+    {value: 1.11, why: "That is 16 × 8 bits. Each byte takes 10 bits on the wire."},
+    {value: 0.139, why: "Off by ten: 160 bits at 115,200 bits per second."},
+    {value: 8.68, why: "That is the length of one bit in microseconds."},
+  ]}
+  explain="16 × 10 / 115,200 = 1.39 ms. Software on a busy operating system can easily be away for longer. So you need a deeper FIFO, an interrupt when it is half full, or a way to tell the sender to stop. To size any buffer, multiply the rate by the longest time that nobody comes."
+/>
+
+## Lab, part one: write it
+
+<CodeBlock language="systemverilog" title="labs/uart/rtl/uart_rx.sv">{rxStarter}</CodeBlock>
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/uart
+make fifo      # the tests of fifo_sync only
+make rx        # the tests of uart_rx only
+make test      # everything, with the top level
+make lint
+```
+
+Start with the FIFO, because it is easier to test. For the receiver, read `uart_tx` first. It counts the clocks of a bit, and you will count them in the same way:
+
+<details>
+<summary>The given files: <code>uart_tx.sv</code> and <code>uart_fifo.sv</code></summary>
+
+<CodeBlock language="systemverilog" title="labs/uart/rtl/uart_tx.sv">{txSv}</CodeBlock>
+
+<CodeBlock language="systemverilog" title="labs/uart/rtl/uart_fifo.sv">{topSv}</CodeBlock>
+
+</details>
+
+The tests use 16 clocks per bit, so that they take seconds, and a FIFO of 5 words, because 5 is not a power of two (module 8). When they pass, run `make baud`, which sweeps **your** receiver. If its curve is shifted to one side compared with the plot above, your samples are not in the middle of the bits. Count the clocks between the start edge and your first sample.
+
+Then run `make cost`, but predict first.
+
+<GutCheck
+  id="f1-gut-uart-cost"
+  title="Nine flip-flops too many"
+  ask="You added up the registers in the code and got 87. The tool says 96. Is something wrong with the design?"
+  call="believe"
+  callWhy={{
+    wrong: "A design error would be a register that should not exist. Go through the rows: does each difference have an explanation?",
+    check: "That is what the table already does. The difference is split by module, and each part is small enough to explain.",
+  }}
+  reasons={[
+    "Each difference has a name: a constant bit removed, a state machine recoded as one-hot, and a second copy of the read index in each FIFO",
+    {text: "10% is within the normal error of a synthesis report", why: "Flip-flop counts have no error bars. Nine flip-flops exist for a reason, and you can find it."},
+    {text: "The tool added flip-flops for the two FIFO memories", why: "The memories are LUT RAM, and use none. If the arrays had become flip-flops, there would be 256 more."},
+  ]}
+  reason={0}
+  tell="Never argue with a total. Split it by module until each difference is small enough to name. Here: the stop bit in the transmitter's shift register is always 1, so it goes (−1). The receiver's five states become one-hot, 5 flip-flops in place of 3 (+2). And Yosys keeps a copy of the 4-bit read index at the address pins of each LUT RAM (+4, twice). 87 − 1 + 2 + 8 = 96."
+>
+
+`uart_fifo` with the default `CLKS_PER_BIT = 868` and `DEPTH = 16`, synthesized with Yosys:
+
+```text
+module          registers in the code   flip-flops in the report
+uart_tx                  24                       23
+uart_rx                  36                       38
+fifo_sync, twice      2 x 13                   2 x 17
+rx_lost                   1                        1
+total                    87                       96
+```
+
+</GutCheck>
+
+## Lab, part two: what do the tests prove?
+
+All the tests pass. Module 9 taught you what to ask next. `make mutate` plants thirteen bugs, one at a time, in the reference design, and runs the tests on each:
+
+```text
+rx_samples_at_the_edge       caught   by the given tests: rx_every_byte
+rx_highest_bit_first         caught   by the given tests: rx_every_byte
+rx_one_clock_short           caught   by the given tests: rx_every_byte
+rx_believes_any_stop_bit     caught   by the given tests: rx_flags_a_missing_stop_bit
+rx_no_second_look            caught   by the given tests: rx_ignores_a_glitch
+rx_loops_in_a_break          MISSED
+rx_one_flop_synchronizer     MISSED
+tx_stop_bit_too_short        caught   by the given tests: tx_frames_are_exact
+fifo_full_one_early          caught   by the given tests: fifo_matches_a_list
+fifo_wraps_at_a_power_of_2   caught   by the given tests: fifo_matches_a_list
+fifo_loses_count_on_a_tie    caught   by the given tests: fifo_matches_a_list
+fifo_writes_when_full        MISSED
+fifo_reads_when_empty        MISSED
+
+mutate: 9 of 13 planted bugs caught
+```
+
+The FIFO's test is a good example of how a hole comes about. It makes 3,000 random moves and checks every flag in every clock. But it is **polite**: it never writes when the FIFO is full and never reads when it is empty, because its author knew the rules. So it never asks what happens when somebody breaks them, and that is the one promise a FIFO makes.
+
+Write the missing tests in `mine/test_mine.py`. You need three:
+
+1. **Write into a full FIFO**, and show that the count stays, and the words come out in order.
+2. **Read from an empty one**, also in the clock of the first write.
+3. **Hold the line low for 30 bits**, as a far end with no power does. Count the framing errors, and show that the receiver recovers.
+
+Run `make mutate` again after each one. You are done at 12 of 13.
+
+<GutCheck
+  id="f1-gut-one-flop"
+  title="The bug that no test catches"
+  ask="`rx_one_flop_synchronizer` removes the second flip-flop behind `rx`, and every test still passes. A colleague says that the second flip-flop is therefore not needed. Do you agree?"
+  call="wrong"
+  callWhy={{
+    believe: "What is the second flip-flop for? Is that something a simulator can show?",
+    check: "There is no test to add here. Ask which physical effect the flip-flop guards against, and whether your simulator knows about it.",
+  }}
+  reasons={[
+    "The flip-flop is there for metastability, and a simulated flip-flop never hovers between 0 and 1",
+    {text: "The tests are too short. A longer random test would catch it", why: "No number of simulated bytes helps. In the simulator, every sample is a clean 0 or 1."},
+    {text: "The tests only run at 16 clocks per bit", why: "It makes no difference at any speed, for the same reason."},
+  ]}
+  reason={0}
+  tell="Simulation proves things about your logic, and not about physics. For each surviving bug, ask which kind it is. This one is caught by reading the code, by a clock-domain check in the vendor's tools, or by a board that fails once a week. Write down that it was reviewed, because no test will ever tell you."
+>
+
+```text
+rx_one_flop_synchronizer     MISSED
+
+mutate: 12 of 13 planted bugs caught
+```
+
+</GutCheck>
+
+<FieldNote>Keep a list of what your tests cannot show. For this design: metastability, timing at the real clock rate, the voltage and the pin numbers of the line, and the far end's idea of 8N1. That list is your plan for the first hour with the board.</FieldNote>
+
+## Check your work
+
+- [ ] `make test` passes, and `make lint` is clean.
+- [ ] `make baud` shows 100% from −5% to +4%, for your own receiver.
+- [ ] `make mutate` catches 12 of 13, and you can explain the last one to someone else.
+- [ ] You predicted the flip-flops of your version before you ran `make cost`, and every difference has a name.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `sent 256 bytes, got 0` | The receiver never leaves `LINE_LOW` or `IDLE` | Look at `rx_sync` and `state` in `make waves` |
+| Every byte is wrong, and looks like its mirror image | The bits are shifted in from the wrong end | The lowest bit arrives first: `{rx_sync, shreg[7:1]}` |
+| `rx_every_byte` passes, `rx_far_end_is_fast` fails | The samples are late, past the middle of the bits | The first wait is `CLKS_PER_BIT / 2` clocks. Check for one clock too many |
+| `count is XXX` | `count` is not set during reset | Reset it, with `head` and `tail` |
+| The FIFO works until it wraps | `DEPTH` is 5, and the index counts to 7 | Compare with `DEPTH - 1`, and go back to 0 |
+| `top_sends_and_receives` fails, the others pass | A word is lost when a read and a write share a clock | Update the count once, from both |
+
+## Where it goes from here
+
+On a board, this design needs a clock, two pins and a level converter, which most boards combine with a USB connector. The [VHDL version of this capstone](../f2-vhdl/17-capstone-uart.mdx) has the constraints file and a Vivado build script for such a design. [F6](../f6-fpga-engineering/index.md) explains both. [F3](../f3-verification/index.md) takes the testing further, and [F7](../f7-building-blocks/index.md) builds the FIFO that connects two clocks, which you need as soon as a design has more than one.
+
+<Ask id="f1-ask-uart-errors" />
+
+## What to remember
+
+- 8N1 is ten bits per byte. The payload is a tenth of the baud rate at best.
+- Find the start edge, step to the middle, sample once per bit, and check the stop bit.
+- The two ends may differ by about 5% in theory. Plan for 2% in total.
+- Framing errors point at the clock. Missing bytes without framing errors point at a buffer.
+- A FIFO's real job is what it does when it is full and when it is empty. Test that first.
+- Calculate, then simulate. When the two agree, you know something. When they do not, you are about to learn something.
+
+<Sources
+  from={{}}
+  note={<>Analog Devices, <a href="https://www.analog.com/en/resources/technical-articles/determining-clock-accuracy-requirements-for-uart-communications.html"><i>Determining Clock Accuracy Requirements for UART Communications</i></a> (the same error budget, with an allowance for slow edges). AMD UG901, <i>Vivado Design Suite User Guide: Synthesis</i> (<code>ASYNC_REG</code>). The sweep, the counts and the mutation report on this page were produced by the lab's own scripts, with Icarus Verilog and Yosys. No board was used.</>}
+/>

@@ -1,0 +1,354 @@
+---
+title: "PYNQ on the ZCU208, and what changes on a ZCU216"
+sidebar_label: "4. PYNQ on the ZCU208"
+sidebar_position: 4
+description: Run AMD's PYNQ image on the ZCU208 with the right clock and loopback cables, know which half of the converters its base overlay uses, check the board's health from Python, and know what AMD's image for the ZCU216 does and does not reach.
+tools: [pynq]
+weight: useful
+matters: PYNQ puts the converters in reach of a few lines of Python, and the Tier 2 labs on the ZCU208 start from this setup.
+board_check: pending
+engineer_review: pending
+rfsoc_book:
+  notebooks: [A3]
+  note: The book's own introduction to PYNQ.
+image: /img/social/s7.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import health from '!!raw-loader!./labs/board-health/health.py';
+
+By the end of this module your ZCU208 runs PYNQ, two of its DACs are heard by two of its ADCs, and one command tells you whether the board is fit to measure with. If you have a ZCU216, you will know what AMD's image for it reaches, what it leaves out, and which route covers the rest.
+
+**You need:** a ZCU208 with its CLK104 and XM655 fitted ([module 2](./02-power-fans-levels.mdx)), four DC blocks and four female-to-female adapters, and a microSD card of 16 GB or more. For the ZCU216, read [the last section](#the-zcu216-what-its-image-gives-you) first: the cables and the rates differ.
+
+## S4, with three differences
+
+[S4](../s4-pynq-bringup/index.md) is the full course on PYNQ, and it covers the ZCU208 in its board tabs. Do its modules 2 and 3 now: flash `ZCU208-4.1.0.zip`, set SW2 to SD, boot, and open JupyterLab. Then come back. What changes from the RFSoC 4x2 is this:
+
+| | RFSoC 4x2 | ZCU208 |
+| --- | --- | --- |
+| Network | USB or Ethernet | Ethernet only |
+| Serial console | its own USB port | **J24**, the second of the four ports it creates |
+| Clocks | on the board | on the CLK104, through **cables you must fit** |
+| RF loopback | one SMA cable per channel | **two** leads per channel, with DC blocks |
+
+## The clock cables
+
+The evaluation tool ran without them. PYNQ does not. Its base <Term>overlay</Term> takes a 491.52 MHz <Term>reference clock</Term> from the two high-frequency synthesizers on the CLK104, and those come out on small connectors, not through the board. Use the four short SSMP cables, with the power off:
+
+| From the CLK104 | To the ZCU208 |
+| --- | --- |
+| **ADC_RFCLK_A**, P and N (J27, J28) | **ADC 225 CLK**, P and N (J8, J98) |
+| **DAC_RFCLK_A**, P and N (J20, J21) | **DAC 230 CLK**, P and N (J99, J100) |
+
+Use the connectors marked **A**. The ones marked B look the same and are silent, because PYNQ's clock file switches that output off ([module 5](./05-clock-module.mdx) shows you where).
+
+```mermaid
+flowchart LR
+  K["CLK104"] -- "491.52 MHz, ADC_RFCLK_A" --> A["ADC tile 225"]
+  K -- "491.52 MHz, DAC_RFCLK_A" --> D["DAC tile 230"]
+  A --> A4["ADC tiles 224, 226, 227"]
+  D --> D4["DAC tiles 228, 229, 231"]
+```
+
+Inside the chip the two source tiles pass the reference to their neighbours, and every tile multiplies it up to 4915.2 MHz with its own PLL. The picture tells you how a fault will look. A missing ADC cable stops **four** ADC tiles at once, never one.<FieldNote>When several channels fail together, ask what they share. One tile: its PLL. All tiles of one kind: the source tile's clock cable. Everything: the clock card or the software that programs it. Counting the dead channels is often the whole diagnosis.</FieldNote>
+
+## Half the converters
+
+Ask the overlay what it has:
+
+```python
+from pynq.overlays.base import BaseOverlay
+base = BaseOverlay('base.bit')
+base.init_rf_clks()
+base.radio.receiver.get_channel_description()
+```
+
+AMD's own notebook for this board shows the answer:
+
+```text
+{'Channel 0': {'Tile': 224, 'Block': 0},
+ 'Channel 1': {'Tile': 225, 'Block': 0},
+ 'Channel 2': {'Tile': 226, 'Block': 0},
+ 'Channel 3': {'Tile': 227, 'Block': 0}}
+```
+
+Four receivers on a chip with eight ADCs. Nothing is broken. The base overlay connects **one converter in each tile**, and the same on the DAC side. Block 0 is channel 0 on the XM655:
+
+| PYNQ | Tile | XM655 pad and pair |
+| --- | --- | --- |
+| transmitter 0, 1 | DAC 228, 229 | JHC1, pairs 1 and 3 |
+| transmitter 2, 3 | DAC 230, 231 | JHC3, pairs 1 and 3 |
+| receiver 0, 1 | ADC 224, 225 | JHC5, pairs 1 and 3 |
+| receiver 2, 3 | ADC 226, 227 | JHC7, pairs 1 and 3 |
+
+Pairs are counted from the small triangle on the pad. To reach the other four ADCs you need the evaluation tool, or an overlay of your own.
+
+<Quiz
+  id="s7-half-the-adcs"
+  title="Where are the others?"
+  questions={[
+    {
+      prompt: "A colleague loops a tone into ADC tile 224, channel 2, and no PYNQ receiver shows it. Receiver 0 works. What is the explanation?",
+      choices: [
+        "The base overlay does not connect that ADC to anything",
+        {text: "Channel 2 is on a pad the ZCU208 does not use", why: "Channel 2 is on JHC5, pair 2, which is live on the ZCU208. Channels 1 and 3 are the missing ones."},
+        {text: "The tile has no clock", why: "Receiver 0 is in the same tile and works, so the tile has its clock."},
+      ],
+      answer: 0,
+      explain: "Each tile has two ADCs, and the overlay uses block 0 only. The signal reaches the chip, and no logic is listening. The evaluation tool would show it as ADC 23 of tile 0.",
+    },
+  ]}
+/>
+
+## Loop it back
+
+AMD calls this **configuration one**. Each channel needs two paths, P to P and N to N. Each path is a DAC lead, an adapter, a DC block and an ADC lead.
+
+1. Power off. One Carlisle cable on **JHC3**, the other on **JHC5**.
+2. DAC tile 230 (JHC3, pair 1) to ADC tile 224 (JHC5, pair 1): P to P, N to N.
+3. DAC tile 231 (JHC3, pair 3) to ADC tile 225 (JHC5, pair 3): P to P, N to N.
+4. Cap the eight leads you did not use.
+
+**Configuration two** is the same with the ADC cable moved from JHC5 to **JHC7**, which reaches tiles 226 and 227.
+
+There is no balun anywhere in this path. Both halves of the signal travel all the way from one converter to the other.
+
+<Quiz
+  id="s7-crossed-pair"
+  title="Crossed leads"
+  questions={[
+    {
+      prompt: "On one channel you connect P to N and N to P. What changes in the spectrum's level?",
+      choices: [
+        "Nothing: the level is the same, and the signal is upside down",
+        {text: "It drops by 6 dB", why: "That is what one open lead does. Here both halves arrive, so the difference between them is as large as before."},
+        {text: "It drops to noise", why: "P minus N becomes N minus P. That is the same signal with its sign changed, not no signal."},
+      ],
+      answer: 0,
+      explain: "Swapping the pair multiplies the signal by −1, which is a phase shift of 180 degrees. A spectrum does not show it. It matters the day you compare phases between channels, so get it right now and label the leads.",
+    },
+  ]}
+/>
+
+Now run the S4 smoke test, in a JupyterLab terminal:
+
+```bash
+cd /home/xilinx/jupyter_notebooks/rfsoc-university/courses/s4-pynq-bringup/labs/smoke-test
+python3 smoke_test.py --board
+```
+
+<GutCheck
+  id="s7-gut-two-silent"
+  title="Two DACs nobody heard"
+  call="believe"
+  callWhy={{
+    check: "You can check it against your cabling in a few seconds, and it agrees: you connected two DACs, and the test found those two.",
+    wrong: "The overlay has four transmitters and the Carlisle cable reaches two of them. The other two should be silent.",
+  }}
+  reasons={[
+    "DAC channels 0 and 1 are tiles 228 and 229, which come out on JHC1, where no cable is fitted",
+    {text: "DACs 0 and 1 are not enabled in the base overlay", why: "They are there and the test did drive them. They have no cable."},
+    {text: "The test ignores DACs it cannot hear, so the PASS means nothing", why: "It wants at least two working pairs and checks each for frequency, isolation and linearity. Two pairs is what you built."},
+  ]}
+  reason={0}
+  tell="Read a test report against the cables on the bench, not against the word at the end. Two cabled, two heard, two silent, and the pairs match: this is right. A PASS with the wrong pairs would worry me more than this."
+>
+
+An S4 smoke test on a ZCU208 in configuration one, shortened to the lines that matter (simulated captures, with the level set by module 2's budget):
+
+```text
+DAC channel 0: 1000.0 MHz
+  no ADC heard this DAC (not cabled)
+DAC channel 1: 1500.0 MHz
+  no ADC heard this DAC (not cabled)
+DAC channel 2: 1200.0 MHz
+  ADC channel 0    -10.7 dBFS at  1200.000 MHz  SNR  84.2 dB  <- cabled
+  isolation 79.0 dB  half-gain step -6.02 dB
+DAC channel 3: 900.0 MHz
+  ADC channel 1    -10.7 dBFS at   900.000 MHz  SNR  84.0 dB  <- cabled
+  isolation 79.6 dB  half-gain step -6.02 dB
+PASS: loopback pairs DAC 2 -> ADC 0, DAC 3 -> ADC 1
+```
+
+</GutCheck>
+
+### How good should the SNR be?
+
+The test reports the tone against the middle of the noise, bin by bin. You can work out what that should be. For a tile that runs on its own PLL, DS926 gives an <Term>NSD</Term>, the noise in each hertz, of −154 dBFS/Hz for a tone at 240 MHz and −151 at 1.9 GHz, so take about −152.5 near 1 GHz. Each bin is 600 kHz wide, and the test's window makes it collect noise as if it were twice as wide.
+
+<NumericAnswer
+  id="s7-bin-floor"
+  title="The floor in one bin"
+  prompt="Noise density is −152.5 dBFS/Hz and one bin collects 1.2 MHz of it. What is the average noise level in a bin, in dBFS at the ADC?"
+  answer={-91.7}
+  tolerance={0.1}
+  unit="dBFS"
+  traps={[
+    {value: -94.7, why: "That uses the bin spacing, 600 kHz. The Blackman-Harris window makes each bin collect twice that, which is 3 dB more."},
+    {value: -213.3, why: "The sign is wrong. A wider band holds more noise, so add 60.8 dB, do not take it away."},
+  ]}
+  explain="10 log10(1.2 × 10⁶) = 60.8 dB, and −152.5 + 60.8 = −91.7 dBFS. The median bin is 1.6 dB lower still, at −93.3, because noise power is lopsided: a few large bins pull the average up. Module 2's tone is at −4.7 dBFS at the ADC, so it stands 88.6 dB above the median."
+/>
+
+Your capture shows neither of those two numbers, and it agrees with both. Making complex samples lowered everything by 6 dB, so the tone reads near −11 dBFS and the floor near −99. Compare a level from a complex capture with a data sheet figure for real samples and you are wrong by exactly 6 dB. Compare two levels from the same capture and the 6 dB is gone. (The simulated report above shows 84 dB, because its model adds a little more noise than the ADC does.)
+
+<Limits id="s7-bin-snr" />
+
+## Is the board healthy?
+
+Run this before you trust any other number, and again when something looks odd:
+
+```bash
+cd /home/xilinx/jupyter_notebooks/rfsoc-university/courses/s7-zcu208-216-bringup/labs/board-health
+python3 health.py --room 22 --tiles
+```
+
+It reads the chip's temperatures through Linux, then loads the base overlay, starts the clocks, and asks all eight tiles whether they finished starting up with their PLLs locked. On a good board the last line is `every enabled tile is running with its PLL locked`. If a tile is not, it prints the state the tile stopped in, which [module 3](./03-evaluation-tool.mdx) taught you to read. Use `--watch 600` once, on your first day, to see how warm the board settles and how long that takes.
+
+<GutCheck
+  id="s7-gut-cold-chip"
+  title="A cold board"
+  call="wrong"
+  callWhy={{
+    believe: "Nothing can be colder than −273.15 °C. This number is impossible, whatever the room is like.",
+    check: "There is nothing to check about the temperature itself. What needs a look is why the sensor gave no reading.",
+  }}
+  reasons={[
+    "It is below absolute zero, so the sensor returned a raw code of zero and the formula turned it into nonsense",
+    {text: "The PL is simply cooler than the processors", why: "They are on the same piece of silicon. They differ by a few degrees, not by 330."},
+    {text: "The fan is running too fast", why: "A fan can bring the chip close to room temperature and never below it."},
+  ]}
+  reason={0}
+  tell="−280.2 is the formula's own offset: T = code × 509.314 / 65536 − 280.23. If you ever read exactly the constant out of a formula, the input was zero."
+>
+
+```text
+Temp_LPD       52.5 C  normal the fan should be at its slow speed
+Temp_FPD       53.2 C  normal the fan should be at its slow speed
+Temp_PL      -280.2 C  wrong  colder than the room: a fan cannot do that, so the reading or its scaling is wrong
+```
+
+Printed by the lab from made-up sensor files, one of them with a raw code of zero.
+
+</GutCheck>
+
+<Ask id="s7-ask-health" />
+
+## The ZCU216: what its image gives you
+
+PYNQ 4.1.0 is the first release with an official image for this board, [`ZCU216-4.1.0.zip`](https://download.amd.com/opendownload/pynq/ZCU216-4.1.0.zip). Flash it and log in as S4 shows for the ZCU208. Do not use the ZCU208's image in its place: the chip is a different device in a different package, and the boot files and bitstream are built for one chip only.
+
+The base overlay has the same names in Python and the same two loopback configurations. Underneath, it is a different design:
+
+| | ZCU208 | ZCU216 |
+| --- | --- | --- |
+| Receivers | 4 of 8 ADCs, block 0 of each tile | 4 of **16** ADCs, block 0 of each tile |
+| Transmitters | 4 of 8 DACs, block 0 of each tile | 4 of **16** DACs, block 0 of each tile |
+| Converter rate, ADCs and DACs | 4915.2 MSPS | **2457.6 MSPS** |
+| ADC mixer | −1228.8 MHz | **−614.4 MHz** |
+| What `transfer()` returns | complex, 2457.6 MSPS, 0 to 2457.6 MHz | complex, **1228.8 MSPS, 0 to 1228.8 MHz** |
+| Samples in one `transfer()` | 16 to 32768 | **8 to 16384** |
+| DAC clock cable goes to | the clock input of DAC tile 230 | the clock input of DAC tile **229** |
+
+The ADC cable goes to tile 225 on both, and block 0 comes out on the same pads and pairs, so the channel table above holds for both boards. Put the DAC cable on tile 230 by habit, and expect all four DAC tiles to wait for a clock.<FieldNote>AMD's notebook for this board was ported from the ZCU208's, and in places it still gives the old numbers, such as 16 to 32768 samples. The driver accepts 8 to 16384. When text and code disagree, the code is what runs.</FieldNote>
+
+You also get JupyterLab, the LEDs, buttons and switches, the PL's DDR4, a 25 Gb Ethernet core on the SFP cage, and the same clock files as the ZCU208, so the commands and register values in [module 5](./05-clock-module.mdx) hold here too.
+
+What you do not get:
+
+- **The other 12 ADCs and 12 DACs.** They are off in this design. No Python setting turns them on.
+- **Anything above 1228.8 MHz where you expect it.** That is half the sample rate. A signal above it folds back into the band. The chip's DACs can run to 9.85 GSPS, but not in this overlay.
+- **Signals of your own.** As on the other boards, the overlay can only send tones.
+- **This course's loopback scripts.** The S4 smoke test and the module 6 lab are written for the ZCU208's rates. Here they would put every line at the wrong frequency and fail a healthy board, so they stop with a message. `health.py --tiles` and module 5's `clk104_plan.py --board` read only temperatures, clocks and tile states, which both overlays offer in the same way. They should work here. Neither has been run on a ZCU216 yet.
+
+For a first tone, cable configuration one and use the smoke test's functions with this board's two numbers:
+
+```python
+import sys
+sys.path.insert(0, '/home/xilinx/jupyter_notebooks/rfsoc-university/courses/s4-pynq-bringup/labs/smoke-test')
+import smoke_test as st
+from pynq.overlays.base import BaseOverlay
+
+base = BaseOverlay('base.bit')
+base.init_rf_clks()
+tx = base.radio.transmitter.channel[2]                 # DAC tile 230, block 0
+tx.dac_block.MixerSettings['Freq'] = 300               # MHz
+tx.control.gain = 0.5
+tx.control.enable = True
+x = base.radio.receiver.channel[0].transfer(4096)      # ADC tile 224, block 0
+tx.control.enable = False
+
+tone = st.measure(x, 300e6, fs=1228.8e6, fc=614.4e6)   # the ZCU216's rate and centre
+print(f'{tone.peak_hz / 1e6:.1f} MHz, {tone.level_db:.1f} dBFS, {tone.snr_db:.1f} dB above the median')
+```
+
+Expect 300.0 MHz, and at least the 30 dB that the smoke test asks for. Forget `fs` and `fc`, look for the largest line, and you find it at 600 MHz: the code still believes in the ZCU208's rate and centre.
+
+Why 300 MHz and not 1000? The DAC runs at 2457.6 MSPS here, so it also makes an image at 2457.6 minus your frequency, and in a loopback that image folds back onto the tone. From the DAC's sinc response alone, it moves the level of a 300 MHz tone by +1.1 to −1.3 dB, depending on the length of the cable. At 900 MHz that becomes +4.0 to −7.5 dB, and a good board can look broken.
+
+### Choose a route
+
+1. **All 16 ADCs: the evaluation tool** ([module 3](./03-evaluation-tool.mdx)). It is where this course sends you on day one. Capture every ADC, then judge the levels with [module 6](./06-smoke-test.mdx). With the Python client from module 3 you can script its status checks.
+2. **Python on the board: AMD's image**, for one converter in each tile below 1228.8 MHz.
+3. **More channels or other rates in Python: an overlay of your own**, built with Vivado ([S2](../s2-vivado-vitis/index.md)) for the XCZU49DR and run on AMD's image. The Tier 2 courses prepare you for it.
+4. **Software that refuses a new PYNQ: a community image.** Before 4.1.0, [sarafs1926/ZCU216-PYNQ](https://github.com/sarafs1926/ZCU216-PYNQ) was how people ran PYNQ on this board. The QICK project's guide still points to it, because its library stops on PYNQ 3.1 or newer.
+
+Be careful with the fourth. It is one person's build, not AMD's, and it is based on PYNQ 2.7, several years behind the image in S4. You boot it as root on your network. If you need it, keep the board on a network of its own, change the passwords first, and write down where the file came from and its checksum.
+
+<Quiz
+  id="s7-zcu216-route"
+  title="Choose a route"
+  questions={[
+    {
+      prompt: "You have a new ZCU216 and one afternoon to find out whether all 16 ADCs work. What do you do?",
+      choices: [
+        "Boot AMD's evaluation tool with the XM650 and acquire every ADC at 4700 MHz",
+        {text: "Flash the ZCU208 PYNQ image, because the boards are nearly the same", why: "The boards are, but the chips are not. The boot files and the bitstream are for the XCZU48DR."},
+        {text: "Flash AMD's ZCU216 PYNQ image and run the base overlay's notebooks", why: "The image is the right one and it will work, but its base overlay has one ADC in each tile. You would test 4 of the 16 and learn nothing about the other 12."},
+      ],
+      answer: 0,
+      explain: "It reaches every converter, it needs no building, and AMD supports it. It also tests the converters without any of your own work in the way, which is what you want on day one.",
+    },
+  ]}
+/>
+
+## Check your work
+
+- [ ] `base.radio.receiver.get_channel_description()` lists four ADC tiles.
+- [ ] The S4 smoke test ends with `PASS: loopback pairs DAC 2 -> ADC 0, DAC 3 -> ADC 1`.
+- [ ] `health.py --tiles` ends with every enabled tile running, and you have written down the settled temperature.
+- [ ] On a ZCU216, you can name the 4 ADCs that PYNQ reaches, and you have chosen a route for the other 12.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| All ADC tiles stop at state 6, the DAC tiles run | The ADC clock cables are loose, or on the connectors marked B | Power off and reseat ADC_RFCLK_A to ADC 225 CLK |
+| Every tile stops at state 6 | The clocks were never programmed, or the CLK104 is not seated | Run `base.init_rf_clks()`, then look at the CLK104's LEDs ([module 5](./05-clock-module.mdx)) |
+| `found 1 loopback pair(s), expected 2` | One channel has no path, or both DACs go to one ADC | Trace pair 3 of JHC3 and JHC5 |
+| A capture of zeros | A DC block is missing | [Module 2](./02-power-fans-levels.mdx), the fourth rule |
+| `RuntimeError: SPI path not set. LMK not found on device tree. Issue with BSP.` | The software found no clock chips, most likely because the image is for another board | Check that the image is the one for your board, then that the CLK104 is seated |
+| On a ZCU216, all four DAC tiles stop at state 6 and the ADC tiles run | The DAC clock cable is on tile 230, as on a ZCU208 | Power off and move it to the clock input of DAC tile 229 |
+| `this overlay captures around 614.4 MHz, and this script is written for 1228.8 MHz` | You ran one of the loopback scripts on a ZCU216 | Use the cell in [the ZCU216 section](#the-zcu216-what-its-image-gives-you) |
+| `no temperature sensor under /sys/bus/iio/devices` | This kernel does not offer the chip's monitor | Skip the temperatures. The tile check still works |
+
+## What to remember
+
+- PYNQ on the ZCU208 needs the four clock cables, on the connectors marked A.
+- The base overlay reaches four of the eight ADCs and four of the eight DACs, one in each tile.
+- A direct loopback is two leads per channel. Crossing them turns the signal upside down and leaves the level alone.
+- Count the dead channels first. The number tells you what they share.
+- AMD's image for the ZCU216 is new in PYNQ 4.1.0. It reaches 4 of the 16 ADCs, at half the ZCU208's rate, with the DAC clock on tile 229. To test all 16, use the evaluation tool.
+
+<details>
+<summary>The health check: <code>labs/board-health/health.py</code></summary>
+
+<CodeBlock language="python" title="labs/board-health/health.py">{health}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>The ZCU208 base overlay in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>: its notebooks (cabling, channel list), block design (clock distribution, enabled converters) and <code>rfsystem</code> driver; and the same files for the ZCU216, from the 4.1.0 release, for every number in that section. The image range and level of the 300 and 900 MHz tones are calculated from the DAC's sinc response. The <code>xrfclk</code> and <code>xrfdc</code> packages in <a href="https://github.com/Xilinx/PYNQ">PYNQ</a>. AMD <a href="https://docs.amd.com/v/u/en-US/ug1410-zcu208-eval-bd">UG1410 v1.0</a> (clock connectors, serial ports) and <a href="https://docs.amd.com/r/en-US/ug1437-clk104">UG1437</a> (CLK104 connectors). <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a> (noise spectral density). The Linux kernel's <code>xilinx-ams</code> driver (temperature formula). <a href="https://docs.qick.dev">QICK's documentation</a> and the version check in its library (the community ZCU216 image). <a href="https://www.pynq.io/index.html#boards">PYNQ's board list</a>.</>}
+/>

@@ -1,0 +1,360 @@
+---
+title: "Finite state machines: a controller you can reason about"
+sidebar_label: "6. State machines"
+sidebar_position: 6
+description: Draw a state machine, write it so that no latch and no missing case can hide, choose its outputs and encoding on purpose, and measure which parts of it your tests have really visited.
+tools: [iverilog, verilator, cocotb, yosys]
+weight: core
+matters: Every receiver, bus interface and capture engine is run by a state machine, and a design that hangs on the board is nearly always waiting in one of them.
+engineer_review: pending
+image: /img/social/f1.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/capture-fsm/rtl/capture_ctrl.sv';
+import capturePuzzle from './exercises/capture-fsm.wave.json';
+
+By the end of this module you can turn a description in words into a state machine, write it in a form that leaves no case open, predict its flip-flops, and say which of its paths your tests have never walked. You will build the controller of a triggered capture, the part of an oscilloscope or an RF recorder that decides which samples are kept.
+
+**You need:** [modules 1 to 5](./index.md), and the virtual environment active.
+
+## Hardware that follows steps
+
+Module 1 said that hardware does not run steps. Sometimes you need steps anyway: wait for a trigger, store 1,024 samples, say that you are done. A **<Term>state machine</Term>** is how hardware does one thing after another. It has three parts, and you know all of them already:
+
+```mermaid
+flowchart LR
+  in[inputs] --> nl["next-state logic<br/>always_comb"]
+  nl -->|next| sr["state register<br/>always_ff"]
+  sr -->|state| nl
+  sr -->|state| ol["output logic<br/>assign"]
+  in -.->|Mealy only| ol
+  ol --> out[outputs]
+```
+
+- The **state register** says which step the circuit is on.
+- The **next-state logic** works out which step comes after this one.
+- The **output logic** says what happens during this step.
+
+There are two kinds of output. A **Moore** output depends only on the state. It changes just after a clock edge and is steady for the whole cycle. A **Mealy** output also looks at the inputs, so it can react within the same cycle, and it follows every wobble of those inputs. Most machines use both. Choose per output, and know which one you chose.
+
+## Draw it before you write it
+
+Here is the job, in words. *After `arm`, wait for `trig`. Then write the next `DEPTH` valid samples to a memory, one address after another. Then raise `done`, and keep it up until somebody arms again.*
+
+Most of the work is to find the states. Ask: what can I be waiting for? Every answer is a state.
+
+```mermaid
+stateDiagram-v2
+  [*] --> IDLE: rst
+  IDLE --> ARMED: arm
+  ARMED --> CAPTURE: trig
+  CAPTURE --> DONE: last write
+  DONE --> ARMED: arm
+```
+
+A drawing like this shows only the arrows somebody thought of. So make a table as well, and ask of *every* state what *every* input does:
+
+| State | Waiting for | `arm` | `trig` | `valid` | Outputs |
+| --- | --- | --- | --- | --- | --- |
+| IDLE | `arm` | to ARMED | ignored | ignored | none |
+| ARMED | `trig` | ignored | to CAPTURE | ignored | none |
+| CAPTURE | the last write | ignored | ignored | one write | `we` = `valid` |
+| DONE | `arm` | to ARMED | ignored | ignored | `done` = 1 |
+
+The word "ignored" appears eight times, and each one is a decision. Should a second `arm` restart a capture that is running? Should a trigger count that came before the arming? Both could be right. What is not right is to find out on the board what your code happened to choose. <FieldNote>In a design review, this table finds more bugs than reading the code does. Ask the author what happens when two inputs arrive in the same clock. If the answer is "that cannot happen", ask what guarantees it.</FieldNote>
+
+## Write it
+
+Give the states names with an **enumeration**:
+
+```systemverilog
+typedef enum logic [1:0] {IDLE, ARMED, CAPTURE, DONE} state_t;
+state_t state, next;
+```
+
+Then write one block for each part:
+
+```systemverilog
+// The state register
+always_ff @(posedge clk) begin
+  if (rst) state <= IDLE;
+  else     state <= next;
+end
+
+// The next-state logic
+always_comb begin
+  next = state;                        // stay, unless something below says otherwise
+  case (state)
+    IDLE:    if (arm)  next = ARMED;
+    ARMED:   if (trig) next = CAPTURE;
+    // ...
+    default: next = IDLE;
+  endcase
+end
+```
+
+**The line `next = state;` does the heavy lifting.** It is the default from module 3, and here it has a meaning: if nothing happens, stay where you are. With it there cannot be a latch, and each state lists only its ways out. Without it you need an `else` in every state, and sooner or later one is missing.
+
+The outputs come last, one line each. With `we`, written as `(state == CAPTURE) && valid`, the write happens in the very clock in which the sample is there. That makes it a Mealy output. `done` is `(state == DONE)`, a Moore output.
+
+<Quiz
+  id="f1-fsm-outputs"
+  title="Moore or Mealy?"
+  questions={[
+    {
+      prompt: "You make `we` a register instead, so that it is high one clock *after* a valid sample in CAPTURE. What else has to change?",
+      choices: [
+        {text: "Nothing: the same number of writes happens", why: "The number is right, and the data is not. One clock later a different sample is on the bus."},
+        "The sample and the address must be delayed by one clock too, so that all three arrive together",
+        {text: "The clock has to run faster", why: "The clock rate has nothing to do with it. This is about which signals belong to the same clock."},
+      ],
+      answer: 1,
+      explain: "Registered outputs are good for speed and free of glitches. But a control signal and its data must be delayed by the same amount. Delay one of them alone, and you write the sample after the one you meant.",
+    },
+    {
+      prompt: "Why does the next-state block begin with `next = state;`?",
+      choices: [
+        {text: "It resets the machine", why: "Reset is in the clocked block. This line keeps the machine where it is."},
+        "It gives `next` a value for every input, so no latch can appear, and it means 'stay here'",
+        {text: "It makes the machine one clock faster", why: "It changes nothing about the timing."},
+      ],
+      answer: 1,
+      explain: "It is the same pattern as in module 3: first the default, then the exceptions.",
+    },
+  ]}
+/>
+
+### The one-block style
+
+Many engineers write the whole machine in one clocked block, without `next`:
+
+```systemverilog
+always_ff @(posedge clk) begin
+  if (rst) begin
+    state <= IDLE;
+    done  <= 1'b0;
+  end else begin
+    case (state)
+      IDLE: if (arm) state <= ARMED;
+      // ...
+    endcase
+  end
+end
+```
+
+It is shorter, and it cannot have a latch because it has a clock. Everything assigned in it is a register, so its outputs arrive one clock later than in the style above. Both styles are common and both are good. What causes bugs is to mix them in one machine and lose track of which output is a clock late.
+
+## Follow it through
+
+Run the finished controller by hand, with a `DEPTH` of 4. Write the state next to each cycle first.
+
+<WaveDraw puzzle={capturePuzzle} />
+
+The delicate place in any machine that counts is the last step. The machine has to leave CAPTURE in the same clock as the last write, and not a clock later. Here is what happens if it is late:
+
+<GutCheck
+  id="f1-gut-1025"
+  title="Four captures"
+  ask="A version of the controller with a 1,024-word memory. The test signal is a ramp: 0, 1, 2 and so on, so word n should hold n. The author says: 'It works with real data. Captures 1 and 2 are just the test.' Do you agree?"
+  call="wrong"
+  callWhy={{
+    believe: "Look at the count of writes in the first row, and at the size of the memory.",
+    check: "No further check needed. Two rows have a count that is not 1024, and that settles it.",
+  }}
+  reasons={[
+    "It sometimes writes 1025 samples into 1024 words, so the newest overwrites the oldest, and the next capture starts at address 1",
+    {text: "Capture 4 is right, so the fault must be in the test signal", why: "Capture 4 is right because no sample happened to arrive in the one clock that matters. The machine is the same in all four."},
+    {text: "`valid` has gaps in captures 3 and 4, and that confuses the counter", why: "Gaps are normal, and the counter handles them. They even hide the fault some of the time."},
+  ]}
+  reason={0}
+  tell="A capture has to have exactly as many writes as the memory has words. 1025 means that the machine left the state one clock late. At full rate a sample always arrives in that extra clock, so it always fails. With gaps it fails only now and then, and those are the reports that say 'the first sample is sometimes wrong'. When a fault depends on how the data arrives, look at the clock in which a state ends. And test at full rate, where there is no gap to hide in."
+>
+
+```text
+capture  valid         writes  last address  mem[0]  mem[1]  mem[1023]
+      1  every clock     1025             0    1024       1       1023
+      2  every clock     1024             0    1023       0       1022
+      3  with gaps       1023          1023    1023       0       1022
+      4  with gaps       1024          1023       0       1       1023
+```
+
+</GutCheck>
+
+The mistake behind this table was a `full` flag that went through a register before the state machine looked at it. One flip-flop too many, and the decision comes a clock late.
+
+## How many flip-flops?
+
+Four states fit into 2 bits, and numbering them like that is called **binary** encoding. The alternative is **<Term>one-hot</Term>**: one flip-flop for each state, exactly one of them high. It uses more flip-flops. But to ask "are we in CAPTURE?" the logic then looks at a single bit, so the logic around the state register is often smaller and faster. FPGAs have twice as many flip-flops as LUTs, so the trade is usually worth it.
+
+You write names, and the tool picks the code:
+
+<GutCheck
+  id="f1-gut-one-hot"
+  title="Two flip-flops too many"
+  ask="The finished controller, with a DEPTH of 1024. You count 2 bits of state and 10 bits of address: 12 flip-flops. The report says 14. Is something wrong?"
+  call="believe"
+  callWhy={{
+    check: "A difference is worth a minute, and here you can find the reason in your head. How many states are there? How many extra flip-flops?",
+    wrong: "Module 1 said that flip-flop counts are exact, with a short list of exceptions. One of them has to do with states.",
+  }}
+  reasonPrompt="Where do the two come from?"
+  reasons={[
+    "The tool changed the state register from 2 bits to one-hot: 4 flip-flops for 4 states",
+    {text: "The address needs 12 bits", why: "1,024 addresses are 0 to 1023, which is 10 bits exactly."},
+    {text: "The outputs `we` and `done` are registers", why: "Look at the code. Both are `assign` lines, so they are wires."},
+  ]}
+  reason={0}
+  tell="When the surplus is exactly the number of states minus the bits in your enum, the tool recoded the machine. The log confirms it in one line. Yosys does this on its own, and so does Vivado when it expects a gain. With recoding switched off, Yosys gives 12 flip-flops and 7 LUTs instead of 14 and 9. So for a machine this small one-hot did not even save logic. It is a choice, and not a law."
+>
+
+```text
+cost: capture_ctrl: 9 LUTs, 14 flip-flops, 3 carry blocks
+```
+
+</GutCheck>
+
+Vivado tells you what it did with two lines in the synthesis log. AMD's synthesis guide gives this example:
+
+```text
+INFO: [Synth 8-802] inferred FSM for state register 'state_reg' in module 'fsm_test'
+INFO: [Synth 8-3354] encoded FSM with state register 'state_reg' using encoding 'sequential' in module 'fsm_test'
+```
+
+To choose for yourself, put an attribute in front of the state: `(* fsm_encoding = "one_hot" *) state_t state;`. <FieldNote>Recoding has a side effect that surprises people in the lab. When you probe `state` with a logic analyzer in the chip, you see the tool's code and not yours. If you plan to watch a machine on a board, set the encoding to `"none"` or bring out a separate debug signal.</FieldNote>
+
+<NumericAnswer
+  id="f1-fsm-ffs"
+  title="Count it"
+  prompt="A machine has 6 states and the tool encodes it as one-hot. The same module has a 16-bit counter and two registered outputs of one bit each. How many flip-flops should the report show?"
+  answer={24}
+  tolerance={0.1}
+  unit="flip-flops"
+  traps={[
+    {value: 21, why: "That has 3 bits of state, the binary code. One-hot needs one flip-flop per state."},
+    {value: 22, why: "The two registered outputs are flip-flops too."},
+  ]}
+  explain="6 + 16 + 2 = 24. With binary encoding it would be 3 + 16 + 2 = 21. If a report says 24 when you counted 21, you now know why, and you can check the log for the encoding."
+/>
+
+<Limits id="f1-state-ffs" />
+
+## States that should not exist
+
+Six states in three bits leave two codes that have no name. A one-hot register has many more. In normal operation the machine never gets there. Three things can put it there anyway:
+
+- **An input that is not synchronized.** Suppose `trig` comes straight from a pin and changes right at the clock edge. Two flip-flops of the state register can then see different values, and the machine lands in a code that nobody wrote. This is the first cause to look for. The cure is two flip-flops in front of `trig`, as in module 4.
+- **A path that is too slow, or a reset that ends at the wrong moment.** If the logic in front of the state register misses its timing, some of its bits load the old value and some the new one. An asynchronous reset that is let go close to a clock edge does the same. So read the timing report before you suspect anything exotic.
+- **Radiation.** In space and at high altitude, a particle can flip a bit.
+
+You might hope that `default: next = IDLE;` takes care of this. It helps in simulation, and it gives every code an answer. But synthesis knows which states can be reached, and it may remove the branch for the ones that cannot. If a design must recover by itself, ask for it: Vivado has the attribute `fsm_safe_state`, which adds logic that detects a bad code and goes to a state you choose.
+
+## Have your tests been everywhere?
+
+A test that passes says nothing about the paths it did not take. For a state machine you can list them, because every arrow in the drawing is a path. The lab's tests count how often each state change happened, and it takes only a few lines of Python:
+
+```python
+move = (STATES[before], STATES[after])
+self.moves[move] = self.moves.get(move, 0) + 1
+```
+
+<GutCheck
+  id="f1-gut-coverage"
+  title="All tests pass"
+  ask="The test passes. It also prints which state changes it saw. Would you call the controller tested?"
+  call="check"
+  callWhy={{
+    believe: "It passes, and everything it tried was right. Put the list next to the drawing. Is every arrow there?",
+    wrong: "Nothing here shows a fault. The question is what has not been shown.",
+  }}
+  reasonPrompt="What is missing?"
+  reasons={[
+    "DONE to ARMED never happened, so nobody has tried a second capture",
+    {text: "Each change happened only once, and it should be thousands", why: "Repeating the same path teaches little. A path that was never taken is the bigger risk."},
+    {text: "IDLE to IDLE is not in the list", why: "Staying in a state is left out on purpose. The arrows are what you want to see."},
+  ]}
+  reason={0}
+  tell="Lay the list over the state diagram and look for arrows with no number. Here it is the way back from DONE, and that is the path where old state leaks into a new run: an address that did not return to 0, a flag that stayed up. 'Works once, fails the second time' is the most common bug report for controllers, and this list predicts it. The quick fix is one more test that arms twice."
+>
+
+```text
+test_capture_fsm.one_capture (1/3)
+    ARMED    -> CAPTURE      1
+    CAPTURE  -> DONE         1
+    IDLE     -> ARMED        1
+test_capture_fsm.one_capture passed
+```
+
+</GutCheck>
+
+## When it hangs
+
+Sooner or later a design stops on a board and somebody calls you. For a state machine there are two questions, always the same two:
+
+1. **Which state is it in?**
+2. **What does that state wait for?**
+
+If the controller sits in CAPTURE, the table says that it waits for `valid`. So nothing is wrong *here*. You go upstream and ask the same two questions of the block that should deliver samples. Most hangs are solved like that, one block at a time. It works only if somebody made the state visible, so connect it to a debug register or a logic analyzer from the start.
+
+<Ask id="f1-ask-fsm-hang" />
+
+## The older Verilog you will meet
+
+Before `enum` there were constants, and plenty of code still has them:
+
+```verilog
+localparam IDLE = 2'd0, ARMED = 2'd1, CAPTURE = 2'd2, DONE = 2'd3;
+reg [1:0] state, next;
+```
+
+It builds the same hardware. But nothing stops you from writing `next = 2'd5`, or from giving two states the same number. With an `enum` the tools complain when you assign a plain number. In really old code you may also find the next-state block with a hand-written list, `always @(state or arm or trig)`. Check that list against the code below it, as you learned in module 3.
+
+## Lab: the capture controller
+
+The starter has the ports, the states, the state register and the first arrow. Finish the next-state logic, the address and the outputs:
+
+<CodeBlock language="systemverilog" title="labs/capture-fsm/rtl/capture_ctrl.sv">{starter}</CodeBlock>
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/capture-fsm
+make test
+make lint
+make cost
+make moves
+```
+
+Work in this order: the arrows from the drawing, then `we` and `done`, then the address, and the last arrow at the end. Before you run `make cost`, write down your flip-flop count for both encodings.
+
+When all tests pass, run `make moves` and compare the lists with the diagram. Then break the design on purpose. Let it leave CAPTURE one clock late, by putting the "last write" signal through a flip-flop, and see which test notices.
+
+## Check your work
+
+- [ ] `make test` passes and `make lint` is clean.
+- [ ] `make cost` shows 14 flip-flops, and you can say where each of them is.
+- [ ] `make moves` shows all four arrows in `many_captures`.
+- [ ] You can say, for every state, what the machine waits for.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `never finished: 0 samples written, 640 offered` | There is no way out of ARMED, or `we` is still 0 | Add the `trig` arrow, then drive `we` |
+| `wrote a sample before the trigger`, or `the sample that arrives with the trigger is not stored` | `we` is high in ARMED | `we` needs `state == CAPTURE` |
+| `17 samples written, expected 16` | The machine leaves CAPTURE one clock late | Decide from `we` and `addr` directly, without a register between |
+| `never finished: 640 samples written, 640 offered` | The address never counts, so the last write is never recognized | Add one in every clock in which `we` is high |
+| `one_capture` passes and `many_captures` fails | Something is left over from the first run, usually the address | It has to be 0 again when the next capture starts |
+| `arm must clear done at once` | There is no arrow from DONE to ARMED, or `done` is a register that is one clock late | Drive `done` from the state |
+
+## What to remember
+
+- A state is an answer to "what am I waiting for?". Write the table: every state, every input.
+- Start the next-state block with `next = state;`, and end the `case` with a `default`.
+- Know for each output whether it is Moore or Mealy, and delay data and control by the same amount.
+- Leave a counting state in the clock of the last event, not one later. Test at full rate.
+- Extra flip-flops equal to the number of states minus the coded bits mean one-hot. That is normal.
+- Count the arrows your tests have walked. When it hangs, ask which state, and what it waits for.
+
+<Sources
+  from={{}}
+  note={<>IEEE Std 1800, <i>SystemVerilog</i> (enumerations, <code>case</code>). AMD <a href="https://docs.amd.com/r/2023.1-English/ug901-vivado-synthesis/FSM-Reporting">UG901</a>, <i>Vivado Design Suite User Guide: Synthesis</i> (the two log messages, <code>FSM_ENCODING</code>, and <a href="https://docs.amd.com/r/en-US/ug901-vivado-synthesis/FSM_SAFE_STATE"><code>FSM_SAFE_STATE</code></a>). AMD <a href="https://docs.amd.com/r/en-US/ug574-ultrascale-clb/CLB-Overview">UG574</a> (eight LUTs and sixteen flip-flops in a slice). C. Cummings, "The fundamentals of efficient synthesizable finite state machine design using NC-Verilog and BuildGates", ICU 2002. The table of four captures was printed by the reference design with its last-write signal put through an extra register.</>}
+/>

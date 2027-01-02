@@ -1,0 +1,385 @@
+---
+title: SYSREF and PL SYSREF
+sidebar_label: "2. SYSREF and PL SYSREF"
+sidebar_position: 2
+description: Choose a SYSREF frequency that obeys every rule, catch it safely in the logic, move it when it is not safe, and recognize a capture that is right only most of the time.
+tools: [python, ghdl, iverilog, cocotb, vivado]
+weight: core
+matters: Most sync bugs that come and go are one flip-flop catching SYSREF too close to its edge, and the same reasoning applies to every clock crossing you will ever review.
+tool_check: pending
+engineer_review: pending
+image: /img/social/c201.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import capVhd from '!!raw-loader!./labs/sysref-capture/rtl/sysref_capture.vhd';
+import capSv from '!!raw-loader!./labs/sysref-capture/rtl/sysref_capture.sv';
+import xdc from '!!raw-loader!./labs/sysref-capture/constraints/pl_sysref.xdc';
+import windowPlot from './figures/capture-window.json';
+import edgePuzzle from './exercises/sysref-edge.wave.json';
+
+By the end of this module you can pick a <Term>SYSREF</Term> frequency and prove it is legal, build the small circuit that brings SYSREF into your logic, work out how much room it has, and explain why the usual fix for a shaky input, more flip-flops, does nothing here.
+
+**You need:** the free simulators from [S1](../s1-free-sim-tools/index.md) and Python 3. The last steps of two sections use Vivado, and you can read them without it. [Module 1](./01-why-tiles-start-unaligned.mdx) says what SYSREF is there to fix.
+
+## One slow clock, two copies
+
+To line up four tiles you need one moment in time that all of them agree on. SYSREF is that moment, repeated: a slow square wave from the same clock chip that makes everything else. It works because its period is a whole number of periods of every clock it meets. If 800 sample clocks fit exactly into one SYSREF period, then the rising edge falls at the same place in the sample clock's cycle every time, and "the sample clock edge after SYSREF" means the same thing in every tile.
+
+The chip needs two copies, because it has two worlds:
+
+```mermaid
+flowchart LR
+  CC["clock chip"] -- "analog SYSREF" --> RX["SYSREF receiver in DAC tile 0"]
+  RX --> T["every ADC and DAC tile"]
+  CC -- "tile reference" --> T
+  CC -- "PL SYSREF" --> FF["one flip-flop on the PL clock"]
+  CC -- "PL clock" --> FF
+  FF --> U["user_sysref_adc and user_sysref_dac"]
+  U --> T
+```
+
+| | <Term>analog SYSREF</Term> | <Term>PL SYSREF</Term> |
+| --- | --- | --- |
+| Arrives at | one dedicated pin pair of DAC tile 0, for the whole chip | an ordinary differential input of the logic |
+| Caught by | the sample clock, in every tile | the PL clock, in a flip-flop that you write |
+| Its job | restart the tiles' dividers, and tag one sample | say when that sample should have arrived |
+| Made on the CLK104 by | LMK04828 output SDCLKout3 | LMK04828 output SDCLKout9 |
+| On the RFSoC 4x2 | the same two outputs, through 100 nF capacitors | the same |
+
+Catching the first copy is AMD's problem: each tile has an adjustable delay for it, and [module 3](./03-mts-ip-and-driver.mdx) shows the driver setting it. Catching the second is yours.
+
+## Choose the frequency
+
+Five rules, from PG269 and DS926:
+
+1. It is below 10 MHz and at least 0.4 MHz.
+2. It is a <Term>submultiple</Term> of the greatest common divisor of the ADC rate over 16 and the DAC rate over 16.
+3. It is a submultiple of every PL clock that samples it, and of the AXI4-Stream clocks.
+4. Both copies have the same frequency and a fixed phase between them.
+5. Your clock chip can make it with a whole-number divider.
+
+Work one through. Both converters run at 4915.2 MSPS, so rule 2 gives $4915.2/16 = 307.2$ MHz. The PL clocks are 122.88 and 307.2 MHz. The largest frequency that divides all three is 61.44 MHz, and $61.44/8 = 7.68$ MHz is below 10. The clock chip's oscillator runs at 2457.6 MHz, which is exactly 320 times 7.68.
+
+AMD does not say where the 16 comes from. A fair reading is that the slowest divider inside a tile divides by 16, and SYSREF has to restart it at the same point every time.
+
+These are the plans you will meet on the three boards. Each number in brackets is the clock divided by SYSREF, and every one is whole:
+
+| Design | Sample rate | Rate / 16 | PL clock | SYSREF | Clock chip |
+| --- | --- | --- | --- | --- | --- |
+| PYNQ base overlay, RFSoC 4x2 and ZCU208 | 4915.2 MSPS (640) | 307.2 MHz (40) | 122.88 MHz (16) | 7.68 MHz | 2457.6 MHz / 320 |
+| PYNQ base overlay, ZCU216 | 2457.6 MSPS (320) | 153.6 MHz (20) | 122.88 MHz (16) | 7.68 MHz | 2457.6 MHz / 320 |
+| open MTS design, RFSoC 4x2 and ZCU208 | 4000 MSPS (800) | 250 MHz (50) | 500 MHz (100) | 5 MHz | 3000 MHz / 600 |
+| open MTS design, ZCU216 | 2000 MSPS (400) | 125 MHz (25) | 500 MHz (100) | 5 MHz | 3000 MHz / 600 |
+
+The lab applies the rules with exact fractions, because a near miss is a miss:
+
+```bash
+cd courses/c201-multi-tile-sync/labs/sysref-plan
+python3 sysref_plan.py --vco 2457.6
+python3 sysref_plan.py --sysref 10
+```
+
+```text
+ADC 4915.2 MSPS, DAC 4915.2 MSPS, PL clocks 122.88, 307.2 MHz
+SYSREF 7.68 MHz: legal
+  period 130.208 ns = 640 ADC sample clocks = 40 AXI4-Stream clocks of 16
+  clock chip divider 320
+```
+
+```text
+SYSREF 10 MHz: NOT LEGAL
+  - 10 MHz is not below 10 MHz
+  - does not divide GCD(ADC/16, DAC/16) = 307.2 MHz: 307.2 / 10 = 30.7200
+  - does not divide the 122.88 MHz PL clock: 122.88 / 10 = 12.2880
+  - does not divide the 307.2 MHz PL clock: 307.2 / 10 = 30.7200
+  fastest legal: 8.77714, 7.68, 6.82667, 6.144 MHz
+```
+
+10 MHz is the favourite mistake, because every lab has a 10 MHz reference and it looks like a round number. It is round in the wrong number system.<FieldNote>Telecom clocks are built on 30.72 MHz and its doubles, so 7.68 fits and 10 does not. A design at 4000 MSPS with a 500 MHz fabric is built on tens, so 5 MHz fits and 7.68 does not. Ask which family a clock plan belongs to before you touch any divider.</FieldNote>
+
+<NumericAnswer
+  id="c201-sysref-divide"
+  title="A new rate plan"
+  prompt="ADCs at 2949.12 MSPS, DACs at 5898.24 MSPS, one PL clock of 184.32 MHz. You make SYSREF by dividing the greatest common divisor by a whole number. What is the smallest whole number that gives a legal SYSREF?"
+  answer={19}
+  tolerance={0}
+  traps={[
+    {value: 18, why: "184.32 / 18 = 10.24 MHz, which is above the limit."},
+    {value: 24, why: "184.32 / 24 = 7.68 MHz is legal and a fine choice, but it is not the fastest one allowed."},
+    {value: 37, why: "You used the DAC's 368.64 MHz alone. The ADC's 184.32 MHz divides it, so the greatest common divisor is 184.32."},
+  ]}
+  explain="2949.12 / 16 = 184.32 and 5898.24 / 16 = 368.64, whose greatest common divisor is 184.32 MHz. The PL clock is the same number. 184.32 / 19 = 9.70 MHz is the first result below 10. In practice you would take 24 and get the familiar 7.68 MHz."
+/>
+
+<Limits id="c201-sysref-frequency" />
+
+### What a wrong frequency looks like
+
+SYSREF still toggles and every lock light is on. Nobody told the driver your clock plan, so it cannot check it. There are two ways to be wrong, and only one of them makes a noise:
+
+- **SYSREF does not divide the sample clock.** At 4.9 MHz a period is 816.33 sample clocks, so each edge meets the sample clock at another place. To find a safe moment the driver tries 128 delays and watches at least ten edges at each ([module 3](./03-mts-ip-and-driver.mdx)). Now it meets an edge at nearly every delay, finds no safe one, and returns 128.
+- **SYSREF divides the sample clock, but not the word.** At 8 MHz a period is exactly 500 sample clocks. Every edge meets the sample clock in the same place, so the driver finds a perfect scan. But 500 is not a multiple of 8. One edge falls at the start of a word and the next one in the middle.
+
+The second kind is the dangerous one, because it passes the test that most people do. 4000 / 8 is a whole number.
+
+<GutCheck
+  id="c201-gut-wrong-sysref"
+  title="Sync ran, but it will not settle"
+  call="wrong"
+  callWhy={{
+    believe: "A return code of 0 is not alignment. Four of the six starts have tiles that are 4 samples apart.",
+    check: "The cause is already on the screen. Take the second line of the printout and divide once more.",
+  }}
+  reasons={[
+    "A SYSREF period is 500 sample clocks, or 62.5 words of 8. Every second edge falls in the middle of a word, and the tiles restart their words on different edges",
+    {text: "The FIFOs are overflowing", why: "An overflow would drop data for good. Here every start ends with a skew that stays put, just not always a skew of 0."},
+    {text: "PL SYSREF is being caught one clock late now and then", why: "That makes skews of exactly 8 samples. Here you see 4, which is half a word."},
+  ]}
+  reason={0}
+  tell="Half a word. That is no FIFO and no single sample, so I suspect the thing that says where words begin. Ten seconds, no tools: rate over 16 is 250 MHz, and 250 / 8 = 31.25. The driver's log holds the same clue. It measures SYSREF in whole stream clocks, 62 or 63 of them, and prints 496 or 504 T1 where 4000 / 8 says 500."
+>
+
+Six simulated power-ups, each followed by multi-tile sync. The driver returned 0 on every one. "I moved SYSREF from 5 to 8 MHz to get the sync done faster. It still returns 0, but the array keeps losing gain."
+
+```text
+SIMULATED open MTS design, ZCU208 and RFSoC 4x2: 4000 MSPS, T1 250.00 ps, 8 T1 per fabric clock of 500 MHz
+SYSREF 8 MHz = 500 T1. MTS on
+boot   skew against tile 0, samples     largest, ps    total latency, T1
+   1         +0      -4      +0      +0       1000.0          96
+   2         +0      +0      +0      -4       1000.0         100
+   3         +0      -4      -4      +0       1000.0          96
+   4         +0      +0      -4      -4       1000.0          96
+   5         +0      +0      +0      +0          0.0          88
+   6         +0      +0      +0      +0          0.0          96
+```
+
+</GutCheck>
+
+Make both faults yourself in `labs/mts-model`, with `--mts --sysref 8` and with `--mts --sysref 4.9 --show-scan`.
+
+## The signal itself
+
+DS926 asks this of the analog SYSREF pins:
+
+| Property | Limit | Why it matters |
+| --- | --- | --- |
+| Swing | 0.4 to 3.6 V peak to peak, differential | too small and noise makes edges |
+| Jitter | 1 ps rms or less, 100 Hz to 20 MHz | it must be caught by a clock whose period is 200 ps |
+| Slew rate | 2 V/ns or more | a slow edge turns noise into time |
+| High and low time | 50 ns or more each | one reason that 10 MHz is the ceiling |
+
+It may be AC or DC coupled. With capacitors, the receiver sees noise as edges whenever the clock is stopped, so the clock must run and settle before you enable anything. With DC coupling you can send one clean pulse on demand, which several boards need when they must act together. The 4x2 has capacitors in both copies, so it is not built for that. For one board that is no loss.
+
+Both copies must run without a break while sync is running. Afterwards, stop them. The LMK04828 data sheet advises against a continuous SYSREF because it couples into the clocks next to it, and a 5 MHz comb in your spectrum is a poor souvenir of a successful sync.
+
+## Catch it once
+
+Here is the whole capture circuit:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="rtl/sysref_capture.vhd">{capVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="verilog" title="rtl/sysref_capture.sv">{capSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Two clocks appear. `pl_clk` comes straight from the board. `fab_clk` is made from it by an <Term>MMCM</Term>, at the frequency your AXI4-Stream ports need, and it must be a whole multiple or a whole fraction of `pl_clk`. Do not use the tiles' own clock outputs here: PG269 wants the stream clocks made from the PL clock, because that is the clock SYSREF is timed against.
+
+One flip-flop feeds both `user_sysref_adc` and `user_sysref_dac`. If you capture twice, two flip-flops can disagree by one clock, and you have built the fault you came to remove.
+
+<WaveDraw puzzle={edgePuzzle} />
+
+### How much room is there?
+
+A flip-flop needs its input steady for a <Term>setup time</Term> before the clock edge and a <Term>hold time</Term> after it. PG269 prints one example, for a −1 part with a 500 MHz PL clock: 0.965 ns of setup and 0.285 ns of hold, measured at the package pins. So SYSREF must not change from 0.965 ns before the clock edge to 0.285 ns after it. That is 1.25 ns out of a 2 ns period.
+
+<NumericAnswer
+  id="c201-safe-centre"
+  title="Aim for the middle"
+  prompt="With those numbers, how long after the PL clock edge should SYSREF change so that it is as far as possible from both limits? Answer in ps."
+  answer={660}
+  tolerance={2}
+  unit="ps"
+  traps={[
+    {value: 750, why: "That is the width of the safe region. Start it at 285 ps and go half of the width further."},
+    {value: 375, why: "That is half the width, counted from zero. The safe region starts at the hold time, 285 ps."},
+    {value: 1000, why: "Half a period would be right if setup and hold were equal. Setup is much longer, so the middle moves earlier."},
+  ]}
+  explain="SYSREF may change from 285 ps after one edge to 2000 − 965 = 1035 ps, which is 965 ps before the next. The middle is (285 + 1035) / 2 = 660 ps, with 375 ps to spare each way."
+/>
+
+A slower PL clock makes this easy. At 122.88 MHz the period is 8.14 ns and the same flip-flop leaves 6.9 ns of room. The MMCM then makes the fast clock.
+
+<Limits id="c201-sysref-arrival" />
+
+### Inside the forbidden region
+
+The timing report's region covers every chip, at every temperature and voltage. Your one chip decides at one instant somewhere inside it. So a board with SYSREF in the forbidden region usually works, and always the same way, until the instant moves:
+
+<Plot data={windowPlot} alt="Probability of landing one clock late: zero up to about 1500 ps, a steep rise around 1660 ps, and one after about 1820 ps. The region from 285 to 1035 ps is shaded as safe" caption="Simulated: one board whose flip-flop decides 340 ps before its clock edge, an assumption, with 60 ps rms of wander between power-ups. At 1400 ps this board is outside the safe region and still right every time. The next board may not be." />
+
+The simulation in the lab shows the consequences. It powers up 60 times with the arrival in the middle of the safe region, and 60 times with the arrival where the flip-flop decides:
+
+```bash
+cd courses/c201-multi-tile-sync/labs/sysref-capture
+make test
+```
+
+| SYSREF arrives | Registers after the first | `sysref_rise` seen on clock |
+| --- | --- | --- |
+| 660 ps, safe | 2 | 3, every time |
+| 1660 ps, marginal | 2 | 3 on 24 starts, 4 on 36 |
+| 1660 ps, marginal | 4 | 5 on 24 starts, 6 on 36 |
+
+<GutCheck
+  id="c201-gut-two-more-flops"
+  title="Two more flip-flops"
+  call="wrong"
+  callWhy={{
+    believe: "Extra registers cure metastability. That was never the problem: the disagreement is about which clock edge caught SYSREF, and it happens in the first register.",
+    check: "You can settle it from the table above. The last two rows differ only in the number of registers.",
+  }}
+  reasons={[
+    "A synchronizer makes the answer clean, not right: it still comes out on one of two clocks",
+    {text: "Two extra registers add latency, and latency is the real problem", why: "A fixed delay is harmless here, because every tile sees the same one."},
+    {text: "The extra registers should be on the PL clock, not the fabric clock", why: "Where they sit changes nothing. The first flip-flop has already decided."},
+  ]}
+  reason={0}
+  tell="I ask what the synchronizer is supposed to decide. It stops a wobbling output from spreading. It cannot know which edge you meant. The only cures are to move SYSREF or to move the clock."
+>
+
+From a design review: "PL SYSREF had a setup violation of 0.4 ns, so we changed the two-stage synchronizer to four stages. MTBF is now over a million years. Closed."
+
+</GutCheck>
+
+## Move it
+
+The clock chip is where you fix the arrival time. The LMK04828 can shift each SYSREF output in two ways: by 1.5 to 11 cycles of its own oscillator, in half-cycle steps if you ask for them, and by an analog delay. Each output has its own two registers:
+
+| Output | Digital delay | Analog delay |
+| --- | --- | --- |
+| SDCLKout3, the analog SYSREF | `0x10C` | `0x10D` |
+| SDCLKout9, the PL SYSREF | `0x124` | `0x125` |
+
+In the first, bits 4 to 1 hold a code. 0 switches the delay off, and a code $n$ from 1 to 10 gives $n + 1$ cycles. Bit 0 takes half a cycle off again. Bit 5 says that the output carries SYSREF. The open designs of module 6 write `0x22` to both: SYSREF, 2 cycles. `0x26` would be 4 cycles, which is 667 ps later at 3000 MHz.
+
+Three traps wait here:
+
+- **The analog delay is not fine.** Switching it on costs 700 ps by itself, and its first step is 600 ps. Only the steps after that are 150 ps.
+- **Equal settings are not equal arrival.** The data sheet promises 50 ps between outputs of the same signal type. In the open ZCU208 clock file the PL clock and PL SYSREF have different types, so measure or read `report_datasheet`, and do not assume.
+- **Moving one copy moves the latencies.** The driver counts from one SYSREF to the other. After any change, sync again and choose the target latency again ([module 3](./03-mts-ip-and-driver.mdx#pin-the-latency)).
+
+<NumericAnswer
+  id="c201-lmk-delay"
+  title="How many cycles?"
+  prompt="The LMK04828's oscillator runs at 3000 MHz. SYSREF now arrives together with the PL clock edge, and you want it about 660 ps later. How many whole oscillator cycles of extra delay come closest?"
+  answer={2}
+  tolerance={0}
+  traps={[
+    {value: 1, why: "One cycle is 333 ps, only 48 ps past the hold limit of 285 ps."},
+    {value: 3, why: "Three cycles are 1000 ps, and the safe region ends at 1035 ps."},
+    {value: 4, why: "With 150 ps steps, four would be 600 ps. But the question asks for cycles of the 3000 MHz oscillator, 333 ps each."},
+  ]}
+  explain="1 / 3000 MHz = 333.3 ps, so two cycles are 667 ps, almost exactly the middle of the safe region."
+/>
+
+Then tell the tools the truth about when SYSREF arrives, so that they check every build:
+
+<CodeBlock language="tcl" title="constraints/pl_sysref.xdc">{xdc}</CodeBlock>
+
+After routing, `scripts/check_sysref.tcl` opens the checkpoint, stops if the names in the constraints match nothing, writes the setup and hold table with `report_datasheet`, and prints the slack of the SYSREF path. Run it on every build. The flip-flop sits in the input pad, so the data takes the same path each time. The PL clock's path to it is laid out anew by every build, and the window moves with it.
+
+The open designs of [module 6](./06-open-mts-example.mdx) do it differently, with a minimum of 2.000 ns and a maximum of 2.031 ns on a 2 ns clock. Read that as: SYSREF changes 0 to 31 ps after the next clock edge at the pins, and that very edge must still catch it. It can, if the clock takes longer to reach the flip-flop than SYSREF does. It is a narrow target, and a comment in their build script says that the default settings can miss it by a few picoseconds.
+
+<Quiz
+  id="c201-dropped-constraint"
+  title="A constraint that is not there"
+  questions={[
+    {
+      prompt: "A constraints file creates a clock called `PL_CLK` and then writes `set_input_delay -clock [get_clocks PL_CLK_clk] ...`. All timing is met. What do you conclude about SYSREF?",
+      choices: [
+        {text: "It is captured safely: no failing paths", why: "A path without an input delay is not checked at all, so it cannot fail."},
+        "Nothing: no clock of that name exists, so the delay was never applied and the path was never checked",
+        {text: "It fails, because the clock is wrong", why: "It would be kinder if it failed. A constraint that matches nothing leaves a message in the log and is dropped, and the summary stays green."},
+      ],
+      answer: 1,
+      explain: "This pair of lines is in AMD's older RFSoC 4x2 example. Unless another file makes a clock with the second name, its SYSREF path is unconstrained. Green timing with a dropped constraint is the most comfortable way to be wrong. Search the log for constraints that matched nothing, and ask for the path by name.",
+    },
+  ]}
+/>
+
+## Watch it from inside
+
+A counter in the logic can tell you whether SYSREF is alive and whether its period is right. Write it in `labs/sysref-monitor`. It reports the last period, goes `locked` after four good ones, and counts the bad ones.
+
+```bash
+cd courses/c201-multi-tile-sync/labs/sysref-monitor
+make test HDL=vhdl       # or HDL=verilog
+```
+
+Before you trust it, know what it cannot see:
+
+<GutCheck
+  id="c201-gut-monitor-clean"
+  title="Zero errors"
+  call="check"
+  callWhy={{
+    believe: "The monitor is telling the truth, but it answers a smaller question: is the period right within this run?",
+    wrong: "None of these readings is wrong. SYSREF really is arriving every 100 clocks in each run.",
+  }}
+  reasons={[
+    "If SYSREF is caught one clock late for a whole run, every period still measures 100, so the monitor cannot tell",
+    {text: "The counter should have read 99 or 101 at least once", why: "Only if the capture changed its mind within a run. Between runs there is no period to measure."},
+    {text: "Four good periods are too few to lock", why: "More periods would still all measure 100."},
+  ]}
+  reason={0}
+  tell="I ask what the instrument compares with what. A period compares SYSREF with itself, so a shift common to all edges is invisible. To see it you need a second witness that does not move with it, such as the latency the driver reports over many power-ups, or the setup and hold report."
+>
+
+"SYSREF capture is verified. Ten power-ups, and the monitor shows this every time:"
+
+| Power-up | period | locked | errors |
+| --- | --- | --- | --- |
+| 1 to 10 | 100 | 1 | 0 |
+
+</GutCheck>
+
+<Ask id="c201-ask-sysref-synchronizer" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/sysref-plan` and `labs/sysref-capture`, and your monitor passes in `labs/sysref-monitor`.
+- [ ] You can check a SYSREF frequency by hand against a sample rate and a fabric clock.
+- [ ] Given setup and hold at the pins and a clock period, you can say where SYSREF should arrive.
+- [ ] You can explain to a colleague why more flip-flops do not help.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `not yet: one good period short` in the monitor's test | `period` or `locked` is never set | Write part 1 of the exercise |
+| Period reads 99 on a steady SYSREF | The counter is 0 in the clock after an edge, so the period is one more | Store `count + 1` |
+| `a stopped SYSREF drops the lock` fails | Part 2 is missing | Clear `streak` and `seen` when the counter reaches its limit |
+| Vivado: no failing paths, and no SYSREF path in the report either | The constraint matched nothing | `check_sysref.tcl` stops with the name it could not find |
+
+## What to remember
+
+- SYSREF must divide every clock it meets, exactly. Check the sample rate over 16, not the sample rate: that is where a wrong one hides.
+- 10 MHz is not a legal SYSREF.
+- One flip-flop catches PL SYSREF for the whole chip. Which edge it chooses is decided there, once.
+- A synchronizer cures metastability, not ambiguity. Move the signal instead.
+- A marginal capture works for weeks and then is one fabric clock out. Only timing analysis or many power-ups reveal it.
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter/SYSREF-Signal-Requirements">PG269</a> v2.6: SYSREF Signal Requirements, Example SYSREF Frequency Calculation, PL SYSREF Capture (the 0.965 and 0.285 ns example), Analog SYSREF AC- and DC-Coupling. AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a>, Analog_SYSREF Clocking Characteristics. AMD <a href="https://docs.amd.com/r/en-US/ug1437-clk104">UG1437</a> (CLK104 connector pinout). TI <a href="https://www.ti.com/lit/ds/symlink/lmk04828.pdf">LMK04828 data sheet</a> SNAS605AS (SYSREF divider, delays and their registers, skew, and its advice on continuous SYSREF). The clock plans were decoded from the clock files in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> and rfsoc_mts. What the driver does with an illegal SYSREF follows from its source, <code>xrfdc_mts.c</code>, and our model. Nobody has tried it on a board for us. Real Digital's RFSoC 4x2 schematic (SYSREF nets and capacitors). AMD UG903 and UG835 (input delays, <code>report_datasheet</code>). Constraints quoted from <a href="https://github.com/strath-sdr/rfsoc_mts">strath-sdr/rfsoc_mts</a> and <a href="https://github.com/Xilinx/RFSoC-MTS">Xilinx/RFSoC-MTS</a>.</>}
+/>

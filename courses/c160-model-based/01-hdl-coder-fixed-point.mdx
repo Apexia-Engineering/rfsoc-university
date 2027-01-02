@@ -1,0 +1,373 @@
+---
+title: "HDL Coder: fixed point and HDL generation"
+sidebar_label: "1. Fixed point and HDL"
+sidebar_position: 1
+description: Choose fixed-point types that survive real data, generate HDL from MATLAB or Simulink, and know before synthesis how many DSP slices your types will cost.
+tools: [matlab, python]
+weight: core
+matters: The types you pick decide whether a generated design is right and whether it fits, and no tool picks them for you.
+tool_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [4, 13]
+  notebooks: [B2, B4]
+  note: Quantisation and digital filter design, with notebooks to play with.
+image: /img/social/c160.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import overflowFig from './figures/overflow.json';
+import lowpassHdl from '!!raw-loader!./labs/fixed-point/matlab/lowpass_hdl.m';
+import buildLowpass from '!!raw-loader!./labs/fixed-point/matlab/build_lowpass.m';
+
+By the end of this module you can size every number in a filter from its coefficients, so that no input can break it. You can turn the filter into HDL, from a MATLAB function or from a Simulink model. And you can look at the types and say how many DSP slices they will cost, before you wait for synthesis to tell you.
+
+**You need:** [S6 module 5](../s6-matlab-setup/05-smoke-test.mdx) done. Python for the two labs. For the sections that generate HDL: HDL Coder and DSP HDL Toolbox, and no Vivado.
+
+## What the tool decides and what you decide
+
+HDL Coder takes a model and writes the HDL for it. There are two ways in, and they meet in the same kind of output:
+
+| | From MATLAB code | From Simulink |
+| --- | --- | --- |
+| You write | A function, one call per clock | Blocks and wires inside a subsystem |
+| You run | `codegen -config hdlcfg my_function` | `makehdl('model/DUT')` |
+| A register is | A <Term>persistent variable</Term> | A Delay block, or a block's pipeline setting |
+| Good for | Algorithms you already have as code | Signal flow with several rates and interfaces |
+
+In both, the tool decides file names, port names, and how a multiplication is written. **You** decide the types, the structure, and where registers go. If a generated design overflows, or uses eight times the DSPs you expected, look at your types first. The generator did what they said.
+
+So this module spends most of its time there. A type answers three questions: how **large** can the value get, how **fine** must it be, and what happens at both ends.
+
+## How large can it get?
+
+Take a low-pass with 63 taps and a gain of 1. The input is 16 bits, Q1.15, and never passes 0.95. Surely the output fits in the same type?
+
+You check it the way most people do. Sweep a tone across the band and watch the largest output:
+
+```bash
+cd courses/c160-model-based/labs/fixed-point
+make demo
+```
+
+<GutCheck
+  id="c160-gut-tone-sweep"
+  title="A million clean samples"
+  ask="Is a 16-bit output with 15 fraction bits safe for this filter?"
+  call="check"
+  callWhy={{
+    believe: "It is safe for tones. Will the real input be a tone?",
+    wrong: "Nothing in this line is wrong. It is true, and it answers a smaller question than the one you have.",
+  }}
+  reasons={[
+    "A tone is the gentlest input a filter can get; the worst case is the sum of the coefficients' absolute values",
+    {text: "A million samples are too few", why: "A thousand million would show the same. The number of samples is not the weakness; the kind of signal is."},
+    {text: "0.9563 is too close to 1.0", why: "Close to 1 is fine if it really is the maximum. The question is whether it is."},
+  ]}
+  reason={0}
+  tell="Ask what the input was before you ask how long it ran. A tone sweep measures the frequency response, and the response peaks at 1.00. Then add up the absolute values of the coefficients, which takes one line: 1.76. That is how large the output can get, and it does not fit."
+>
+
+```text
+input                                         peak out  overflows  per million
+tone sweep, 250 frequencies, peak 0.95          0.9563          0          0.0
+```
+
+</GutCheck>
+
+Here are the other two lines that the script prints. Neither input is louder than the tone:
+
+```text
+input                                         peak out  overflows  per million
+wideband noise, -10 dBFS, clipped at 0.95       1.0305          6          3.0
+square data, +0.8 or -0.8, 4 samples a bit      1.0176      11412      11412.0
+```
+
+Three samples per million sounds like nothing. At 307.2 MSPS it is about 900 overflows a second. And if nobody told the hardware what to do with them, each one <Term>wraps</Term>: a value just above +1 becomes one just above −1.
+
+<Plot
+  data={overflowFig}
+  alt="Filter output for square data over sixty samples. The saturated trace flattens near plus one. The wrapped trace falls from plus one to almost minus one for a sample and comes back."
+  caption="The same filter on square data, once with overflow that wraps and once with overflow that saturates. Simulated with the lab's own code."
+/>
+
+### Where 1.76 comes from
+
+An FIR output is a sum of products: $y[n] = \sum_k h_k \, x[n-k]$. Suppose every sample is at most 1 in size. Each product is then at most $|h_k|$, so
+
+$$|y[n]| \le \sum_k |h_k|$$
+
+and the limit is reached: choose each sample as +1 where its coefficient is positive and −1 where it is negative. Then all products are positive and add up. This sum is the filter's **<Term>worst-case gain</Term>**, also called its L1 norm.
+
+A tone cannot do that. Its samples follow a sine, not the signs of your coefficients, so its gain is $|H(f)|$, which is never larger than the sum above. For this filter the largest $|H(f)|$ is 1.003 and the worst-case gain is 1.758.
+
+<Limits id="c160-worst-case-gain" />
+
+<NumericAnswer
+  id="c160-l1-by-hand"
+  title="Worst case by hand"
+  prompt="A 5-tap filter has the coefficients −0.1, 0.3, 0.6, 0.3, −0.1. What is the largest output for inputs between −1 and +1?"
+  answer={1.4}
+  tolerance={0.001}
+  traps={[
+    {value: 1.0, why: "That is the sum with signs: the gain for a constant input. Take the absolute values."},
+    {value: 0.6, why: "That is the largest coefficient. The others add to it."},
+    {value: 1.2, why: "You left out the two negative ones. They count too: the worst input is negative where they are."},
+  ]}
+  explain="0.1 + 0.3 + 0.6 + 0.3 + 0.1 = 1.4, for the input −1, +1, +1, +1, −1. Its DC gain is exactly 1.0, so a constant input would never have shown the problem."
+/>
+
+Two honest ways out:
+
+1. **One more bit at the top.** 1.76 is below 2, so one extra integer bit covers every possible input. With 16 bits in all, the type becomes `sfix16_En14`. The price is at the bottom: each step is twice as large, and the rounding noise rises by 6 dB.
+2. **Saturate, on purpose.** Keep Q1.15 and clip. Each overflow then costs a small error and not a jump across the whole range. This is right when the input is known to stay well below full scale, and when you can count the clipped samples in the hardware.
+
+What is not a way out is hoping. The course's rule: give each output enough bits for the worst case, or write down why not.
+
+<Quiz
+  id="c160-guard-or-clip"
+  title="Which end do you give up?"
+  questions={[
+    {
+      prompt: "The filter's input is an RF-ADC stream whose own noise is 30 dB above the rounding noise of a 16-bit word. Its worst-case gain is 1.76. What do you choose for a 16-bit output?",
+      choices: [
+        "One more integer bit: 6 dB more rounding noise does not show under noise that is 30 dB higher",
+        {text: "Keep Q1.15 and let it wrap, because overflow is rare", why: "Rare and huge. One wrapped sample is a click of almost twice full scale, and its energy lands at every frequency at once."},
+        {text: "Go to 32 bits to be safe at both ends", why: "It works, and every multiplier behind this point pays for it. See the DSP table below."},
+      ],
+      answer: 0,
+      explain: "Compare with the noise that is in the signal already. If it hides the coarser step, the extra bit at the top is free. This is the normal case behind an ADC.",
+    },
+  ]}
+/>
+
+### Inside the filter
+
+The sum inside needs the same thinking. A general rule says: product width plus the base-2 logarithm of the number of products. For 63 taps that is 32 + 6 = 38 bits. In MATLAB's <Term>full precision</Term> mode a sum of `fi` numbers uses this rule, because a sum does not know which coefficients went into it. You do, so you can do better. (The filter object in DSP HDL Toolbox looks as well: with fixed coefficients it usually needs fewer bits than the rule.)
+
+<GutCheck
+  id="c160-gut-32-bits"
+  title="Six bits fewer than the tool says"
+  ask="The tool's rule says 38 bits. Your calculation says 32. Do you trust 32?"
+  call="believe"
+  callWhy={{
+    check: "Go through the calculation once more. It uses the real coefficients and the largest sample the type can hold. What could still be larger?",
+    wrong: "The rule gives a limit that is safe for any coefficients. Yours are known, so a smaller number can be right.",
+  }}
+  reasons={[
+    "The bound uses the actual coefficients and the largest possible sample, so nothing can exceed it",
+    {text: "A DSP slice adds in 48 bits anyway, so it does not matter", why: "True, and a good reason to relax inside a DSP. It is not the reason that 32 is correct."},
+    {text: "The tone sweep showed no overflow", why: "The tone sweep proves nothing about the worst case. That was the last section."},
+  ]}
+  reason={0}
+  tell="A rule for all filters is always looser than a sum over this one. Multiply it out: 32768 times 57611 is 1.89 thousand million, and a signed 32-bit number goes to 2.15. It fits with no input left to fear. The lab's test does the same with the worst input itself and checks that no bit is wasted either."
+>
+
+```text
+largest sample           32768               (16 bits, the negative end)
+sum of |h| as integers   57611               (1.7581 x 32768)
+largest sum              1,887,797,248
+signed 32-bit range      2,147,483,647
+```
+
+</GutCheck>
+
+Now do it in the lab. `exercise/sizing.py` has three small functions to fill in: the worst-case gain, the integer bits it needs, and the smallest safe accumulator.
+
+```bash
+make test
+```
+
+The tests feed every filter the sign pattern that hurts it most, and they also fail if your type has a bit that no input can reach.
+
+## What MATLAB does for you, and its defaults
+
+MATLAB has tools that propose types. They are useful, and they share one weakness: they watch a **simulation**.
+
+- `buildInstrumentedMex` runs your function with counters on every variable, and `showInstrumentationResults` with `-proposeFL` suggests fraction lengths from the ranges it saw.
+- `coder.config('fixpt')` with `codegen -float2fixed` converts a floating-point function. It simulates your testbench and proposes types from what it saw.
+
+Feed either of them a tone and you get types for a tone. MathWorks' own example makes the point: a chirp caused no overflow in a filter, and a step did. So put the worst-case input into the testbench. And set `SafetyMargin`, which is a percentage added to every observed range, and which is **zero** unless you change it.
+
+The second trap is the defaults. Three parts of the same toolset round and overflow in different ways:
+
+| Where | Rounds | On overflow |
+| --- | --- | --- |
+| A `fi` object | `Nearest` | `Saturate` |
+| Types made by `coder.config('fixpt')` | `Floor` | `Wrap` |
+| `dsphdl.FIRFilter` and its relatives | `Floor` | `Wrap` |
+
+A model built from `fi` therefore behaves better than the hardware object you later replace it with. Write the two properties out, every time, even where the default is what you want.<FieldNote>This is the most common reason for "the simulation was fine and the HDL clips". Someone tried the algorithm with fi, which saturates quietly, and then swapped in a library block that wraps. Nothing warns you, because both did what they were told. When you review a model, read the rounding and overflow columns before you read the algorithm.</FieldNote>
+
+<Quiz
+  id="c160-counter-fi"
+  title="A counter that stops"
+  questions={[
+    {
+      prompt: "In a MATLAB function for HDL you write a 12-bit counter: `n = fi(0, 0, 12, 0)`, and each call does `n(:) = n + 1`. You expect 0 to 4095 and then 0 again. What happens?",
+      choices: [
+        {text: "It counts to 4095 and starts again at 0", why: "That is what a hardware counter does, and what this would do with overflow set to Wrap. A fi saturates unless you say otherwise."},
+        "It counts to 4095 and stays there",
+        {text: "MATLAB stops with an error", why: "Saturation is not an error. It happens silently."},
+      ],
+      answer: 1,
+      explain: "The same default that protects your signal breaks your counter. Give counters a fimath with Wrap, or compare with the last value and reset, as the capstone's code does.",
+    },
+  ]}
+/>
+
+## Generate the filter
+
+DSP HDL Toolbox has the filter ready. Here it is with every surprising default set by hand:
+
+<CodeBlock language="matlab" title="labs/fixed-point/matlab/lowpass_hdl.m">{lowpassHdl}</CodeBlock>
+
+The object is a System object: it is created once, kept in a persistent variable, and called once per clock. It comes back with its own `validOut`, because it has many registers inside, and you never need to know how many. If you want to know, make the same object at the command line and ask it: `getLatency(fir, numerictype(1,16,15))`. The second argument is the input type, which the object cannot guess.
+
+<CodeBlock language="matlab" title="labs/fixed-point/matlab/build_lowpass.m">{buildLowpass}</CodeBlock>
+
+The testbench `lowpass_tb.m` repeats the overflow experiment in MATLAB, then runs the filter on the square data and compares it with the exact answer. In Simulink the same step is one line, with a report that you should always switch on:
+
+```matlab
+makehdl('my_model/DUT', 'TargetLanguage', 'Verilog', 'ResourceReport', 'on', 'Traceability', 'on');
+```
+
+`DUT` is the subsystem that becomes hardware. Everything outside it is testbench. Use SystemVerilog or VHDL if you like: VHDL is what you get when you say nothing.
+
+## What your types cost
+
+One DSP slice in an UltraScale+ part multiplies **27 by 18 bits**, both signed. An unsigned number needs one bit more, for a sign that is always 0. Everything about DSP cost follows from these two numbers. This table is measured, with Yosys, by the lab `dsp-count`:
+
+| Multiplier | DSP48E2 | Why |
+| --- | --- | --- |
+| 16 × 16, 18 × 18, 24 × 18, 27 × 18 | 1 | Fits |
+| **28 × 18** | **2** | One bit too wide on the long side |
+| **27 × 19** | **2** | One bit too wide on the short side |
+| 32 × 18 | 2 | |
+| 56 × 16 | 3 | Three pieces on the long side |
+| 32 × 32 | 4 | Too wide on both sides |
+| 53 × 53 | 12 | The fraction of a double-precision number |
+
+There is no slope in it, only steps. From 16 to 27 bits costs nothing. Bit 28 costs as much as the first 27 together.
+
+Put that into a filter. The same 16 taps, the same rate, five choices of type:
+
+```bash
+cd ../dsp-count && make fir
+```
+
+```text
+   8 DSP48E2   16-bit data, 16-bit coefficients, symmetry used
+  16 DSP48E2   16-bit data, 16-bit coefficients
+  16 DSP48E2   16-bit data, 24-bit coefficients
+  32 DSP48E2   32-bit data, 16-bit coefficients
+  64 DSP48E2   32-bit data, 32-bit coefficients
+```
+
+Eight or sixty-four, for the same filter. The third line is worth a second look: 24-bit coefficients are free, because they use the long side of the slice. Samples and coefficients can swap sides.
+
+<Limits id="c160-dsp-per-tap" />
+
+<GutCheck
+  id="c160-gut-64-multipliers"
+  title="The resource report"
+  ask="The designer expected 8 or 16 DSPs for a 16-tap filter. The report says 64. Is HDL Coder wasteful?"
+  call="wrong"
+  callWhy={{
+    believe: "The count is real, and the blame is not. Look at the widths.",
+    check: "The widths are in the report already, and they explain the number completely.",
+  }}
+  reasons={[
+    "The inputs of every multiplier are 32 by 32 bits, which takes four slices each: a type was left at a default",
+    {text: "HDL Coder does not use the filter's symmetry", why: "That explains a factor of two. You have a factor of four on top of it."},
+    {text: "Generated code always needs more than hand-written code", why: "Write 32 by 32 by hand and you get the same 64. The tool built what the types asked for."},
+  ]}
+  reason={0}
+  tell="Never argue about a DSP count before you have read the widths. 16 multipliers times 4 slices is 64. Where does 32 come from? From an int32 in a mask, from a Constant block that inherits, or from a sum in full precision that feeds the next filter. Go to the first wire that is wider than 27 bits and work backwards."
+>
+
+The part of a resource report that matters, for a 16-tap filter. The layout is ours; the DSP count comes from the lab.
+
+```text
+Multipliers
+  32 x 32 bits     16
+Adders
+  68 bits          15
+DSP48E2 after synthesis        64
+```
+
+</GutCheck>
+
+### Growth that nobody ordered
+
+The expensive version rarely starts with someone typing 32. It starts with "full precision" and a chain. Each filter adds the width of its coefficients and the bits for its sum. By the general rule:
+
+| Stage | Input | Output in full precision |
+| --- | --- | --- |
+| Filter 1, 16 taps, 16-bit coefficients | 16 bits | 16 + 16 + 4 = 36 |
+| Filter 2, the same | 36 bits | 56 |
+| Filter 3, the same | 56 bits | 76 |
+
+<NumericAnswer
+  id="c160-cascade-dsp"
+  title="Three filters in a row"
+  prompt="Three such filters, no symmetry used, every result kept in full precision. Use the table of multipliers above: 16 by 16 needs 1 slice, 36 by 16 needs 2, 56 by 16 needs 3. How many DSP slices do the three filters need together?"
+  answer={96}
+  tolerance={0.1}
+  unit="DSP slices"
+  traps={[
+    {value: 48, why: "That is the cost if each stage rounds back to 16 bits. In full precision the second and third stages have wider inputs."},
+    {value: 6, why: "That is per tap. Each filter has 16."},
+    {value: 288, why: "You gave every stage the cost of all three. Each stage has its own width."},
+  ]}
+  hint="16 taps times the cost per multiplier, for each stage, then add."
+  explain="16 × 1 + 16 × 2 + 16 × 3 = 96. With rounding back to 16 bits after each stage it is 48, for noise that is usually far below the ADC's own. Round between stages, on purpose, to a width you can defend."
+/>
+
+So round at the output of each stage, to a width that you can defend with the two questions from the beginning. The DSP slice's own 48-bit adder takes care of everything inside a stage.
+
+<Parsons
+  id="c160-type-order"
+  prompt="Put the steps for choosing a stage's output type in order. One step does not belong."
+  lines={[
+    "Add up the absolute values of the coefficients",
+    "Turn that gain into integer bits, or decide to saturate",
+    "Find the noise that is already in the signal at this point",
+    "Choose fraction bits so that the rounding noise sits well below it",
+    "Check the total against 27 or 18 bits for the next multiplier",
+    "Simulate with the worst-case sign pattern",
+  ]}
+  distractors={[{text: "Run a tone sweep and take the largest value as the range", why: "That sizes the filter for tones only. It is how the overflow got into the example above."}]}
+/>
+
+<Ask id="c160-ask-size-types" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/fixed-point` with your `sizing.py`.
+- [ ] You can explain why the tone sweep showed 0 overflows and the square data 11,412.
+- [ ] You ran `make table` in `labs/dsp-count`, and you can say what a 30 × 20 multiplier will cost before you try it with `python3 count.py mult 30 20`.
+- [ ] With MATLAB: `lowpass_tb` reports no wrapped samples for the tone, many for the square data, and an error below 1 LSB for `lowpass_hdl`.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `test_accumulator...` says a bit cannot be reached | Your format is one bit too wide | Remember that the sign bit is one bit, not two |
+| `dsp-count` cannot find Yosys | The virtual environment is not active | `source .venv/bin/activate` at the top of the repository |
+| HDL Coder stops at a `double` | A variable without a fixed-point type reached the hardware | Cast it, or convert the function with `-float2fixed` |
+| The generated filter's output is offset by a fraction of an LSB | `Floor`, the default | Set `RoundingMethod` |
+| MATLAB and the HDL differ only on loud samples | One saturates, the other wraps | Compare the `OverflowAction` of both |
+
+## What to remember
+
+- Size a filter's output by the sum of its absolute coefficients. A tone sweep cannot find the worst case.
+- Tools that propose types from a simulation are as good as the input you simulate.
+- `fi` rounds and saturates. The converted types and the hardware objects truncate and wrap. Write both properties out.
+- 27 by 18 bits is one DSP slice. One bit more on either side is two.
+- Full precision grows with every stage. Round between stages.
+
+<Sources
+  from={{}}
+  note={<>MathWorks: <a href="https://www.mathworks.com/help/hdlcoder/ref/codegen.html">codegen for HDL</a>, <a href="https://www.mathworks.com/help/hdlcoder/ref/makehdl.html">makehdl</a>, <a href="https://www.mathworks.com/help/hdlcoder/ref/coder.fixptconfig-class.html">coder.FixPtConfig</a>, <a href="https://www.mathworks.com/help/fixedpoint/ug/fimath-object-properties.html">fimath properties</a>, <a href="https://www.mathworks.com/help/fixedpoint/ug/set-data-types-using-min-max-instrumentation.html">min/max instrumentation</a>, <a href="https://www.mathworks.com/help/dsphdl/ref/dsphdl.firfilter-system-object.html">dsphdl.FIRFilter</a>, <a href="https://www.mathworks.com/help/hdlcoder/ug/modeling-efficient-multiplication-and-division-operations-for-fpga-targeting.html">multiplier widths for FPGA targets</a>. AMD UG579 (DSP48E2, 27 by 18 bit multiplier). Overflow counts and DSP counts come from <code>labs/fixed-point</code> and <code>labs/dsp-count</code>; the DSP counts are Yosys results, not Vivado's.</>}
+/>

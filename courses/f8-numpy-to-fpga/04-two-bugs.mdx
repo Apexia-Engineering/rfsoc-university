@@ -1,0 +1,389 @@
+---
+title: "Two bugs, eight samples"
+sidebar_label: "4. Two bugs, eight samples"
+sidebar_position: 4
+description: Find a math bug and a streaming bug in an RTL filter from eight output numbers, before you open a waveform, and learn why they need two different tests.
+tools: [iverilog, ghdl, cocotb]
+weight: core
+matters: Nearly every wrong DSP block is wrong in its arithmetic or in its timing. Telling the two apart from a few numbers turns a day of waveforms into ten minutes.
+engineer_review: pending
+image: /img/social/f8.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import gapPuzzle from './exercises/gap.wave.json';
+import workSv from '!!raw-loader!./labs/two-bugs/work/smooth3.sv';
+import workVhd from '!!raw-loader!./labs/two-bugs/work/smooth3.vhd';
+import solSv from '!!raw-loader!./labs/two-bugs/solution/smooth3.sv';
+import solVhd from '!!raw-loader!./labs/two-bugs/solution/smooth3.vhd';
+
+By the end of this module you have taken an RTL filter with two bugs in it and found both from eight output numbers. One is a mistake in the arithmetic. The other is a mistake in what the filter does when no data arrives. They look different, they need different tests, and each can hide the other.
+
+The exercise is SiliconForgeReserve's, suggested on r/FPGA: the filter, its two bugs, the eight samples and the second run with a gap. The code, the tables and everything after the second run were written for this course, so any mistake in those is ours.
+
+**You need:** [module 1](./01-what-changes.mdx), the simulators from [S1](../s1-free-sim-tools/02-install-simulators.mdx), and enough HDL to read a clocked block: the first modules of [F1](../f1-verilog/index.md) or [F2](../f2-vhdl/index.md). You do not need to have written any.
+
+## The filter, on paper first
+
+It is the smoother from module 1, now in hardware. Samples are signed 8-bit numbers. Both delay registers start at zero. Each output is
+
+```python
+y = (current + 2 * previous + oldest) // 4     # Python integers
+```
+
+Before any tool runs, work out what it should do. Here are the eight samples and the sums they make:
+
+| n | current | previous | oldest | sum | sum / 4 | y |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 127 | 0 | 0 | 127 | 31.75 | 31 |
+| 1 | 127 | 127 | 0 | 381 | 95.25 | 95 |
+| 2 | 127 | 127 | 127 | 508 | 127 | 127 |
+| 3 | −128 | 127 | 127 | 253 | 63.25 | 63 |
+| 4 | −128 | −128 | 127 | −257 | −64.25 | ? |
+| 5 | −128 | −128 | −128 | −512 | −128 | −128 |
+| 6 | 0 | −128 | −128 | −384 | −96 | −96 |
+| 7 | 0 | 0 | −128 | −128 | −32 | −32 |
+
+<NumericAnswer
+  id="f8-fifth-output"
+  title="The fifth output"
+  prompt="The fifth sum is −257. What is `-257 // 4` in Python?"
+  answer={-65}
+  tolerance={0.1}
+  traps={[
+    {value: -64, why: "That drops the fraction, which rounds toward zero. Python's // rounds down, and down from −64.25 is −65."},
+    {value: -64.25, why: "// gives a whole number."},
+    {value: 64, why: "The sum is negative, and so is the answer."},
+  ]}
+  explain="// rounds toward minus infinity, so −64.25 becomes −65. For positive numbers rounding down and dropping the fraction are the same thing. For negative numbers they are not, and this is the only one of the eight sums where it shows."
+/>
+
+The eight samples were not picked at random. They start at the largest value and jump to the most negative one, so the sum reaches both of its ends, 508 and −512. One sum is negative and does not divide evenly. And two zeros at the end flush the filter, so you see it forget. <FieldNote>A short test that you can check by hand beats a long one that you cannot, for the first hour. Eight numbers fit on one screen, and each of them can be traced to a line of code. Keep the million random samples for when the eight are right.</FieldNote>
+
+Now the width. The sum of three 8-bit numbers, one of them doubled, lies between −128 × 4 = −512 and 127 × 4 = 508. Ten signed bits hold −512 to 511, so ten is exactly enough. **Widen before you multiply and add, not after.** Once a carry has fallen off the end, no cast brings it back.
+
+## A sample moves only when it moves
+
+The filter has a <Term>valid/ready handshake</Term> on both sides, the one from [F7's lesson on AXI4-Stream](../f7-building-blocks/08-axi4-stream.mdx). Valid says that the number on the bus is real. When valid is low there is still something on the wires, and it means nothing.
+
+So a filter has a rule that no Python version needs: **the delay line moves only on a clock where a sample is accepted.** Draw it:
+
+<WaveDraw puzzle={gapPuzzle} />
+
+That gives a test that costs one line. Send the same eight samples again, hold ready high, and leave one empty clock after the third. The output may take one clock longer. The eight numbers must not change. **A gap is a change in time, and a correct filter keeps time out of its arithmetic.**
+
+## Run it
+
+```bash
+cd ~/rfsoc-university/courses/f8-numpy-to-fpga/labs/two-bugs
+make eight             # SystemVerilog, with Icarus
+make eight HDL=vhdl    # or VHDL, with GHDL
+```
+
+Do not open the source yet. Look at the first table.
+
+<GutCheck
+  id="f8-gut-one-off"
+  title="Run 1: seven right, one off by one"
+  ask="Before you see any code: is this result acceptable, and if not, what kind of bug is it?"
+  call="wrong"
+  callWhy={{
+    believe: "The specification is exact, and −64 is not −65. An error of one is still an answer you cannot explain yet.",
+    check: "These eight numbers are all you need. Which sum is different in kind from the other seven?",
+  }}
+  reasonPrompt="What kind of bug is it?"
+  reasons={[
+    "A math bug: the one wrong output is the one negative sum that does not divide by 4, and it was rounded toward zero",
+    {text: "A streaming bug: a sample arrived late", why: "A late or lost sample would change the outputs after it as well, because every sample stays in the filter for three outputs."},
+    {text: "An overflow: the sum does not fit", why: "An overflow would hit the largest sums first, 508 and −512. Both of those are right."},
+  ]}
+  reason={0}
+  tell="One output is wrong and its neighbours are right. A sample passes through three outputs of this filter, so a wrong sample would damage more than one. A single wrong output points past the delay line and the sum, to what comes after them, and that is the division. The error is exactly 1, on the one negative sum that leaves a remainder. That is the mark of rounding, so look at the rounding first."
+>
+
+```text
+Run 1: no gaps
+   n      x   want    got
+   0    127     31     31
+   1    127     95     95
+   2    127    127    127
+   3   -128     63     63
+   4   -128    -65    -64   <--
+   5   -128   -128   -128
+   6      0    -96    -96
+   7      0    -32    -32
+```
+
+</GutCheck>
+
+### Everyone divides by 4 differently
+
+That bug comes from translating `// 4` word for word. Here is the same division in the languages a DSP design passes through:
+
+| Language | Expression | −257 by 4 | Rounds |
+| --- | --- | --- | --- |
+| Python, NumPy | `-257 // 4` | −65 | down |
+| Python, NumPy | `-257 >> 2` | −65 | down |
+| C, C++ | `-257 / 4` | **−64** | toward zero |
+| C, C++ (gcc) | `-257 >> 2` | −65 | down |
+| SystemVerilog, signed | `sum / 4` | **−64** | toward zero |
+| SystemVerilog, signed | `sum >>> 2` | −65 | down |
+| VHDL, `signed` | `sum / 4` | **−64** | toward zero |
+| VHDL, `signed` | `shift_right(sum, 2)` | −65 | down |
+
+Python is the odd one out. If you ported DSP from Python to C before, this bug may be sitting in that code too: it is silent, it is never more than one step, and it only touches negative values.
+
+Shifting is right for two reasons. It rounds the way the model does, and it costs nothing: a shift by a constant is only wiring. A signed division that rounds toward zero needs an adder to correct the negative side.
+
+<Quiz
+  id="f8-which-rounding"
+  title="Which one is right?"
+  questions={[
+    {
+      prompt: "Your model uses `//` and the RTL uses `/`. Who has to change?",
+      choices: [
+        {text: "The RTL, because Python is always the reference", why: "The model is the reference because you agreed that it is. Nothing makes Python's rounding better in itself."},
+        "Either one, as long as the other follows and the choice is written down",
+        {text: "Neither: a difference of 1 in 8 bits is small", why: "It makes every later comparison fail, or makes you allow an error of 1, and then you no longer see real bugs of size 1."},
+      ],
+      answer: 1,
+      explain: "Rounding is a decision, not a fact. Here rounding down is the better decision, because it is free in hardware. It leaves a small offset of its own, about −0.4 on average for a shift by 2. If that matters, add half first, as the golden model of module 2 does, and change both sides together.",
+    },
+  ]}
+/>
+
+Fix that line now, and run `make eight` again. Run 1 should be clean.
+
+## The gap
+
+Run 2 sends the same samples with one empty clock after the third. With the division fixed, this is what comes out:
+
+<GutCheck
+  id="f8-gut-gap"
+  title="Run 2: the same samples, one pause"
+  ask="Run 1 is now perfect. Run 2 has two wrong outputs. What kind of bug is it?"
+  call="wrong"
+  callWhy={{
+    believe: "The same eight samples went in. An empty clock is not data, so it has no right to change a result.",
+    check: "You have what you need. When did the first wrong output happen, and how many came after it?",
+  }}
+  reasonPrompt="What kind of bug is it?"
+  reasons={[
+    "A streaming bug: it starts right at the gap, lasts for two outputs, and then it is gone",
+    {text: "A math bug in the handling of negative numbers", why: "Run 1 has the same negative numbers and is right. The only difference between the runs is a clock with no data in it."},
+    {text: "A lost sample: everything after it is out of step", why: "Then outputs 5, 6 and 7 would be wrong as well. They are right, so the filter recovered."},
+  ]}
+  reason={0}
+  tell="Same data, different timing, different answer: the filter is looking at time. Two wrong outputs is the length of its memory, so something false got into the delay line and left again two samples later. You can even work out what it was. Call it g. Output 3 is (−128 + 2g + 127) // 4, and −1 allows g = −1 or 0. Output 4 is (−128 − 256 + g) // 4, and −96 allows 0 to 3. Only 0 fits both, and 0 is what the bus carried during the gap."
+>
+
+```text
+Run 2: valid low for one clock after the third sample (the bus carries 0 in the gap)
+   n      x   want    got
+   0    127     31     31
+   1    127     95     95
+   2    127    127    127
+   3   -128     63     -1   <--
+   4   -128    -65    -96   <--
+   5   -128   -128   -128
+   6      0    -96    -96
+   7      0    -32    -32
+```
+
+</GutCheck>
+
+How many outputs are wrong after one gap is a measurement, and it separates three different bugs:
+
+<Limits id="f8-wrong-after-gap" />
+
+### What the bus carries matters
+
+Here is the trap in this test. The junk that got in was a 0. Suppose the testbench had simply left the last sample on the wires, as many do:
+
+```bash
+make eight IDLE=127
+```
+
+<GutCheck
+  id="f8-gut-idle-bus"
+  title="Run 2 passes"
+  ask="You only changed what the bus carries while valid is low. Now every output is right, and nobody touched the delay line. Is it fixed?"
+  call="check"
+  callWhy={{
+    believe: "No line of the delay line changed. A bug does not leave on its own, so the test must have stopped seeing it.",
+    wrong: "The eight numbers are right. What you cannot trust is what they prove.",
+  }}
+  reasons={[
+    "The junk was 127, the same as the samples on both sides of it, so shifting it in changed nothing",
+    {text: "127 is the largest value, so it hides errors", why: "Its size is not the point. Any junk that equals the last two samples would do the same."},
+    {text: "The simulator ignores data while valid is low", why: "The simulator puts on the wires exactly what the testbench drives. This design is the one that should ignore it, and does not."},
+  ]}
+  reason={0}
+  tell="Ask what the testbench drives when it has nothing to send. Three samples of 127, then a 127 that should not count: the delay line shifts, and holds the same values as before. The bug is there and the test is blind. Drive something ugly in the gaps, a random number or X, never the last sample and never the next one."
+>
+
+```text
+Run 2: valid low for one clock after the third sample (the bus carries 127 in the gap)
+   n      x   want    got
+   0    127     31     31
+   1    127     95     95
+   2    127    127    127
+   3   -128     63     63
+   4   -128    -65    -65
+   5   -128   -128   -128
+   6      0    -96    -96
+   7      0    -32    -32
+```
+
+</GutCheck>
+
+### One bug can hide the other
+
+Go back to the untouched starter and look at its Run 2. Output 4 is −96, and there is no −64 anywhere. With the false sample in the delay line, the sum of −257 never happens. The rounding bug does act once, on output 3: that sum is now −1, and it comes out as 0 where rounding down gives −1. But output 3 is wrong already, and nobody looks for a second bug in a wrong number. Had you started with Run 2, you would have found one bug, fixed it, and met the other one later, with the feeling that you had broken something.
+
+So go in this order: **arithmetic first, with no gaps. Then timing, with arithmetic you trust. Then both at random.** <FieldNote>The same order works for a whole receiver. Full-rate data with no gaps and no stalls first, until the numbers are right. Then gaps in the input. Then stalls at the output. When a test fails you know which layer you just added, and that is most of the answer.</FieldNote>
+
+## Nine mistakes and their fingerprints
+
+Eight numbers are enough to recognize more than these two bugs. `make eight` shows you one filter; this shows you nine broken ones next to the right answer:
+
+```bash
+python3 fingerprints.py
+```
+
+```text
+                            y[0]  y[1]  y[2]  y[3]  y[4]  y[5]  y[6]  y[7]
+correct                       31    95   127    63   -65  -128   -96   -32
+rounds toward zero            31    95   127    63  *-64  -128   -96   -32
+rounds to nearest            *32    95   127    63  *-64  -128   -96   -32
+logical shift, no sign        31    95   127    63   -65  -128   -96   -32
+sum kept in 9 bits            31  *-33   *-1    63   *63    *0   *32   -32
+sum kept in 8 bits            31   *31   *-1   *-1   *-1    *0  *-32   -32
+delay line shifts in gap      31    95   127   *-1  *-96  -128   -96   -32
+old sample in d1, d2         *69  *107   127    63   -65  -128   -96   -32
+one clock late                *0   *31   *95  *127   *63  *-65 *-128  *-96
+middle tap not doubled        31   *63   *95   *31  *-33  *-96  *-64   -32
+```
+
+Read down the stars. Rounding touches one or two outputs, by one. A narrow sum breaks the large ones and leaves the small ones alone. A bad reset hurts the first outputs only. Being late hurts all of them, and the right numbers are still there, one place to the right.
+
+<Quiz
+  id="f8-fingerprints"
+  title="Name the bug"
+  questions={[
+    {
+      prompt: "Right after power-up, a filter gives 31, 95, 127, 63, −65, −128, −96, −32. Then another test runs on it, then a reset, and the same eight samples give 69, 107, 127, 63, −65, −128, −96, −32. What is wrong?",
+      choices: [
+        {text: "The sum is too narrow", why: "A narrow sum would fail on both runs, and on the large sums. Here 127 and −128 are right."},
+        "The reset does not clear the delay registers",
+        {text: "The output is one clock late", why: "Then every output would be a neighbour of the right one. Here six of the eight are exactly right."},
+      ],
+      answer: 1,
+      explain: "Only the first two outputs are wrong, and only after something else has run. They still contain the last two samples of the other test: two samples of 50 would give exactly 69 and 107. Our own eight samples can never show this on a second run, because they end in two zeros and leave the filter empty. Resetting the valid bit but not the data is often a good choice, because it saves logic, but then the filter has to treat its memory as empty until it has filled.",
+    },
+    {
+      prompt: "A filter gives 31, −33, −1, 63, 63, 0, 32, −32. Where do you look?",
+      choices: [
+        "At the width of the sum, because only the sums outside −256 to 255 are wrong",
+        {text: "At the rounding, because the errors are on negative values", why: "Rounding errors are never larger than one step. These are off by 128."},
+        {text: "At the handshake, because the wrong outputs come in two bursts", why: "381, 508, −257, −512 and −384 are the sums that fail, and 253 in the middle is right. That pattern follows the size of the sum and not the time."},
+      ],
+      answer: 0,
+      explain: "Nine signed bits hold −256 to 255. Every sum inside that range is right and every sum outside is wrong, by 512 / 4 = 128. When the errors depend on the size of the number, count bits.",
+    },
+  ]}
+/>
+
+One line in that table has no stars at all, and it is worth a moment.
+
+<GutCheck
+  id="f8-gut-logical-shift"
+  title="The wrong operator"
+  ask="A colleague wrote `>>` where the reference has `>>>`. In Verilog, `>>` fills with zeros and ignores the sign, which is a classic bug. But all eight numbers are right. Do you believe them?"
+  call="believe"
+  callWhy={{
+    wrong: "The numbers match, and negative sums are among them. Work out which bits of the sum reach the output before you blame the operator.",
+    check: "You can check it in your head. The sum has 10 bits, 2 are shifted away, and the output has 8.",
+  }}
+  reasons={[
+    "The output takes bits 9 down to 2 of the sum, and the zeros that `>>` fills in land above them, where nobody looks",
+    {text: "Eight samples are too few to show this bug", why: "No number of samples would show it. Both operators give the same 8 output bits for every possible sum."},
+    {text: "The simulator treats a signed variable correctly in any case", why: "It does not: `>>` on a signed value really does fill with zeros. Here they are thrown away."},
+  ]}
+  reason={0}
+  tell="Follow the bits. A shift by 2 moves bits 9 to 2 into places 7 to 0, whichever operator does it. The two differ only in places 8 and 9, and the output keeps 8 bits. So this line is right as it stands. Change it anyway: the day someone makes the output wider, it turns into a real bug, and nothing will warn them."
+>
+
+```text
+                            y[0]  y[1]  y[2]  y[3]  y[4]  y[5]  y[6]  y[7]
+correct                       31    95   127    63   -65  -128   -96   -32
+logical shift, no sign        31    95   127    63   -65  -128   -96   -32
+```
+
+</GutCheck>
+
+## Find the line
+
+Now open the source. You know what the two lines must look like before you see them: one divides by 4, and one moves the delay line without asking whether a sample arrived.
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="SystemVerilog" default>
+<CodeBlock language="verilog" title="work/smooth3.sv">{workSv}</CodeBlock>
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+<CodeBlock language="vhdl" title="work/smooth3.vhd">{workVhd}</CodeBlock>
+</TabItem>
+</Tabs>
+
+Take care with the second fix. `m_valid` must still go low after a gap, so it cannot move inside the same `if`. When you have both, run the full test. It adds 500 random samples with random gaps, junk on the bus and a receiver that stalls:
+
+```bash
+make test
+```
+
+<details>
+<summary>The reference answer</summary>
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="SystemVerilog" default>
+<CodeBlock language="verilog" title="solution/smooth3.sv">{solSv}</CodeBlock>
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+<CodeBlock language="vhdl" title="solution/smooth3.vhd">{solVhd}</CodeBlock>
+</TabItem>
+</Tabs>
+
+</details>
+
+<Ask id="f8-ask-math-or-stream" />
+
+## Check your work
+
+- [ ] `make eight` shows no arrow in either run, and `make eight IDLE=85` shows none either.
+- [ ] `make test` ends with `1 passed`, in the language you chose.
+- [ ] You can explain to someone else, from the two tables alone, why one bug is in the math and the other is in the stream.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Run 1 is right, Run 2 has outputs 3 and 4 wrong | The delay line still moves in the gap | Put `d1`, `d2` and `m_data` under `s_valid && s_ready` |
+| The tables have more than eight rows, or an output appears twice | `m_valid` stays high when nothing new has arrived | `if (s_ready) m_valid <= s_valid;` outside the data's `if` |
+| The random test fails and both tables are right | The output changes while the receiver stalls | Nothing may change unless `s_ready` is high |
+| Every output is 0 | `m_data` is never loaded, or the reset is stuck | Check that `m_data` is assigned in the branch that accepts a sample |
+| `make eight` prints nothing | The design did not compile, and `eight` shows only the tables | `make test` shows the compiler's message |
+
+## What to remember
+
+- One output off by one, on a negative value: rounding. Several outputs after a pause: the stream.
+- `//` in Python rounds down. `/` in C, Verilog and VHDL rounds toward zero. An arithmetic shift rounds down.
+- A delay line moves when a sample is accepted, and at no other time.
+- Junk in the gaps has to be different from the samples around it, or the test is blind.
+- Arithmetic first, then gaps, then stalls. Two bugs at once hide each other.
+
+<Sources
+  from={{}}
+  note={<>Exercise suggested on <a href="https://www.reddit.com/r/FPGA/">r/FPGA</a> by SiliconForgeReserve. Python, <a href="https://docs.python.org/3/library/stdtypes.html">built-in types</a> (integer division rounds toward minus infinity). IEEE Std 1800-2023, clause 11.4 (integer division truncates toward zero; <code>&gt;&gt;&gt;</code> keeps the sign). IEEE Std 1076-2008, clause 9.2.7, and its package <code>numeric_std</code> (division and <code>shift_right</code>). Arm, <i>AMBA AXI4-Stream Protocol Specification</i>, IHI 0051 (when a transfer happens). Every row of the division table and every number on this page was run: Python, gcc, Icarus and GHDL.</>}
+/>

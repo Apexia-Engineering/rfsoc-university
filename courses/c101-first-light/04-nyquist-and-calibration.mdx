@@ -6,10 +6,18 @@ description: Predict where any input frequency lands after sampling, why a DAC m
 image: /img/social/c101.png
 tools: [pynq]
 board_check: pending
+weight: core
+matters: "Every frequency you read from a sampled system is a folded one. Expect to be asked how it works, and expect to chase a signal that is not there if you forget it."
+engineer_review: pending
+rfsoc_book:
+  chapters: [9, 12]
+  notebooks: [B1, F1, F2]
+  note: "Notebooks F1 and F2 add harmonics and interleaving spurs to this arithmetic, and F2 is a planner you can run."
 ---
 
 import CodeBlock from '@theme/CodeBlock';
 import nyquist from '!!raw-loader!./labs/nyquist/nyquist.py';
+import mirrorLine from './figures/mirror-line.json';
 
 By the end of this module you can say, for any frequency, where it lands after the RF-ADC samples it, what images the RF-DAC makes of a tone, and which calibration mode the ADC should use. You also measure the real edges of the captured band on your board. RF sampling converters reach far past their first Nyquist zone, so this arithmetic is how you plan every frequency in an RFSoC design.
 
@@ -17,7 +25,7 @@ By the end of this module you can say, for any frequency, where it lands after t
 
 ## Zones and aliases
 
-Sampling at $f_s$ cannot tell a frequency $f$ from $f + k f_s$, or from $k f_s - f$. Every input therefore folds into the **first Nyquist zone**, 0 to $f_s/2$. The zones are numbered from there:
+Sampling at $f_s$ cannot tell a frequency $f$ from $f + k f_s$, or from $k f_s - f$. Every input therefore folds into the **first <Term>Nyquist zone</Term>**, 0 to $f_s/2$, which is called <Term>aliasing</Term>. The zones are numbered from there:
 
 | Zone | Range at 4915.2 MSPS | Lands in zone 1 as |
 | --- | --- | --- |
@@ -55,7 +63,29 @@ Even zones arrive mirrored: a signal's upper edge becomes its lower edge, which 
   explain="6000 MHz is in zone 3 (4915.2 to 7372.8 MHz), so it appears at f − fs = 1084.8 MHz, not mirrored."
 />
 
-**The capture cannot tell zones apart.** A 3000 MHz input and a 1915.2 MHz input give the same samples. You choose which zone you listen to with an analog **filter** in front of the ADC, and you tell the RF data converter which zone you chose, with the ADC's `NyquistZone` setting, so that its calibration and mixer behave.
+<GutCheck
+  id="c101-gut-885-off"
+  title="885 MHz off"
+  ask="A generator is set to 2900 MHz, and the strongest line in your capture is at 2015.4 MHz. Is the generator working?"
+  call="believe"
+  callWhy={{check: "One subtraction checks it. Where does 2900 MHz fold to at 4915.2 MSPS?", wrong: "885 MHz is far too much for a generator to be off. What happens to a frequency above 2457.6 MHz?"}}
+  reasons={[
+    "4915.2 − 2900 = 2015.2 MHz, and the nearest bin is at 2015.4",
+    {text: "The generator's reference is a little off", why: "A poor reference is off by a few parts in a million, which is a few kilohertz here."},
+    {text: "You are seeing the generator's harmonic", why: "The second harmonic, 5800 MHz, folds to 884.8 MHz. It may well be there, but it is not the strongest line."},
+  ]}
+  reason={0}
+  tell="Fold it in your head before you doubt the instrument: anything between 2457.6 and 4915.2 MHz shows up at 4915.2 minus itself. To be sure, move the generator up by 1 MHz. This line will move down by 1 MHz, which only an even zone does."
+>
+
+| | |
+| --- | --- |
+| Generator | 2900 MHz, −20 dBm, no filter |
+| Strongest line in a 4096-sample capture | 2015.4 MHz |
+
+</GutCheck>
+
+**The capture cannot tell zones apart.** A 3000 MHz input and a 1915.2 MHz input give the same samples.<FieldNote>You can tell them apart if you can move the source. Move it up by 1 MHz. A line that also goes up came from an odd zone, and a line that goes down came from an even one.</FieldNote> You choose which zone you listen to with an analog **filter** in front of the ADC, and you tell the RF data converter which zone you chose, with the ADC's `NyquistZone` setting, so that its calibration and mixer behave.
 
 ## The calculator
 
@@ -72,11 +102,11 @@ make test
 3000.0 MHz at 4915.2 MSPS: zone 2, appears at 1915.2 MHz (spectrum flipped), calibration mode 2
 ```
 
-`make test` runs 26 checks, including every worked example on this page.
+`make test` runs 33 checks, including every worked example on this page.
 
 ## Images from the DAC
 
-A DAC does the same thing in reverse. To make a tone at $f$ it outputs samples at $f_s$, and the staircase it draws also contains **images** at $f_s - f$, $f_s + f$, $2f_s - f$ and so on. A normal DAC output holds each sample for a whole clock period (non-return-to-zero, NRZ), which shapes everything by
+A DAC does the same thing in reverse. To make a tone at $f$ it outputs samples at $f_s$, and the staircase it draws also contains **<Term id="dac-image">images</Term>** at $f_s - f$, $f_s + f$, $2f_s - f$ and so on. A normal DAC output holds each sample for a whole clock period (<Term>non-return-to-zero</Term>, NRZ), which shapes everything by
 
 $$
 |H(f)| = \left|\frac{\sin(\pi f / f_s)}{\pi f / f_s}\right|
@@ -98,7 +128,7 @@ That falls to −3.92 dB at $f_s/2$ and to nothing at $f_s$: a strong first zone
   explain="fs − f = 4915.2 − 1000 = 3915.2 MHz, then fs + f = 5915.2 MHz, 2fs − f = 8830.4 MHz, and so on."
 />
 
-To **transmit in the second zone**, a Gen 3 RF-DAC has a **mix-mode** output that returns to the complement for the second half of each clock period. It trades first-zone power for second-zone power, and you select it by setting the DAC's Nyquist zone to 2. The DAC's inverse-sinc filter, which flattens the NRZ roll-off, has a second-zone setting on Gen 3 as well.
+To **transmit in the second zone**, a Gen 3 RF-DAC has a **<Term>mix-mode</Term>** output that returns to the complement for the second half of each clock period. It trades first-zone power for second-zone power, and you select it by setting the DAC's Nyquist zone to 2. The DAC's inverse-sinc filter, which flattens the NRZ roll-off, has a second-zone setting on Gen 3 as well.
 
 <Quiz
   id="c101-loopback-images"
@@ -116,6 +146,8 @@ To **transmit in the second zone**, a Gen 3 RF-DAC has a **mix-mode** output tha
     },
   ]}
 />
+
+<Ask id="c101-ask-loopback-blind" />
 
 ## Calibration modes
 
@@ -147,7 +179,7 @@ Read your board's settings again from the module 3 printout, or directly:
 from pynq.overlays.base import BaseOverlay
 base = BaseOverlay('base.bit')
 base.init_rf_clks()
-rx = base.radio.receiver.channel[2]
+rx = base.radio.receiver.channel[3]             # ADC_A
 print(rx.adc_block.NyquistZone, rx.adc_block.CalibrationMode)
 ```
 
@@ -182,21 +214,94 @@ for f in [300, 1000, 1800, 2200, 2400]:
 tx.control.enable = False
 ```
 
-Compare the measured levels with each other, not with the predicted numbers: cables, the baluns and the converters add their own frequency response. Expect the measured level to fall at least as fast as the NRZ column predicts, then drop sharply at 2400 MHz, where the tone is outside the decimation filter's passband. Did your inverse-sinc setting from module 3 read 0? If it was on, the NRZ droop is already corrected.
+Compare the measured levels with each other, not with the predicted numbers: cables, the baluns and the converters add their own frequency response. Did your inverse-sinc setting from module 3 read 0? If it was on, the NRZ droop is already corrected.
+
+Do not expect the levels to follow the NRZ column closely either. As the quiz above showed, the image at $f_s - f$ folds onto the tone itself. It adds to the tone or takes away from it, depending on the delay around the loop. At 300 MHz the image is 24 dB below the tone and hardly matters. At 2200 MHz it is only 1.8 dB below.
+
+There is an easier way to see the sum of all the images. The DAC draws a staircase, one step per sample, and the ADC looks at it once per step, because both run at the same rate. Where on the step does it look?
+
+- **On the flat part.** It reads the DAC's own sample, exactly. All the images together have put back what the NRZ shape took away, so there is no droop at all.
+- **On the edge between two steps.** It reads the average of two neighbouring samples. For a tone that average is smaller by $\cos(\pi f / f_s)$, which is 1.9 dB at 1000 MHz and 15.7 dB at 2200 MHz.
+
+Your board sits somewhere between the two, and the cable decides where. One step lasts 203 ps, which is about 4 cm of coax. The calculator works out both ends:
+
+```bash
+python3 nyquist.py --loopback
+```
+
+```text
+ DAC tone  NRZ alone   highest    lowest
+  300.0 MHz   -0.05 dB   -0.0 dB   -0.2 dB
+ 1000.0 MHz   -0.60 dB   -0.0 dB   -1.9 dB
+ 1800.0 MHz   -2.01 dB   -0.1 dB   -7.8 dB
+ 2200.0 MHz   -3.08 dB   -0.1 dB  -15.7 dB
+ 2400.0 MHz   -3.72 dB   -0.1 dB  -28.5 dB
+```
+
+It leaves out the baluns, the cable's own loss and the receive filter. It takes the delay as unknown, and so should you: the clocks inside each tile may also start half a step apart from one loading of the overlay to the next.<FieldNote>So do not measure a DAC's frequency response through an ADC that runs at the same rate. Use a spectrum analyzer, or change one of the two sample rates so that the image lands beside the tone.</FieldNote>
+
+<GutCheck
+  id="c101-gut-two-cables"
+  title="2 cm of cable, 15 dB of level"
+  ask="The same sweep through two good cables. The second is 2 cm longer. Can both results be right?"
+  call="believe"
+  callWhy={{check: "You can settle it at the desk. How long does one DAC step last, and how far does a signal travel in half of that?", wrong: "2 cm of cable cannot lose 15 dB, that is true. What else does a longer cable change?"}}
+  reasons={[
+    "2 cm is half a DAC step of delay, which moves the ADC from the flat part of the steps to their edges",
+    {text: "The longer cable has a bad connector that gets worse with frequency", why: "A bad connector can do that, and it is worth a look. But the calculator predicts these numbers for two perfect cables."},
+    {text: "The DAC's inverse-sinc filter was on for one of the runs", why: "That filter adds about 3 dB at 2200 MHz. It cannot explain 15."},
+  ]}
+  reason={0}
+  tell="Ask what the test can see before you blame a part. Here one clock drives both ends, so the ADC always looks at the same point of every step, and near fs/2 that point is worth 15 dB. Low frequencies hardly care, which is why the two columns agree at 300 MHz. This is how a good cable gets thrown away. If you must compare cables this way, do it at 300 MHz."
+>
+
+| DAC tone | Cable 1 | Cable 2, 2 cm longer |
+| --- | --- | --- |
+| 300 MHz | 0.0 dB | −0.2 dB |
+| 1000 MHz | −0.2 dB | −1.9 dB |
+| 1800 MHz | −0.4 dB | −7.8 dB |
+| 2200 MHz | −0.5 dB | −15.7 dB |
+
+Computed with the calculator for two delays half a DAC step apart, without cable loss.
+
+</GutCheck>
+
+At 2400 MHz the tone is outside the filter's passband, and two things happen. From the coefficients in PG269, the filter takes off 2.3 dB, which is less than you may have expected. And it leaves something behind:
+
+<Limits id="c101-capture-axis" />
+
+<GutCheck
+  id="c101-gut-mirror-line"
+  title="Two lines from one tone"
+  ask="Only the 2400 MHz tone is switched on. Would you report a second signal at 57.6 MHz?"
+  call="wrong"
+  callWhy={{believe: "Nothing at 57.6 MHz is connected to this board. How are 57.6 and 2400 related?", check: "Add the two frequencies together, and compare the sum with the width of the capture."}}
+  reasons={[
+    "57.6 + 2400 = 2457.6, so the line is the tone's own mirror, let through because the tone is outside the filter's passband",
+    {text: "It is the second harmonic of the tone", why: "2 x 2400 = 4800 MHz folds to 115.2 MHz, not to 57.6."},
+    {text: "It is the DAC's image of the tone", why: "The image at 4915.2 − 2400 = 2515.2 MHz folds back onto 2400 MHz exactly."},
+  ]}
+  reason={0}
+  tell="Two lines the same distance either side of the centre are one signal and its mirror. A real input has a positive and a negative frequency. The mixer keeps one and the filter should remove the other, and here the other one lies only 12.7 dB down the filter's slope. Move the tone to 2100 MHz and the second line is gone. In the outer 10% at each end, believe a line only after you have looked for its mirror."
+>
+
+<Plot data={mirrorLine} alt="Spectrum from 0 to 2457.6 MHz with a flat noise floor near minus 99 dBFS and two lines: one at 2400.0 MHz reaching minus 16.3 dBFS and one at 57.6 MHz reaching minus 26.7 dBFS" caption="Simulated: a real 2400 MHz tone through the base overlay's mixer and the filter coefficients in PG269." />
+
+</GutCheck>
 
 ## Check your work
 
 - [ ] For any frequency you can give its zone, where it lands, and whether it is mirrored, and `nyquist.py` agrees.
 - [ ] You can explain why a DAC-to-ADC loopback at equal rates hides the DAC's images.
-- [ ] Your sweep shows the level falling with frequency and dropping past the filter edge at 2400 MHz.
+- [ ] Your sweep finds every tone at its own frequency, and you can explain the level at 2200 MHz and the second line at 57.6 MHz when the tone is at 2400.
 
 ## If it does not work
 
 | What you see | Cause | Fix |
 | --- | --- | --- |
 | `python3: command not found` on Windows | Python is installed as `py` | Run `py nyquist.py 3000` |
-| The 2400 MHz tone is as strong as the others | The capture is measuring a different bin | Check the frequency you passed to `measure()` is in Hz: `f * 1e6` |
-| Every level reads the same, low value | Wrong receiver channel for ADC_A | Use your module 1 map |
+| The 2200 or 2400 MHz tone is as strong as the others, or almost gone | The DAC's image is adding to it or cancelling it, which is normal here | Try another cable length. If nothing changes, check that the frequency you passed to `measure()` is in Hz: `f * 1e6` |
+| Every level reads the same, low value | Wrong receiver channel for ADC_A | ADC_A is channel 3. Check it against your module 1 map |
 
 <details>
 <summary>The calculator: <code>labs/nyquist/nyquist.py</code></summary>
@@ -207,5 +312,5 @@ Compare the measured levels with each other, not with the predicted numbers: cab
 
 <Sources
   from={{}}
-  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269 v2.6</a>: RF-DAC features (mixed-mode output, decimation and interpolation passband), datapath modes, inverse sinc modes, XRFdc_SetCalibrationMode (values and tile restart). AMD support articles 76018 (AutoCal at run time) and the NCO frequency-hopping article (calibration mode by aliased frequency). The calibration-mode rule as stated on AMD's support forum and in RFSoC papers: mode 1 within 10% of fs around fs/2.</>}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269 v2.6</a>: RF-DAC features (mixed-mode output, decimation and interpolation passband), decimation filter details (the coefficients behind the 2400 MHz figures), multi-tile synchronization (clock dividers that start on their own). AMD DS926 (analog bandwidth of both converters), datapath modes, inverse sinc modes, XRFdc_SetCalibrationMode (values and tile restart). AMD support articles 76018 (AutoCal at run time) and the NCO frequency-hopping article (calibration mode by aliased frequency). The calibration-mode rule as stated on AMD's support forum and in RFSoC papers: mode 1 within 10% of fs around fs/2.</>}
 />

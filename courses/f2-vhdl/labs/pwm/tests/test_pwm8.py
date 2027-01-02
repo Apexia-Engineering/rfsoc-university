@@ -69,7 +69,7 @@ async def changes_wait_for_the_period_end(dut):
     dut.duty.value = 100
     await sample(dut, 3 * PERIOD)
     wave = []
-    for duty in (30, 220, 7, 180):
+    for duty in (30, 220, 0, 7, 180):  # to and from 0, where loading duty_q a cycle late shows
         wave += await sample(dut, PERIOD // 3)  # change part-way through a period
         dut.duty.value = duty
         wave += await sample(dut, 2 * PERIOD)

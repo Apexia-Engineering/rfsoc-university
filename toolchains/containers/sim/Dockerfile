@@ -17,12 +17,16 @@ ARG DEBIAN_FRONTEND=noninteractive
 #   GHDL 4.1.0 (mcode), Icarus Verilog 12.0, Verilator 5.020
 # g++ is not a dependency of the verilator package, but verilator --binary
 # compiles the C++ it writes, so it is needed for S1 module 2.
+# device-tree-compiler (dtc) and cpio are for the boot and device tree labs of S3
+# and 130, tcl for the dry runs of the Vivado scripts in S2, 120 and 130, and
+# nodejs for one web page test in 130.
 # libpython3-dev brings Python's shared library, which cocotb loads into the
 # simulator; without it every cocotb test stops with "Unable to find libpython".
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ghdl iverilog verilator \
-      g++ make git ca-certificates \
+      g++ make git curl ca-certificates \
+      device-tree-compiler cpio tcl nodejs \
       python3 python3-venv python3-pip libpython3-dev \
  && rm -rf /var/lib/apt/lists/*
 

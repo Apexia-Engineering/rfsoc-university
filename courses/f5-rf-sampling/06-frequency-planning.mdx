@@ -1,0 +1,334 @@
+---
+title: "Frequency planning"
+sidebar_label: "6. Frequency planning"
+sidebar_position: 6
+description: Choose a sample rate that keeps a band in one Nyquist zone, leaves the analog filter room, and moves the spurs somewhere else, with a planner you can read and change.
+weight: useful
+matters: The sample rate is the cheapest thing to change on paper and one of the most expensive to change on a finished board. This is the work you do before anyone orders a filter.
+engineer_review: pending
+rfsoc_book:
+  chapters: [12]
+  notebooks: [F1, F2]
+  note: Notebook F2 is an interactive planner for the ADC, DAC, DDC and DUC. Plan the same band there and here, and compare.
+image: /img/social/f5.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import planner from '!!raw-loader!./labs/planner/planner.py';
+import bandFilter from './figures/band-filter.json';
+
+By the end of this module you can take a band and a converter and choose a sample rate for them: one that puts the band in a single Nyquist zone, gives the analog filter room to work, keeps the strongest spurs out, and can really be made by the clock hardware on your board. You will have a planner that does the arithmetic, and you will know which of its answers to question.
+
+**You need:** [module 1](./01-nyquist-zones.mdx) and [module 5](./05-spurs.mdx), and Python 3 for the planner in `labs/planner`. It is pure Python and needs no packages.
+
+## Five questions, in this order
+
+```mermaid
+flowchart TB
+  A["Does the band fit in one Nyquist zone?"] -->|yes| B["Is there room for the analog filter?"]
+  B -->|yes| C["Where do the harmonics and interleaving images land?"]
+  C -->|"out of band, or small enough"| D["Can the clock hardware make this rate?"]
+  D -->|yes| E["Does the DDC cover the band, the right way round?"]
+  A -->|no| R["Try another sample rate"]
+  B -->|no| R
+  C -->|no| R
+  D -->|no| R
+```
+
+The order matters. The first two cannot be repaired later: an alias that got through the filter is in your samples for good. The third is a matter of degree. The last two are about hardware and settings.
+
+We will plan one band all the way: **3400 to 3600 MHz**, with a Gen 3 RF-ADC in a dual tile.
+
+## One zone, and room for a filter
+
+At 4915.2 MSPS the zone boundaries are at 2457.6 and 4915.2 MHz. The band lies between them, in zone 2, so it lands at 4915.2 − 3600 = 1315.2 to 4915.2 − 3400 = 1515.2 MHz, mirrored. First question answered.
+
+A band that **crosses** a boundary folds onto itself, and no filter and no software can undo it. 2400 to 2500 MHz at this rate is a lost cause, while 2700 to 2800 MHz is easy.
+
+Now the filter. It must pass the band and stop everything that folds onto it. Mirror the band in the nearest boundary: 3400 MHz reflects about 2457.6 to 1515.2 MHz. So the filter passes 3400 and must have finished its job by 1515.2. To compare plans, divide two distances, both measured from the centre of the band:
+
+$$
+\text{ratio} = \frac{\text{distance to the nearest frequency that folds onto the band}}{\text{half the bandwidth}} = \frac{3500 - 1515.2}{100} = 19.8
+$$
+
+The bigger the ratio, the easier the filter. For a Chebyshev band-pass filter with 0.1 dB of ripple, the number of resonators it needs for 60 dB of rejection is
+
+$$
+n = \frac{\cosh^{-1} \sqrt{(10^{6} - 1)/(10^{0.01} - 1)}}{\cosh^{-1}(\text{ratio})} = \frac{9.48}{\cosh^{-1}(\text{ratio})}
+$$
+
+A ratio of 19.8 needs 2.6, so three. Each resonator costs size, money and loss, and loss in front of the first amplifier is the most expensive kind, as [module 8](./08-gain-staging.mdx) shows.
+
+The ratio is a quick measure, good for ranking plans. It treats the filter as if it fell equally fast on both sides, and a real band-pass filter does not. Its response is symmetric on a **logarithmic** frequency axis, about the geometric centre $f_0 = \sqrt{f_1 f_2}$ of its two edges, and the distance that counts is
+
+$$
+\text{ratio at } f = \frac{f_0}{f_2 - f_1} \left| \frac{f}{f_0} - \frac{f_0}{f} \right|
+$$
+
+So it falls faster below the band and slower above it. For a narrow band the two agree well enough. For a wide one they do not: for 3300 to 4200 MHz the simple ratio is 4.2, and the real one at 5630 MHz, where the trouble folds from, is 3.5. With five resonators that is 62 dB instead of 69. Use the first to compare sample rates and the second before you order a filter.
+
+<Plot data={bandFilter} alt="Response of band-pass filters for 3300 to 4200 MHz with three and five resonators. Shaded ranges at 715 to 1615 and above 5630 MHz fold onto the band. At 5630 MHz, the worst point, three resonators give 28 dB and five give 62. Below the band both fall much faster" caption="Computed from the second formula, for a wider band: 3300 to 4200 MHz at 4915.2 MSPS. The shaded ranges on either side fold onto it. The upper one decides." />
+
+<NumericAnswer
+  id="f5-filter-ratio-q"
+  title="How hard is this filter?"
+  prompt="You want 2500 to 2700 MHz at 4915.2 MSPS. What is the filter ratio: the distance from the centre of the band to the nearest frequency that folds onto it, over half the bandwidth?"
+  answer={1.848}
+  tolerance={0.01}
+  traps={[
+    {value: 3.848, why: "That mirrors the top edge, 2700 MHz. The bottom edge's mirror image, 2415.2 MHz, is closer."},
+    {value: 1.424, why: "That measures to the boundary, 2457.6 MHz. The signal that hurts is the mirror image, twice as far from the edge."},
+    {value: 0.848, why: "That is measured from the edge of the band. Measure from the centre, 2600 MHz."},
+  ]}
+  hint="Mirror the lower edge in 2457.6 MHz."
+  explain="2 × 2457.6 − 2500 = 2415.2 MHz. (2600 − 2415.2) / 100 = 1.848, and 9.48 / acosh(1.848) = 7.7: eight resonators for 60 dB. It can be built, but another sample rate would make it cheaper."
+/>
+
+<Limits id="f5-filter-ratio" />
+
+## Fold the harmonics of a band
+
+Harmonic $n$ of a band is a band too, and it is **$n$ times as wide**. The second harmonic of 3400 to 3600 is 6800 to 7200 MHz, the third is 10200 to 10800. Fold both edges, and check that no multiple of $f_s/2$ lies between them. If one does, fold the two pieces separately.
+
+| | Made at | Lands at | On the band, 1315 to 1515? |
+| --- | --- | --- | --- |
+| Second harmonic | 6800 to 7200 MHz | 1884.8 to 2284.8 MHz | no |
+| Third harmonic | 10200 to 10800 MHz | 369.6 to 969.6 MHz | no |
+
+That is what makes 4915.2 MSPS a good rate for this band. DS926's second harmonic at 3.5 GHz is −59 dBc, the largest line the converter core makes, and it falls outside. The digital filter in the DDC removes it.
+
+<NumericAnswer
+  id="f5-harmonic-band"
+  title="A harmonic with a fold in it"
+  prompt="Plan 3650 to 3750 MHz at 4915.2 MSPS. Its second harmonic is 7300 to 7500 MHz, which crosses the boundary at 7372.8 MHz. What is the lowest frequency it lands on in the first zone, in MHz?"
+  answer={2330.4}
+  tolerance={0.1}
+  unit="MHz"
+  traps={[
+    {value: 2384.8, why: "That is where 7300 lands. The other end, 7500 MHz, is in zone 4 and folds lower."},
+    {value: 2584.8, why: "7500 − 4915.2 is above fs/2, so it cannot be right. 7500 MHz is in zone 4: use 2fs − f."},
+    {value: 2457.6, why: "That is the highest point, where the band touches the boundary and turns back."},
+  ]}
+  explain="The piece from 7300 to 7372.8 lands at 2384.8 to 2457.6. The piece from 7372.8 to 7500 lands at 9830.4 − 7500 = 2330.4 up to 2457.6. Together they cover 2330.4 to 2457.6 MHz, well away from the band at 1165 to 1265."
+/>
+
+## Interleaving images: the 307 MHz cell
+
+Module 5 gave the images: $\pm f + k f_s / 8$. When does one of them land back on the band that made it?
+
+Look at the minus sign. The image $k f_s/8 - f$ is the mirror image of $f$ about the point $k f_s/16$. So every multiple of $f_s/16$ is a mirror. If a mirror stands **inside** your folded band, signals on one side of it throw images onto the other side. If no mirror is inside, no reflected image can land in the band. Shifted copies, $f + k f_s/8$, stay out as long as the band is narrower than $f_s/8$.
+
+At 4915.2 MSPS the mirrors are 307.2 MHz apart: 307.2, 614.4, 921.6, 1228.8, 1536.0 and so on. Our band lands at 1315.2 to 1515.2, between 1228.8 and 1536.0. Clean. The offset lines sit at multiples of $f_s/8$, which are mirrors too, so the same test takes care of them.<FieldNote>PG269 does not state this rule, but it hints at the same points. Its gain calibration ignores signals at k fs/2N, with N the number of sub-ADCs: fs/16 and its multiples in a dual tile. A tone exactly on a mirror lands on its own image, so nothing can be learned from it.</FieldNote>
+
+<GutCheck
+  id="f5-gut-clean-plan"
+  title="A plan that looks clean"
+  ask="A design note says this about receiving 3300 to 3680 MHz with a dual-tile RF-ADC at 4915.2 MSPS. Would you sign it?"
+  call="wrong"
+  callWhy={{believe: "Compare the width of the band with the distance between two mirrors.", check: "You can settle it in your head. How wide is the band, and how wide is a cell of fs/16?"}}
+  reasons={[
+    "The band is 380 MHz wide and the mirrors stand 307.2 MHz apart, so one must be inside it: 1536 MHz",
+    {text: "The second harmonic of 3300 MHz lands at 1684.8 MHz, inside the band", why: "The folded band ends at 1615.2, so 1684.8 is outside. That line of the note is right."},
+    {text: "The band is in zone 2, which is not allowed", why: "Zone 2 is fine. The RF-ADC only has to be told which zone it is."},
+  ]}
+  reason={0}
+  tell="No band wider than fs/16 can be free of its own interleaving images, at any sample rate. Here they fall on 1456.8 to 1615.2 MHz at about −84 dBc. That may be perfectly acceptable. Write it down as a level, not as a 'no'."
+>
+
+```text
+Band             3300 to 3680 MHz, sampled at 4915.2 MSPS
+Zone             2, lands at 1235.2 to 1615.2 MHz, mirrored
+2nd harmonic     lands at 1684.8 to 2444.8: outside
+3rd harmonic     lands at 69.6 to 1209.6: outside
+Interleaving     no images in the band
+```
+
+</GutCheck>
+
+<NumericAnswer
+  id="f5-cell-width"
+  title="The widest clean band"
+  prompt="A quad-tile RF-ADC has four sub-ADCs. At 2457.6 MSPS, how wide can a band be, at most, before interleaving images of its own signals must land in it? Answer in MHz."
+  answer={307.2}
+  tolerance={0.1}
+  unit="MHz"
+  traps={[
+    {value: 153.6, why: "That is fs/16. With four sub-ADCs the images are at multiples of fs/4, so the mirrors are at multiples of fs/8."},
+    {value: 614.4, why: "That is fs/4, the distance between offset lines. The mirrors stand halfway between them as well."},
+  ]}
+  explain="The images are ±f + k fs/4, mirrors about k fs/8 = 307.2 MHz. Half the sample rate and half the number of sub-ADCs give the same cell as a dual tile at 4915.2 MSPS."
+/>
+
+## Run the planner
+
+`labs/planner/planner.py` does all of this. First with an external sample clock, so that only the converter's own spurs count:
+
+```bash
+cd courses/f5-rf-sampling/labs/planner
+python3 planner.py --band 3400 3600 --external-clock
+```
+
+```text
+3400.0 to 3600.0 MHz at 4915.20 MSPS
+  zone 2, lands at 1315.2 to 1515.2 MHz, mirrored
+  filter: ratio 19.85, about 3 resonators for 60 dB
+  DDC: NCO at 1415.2 MHz, decimate by 16 to 307.20 MSPS complex
+  calibration: mode 2
+  no HD2, HD3, interleaving or PLL reference spur of the band lands in the band
+```
+
+Everything we worked out by hand is there. Now the way most boards run, with the sample clock made by the tile's own PLL from a 491.52 MHz reference:
+
+```bash
+python3 planner.py --band 3400 3600
+```
+
+```text
+3400.0 to 3600.0 MHz at 4915.20 MSPS
+  zone 2, lands at 1315.2 to 1515.2 MHz, mirrored
+  filter: ratio 19.85, about 3 resonators for 60 dB
+  DDC: NCO at 1415.2 MHz, decimate by 16 to 307.20 MSPS complex
+  calibration: mode 2
+  IN BAND  PLL reference, f - 4 x 491.52 MHz: 1433.9 to 1515.2 MHz, typically -69 dBc
+```
+
+The clock brings a spur of its own. Multiples of the reference leak into it, and the fourth one puts a faint copy of the band's lowest 81 MHz, 3400 to 3481, back onto that same part of the band, turned round. DS926 gives −80 dBc typical for offsets beyond 800 MHz, normalized to a 1 GHz carrier. At 3.5 GHz that is −69.
+
+### Is that good or bad?
+
+This is the question that planners cannot answer and engineers must. Turn the dBc into what the user will see. Suppose the strongest signal in the band is at −20 dBFS. Its copy is at −89 dBFS. In a 1 MHz channel the converter's own noise is at −154 + 60 = −94 dBFS. So the copy stands 5 dB above the noise, in one place, when the strongest signal is there. For a communications link with a 20 dB signal-to-noise need, that is nothing. For a monitor that reports every line above the noise, it is a false report that somebody will have to explain.
+
+A plan is finished when every spur in the band has a level, and somebody has said whether that level matters.
+
+### Search for something better
+
+The RF-ADC's PLL cannot make any rate you like. It multiplies the reference by a whole number $N$ from 13 to 160 and divides by $M$, which is 2, 3, 4 or an even number up to 64. The oscillator in between must run from 8.5 to 13.2 GHz ([course 101, module 3](../c101-first-light/03-gen3-converters.mdx)). `--search` goes through all of them:
+
+```bash
+python3 planner.py --band 3400 3600 --search
+```
+
+```text
+44 rates from a 491.52 MHz reference, 33 usable. Best first:
+     fs MSPS    N   M  zone   lands at, MHz      filter ratio   clock spur   converter's own biggest
+    4915.20   20   2     2   1315.2 to 1515.2          19.85      -69 dBc   none
+    4423.68   18   2     2    823.7 to 1023.7          17.47      -69 dBc   -84 dBc, interleaving, f + 3 fs/8
+    4259.84   26   3     2    659.8 to  859.8          14.20      -69 dBc   -84 dBc, interleaving, f + 3 fs/8
+    4096.00   25   3     2    496.0 to  696.0          10.92      -69 dBc   -84 dBc, interleaving, f + 2 fs/8
+    2703.36   22   4     3    696.6 to  896.6          10.10      -69 dBc   -84 dBc, interleaving, f + 3 fs/8
+    2949.12   18   3     3    450.9 to  650.9          10.02      -69 dBc   -84 dBc, interleaving, f - 3 fs/8
+    3932.16   24   3     2    332.2 to  532.2           7.64      -69 dBc   -84 dBc, interleaving, f + 2 fs/8
+    3072.00   25   4     3    328.0 to  528.0           7.56      -69 dBc   -84 dBc, interleaving, f - 2 fs/8
+```
+
+Our plan comes out on top, and the last two columns say why. **No rate gets rid of the clock's spur.** At every one of the 33 some multiple of the reference lands in the band. The rates differ in what the converter adds, and only 4915.2 MSPS adds nothing.
+
+It is easy to get this wrong. Stop counting at $f_s/2$, and 4096 MSPS looks 15 dB better than our plan, because its first four multiples all miss the band. But the sixth, 2949 MHz from the clock, folds back like anything else and hits it. DS926 names no last multiple, so the planner counts every one below $f_s$. The high ones may well be weaker than −80 dBc in a real part. That is a thing to measure, not to assume.
+
+If you can move the **band**, you can do better. The reference makes mirrors too. At 4915.2 MSPS, a whole multiple of the reference, they stand every 245.76 MHz, half the reference, and the one at 1474.56 MHz is inside our band. A band from 3450 to 3650 MHz fits between two of them. Try it in the planner, with the PLL on: nothing is left. If you cannot move the band, a clean external sample clock removes the line, or you live with its level.
+
+And the list does not know your other needs. Every step down in sample rate raises the noise density, because the same noise power is spread over a narrower zone. The rate must divide down to what your logic wants: 4096 / 16 is 256 MSPS, a fine number for some systems, and no use to one built around 30.72 MHz. And the spurs in the table are typical values.<FieldNote>Keep the plans you rejected, with the reason. Six months later someone will ask why the board does not run at 4096 MSPS, and "HD2 was fine, but the modem needs 30.72 times a power of two" ends the discussion in one sentence.</FieldNote>
+
+<Quiz
+  id="f5-read-the-search"
+  title="Read the list like a reviewer"
+  questions={[
+    {
+      prompt: "Further down the full list is 1351.68 MSPS, zone 6, filter ratio 1.42. Its biggest spur is −69 dBc, the same as in our plan. Why would you drop it at once?",
+      choices: [
+        "The filter ratio is 1.42, so it needs about eleven resonators, and the noise of every zone the input can pass folds into the band",
+        {text: "Zone 6 is not supported by the RF-ADC", why: "It is an even zone within the 6 GHz input bandwidth. PG269 allows it."},
+        {text: "1351.68 is below the minimum sample rate", why: "The minimum for a dual tile is 1 GSPS."},
+      ],
+      answer: 0,
+      explain: "The spur column is one column. A ratio of 1.42 means a very sharp filter, and a low rate leaves the noise dense. The planner ranks by spurs because you asked it to, not because spurs are all that matters.",
+    },
+    {
+      prompt: "Your board's clock chip gives the tiles 491.52 MHz and the plan says 4400 MSPS. What is wrong?",
+      choices: [
+        {text: "4400 MSPS is above the RF-ADC's limit", why: "The limit for a dual tile is 5.0 GSPS."},
+        "No whole N and allowed M turn 491.52 MHz into 4400 MSPS. Either change the reference or choose a rate from the list",
+        {text: "Nothing: the PLL will get as close as it can", why: "The RF data converter's PLL uses whole numbers only. Vivado will reject the rate."},
+      ],
+      answer: 1,
+      explain: "4400 / 491.52 = 8.952. With M = 2, N would be 17.9. Plan from the clocks you have.",
+    },
+  ]}
+/>
+
+## The DDC: cover the band, the right way round
+
+The last step is digital. The <Term>NCO</Term> moves the middle of the folded band to 0 Hz, and the decimation filter keeps what is around it. Gen 3 RF-ADCs decimate by 1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24 or 40, and the filters pass 80% of the output band. So decimation by $D$ leaves $0.8 f_s / D$ of clean bandwidth. For 200 MHz at 4915.2 MSPS, $D = 16$ gives 245.76 MHz. Good. $D = 20$ gives 196.6, which is too little.
+
+And the mirror. Zone 2 arrives reversed, and a reversed modulated signal cannot be demodulated as it is. You can undo it for free. The samples are real, so their spectrum has two halves: one at +1415.2 MHz, reversed, and one at −1415.2 MHz, which is the mirror image of the first and therefore the **right** way round. Bring that one to zero instead:
+
+```python
+import numpy as np
+
+fs, n = 4915.2, 4096                         # MSPS
+t = np.arange(n) / fs
+x = np.cos(2 * np.pi * 3500 * t) + 0.1 * np.cos(2 * np.pi * 3530 * t)    # a weak tone 30 MHz above a strong one
+for nco in (-1415.2, +1415.2):
+    y = x * np.exp(2j * np.pi * nco * t)     # the DDC's mixer
+    f = np.fft.fftfreq(n, 1 / fs)
+    level = np.abs(np.fft.fft(y * np.hanning(n)))
+    weak = (np.abs(f) > 15) & (np.abs(f) < 100)
+    print(f"NCO {nco:+7.1f} MHz: the weak tone is at {f[weak][np.argmax(level[weak])]:+.1f} MHz")
+```
+
+```text
+NCO -1415.2 MHz: the weak tone is at -30.0 MHz
+NCO +1415.2 MHz: the weak tone is at +30.0 MHz
+```
+
+With the sign changed, the tone that is 30 MHz higher on the air is 30 MHz higher in the output. The explorer starts at the same place, with a tone at 3530 MHz. Move the tone up and watch the output. Then change the sign of the NCO and do it again.
+
+<AliasExplorer start={{tone: 3530, nco: 1415.2, decim: 16}} />
+
+On an RFSoC the sign goes through AMD's driver, which has its own ideas. PG269's rule for receiving is to give the NCO a **positive** frequency when the signal is in an even zone and a **negative** one in an odd zone, and the spectrum comes out the right way round. So +1415.2 is right here. You may also give the driver the real frequency, +3500. Its source shows what it then does: a frequency beyond ±fs/2 is folded into that range, to −1415.2, and if the converter's Nyquist zone is set to 2 the sign is flipped, to +1415.2. A frequency inside ±fs/2 is used as you gave it. So with +3500 and the zone left at 1, the band comes out reversed. Do not trust your reasoning about three sign changes in a row, and do not trust ours. Put in one tone, move it up by 1 MHz, and watch which way it goes.<FieldNote>Getting the sign wrong does not look like a failure. The spectrum is there, the level is right, the occupied bandwidth is right, and nothing demodulates. When a receiver sees a perfect signal it cannot decode, check the mirror first.</FieldNote>
+
+## Other planners
+
+You do not have to use ours. The University of Strathclyde publishes an [interactive planner](https://github.com/strath-sdr/rfsoc_frequency_planner) for the ADC, DAC, DDC and DUC, under the BSD 3-clause license. It is the one in the RFSoC Book's notebook F2, and it descends from a [spreadsheet by Xilinx](https://www.xilinx.com/publications/products/tools/zynq-ultrascale-plus-rfsoc-frequency-planner-rev1p7.xlsx.zip), now AMD. It draws things ours does not: fourth and fifth harmonics, interleaving images of harmonics, and the transmit side.
+
+We compared the two on 2000 random bands and rates, and on every product that does not itself cross a zone edge they agree on where it lands: the signal, its second and third harmonics, the first PLL reference spur and the interleaving images. One difference to know about: in the version we read, of May 2023, its receive tab draws the images at $f_s/2$, $f_s/4$ and $f_s/8$ but not the pair at $3f_s/8$. Ours lists all seven. It was written for an older PYNQ image, and the hosted version its README links to returned "not found" when we tried it, so plan to run it from the source.
+
+When two planners disagree, that is useful. Work the disputed line out by hand.
+
+<Ask id="f5-ask-plan" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/planner`.
+- [ ] For a band of your own, you can find the zone, the filter ratio and the landing place of both harmonics with a pencil, and the planner agrees.
+- [ ] You can say, without the planner, whether a folded band has a mirror inside it.
+- [ ] You know which reference frequency feeds the tiles on your board. On the RFSoC 4x2 it is 491.52 MHz.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `the band crosses a Nyquist zone edge` | A multiple of `fs/2` is inside the band | Change the sample rate, or split the band and plan two settings |
+| `--search` finds nothing usable | The band is so wide that no rate keeps it in one zone with a filter ratio above 1.3 | Split the band, or look at a mixer in front ([module 2](./02-direct-or-heterodyne.mdx)) |
+| Every plan has a spur in the band | The band is wider than one cell, or the PLL's reference lines are close | Read the levels. Decide which ones your user can live with |
+| The plan is clean and the board is not | The plan only folds signals you told it about | List the strong signals outside the band and check that the filter stops them ([module 10](./10-receiver-plan.mdx)) |
+
+<details>
+<summary>The lab: <code>labs/planner/planner.py</code></summary>
+
+<CodeBlock language="python" title="labs/planner/planner.py">{planner}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- One zone first, then room for the filter. Those two cannot be fixed after sampling.
+- Harmonic $n$ of a band is $n$ times as wide. Fold it in pieces if it crosses a boundary.
+- Multiples of $f_s/16$ are mirrors for interleaving images in a dual tile. A band between two of them is clean, and none wider than 307.2 MHz can be at 4915.2 MSPS.
+- Choose from the rates your clock can make, and count the clock's own spurs. All their multiples fold, also those beyond $f_s/2$.
+- A spur in the band is a level to judge, not a yes or a no. A reversed spectrum is undone by the sign of the NCO.
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269</a>: RF-ADC Nyquist zone operation, NCO frequency conversion (the sign rule), decimation factors and passband, PLL parameters, calibration modes. The RF-ADC mixer code in AMD's open <a href="https://github.com/Xilinx/embeddedsw/tree/master/XilinxProcessorIPLib/drivers/rfdc">rfdc driver</a> (the folding of a large NCO frequency, and the sign flip for even zones). AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a> for spur levels and sample rate limits. The filter estimate is the standard Chebyshev formula, for example in G. L. Matthaei, L. Young and E. M. T. Jones, <i>Microwave Filters, Impedance-Matching Networks, and Coupling Structures</i>, 1964. The comparison with Strathclyde's planner was run by us against commit bda6574.</>}
+/>

@@ -1,0 +1,426 @@
+---
+title: "The CASPER DSP library: PFB, FFT, accumulators"
+sidebar_label: "4. The DSP library"
+sidebar_position: 4
+description: Set CASPER's filter bank, FFT and accumulator so that loud signals fit and quiet ones survive, work out which sync periods are allowed, and recognise an overflow, a lost bit and a wrong sync from the spectrum alone.
+tools: [casper, python]
+tool_check: pending
+weight: core
+matters: Anyone can place an FFT block. The engineers who are trusted with one can say how large the numbers inside it get, and what the spectrum looks like when they guessed wrong.
+engineer_review: pending
+rfsoc_book:
+  chapters: [5]
+  note: "What a spectrum shows, before the question of word widths."
+image: /img/social/c150.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import schedules from './figures/shift-schedules.json';
+import cliff from './figures/shift-cliff.json';
+import syncFrame from './exercises/sync-frame.wave.json';
+import starter from '!!raw-loader!./labs/casper-dsp/starter/design.py';
+import model from '!!raw-loader!./labs/casper-dsp/casper_dsp.py';
+
+By the end of this module you can choose the widths and the <Term>shift schedule</Term> of a CASPER filter bank and FFT, derive which sync periods a design allows, and tell from a spectrum whether numbers overflowed, got lost, or went to the wrong address.
+
+**You need:** Python 3 with NumPy for the lab in `labs/casper-dsp`. Its model computes with integers, and its widths, rounding and wrapping follow the scripts in CASPER's library. What an <Term>FFT</Term> is, and how its butterflies work, is in [F4 module 6](../f4-dsp-for-fpgas/06-fft.mdx). The drawing steps are written from the library. Nobody has run them in MATLAB for this course yet.
+
+## Green blocks draw themselves
+
+Double-click a green block, change a number and press OK. The block deletes its contents and draws new ones. Behind each of them is a script, `fft_init.m` for the `fft` block for example, which places blue blocks according to your settings. So a green block is a *program that writes circuits*. You can look at the result: right-click, and look under the mask.
+
+These are the ones that you will use first:
+
+| Block | What it does | What you set |
+| --- | --- | --- |
+| `pfb_fir` | The filter in front of the FFT, for complex samples | `PFBSize`, `TotalTaps`, `WindowType`, `n_inputs`, `BitWidthIn`, `BitWidthOut` |
+| `fft` | A complex FFT, several samples on each clock | `FFTSize`, `n_inputs`, `input_bit_width`, `quantization`, `overflow` |
+| `pfb_fir_real`, `fft_wideband_real` | The same pair for real samples. Only the positive half of the channels comes out | As above |
+| `power` | I² + Q² | `BitWidth` |
+| `simple_bram_vacc` | Adds spectra, channel by channel | `vec_len`, `n_bits`, `bin_pt` |
+| `sync_gen` | Says where a frame begins | The sizes of all the blocks above |
+
+Sizes are powers of two, and you type the *exponent*: `FFTSize` 11 is 2048 points, and `n_inputs` 3 is 8 samples on each clock. `PFBSize` must equal `FFTSize`, and `BitWidthOut` of the filter must equal `input_bit_width` of the FFT. Do not count on the tool to check that for you.
+
+An old model may greet you with *"Block ... is too old for current init script. Please run update_casper_block(...)"*. That is an honest message. The block in the drawing was made by an older script and lacks a setting that the new one wants.
+
+All blocks that handle a stream share one convention, and you have to know it:
+
+- **Samples run in parallel.** With 8 inputs, `in0` to `in7` carry eight samples in time order, and the next clock brings the next eight. The FFT's outputs do the same with channels: 0 to 7 on the first clock, 8 to 15 on the second.
+- **A sync travels with the data.** It is high for one clock, *one clock before* the first word of a frame. Each block delays it by exactly its own latency. So you never count pipeline stages by hand. You connect `sync_out` to the next `sync`.
+
+```mermaid
+flowchart LR
+  A["8 samples a clock<br/>16 + 16 bits"] --> P["pfb_fir<br/>4 taps"] -- "24 + 24 bits" --> F["fft<br/>2048 points"] -- "24 + 24 bits" --> W["power"] -- "49 bits" --> V["simple_bram_vacc<br/>64 bits"]
+  G["sync_gen"] -. sync .-> P -. sync .-> F -. sync .-> V
+```
+
+Every arrow is a place where a number can be too large or too small. That is what this module is about.
+
+## The filter bank, in one formula
+
+`pfb_fir` is easy to describe. To make one frame of $N$ values for the FFT it takes $T$ frames of samples, multiplies them with a long list of coefficients $c$, and folds them into one frame:
+
+$$
+y[n] = \sum_{t=0}^{T-1} c[n + tN]\; x[n + tN], \qquad n = 0 \ldots N-1
+$$
+
+$T$ is the number of **taps**. Why may you fold? Because the FFT's sine waves all repeat after $N$ samples, $e^{-j2\pi k(n+tN)/N} = e^{-j2\pi kn/N}$. So the FFT of the folded frame is
+
+$$
+X[k] = \sum_{m=0}^{TN-1} c[m]\, x[m]\, e^{-j2\pi km/N}
+$$
+
+and that is a windowed transform of $TN$ samples, of which you compute every $T$-th <Term>bin</Term>. Longer looks give sharper filters. You pay with memory for $T-1$ frames and $T$ multipliers on each stream, and not with a larger FFT. What these filters look like, and what they do to a tone, is in [module 7](./07-spectrometer.mdx). More on the theory is in [230](../c230-wideband-datapaths/02-polyphase-channelizers.mdx).
+
+The coefficients are a <Term>window</Term> times a sinc. And here is the first number that surprises people. The block must be sure that its output fits. It adds up the sizes of the $T$ coefficients that meet in one output, and looks for the worst $n$. For 4 taps and a Hamming window that is
+
+$$
+0.046 + 0.550 + 0.551 + 0.046 = 1.193
+$$
+
+More than 1, so a full-scale input *could* overflow. The script rounds up to the next power of two and divides by it. So **`pfb_fir` halves your signal**. A tone keeps 0.502 of its amplitude, which is −6.0 dB. With 3 to 8 taps it is always within 0.2 dB of that, as long as the block's *bin width scaling* stays at 1. Work it out again when you change something: 2 taps take 7.5 dB, and a scaling of 1.2, which [module 9](./09-capstone.mdx) uses, takes 7.6. Halving also suits the FFT behind it: CASPER's documents ask for an input of no more than 0.5 of <Term>full scale</Term>.
+
+Write the 6 dB into your calibration, and do not go looking for a fault.
+
+## An FFT makes numbers grow
+
+A 2048-point FFT has 11 stages. Each one makes sums and differences of pairs, $a + wb$ and $a - wb$, where $w$ only rotates. So what happens to the size of the numbers?
+
+- **A tone** in the middle of a channel adds up in step. Each stage doubles it. After 11 stages it is $2^{11} = 2048$ times larger, +66.2 dB.
+- **Noise** adds up at random. Two equal and independent noises give √2 times the amplitude. After 11 stages it is $\sqrt{2048} = 45$ times larger, +33.1 dB.
+
+The difference, 33.1 dB, is why an FFT finds tones in noise. But each word inside has a fixed width, `input_bit_width`, in every stage. 11 doublings do not fit into it.
+
+So each stage can divide by two. The `shift` port says which ones do: one bit for each stage, and a 1 means *halve after this stage*. **Bit 0 is the first stage.**
+
+<NumericAnswer
+  id="c150-shift-word"
+  title="Which number do you write?"
+  prompt="A register drives the shift port of a 2048-point FFT. You want the first four stages to halve and the other seven not. What do you write into the register, as a decimal number?"
+  answer={15}
+  tolerance={0.1}
+  traps={[
+    {value: 1920, why: "That is 0b11110000000: you wrote the first stage on the left. On the port, the first stage is bit 0, on the right."},
+    {value: 4, why: "That is 0b100. It halves after the third stage only."},
+    {value: 2032, why: "That is the opposite: the first four stages do not halve, and the other seven do."},
+  ]}
+  explain="0b00000001111 = 15. Be careful when you switch hardcode_shifts on and type the schedule into the block instead. That field is a MATLAB list, and its first element is the first stage: [1 1 1 1 0 0 0 0 0 0 0]. The same schedule, written the other way round."
+/>
+
+What should that word be? Look at what it does to a tone in quiet noise:
+
+<Plot data={schedules} alt="Three spectra of the same signal. Halving at every second stage gives a clean tone at minus 36 dBFS in channel 300 above a flat floor at minus 115. With no halving the tone reads only minus 68 and about ten false lines of nearly the same height stand around it, over the same flat floor. With halving at every stage the tone is right, but most channels are exactly zero and the floor is a comb of separate spikes." caption="Simulated with the lab's integer model. All levels are divided by the gain of each schedule, so that a correct tone reads −36 dBFS. Channels that are exactly zero are drawn at the bottom." />
+
+Three schedules, one right answer. The other two are the two ways to lose.
+
+### Too few halvings: overflow
+
+The word is full, and the sum wraps from the largest positive number to the largest negative one. What comes out is not noise. It is a *wrong signal with the same rhythm as the right one*, and so its energy lands in lines. Now look at how well it can hide.
+
+<GutCheck
+  id="c150-gut-louder-is-quieter"
+  title="The floor is perfect"
+  ask="A colleague tests a new FFT design with a tone at six levels. In every row the noise floor is where theory puts it, −133 dBFS. Does this FFT work?"
+  call="wrong"
+  callWhy={{
+    believe: "The floor is right in every row. Now follow the second column from top to bottom.",
+    check: "You have all the rows you need. What did the last 10 dB at the input do at the output?",
+  }}
+  reasons={[
+    "From −60 dBFS on, the tone no longer follows the input. It does not fit into the FFT's words, and wraps",
+    {text: "The tone sits between two channels, which costs up to 6 dB", why: "That loss would be the same in every row. The first two rows are exact."},
+    {text: "The noise is too low to measure, so the readings jump", why: "The tone is 40 dB and more above the floor in every row."},
+  ]}
+  reason={0}
+  tell="A linear circuit answers 10 dB with 10 dB, always. When more goes in and less comes out, stop. Here no stage halves, so a tone grows by 66.2 dB, and everything above −66.2 dBFS wraps. The floor proves nothing: it is the median of 2048 channels, and at −50 dBFS only four of them are bad. So test an FFT with a strong tone at two levels, and never with the floor."
+>
+
+| Tone into the FFT (dBFS) | Tone in the spectrum (dBFS) | Floor (dBFS) |
+| --- | --- | --- |
+| −80 | −80.0 | −133.4 |
+| −70 | −70.0 | −133.4 |
+| −60 | −92.6 | −133.4 |
+| −50 | −68.1 | −133.4 |
+| −40 | −64.9 | −133.3 |
+| −30 | −68.7 | −133.3 |
+
+Simulated: 24 bits, 2048 points, referred to the input. `python3 casper_dsp.py levels`
+
+</GutCheck>
+
+Would `Saturate` instead of `Wrap` help? CASPER's documents recommend `Wrap`, because saturating does not make the damage better behaved. For a tone that is too strong, our model agrees: as many false lines, just as high. For noise whose peaks touch the limit now and then, saturating does less harm, 27 dB of signal to error against 5 in one test. But 27 dB is still a broken spectrometer. Neither setting replaces enough halvings.
+
+What does help is the FFT's output `of`. It goes high when a number did not fit. It is not lined up with the data, so it cannot tell you which spectrum is bad. Take it to a <Term>sticky flag</Term>: a one-bit `Register` with its enable on `of`, a constant 1 at its input, and a reset from software. Then one register read answers the question *"has it ever overflowed since I last asked?"*. CASPER's published spectrometer does not connect `of`. It halves at every stage, so it has no need to.
+
+<NumericAnswer
+  id="c150-halve-enough"
+  title="How many must halve?"
+  prompt="A 4096-point FFT gets a pure tone with an amplitude of 0.01 of full scale. The noise is negligible. What is the smallest number of stages that must halve, so that nothing overflows?"
+  answer={6}
+  tolerance={0.1}
+  traps={[
+    {value: 5, why: "40.96 / 2^5 = 1.28. Still more than full scale."},
+    {value: 12, why: "That is always safe. But the tone is small, so you would throw six bits away for nothing."},
+    {value: 7, why: "40.96 / 2^6 = 0.64 fits already."},
+    {value: 0, why: "Without halving, the tone would grow to 0.01 × 4096 = 40.96 times full scale. Only noise of this size would fit."},
+  ]}
+  explain="12 stages make 0.01 × 4096 = 40.96. 2^5 = 32 is not enough and 2^6 = 64 is. For a pure tone it does not matter which six: the level only ever grows, so the end of the chain decides."
+/>
+
+### Too many halvings: lost bits
+
+Halve at every stage, and nothing can overflow, as long as the input obeys the rule of 0.5. A tone keeps its size. But noise only grows by √2 and is divided by 2, so it *shrinks* by √2 in every stage, 3 dB, 33 dB in all. If it was small to begin with, it ends below the last bit. Here is the same FFT, with noise only, and an attenuator that takes away 10 dB at a time:
+
+| Noise into the FFT (dBFS) | Floor should be | Floor is | Channels that are exactly 0 |
+| --- | --- | --- | --- |
+| −40 | −73.1 | −73.1 | 0 % |
+| −50 | −83.1 | −83.1 | 0 % |
+| −60 | −93.1 | −92.9 | 0 % |
+| −70 | −103.1 | −101.6 | 0 % |
+| −80 | −113.1 | −120.6 | 44 % |
+| −90 | −123.1 | nothing | 100 % |
+
+Simulated: 18 bits, 2048 points, 64 spectra. `python3 casper_dsp.py quiet`
+
+Watch what happens on the way down. First the floor is right. Then it is a little too *high*, because the rounding of the FFT itself adds to it. Then it drops too *far*, because values below half a bit round to zero. **A floor that falls 19 dB when you take away 10 is a broken measurement, even though it looks wonderful.**
+
+<Limits id="c150-floor-follows" />
+
+So how large should the noise be? Count in steps of the last bit, LSB. Halving at every stage leaves a rounding error of 0.54 LSB in each of I and Q in our model. Noise of 1 LSB then reads 1.1 dB too high. At 2 LSB it is 0.3 dB, and at 4 LSB it is less than 0.1 dB.
+
+<Limits id="c150-fft-lsb" />
+
+Now you can judge CASPER's published choice. [Module 6](./06-rfdc-block.mdx) works out the converter's own noise: about 10 counts of a 16-bit word in I, and the same in Q. In a 24-bit word that is 256 times as many, 2,600 LSB. The filter bank leaves 0.45 of it, and 11 halvings take it down by another √2048 = 45. What is left is 26 LSB in a 24-bit FFT, and only 0.4 in an 18-bit one. With 24 bits, halving everywhere is safe *and* costs nothing. With 18 bits it is not. That is what the extra six bits buy.
+
+### Where to put the ones
+
+Two schedules with the same number of ones give the same output level. They do not give the same quality:
+
+| Which six of eleven stages halve | Noise at −20 dBFS | −40 dBFS | −60 dBFS |
+| --- | --- | --- | --- |
+| The first six | 65.8 dB | 45.8 dB | 25.8 dB |
+| Every second one | 76.4 dB | 56.4 dB | 36.4 dB |
+| The last six | **4.9 dB** | 61.7 dB | 41.7 dB |
+
+Simulated, 18 bits: the signal compared with the error of the arithmetic. `python3 casper_dsp.py order`
+
+<Quiz
+  id="c150-which-six"
+  title="Early or late"
+  questions={[
+    {
+      prompt: "Halving late is the best choice at −40 and −60 dBFS, by 16 dB. At −20 dBFS it is a disaster. Why?",
+      choices: [
+        {text: "Six halvings are too few for a signal at −20 dBFS", why: "The other two schedules have six as well, and work."},
+        "Before the first halving, five stages have raised the noise by 15 dB, and its peaks no longer fit",
+        {text: "Late stages round more coarsely than early ones", why: "All stages round in the same way. That is why it is better to round while the numbers are still large."},
+        {text: "At −20 dBFS the noise is no longer random", why: "It is the same noise, ten times larger than at −40."},
+      ],
+      answer: 1,
+      explain: "Five stages without a halving: −20 + 15 = −5 dBFS. Noise has peaks far above its average, and they wrap. At −40 there is room for that, and then it pays to keep all bits for as long as possible.",
+    },
+  ]}
+/>
+
+*Every second stage* is the natural schedule for noise: × √2 × √2 ÷ 2 = 1, so the level stays where it is from the first stage to the last. It is a good first choice when you have no strong tones. And in general the two risks are very different in shape:
+
+<Plot data={cliff} alt="Signal to arithmetic error against the number of halving stages. For noise at minus 20 dBFS the curve is near zero up to three halvings, jumps to 83 dB at four, and then falls by 3 to 6 dB for each further halving. At minus 40 dBFS the jump comes at the first halving. At minus 60 dBFS there is no jump, only the slope, from 58 down to 12 dB." caption="Simulated. On the left is a cliff, and on the right a slope. The noise at −60 dBFS fits without any halving, so it has only the slope." />
+
+One halving too few costs everything. One too many costs 3 to 6 dB of a margin that is large. So **when in doubt, halve**, and then look at whether the noise is still a few LSB. That is the whole method:
+
+1. Start with ones everywhere. In the published design that is 2047.
+2. Measure the noise at the FFT's output in LSB. If it is well above 4, stop here. You are done.
+3. If not, first ask for more bits: `input_bit_width` 24 or 25 instead of 18. Then take away ones, beginning with the first stages.
+4. Whatever you chose, let the sticky flag watch for a day, with the real antenna and not with a generator.
+
+<GutCheck
+  id="c150-gut-everything-up"
+  title="Thirty decibels for free"
+  ask="You change the shift schedule from eleven ones to six. Tone and floor both come up by 30.1 dB. Nobody touched the input. Is the second spectrum as good as the first?"
+  call="believe"
+  callWhy={{
+    check: "The check is already in the table. How many dB is one halving, and how many are missing?",
+    wrong: "An overflow would hit the tone first and leave the floor alone. Compare the two differences.",
+  }}
+  reasons={[
+    "Five halvings fewer are 5 × 6.02 = 30.1 dB, and everything moved by exactly that",
+    {text: "With fewer halvings the FFT is more sensitive", why: "Signal and noise came up together, so you can see nothing that you could not see before. Only the scale is different."},
+    {text: "The noise grew by √2 in five more stages", why: "Noise grows in all eleven stages, in both runs. And that would be 15 dB, for the noise only."},
+  ]}
+  reason={0}
+  tell="A gain moves everything by the same number. So look at the differences and not at the levels. All rows up by the same whole multiple of 6.02 dB: you changed a scale, and your calibration must follow. Rows that move by different amounts: something wrapped, or something got lost. Write the shift word into every file you store, or next month nobody can tell which scale it was."
+>
+
+| At the output of the FFT | 0b11111111111 | 0b10101010101 | Difference |
+| --- | --- | --- | --- |
+| Tone (dBFS) | −40.0 | −9.9 | 30.1 dB |
+| Floor (dBFS) | −93.1 | −63.0 | 30.1 dB |
+
+Simulated: 24 bits, a tone at −40 dBFS, noise at −60 dBFS.
+
+</GutCheck>
+
+There is a third way, `bitgrowth`: the words get one bit wider at each stage, up to `max_bits`. Nothing overflows and nothing is lost, and you pay in memories and multipliers.
+
+## When may a sync come?
+
+Each block contains counters that run in circles: 256 words for a frame, then from the beginning. A sync sets them to zero. So a sync is a *reset*, and it does no harm at just one moment: when the counters were about to return to zero anyway.
+
+<WaveDraw puzzle={syncFrame} />
+
+So the rule is simple to say: **the time between two syncs must be a whole number of turns for every counter in the chain.** Now find out how long a turn is.
+
+**One frame.** With $N$ points and $P$ samples on each clock, a frame is $N/P$ clocks. That is 2048 / 8 = 256. A shorter or longer period cuts frames in two.
+
+**The reorder blocks.** An FFT produces its channels in a scrambled order. To sort them, CASPER's `reorder` block writes a frame into memory and reads it in another order. A simple design would need two memories, one to write and one to read. CASPER uses one: on each clock it reads an address, and writes the new word into *the same place*. But then the next frame lies in the memory in scrambled order, so its addresses must be scrambled once more, and the next one's twice more. After $r$ frames the addresses are back where they began. $r$ is called the **order** of the reordering. Only then is the block at the start of its circle.
+
+What is $r$? There are two kinds of reordering in the FFT:
+
+- *Bit reversal.* Reverse the bits of an address twice and you have the old address. So $r = 2$.
+- *The unscrambler at the end.* It rotates the $b$ bits of an address by $p$ places, where $P = 2^p$ and $2^b$ is the number of words in all, $b = \log_2(N/P)$. Rotate again and again, and you are back when the number of places is a multiple of $b$. That happens after $r = b / \gcd(b, p)$ turns.
+
+For 2048 points and 8 inputs, $b = 8$ and $p = 3$. They have no common factor, so $r = 8$. All reorderings are at their start together after the least common multiple, LCM(2, 8) = 8 frames.
+
+**The rest.** A filter with $T$ taps looks at $T$ frames at once, and an accumulator adds $A$ of them. CASPER's memo on the sync multiplies by both, if the sync is what starts the accumulation:
+
+$$
+\text{sync period} = m \cdot A \cdot T \cdot \mathrm{LCM}(r_1, r_2, \ldots) \cdot \frac{N}{P} \quad \text{clocks}, \qquad m = 1, 2, 3, \ldots
+$$
+
+In the version of `pfb_fir` that we read, the delay lines have no reset, so a sync cannot disturb them, and you could leave out $T$. In CASPER's spectrometer a separate counter starts the accumulators, so $A$ can be 1. But a period that is longer than needed costs nothing. Keep both.
+
+For the published design without $A$: 4 × 8 × 256 = **8192 clocks**, 33 µs. Its `sync_gen` uses $2^{30}$, which is 131,072 times that, one sync every 4.37 s.
+
+<NumericAnswer
+  id="c150-sync-period"
+  title="Not every power of two"
+  prompt="You shrink the design: a 1024-point complex FFT, 8 samples on each clock, and a filter with 4 taps. What is the shortest sync period with every factor but the accumulation, in clocks?"
+  answer={7168}
+  tolerance={0.001}
+  unit="clocks"
+  traps={[
+    {value: 3584, why: "You took the unscrambler's order, 7, and forgot the bit reversals with order 2. The LCM of 2 and 7 is 14."},
+    {value: 128, why: "That is one frame. Now the reorderings and the taps."},
+    {value: 1792, why: "That is right for the FFT alone. The filter has 4 taps."},
+    {value: 14336, why: "You multiplied 2 × 2 × 7. Two circles of length 2 are ready at the same time: take the least common multiple."},
+    {value: 4096, why: "That would be an order of 8, as in the larger design. Here b is 7."},
+  ]}
+  explain="N/P = 128 = 2^7, so b = 7 and p = 3: the order is 7. LCM(2, 7) = 14. 4 × 14 × 128 = 7168 clocks. Now look at it again: 7168 = 7 × 1024. No power of two is a multiple of 7, so the old 2^30 is wrong for this smaller FFT."
+/>
+
+That is the trap in this rule. You halve the FFT, leave `sync_gen` alone, and a period that was right becomes wrong. `sync_gen` computes its period from the numbers that *you* type into it, and the orders are one of them, `reorder_vec`. CASPER's own real-sampled design has an order of 9 (512 words in a frame, four outputs), and its period is 150,994,944 clocks, and not a power of two. It also means that a one-pulse-per-second signal fits the complex design, because 245,760,000 is exactly 30,000 × 8192, and does not fit the real one, where 36,864 clocks are needed. That only works if the board's clocks are locked to the source of the pulse. Two free crystals drift apart by thousands of clocks in a second.
+
+And what do you see when it is wrong?
+
+<GutCheck
+  id="c150-gut-walking-tone"
+  title="A tone that walks"
+  ask="sync_gen can take its period from a register. You write the period that the drawing has, and switch over. Your generator stands at 1271.04 MHz. Now the peak moves every 4.4 seconds. Is the generator drifting?"
+  call="wrong"
+  callWhy={{
+    believe: "A drifting generator moves a little all the time. This one stands still for 4.37 s and then jumps, always by the same amount.",
+    check: "Do the arithmetic first: how many channels is one jump, and how many channels leave the FFT on one clock?",
+  }}
+  reasons={[
+    "Each jump is 16 channels, which is two clocks. Every sync comes two clocks too late",
+    {text: "The FFT overflows now and then", why: "That gives false lines and a wrong level. Here there is one line, with the right level, in the wrong place."},
+    {text: "The fabric clock is wrong", why: "Then all frequencies would be off by the same ratio, and they would stay there."},
+  ]}
+  reason={0}
+  tell="15.36 MHz is 16 × 0.96. Errors that are whole rows of channels come from counting clocks, never from radio. The FFT began a new frame at each sync, and the accumulators kept the old grid, so every sync moves the spectrum by two addresses. The cause is in sync_gen: it counts from 0, and its comparator needs one more clock, so the period is two more than the number in the register. CASPER's script subtracts 2 when it sets the constant. Do the same: write 2**30 - 2."
+>
+
+```python
+fpga.write_int('sync_gen_sync_period_var', 2**30)     # clocks between two syncs?
+fpga.write_int('sync_gen_sync_period_sel', 1)         # use the register
+```
+
+| Time since the first sync | Strongest channel | Level |
+| --- | --- | --- |
+| 1 s | 1271.04 MHz | −26.0 dBFS |
+| 5 s | 1286.40 MHz | −26.0 dBFS |
+| 10 s | 1301.76 MHz | −26.0 dBFS |
+| 14 s | 1317.12 MHz | −26.0 dBFS |
+
+An example: the register names are those of the published design. The frequencies were computed from the wiring of `sync_gen`, with `python3 casper_dsp.py sync 1073741826`.
+
+</GutCheck>
+
+There is a quieter version. Take a period that is a whole number of frames and not a multiple of 8192, such as 1,000,000,000 clocks. Now nothing walks. But at each sync the reorder blocks start their circle in the wrong place, and one spectrum comes out with its channels shuffled. One in four million: you will not see it in an average. Somebody who records single spectra will.<FieldNote>When you see something wrong once every few seconds, measure the time between two events before anything else. 4.37 s is the sync of this design, and 17.5 s is a 32-bit counter. The period names the culprit more often than the symptom does.</FieldNote>
+
+If you are unsure about the period, there is a safe choice that the memo allows as well: send **one** sync after the reset, and never again. What you give up is that a design which was disturbed once gets back in step by itself.
+
+## Accumulators, in short
+
+`simple_bram_vacc` keeps one number for each channel in a memory of `vec_len` words. When `new_acc` arrives, it puts out the old sums during the next `vec_len` clocks, and begins again with the values that come in. Three settings, three mistakes:
+
+- **`vec_len`** is the number of channels *in this stream*: 256 when 2048 channels come on 8 ports. It must be more than 5.
+- **`n_bits`** limits the sum. Past that it wraps, and the strongest channels look weakest. Average a full-scale power of 1 over $A$ spectra, and you need $\log_2 A$ bits in front of the binary point.
+- **`bin_pt`** is the number of bits behind it. What is smaller than $2^{-\text{bin\_pt}}$ is cut off *before* it is added, in every single spectrum. Averaging does not bring it back.
+
+With the published 64 bits and a `bin_pt` of 34, the last bit is worth $10\log_{10} 2^{-34} = -102.4$ dBFS at the FFT's output, or −96.4 if you count from the input of the filter bank, which took 6 dB. Is that low enough? For a quiet input probably not. [Module 7](./07-spectrometer.mdx) works out what should happen then, and how to test it.
+
+<Ask id="c150-ask-first-bits" />
+
+## The exercise
+
+`starter/design.py` has four functions, one for each decision on this page: the gain of a schedule, a schedule for noise, a test for a sync period, and the accumulator's smallest step. The tests run your answers through the integer model.
+
+```bash
+cd courses/c150-casper/labs/casper-dsp
+make demo
+make test
+```
+
+`make demo` prints this, and you should be able to explain each number in it:
+
+```text
+18-bit FFT, 2048 points. Tone -12 dBFS in channel 300, noise -50 dBFS in all (ideal floor -83.1)
+shift schedule     tone     floor   largest other   first overflow
+0b00000000000    -68.1    -83.1    -65.1         stage 2
+0b10101010101    -37.6    -83.1    -32.2         stage 4
+0b11111111111    -12.0    -83.1    -81.4         none
+```
+
+The schedule that was right for the quiet signal in the figure is wrong for this one. A schedule is never right by itself. It is right for a signal.
+
+## Check your work
+
+- [ ] `make test` passes with your own `design.py`.
+- [ ] You can say, for your own antenna or generator, how many LSB the noise has at the FFT's output.
+- [ ] You can derive 8192 on paper.
+- [ ] In MATLAB: change `FFTSize` in an `fft` block and look under its mask before and after.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| A forest of lines when a strong signal is on | The FFT overflows | More ones in the shift word. Read `of` |
+| The level rises 10 dB at the input and less at the output | The same, or the converter clips | Look at a snapshot of the input first |
+| Channels that are exactly 0 | Too many halvings for so few bits | More bits, then fewer ones at the first stages |
+| Everything jumps by a multiple of 6.02 dB | Another shift word | Store the word with the data |
+| The tone jumps at regular intervals | The sync period is wrong | Divide it by the rule's number. Look for the two extra clocks |
+| `fft` shows an error and stays empty | The block is older than the script | `update_casper_block(gcb)` with the block selected |
+
+<details>
+<summary>The exercise and the model: <code>labs/casper-dsp</code></summary>
+
+<CodeBlock language="python" title="labs/casper-dsp/starter/design.py">{starter}</CodeBlock>
+
+<CodeBlock language="python" title="labs/casper-dsp/casper_dsp.py">{model}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- A tone doubles in every stage and noise grows by √2. Ones in the shift word divide by two. Bit 0 is the first stage.
+- Too few ones: false lines over a perfect floor. Too many: zeros. The first is a cliff and the second a slope.
+- Test with a strong tone at two levels. 10 dB in must be 10 dB out.
+- The sync period is a multiple of taps × LCM of the orders × N/P. Work it out again when you change the FFT.
+- `pfb_fir` takes 6 dB at its usual settings. That is not a fault.
+
+<Sources
+  from={{}}
+  note={<>CASPER's <a href="https://github.com/casper-astro/mlib_devel">mlib_devel</a>, commit 0b8150e: the scripts <code>fft_init.m</code>, <code>fft_stage_n_init.m</code>, <code>butterfly_direct_init.m</code>, <code>reorder_init.m</code>, <code>pfb_fir_init.m</code>, <code>pfb_coeff_gen_calc.m</code>, <code>pfb_bitgrowth_calcs.m</code>, <code>sync_gen_init.m</code> and <code>simple_bram_vacc_init.m</code>, the library model that holds <code>sync_gen</code>, and the block documents for the FFT and the filter. H. Chen, P. McMahon and A. Parsons, <a href="https://github.com/casper-astro/publications/blob/master/Memos/files/sync_memo_v1.pdf">Sync Pulse Usage in CASPER DSP Blocks</a>, 2008 (the sync rule). J. Hickish and others, <a href="https://arxiv.org/abs/1611.01826">A Decade of Developing Radio-Astronomy Instrumentation using CASPER Open-Source Technology</a>, 2016. D. C. Price, <a href="https://arxiv.org/abs/1607.03579">Spectrometers and Polyphase Filterbanks in Radio Astronomy</a>, 2016. The settings of the published spectrometer come from its model in tutorials_devel, commit d14b793.</>}
+/>

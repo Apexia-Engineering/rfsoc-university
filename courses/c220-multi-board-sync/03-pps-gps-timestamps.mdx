@@ -1,0 +1,337 @@
+---
+title: "PPS, GPS discipline and timestamps"
+sidebar_label: "3. PPS, GPS and timestamps"
+sidebar_position: 3
+description: Read an Allan deviation plot, know what a GPS-disciplined oscillator can and cannot do for an array, count your own clock against PPS, and label every sample with a time of day that is not one second wrong.
+tools: [cocotb, iverilog, ghdl]
+weight: useful
+matters: Any system with boards in different places lives on timestamps, and the classic faults, one second off or eighteen, pass every simple test.
+board_check: pending
+engineer_review: pending
+image: /img/social/c220.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import ppsSv from '!!raw-loader!./labs/pps-timestamp/rtl/pps_timestamp.sv';
+import ppsVhd from '!!raw-loader!./labs/pps-timestamp/rtl/pps_timestamp.vhd';
+import allan from './figures/allan.json';
+import twoGpsdos from './figures/two-gpsdos.json';
+
+By the end of this module you can give every sample on a board a time of day, check that label in two independent ways, and measure your board's clock against GPS with nothing but a counter. You can also read the plot that oscillator makers use to describe a clock, and explain why two boards with a GPS-disciplined oscillator each are **not** an array.
+
+**You need:** [module 1](./01-reference-and-sysref.mdx) for what a part per billion does, and the free simulators from [S1](../s1-free-sim-tools/index.md).
+
+## Two ways to be a good clock
+
+Ask of a clock: how much will its rate change between this second and the next? And between today and tomorrow? The answers are not related. A crystal in an oven is superb over seconds and drifts away over days. A GPS receiver is the other way round: each pulse jumps about by nanoseconds, but it never drifts, because atomic clocks on the ground watch over GPS time.
+
+The plot for this is the <Term>Allan deviation</Term>. For an averaging time $\tau$ it takes the clock's average frequency over one stretch of $\tau$, compares it with the next stretch, and gives the typical change. From time errors $x$ measured every $\tau$ seconds:
+
+$$
+\sigma_y(\tau) = \frac{1}{\tau}\sqrt{\frac{1}{2}\left\langle \left(x_{k+2} - 2x_{k+1} + x_k\right)^2 \right\rangle}
+$$
+
+The bracket asks a simple question: if the last interval had repeated exactly, how wrong would I be now? That is why a steady frequency offset does not appear in it at all. Multiply $\sigma_y(\tau)$ by $\tau$ and you have, roughly, the time error the clock picks up in $\tau$ seconds after you have set both its time and its rate perfectly.
+
+```bash
+cd courses/c220-multi-board-sync/labs/clocks
+python3 clocks.py --gpsdo
+```
+
+<Plot data={allan} alt="Allan deviation against averaging time. The oven oscillator starts at 5e-12, dips to 1.5e-12 near 30 seconds and rises to 2e-11 at 8000 seconds. The GPS receiver falls in a straight line from 2e-8 to 3e-12. The GPSDO follows the lower of the two" caption="Simulated, with the oscillator's short-term level taken from a data sheet. Lower is steadier." />
+
+Read it from left to right:
+
+- **The oven oscillator (<Term>OCXO</Term>)** is best at about half a minute. After that its slow wandering takes over and the line turns up.
+- **The GPS receiver's <Term>PPS</Term>** is poor at one second, because 10 ns of jitter in one second is 1 part in 10⁸. The same 10 ns spread over an hour is next to nothing, so the line falls steadily.
+- **The <Term>GPSDO</Term>** joins them. A slow loop lets the crystal run free from second to second and lets GPS correct it over the long term. It follows whichever line is lower, with a small hump where one hands over to the other.
+
+The lab checks its own formula against nine numbers that NIST publishes for the purpose, with the right answers beside them. Do the same with any Allan deviation code you write. It is very easy to be wrong by a factor of $\sqrt 2$.
+
+<NumericAnswer
+  id="c220-adev-phase"
+  title="From the plot to a phase"
+  prompt="Two boards each run from their own OCXO with an Allan deviation of 5 × 10⁻¹² at 1 second. You line up their phase perfectly. About how many degrees apart are they one second later, at 1000 MHz? The two clocks move independently."
+  answer={2.5}
+  tolerance={0.15}
+  unit="degrees"
+  traps={[
+    {value: 1.8, why: "That is one clock against a perfect one. Two independent clocks differ by √2 times as much."},
+    {value: 3.6, why: "Independent errors do not add directly. They add as the square root of the sum of squares."},
+    {value: 0.0025, why: "That is a thousand times too small. 1000 MHz is 10⁹ Hz, so a period is 1000 ps, and 7.1 ps is 0.0071 of it."},
+    {value: 0.0071, why: "That is in turns. Multiply by 360."},
+  ]}
+  explain="5 × 10⁻¹² × 1 s = 5 ps for each clock, 7.1 ps between them, and 360 × 7.1 / 1000 = 2.5 degrees. Good enough for a one-second measurement. After a minute it is not, and the frequency offset between them, which the Allan deviation leaves out, is usually far worse."
+/>
+
+## What a GPSDO gives you
+
+Here are the time errors in the same 12-hour simulation, from highest to lowest:
+
+```text
+12 hours, simulated. Time error, peak to peak:
+  free OCXO      86253 ns
+  GPS PPS          106 ns
+  GPSDO             44 ns
+```
+
+Real data sheets agree with that last line. Over GPS, a good module holds its PPS within 10 ns RMS of <Term>UTC</Term>, a small cheap one within 35 ns, and a popular software radio option within 50 ns. NIST compared four GPSDOs for two months and found most readings within 50 ns, with a few jumps past 100 ns that had no obvious cause.
+
+<Limits id="c220-gpsdo-pps" />
+
+So what are tens of nanoseconds good for?
+
+| Job | Needs | Is a GPSDO at each site enough? |
+| --- | --- | --- |
+| Log when a signal appeared | milliseconds | yes, easily |
+| Compare one burst's arrival at two sites | 1 ns for each 30 cm | to about 10 m |
+| Check a transmitter's carrier frequency | 1 part in 10⁹ or better | yes |
+| Add the samples of two boards as one array | about 50 ps at 1 GHz, less above | **no** |
+
+The last line surprises people, so look at it closely.
+
+<GutCheck
+  id="c220-gut-two-gpsdos"
+  title="Ten nanoseconds apart"
+  call="wrong"
+  callWhy={{
+    believe: "Ten nanoseconds is a fine result for a GPSDO. It is also ten whole cycles at 1 GHz, and an array needs a small part of one.",
+    check: "There is nothing to check in the plot. It is what two good GPSDOs do. The conclusion drawn from it is the mistake.",
+  }}
+  reasons={[
+    "The difference wanders over tens of nanoseconds, which is tens of whole turns of phase at 1000 MHz",
+    {text: "The two receivers must have a different number of satellites", why: "Perhaps, but even two perfect installations wander apart by nanoseconds."},
+    {text: "10 ns is too much for a GPSDO, so one of them is faulty", why: "Data sheets promise 10 to 50 ns RMS. These two are healthy."},
+  ]}
+  reason={0}
+  tell="Divide the time error by the RF period, always. 10 ns RMS at 1 GHz is 10 turns. Coherence needs about 1/20 of a turn, which is 50 ps at 1 GHz, so a GPSDO misses by a factor of 200. GPS tells two boards which second it is, and the moment to some tens of nanoseconds. It cannot tell them which cycle."
+>
+
+<Plot data={twoGpsdos} alt="Difference between two GPSDO outputs over six hours, wandering between about minus 26 and plus 20 nanoseconds" caption="Simulated: 9.9 ns RMS, 46 ns from peak to peak." />
+
+The design note says: "Each site has a GPSDO. The sites agree to 10 ns, so we can add their samples and treat them as one 1000 MHz array."
+
+</GutCheck>
+
+There is an honourable way round. Radio astronomers record each telescope separately, against a very good clock, and find the delay and phase afterwards by correlating a signal that all of them saw. If your sites share a strong common signal, that works for you too. The GPSDO then only has to bring you close enough to start the search.
+
+## Count your clock against PPS
+
+You have a fabric clock that should run at 307.2 MHz and a pulse that arrives once a second. Count the clocks between pulses. The result should be 307,200,000. Whatever is left over is your clock's error, and one count is worth $1/307{,}200{,}000$, which is 3.3 ppb.
+
+<NumericAnswer
+  id="c220-pps-count-ppm"
+  title="Read the counter"
+  prompt="A board on its own TCXO counts 307,200,614 clocks between two PPS edges. How far off is its oscillator, in parts per million? Use a minus sign for slow."
+  answer={2.0}
+  tolerance={0.01}
+  unit="ppm"
+  traps={[
+    {value: -2.0, why: "More counts in one true second means the clock ticks too fast."},
+    {value: 614, why: "That is the number of extra counts. Divide it by 307.2 to get parts per million."},
+    {value: 2000, why: "That is the same error in parts per billion."},
+  ]}
+  explain="614 / 307.2 = 2.0 ppm fast. At 1000 MHz this board would read every frequency 2 kHz low. A CLK104's TCXO is specified to stay within 4.6 ppm with everything included, which is 1413 counts."
+/>
+
+If the board's reference is locked to the same GPSDO that makes the PPS, the count is 307,200,000 every time, give or take one, or a few more if the PPS itself jitters by more than a clock period. Over a minute the total is exact. That makes this counter a free and permanent lock detector, and a much better one than a lock light.
+
+<Limits id="c220-pps-count" />
+
+<GutCheck
+  id="c220-gut-plus-minus-one"
+  title="It cannot make up its mind"
+  call="believe"
+  callWhy={{
+    check: "You could watch longer, and you would see the same thing: never more than one count from nominal, and an average that does not move.",
+    wrong: "A counter that samples an unrelated pulse is always uncertain by one count. If it never changed you would know nothing more.",
+  }}
+  reasons={[
+    "The edge sometimes falls just before a clock and sometimes just after, and the errors cancel from one second to the next",
+    {text: "The oscillator is unstable at the level of 3 ppb", why: "Then the errors would add up. Here the total over eight seconds is exactly right."},
+    {text: "The PPS has a few nanoseconds of jitter, so the GPSDO is not locked", why: "A few nanoseconds of jitter is normal for a PPS, and the lock shows in the total, which is exact."},
+  ]}
+  reason={0}
+  tell="Add them up. Eight seconds give 2,457,600,000, exactly 8 times nominal. Each plus one is followed by a minus one, because the same late edge that makes one second long makes the next one short. That is the mark of counting error, not of a bad clock."
+>
+
+An example:
+
+```text
+clocks between PPS edges, nominal 307200000
+307200000  307200001  307199999  307200000  307200000  307200001  307199999  307200000
+```
+
+</GutCheck>
+
+## Give every sample a time of day
+
+The circuit is small. `sec` counts PPS edges. `tick` counts clocks since the last edge. Together they name every clock cycle that will ever happen.
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/pps-timestamp/rtl/pps_timestamp.sv">{ppsSv}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/pps-timestamp/rtl/pps_timestamp.vhd">{ppsVhd}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Put `sec` and `tick` of the first sample in the header of every packet or file you write. Do this even on a single board. A year later, it will be the only way to know what you have.
+
+To turn a label into a time, divide by the count you *measured*, not by the nominal one:
+
+```python
+def when(sec, tick, last_count):
+    """Time of a sample in seconds. last_count is the number of clocks in the previous second."""
+    return sec + tick / last_count
+```
+
+With a free-running TCXO that is 2 ppm fast, the nominal count would make a sample at the end of a second 2 µs wrong, and the error would jump back to zero at each PPS.
+
+The counter also gives you a clean way to start: load the same `start_sec` and `start_tick` into every board, and arm them. There is no trigger cable. Software radios call this a timed command.
+
+### The one-second trap
+
+PPS says *when* a second begins. It does not say *which* second. Software must write the number, and the number must be there **before** the edge it belongs to. Here is how that goes wrong. Your script reads the time, and writes "the next second is 1000" to board A. Then it writes the same to board B. But between the two writes, a PPS went by. Board A used it. Board B is still waiting, and will call the *following* second 1000.
+
+The lab's third test does exactly that:
+
+```bash
+cd courses/c220-multi-board-sync/labs/pps-timestamp
+make show
+```
+
+```text
+board B started 3256 ps after board A
+counts (A, B): [(3072, 3076), (3072, 3076), (3072, 3076), (3072, 3075), (3072, 3076), (3072, 3076)]
+board A 1003 + 1537, board B 1002 + 1536
+counts: [3068, 3074, 3074, 3071, 3073, 3067, 3077, 3066]
+```
+
+A simulated second here is only 3072 clocks long. Look at the third line. The ticks agree. The seconds do not. **Every test that looks at anything smaller than a second will pass.**
+
+<GutCheck
+  id="c220-gut-one-second"
+  title="The same burst at two sites"
+  call="wrong"
+  callWhy={{
+    believe: "Light needs 1 second to travel 300,000 km. The sites are 12 km apart, which is 40 µs.",
+    check: "You can name the fault from here. No real delay sits four microseconds from a whole second.",
+  }}
+  reasons={[
+    "The difference is within a few microseconds of a whole second, so one site's seconds counter is off by one",
+    {text: "The two sites heard two different bursts", why: "Possible, if bursts came every second exactly. The burst lengths match to the microsecond, and the remainder fits the distance."},
+    {text: "The network delayed one site's packets by a second", why: "Timestamps are made in the FPGA at the moment of capture. A network delay cannot change them."},
+  ]}
+  reason={0}
+  tell="Take away the whole seconds first. What is left is 4.2 µs, which is 1.3 km of path difference: perfectly sensible for sites 12 km apart. When an error is exactly 1, suspect a counter. When it is exactly 18 or 37, suspect a time scale."
+>
+
+Two log lines (an example):
+
+```text
+              burst start            burst length
+site north    12:04:31.3041187 UTC   812.6 us
+site south    12:04:30.3041229 UTC   812.6 us
+distance between sites: 12 km
+```
+
+</GutCheck>
+
+The safe procedure never races the edge:
+
+<Parsons
+  id="c220-set-time"
+  title="Set the time on every board"
+  prompt="Put the steps in order. Two do not belong."
+  lines={[
+    "Poll a board until its PPS count changes: an edge has just gone by",
+    "Read which second that was, from the receiver or the network",
+    "Write that second plus one to every board",
+    "Check that no PPS has gone by since the first step; if one has, start again",
+    "Wait for the next PPS, then read the seconds from every board in the same second",
+    "Compare them with each other, and with a second source",
+  ]}
+  distractors={[
+    {text: "Write the current second to every board", why: "The value takes effect at the next edge, so it must be the next second. This one leaves every board a second slow, and they all agree."},
+    {text: "Write as soon as the script starts", why: "You do not know how close the next edge is. Sometimes some of the writes will miss it."},
+  ]}
+  explain="Right after an edge you have almost a full second to do the work. The check at the end catches the boards that disagree with each other. Only a second source catches the case where they are all wrong together."
+/>
+
+A GPS receiver tells you which second it is in an <Term>NMEA</Term> message on a serial port, and that message comes **after** the pulse it describes, by up to several hundred milliseconds. So read the message, add one, and load it for the next pulse.
+
+### Eighteen and thirty-seven
+
+There are three time scales in your equipment, and they differ by whole seconds:
+
+| Scale | Against UTC today | Who uses it |
+| --- | --- | --- |
+| UTC | 0 | people, network time servers, log files, most NMEA messages |
+| GPS time | 18 s ahead | GPS receivers inside, and some timing modules, depending on a setting |
+| TAI | 37 s ahead | PTP and White Rabbit |
+
+UTC falls behind by one second each time a leap second is added, and that has not happened since the start of 2017. The service that decides these things announced in July 2026 that there would be none at the end of that year either. Write the offset into a configuration file, with the date you checked it. And store in every file *which scale* its timestamps use. VITA 49, the common packet format for radio samples, has a field for exactly this.
+
+<Quiz
+  id="c220-which-scale"
+  title="Name the offset"
+  questions={[
+    {
+      prompt: "Your White Rabbit boards agree with each other to a nanosecond. Your laptop, on network time, says they are 37.02 seconds fast. What is wrong?",
+      choices: [
+        {text: "The White Rabbit grandmaster has lost GPS", why: "Its clock would then drift slowly. It would not be off by exactly 37."},
+        "Nothing is broken: the boards run on TAI, the laptop on UTC, and 0.02 s is the laptop",
+        {text: "37 PPS edges were missed", why: "A lost edge makes a counter slow, not fast, and 37 of them at once is not likely."},
+      ],
+      answer: 1,
+      explain: "PTP and White Rabbit distribute TAI, which is 37 s ahead of UTC. The 20 ms is what an ordinary computer on network time may be off by.",
+    },
+  ]}
+/>
+
+## PPS names the second, SYSREF names the sample
+
+One thing remains. The first line of the lab's output says that two boards on one clock and one PPS still started 3256 ps apart: one clock. The PPS is asynchronous, so it splits two boards exactly as the trigger of [module 2](./02-cables-and-triggers.mdx) did. The cure is the same: let PPS arm the circuit, and let the next SYSREF edge act. That works if the PPS comes from the same reference as SYSREF, and if SYSREF has a whole number of cycles in a second, as 7.68 MHz and 5 MHz do.
+
+So each signal has one job. The reference sets the rate. SYSREF picks the sample. PPS picks the SYSREF edge. The seconds number picks the PPS.
+
+<FieldNote>Bring PPS into the board with care. The RFSoC 4x2 has a PPS connector with a comparator behind it. The ZCU208 and ZCU216 guides list no PPS input, but the XM655 breakout card carries two strips of fabric pins. Those pins are in 1.8 V banks, and most receivers give 3.3 V or 5 V, so a level shifter is not optional.</FieldNote>
+
+<Ask id="c220-ask-gpsdo" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/clocks` and in `labs/pps-timestamp`.
+- [ ] You can point to the best averaging time of each line in the Allan deviation plot and say why it turns.
+- [ ] You can turn a PPS count into ppm, with the right sign.
+- [ ] You know what an error of exactly 1, 18 or 37 seconds means.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| The PPS count is off by hundreds | The board runs on its own TCXO | Lock its reference to the source of the PPS |
+| The PPS count is exactly double | A pulse was missed | Look at the level at the input. The `sec` counter is now one behind, so set it again |
+| The count is far too low, now and then | One pulse is seen as two: ringing on the cable | Terminate the cable, and ignore edges that come within half a second of the last |
+| Two boards agree, and both are one second off | You wrote the current second, not the next | Add one, and compare with a second source |
+
+## What to remember
+
+- Crystals are steady for seconds. GPS is right for years. A GPSDO is both, and it is still only good to tens of nanoseconds.
+- Divide every time error by the RF period. 10 ns is 10 turns at 1 GHz.
+- Clocks per PPS is the cheapest lock detector there is: nominal, give or take a count that averages out.
+- Load the next second, right after an edge, and read it back from every board.
+- Off by 1: a counter. Off by 18: GPS time. Off by 37: TAI.
+
+<Sources
+  from={{}}
+  note={<>W. J. Riley, <a href="https://tf.nist.gov/general/pdf/2220.pdf">NIST SP 1065, Handbook of Frequency Stability Analysis</a> (Allan deviation, and the nine-point test data). M. A. Lombardi, A. N. Novick and V. S. Zhang, <a href="https://tf.nist.gov/general/pdf/2086.pdf">Characterizing the performance of GPS disciplined oscillators with respect to UTC(NIST)</a>. VIAVI <a href="https://www.viavisolutions.com/en-us/literature/mini-jlt-gnss-variant-gps-glonass-galileo-beidou-qzss-data-sheet-en.pdf">Mini-JLT</a> and <a href="https://viavisolutions.com/en-uk/literature/lc-xo-ocxo-low-cost-ultra-small-gpsdo-module-gen-3-data-sheets-en.pdf">LC_XO</a> data sheets and Ettus Research's <a href="https://kb.ettus.com/GPSDO">GPSDO page</a> (PPS accuracy and Allan deviation). Ettus Research, <a href="https://files.ettus.com/manual/page_sync.html">Device synchronization</a> (setting the time at the next PPS). The <a href="https://gpsd.gitlab.io/gpsd/gpsd-time-service-howto.html">GPSD time service HOWTO</a> (delay of NMEA messages). IERS, <a href="https://datacenter.iers.org/data/latestVersion/bulletinC.txt">Bulletin C 72</a>, 6 July 2026. AMD <a href="https://docs.amd.com/v/u/en-US/ug1410-zcu208-eval-bd">UG1410</a> (XM655 header pins, bank voltages). Real Digital, RFSoC 4x2 Reference Manual (PPS input).</>}
+/>

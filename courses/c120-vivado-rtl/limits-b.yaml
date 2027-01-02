@@ -1,0 +1,115 @@
+# Left and right limits for 120, modules 6 to 10. STYLE.md, "Judging results", describes the fields.
+
+# ---------------------------------------------------------------- module 6
+- id: c120-map-range
+  quantity: Range of one register block in the Address Editor
+  context: "A block of AXI4-Lite registers in the PL of a Zynq UltraScale+ design"
+  unit: KB
+  zones:
+    - {upto: 3.99, verdict: wrong, says: "Too small. An AXI burst may not cross a 4 KB line, so no slave gets less than 4 KB."}
+    - {upto: 64, verdict: normal, says: "4 KB holds 1,024 registers. Nearly every register block in the 4x2 base overlay has 64 KB, which costs nothing."}
+    - {upto: 256, verdict: check, says: "Right for the RF Data Converter, which needs 256 KB. For a block with ten registers it is a slip, and it pushes the next block to a far address."}
+    - {verdict: check, says: "This is the size of a memory, not of registers. Is the line really a BRAM controller, or did KB and MB get mixed up?"}
+  basis: arithmetic
+  why: The range says which address bits choose the block. It has to be a power of two that covers the block's own address bits, and more than that only uses up addresses.
+  lesson: c120-vivado-rtl/smartconnect-and-address-map
+
+# ---------------------------------------------------------------- module 7
+- id: c120-dma-length-gap
+  quantity: Bytes written to S2MM_LENGTH minus bytes read back after the transfer
+  context: "AXI DMA in simple mode, a 128-bit stream (16 bytes in each beat), the transfer has finished"
+  unit: bytes
+  zones:
+    - {upto: -1, verdict: wrong, says: "Impossible. The engine cannot report more than it was allowed to write. You compared the numbers of two different transfers."}
+    - {upto: 0, verdict: normal, says: "The packet filled the buffer exactly."}
+    - {upto: 15, verdict: wrong, says: "Less than one beat. The stream is narrower than you think, or the last beat had bytes switched off by TKEEP."}
+    - {upto: 16, verdict: wrong, says: "One beat short. TLAST came one beat early: a counter that stops at N − 1, or counts from 1."}
+    - {verdict: check, says: "The packet is shorter than the buffer. Fine if you made the buffer larger on purpose. If not, divide by 16 and look for that number of beats in the source."}
+  basis: arithmetic
+  why: LENGTH reads the bytes that really arrived, and a beat is the smallest step it can be wrong by.
+  lesson: c120-vivado-rtl/dma-bram-and-stream-fifos
+
+# ---------------------------------------------------------------- module 8
+- id: c120-mmcm-lock-time
+  quantity: Time from the end of an MMCM's reset to locked
+  context: "UltraScale+ MMCM, input clock already running"
+  unit: µs
+  zones:
+    - {upto: 0.1, verdict: check, says: "Hardly time for the loop to do anything. Is this really the signal called locked, or is it tied high, or did the MMCM never get a reset?"}
+    - {upto: 100, verdict: normal, says: "The data sheet promises lock within 100 µs."}
+    - {verdict: wrong, says: "It will not lock any more. The input clock is missing, or its frequency is not the one the Clocking Wizard was told."}
+  basis: datasheet
+  why: The loop needs a number of phase comparisons to settle, and the slowest allowed comparison rate, 10 MHz, sets the worst case.
+  source: "AMD DS926, MMCM switching characteristics: maximum lock time 100 µs, for both speed grades"
+  lesson: c120-vivado-rtl/clocks-resets-and-xpm
+
+# ---------------------------------------------------------------- module 9
+- id: c120-stream-clock
+  quantity: Stream clock that the RF Data Converter IP asks for
+  context: "RF-ADC of the RFSoC 4x2 at 4915.2 MSPS, I/Q output, decimation 16, one sample per AXI4-Stream word"
+  unit: MHz
+  zones:
+    - {upto: 306.9, verdict: wrong, says: "Too slow for the data. 153.6 MHz means two samples per word. 192 or 245.76 MHz means another decimation or sample rate than you think."}
+    - {upto: 307.5, verdict: normal, says: "4915.2 / 16 / 1 = 307.2 MHz. Each of the two streams carries one 16-bit value a clock."}
+    - {upto: 614, verdict: wrong, says: "614.4 MHz is the classic factor of two: decimation 8, or I and Q counted on one stream. That is right for a quad tile or a DAC, not for a dual ADC tile."}
+    - {verdict: wrong, says: "Above 614 MHz the converter interface itself does not work. The IP offers no such setting."}
+  basis: arithmetic
+  why: Words per second on one stream, divided by words per beat. Nothing else goes into it.
+  lesson: c120-vivado-rtl/rf-data-converter-ip
+
+- id: c120-tile-state
+  quantity: Current State of a converter tile
+  context: "Register 0x000C of a tile, one second after the clock chips were set up and the tile was restarted"
+  unit: state
+  zones:
+    - {upto: 5, verdict: wrong, says: "It waits for its supplies, or software shut it down: 3 is where a shut-down tile rests."}
+    - {upto: 10, verdict: wrong, says: "No good clock at the tile, or its PLL does not lock. Is the clock chip set up, and to the frequency in the IP?"}
+    - {upto: 13, verdict: check, says: "Calibrating takes an ADC about 63 ms. After a second it should be over: look at the common-mode voltage of the input."}
+    - {upto: 14, verdict: wrong, says: "Everything analog works. The tile waits for you to release its AXI4-Stream reset."}
+    - {upto: 15, verdict: normal, says: "Started."}
+    - {verdict: wrong, says: "No such state. You read another register, or a bus that answers with all ones."}
+  basis: datasheet
+  why: Start-up is a list of steps, and the number is the step it has reached. Whatever that step waits for is what is missing.
+  source: "AMD PG269, Power-on Sequence Steps"
+  lesson: c120-vivado-rtl/rf-data-converter-ip
+
+- id: c120-image-line
+  quantity: Level of the line at −f, compared with the tone at +f
+  context: "One clean tone at an offset f from the NCO, RF-ADC with real input and I/Q output"
+  unit: dBc
+  zones:
+    - {upto: -45, verdict: normal, says: "The mixer is digital and leaves no image of its own. With the NCO at a quarter of the sample rate, the converter's interleaving image falls here, and it is weak."}
+    - {upto: -3, verdict: wrong, says: "I and Q belong to different samples. Move the tone: if the image grows with the offset, one of them is a sample late."}
+    - {upto: 3, verdict: wrong, says: "Two equal lines are the spectrum of a real signal. Q is stuck, missing, or a copy of I."}
+    - {verdict: wrong, says: "The image is the stronger line: I and Q are swapped, or one of them has its sign turned over. Beyond a quarter of the stream's sample rate, a late I or Q does this too."}
+  basis: rule-of-thumb
+  why: "Q one sample late gives an image of tan(πf/fs), which is −45 dB at 0.18 % of the sample rate and grows from there. The −45 dB line is a convenient place to start looking, not a specification."
+  lesson: c120-vivado-rtl/rf-data-converter-ip
+
+# ---------------------------------------------------------------- module 10
+- id: c120-sysref-frequency
+  quantity: SYSREF frequency
+  context: "Zynq UltraScale+ RFSoC, analog SYSREF input"
+  unit: MHz
+  zones:
+    - {upto: 0.399, verdict: wrong, says: "Below the input's range. A divider is set too high, or the chip sends single pulses."}
+    - {upto: 10, verdict: normal, says: "In range. That is only half of it: it must also divide a sixteenth of each sample rate, and each PL clock that samples it."}
+    - {verdict: wrong, says: "Above 10 MHz. Divide further. 7.68 MHz suits rates that are multiples of 122.88 MHz."}
+  basis: datasheet
+  why: The input also asks for pulses of 50 ns or more, and a square wave at 10 MHz has pulses of exactly 50 ns.
+  source: "AMD DS926, Analog_SYSREF Clocking Characteristics: 0.4 to 10 MHz"
+  lesson: c120-vivado-rtl/clock-chips-and-sysref
+
+- id: c120-sysref-period
+  quantity: Clocks between two captured SYSREF edges
+  context: "7.68 MHz SYSREF sampled by a 307.2 MHz fabric clock, both from the same clock chip"
+  unit: clocks
+  zones:
+    - {upto: 38.9, verdict: wrong, says: "Another ratio. 16 means you count on the 122.88 MHz reference, and 30.72 on average means a 10 MHz SYSREF."}
+    - {upto: 39.9, verdict: wrong, says: "One short. The edge moves inside the sampling window: setup or hold is not met."}
+    - {upto: 40, verdict: normal, says: "307.2 / 7.68 = 40, every time, for hours."}
+    - {upto: 41, verdict: wrong, says: "One long. The same fault as 39, and the two come in turns."}
+    - {verdict: wrong, says: "80 means half the SYSREF you expect, or every second edge missed. A count that never ends means no SYSREF."}
+  basis: arithmetic
+  why: Two clocks from one source keep a fixed ratio. If the count changes at all, either they have different sources or the capture is not safe.
+  lesson: c120-vivado-rtl/clock-chips-and-sysref

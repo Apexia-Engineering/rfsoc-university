@@ -1,0 +1,352 @@
+---
+title: "DSP48E2 slices in practice"
+sidebar_label: "5. DSP48E2 in practice"
+sidebar_position: 5
+description: How many DSP slices a multiplier should take, how to write one that fits inside the slice, and why the control signals are usually the part that is wrong.
+tools: [ghdl, iverilog, cocotb, yosys]
+weight: useful
+matters: DSP slices do nearly all of the signal processing on an RFSoC. Knowing whether yours are really used, with their registers inside, is the difference between 300 and 500 MHz.
+engineer_review: pending
+tool_check: pending
+image: /img/social/f7.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import macVhd from '!!raw-loader!./labs/mac/rtl/mac.vhd';
+import macSv from '!!raw-loader!./labs/mac/rtl/mac.sv';
+import multsSv from '!!raw-loader!./labs/mac/rtl/mults.sv';
+import dspPy from '!!raw-loader!./labs/mac/dsp_count.py';
+import widthFig from './figures/dsp-width.json';
+
+By the end of this lesson you can say how many DSP slices a multiplication needs, write a multiply-accumulate that fits inside one slice with all of its registers, and tell from a report whether that is what you got.
+
+**You need:** lessons [2](./02-luts-flip-flops-and-carry.mdx) to [4](./04-distributed-ram-and-srls.mdx) and their tools. The mathematics of filters and number formats is in [F4](../f4-dsp-for-fpgas/index.md); this lesson is about the hardware.
+
+## What is inside
+
+A <Term>DSP48E2</Term> is a multiplier with an adder in front of it and an adder behind it:
+
+```mermaid
+flowchart LR
+  D[D, 27 bits] --> PRE[pre-adder<br/>D ± A]
+  A[A, 27 bits] --> PRE
+  PRE --> AD[register] --> MUL[multiplier<br/>27 x 18 signed]
+  B[B, 18 bits] --> BR[register] --> MUL
+  MUL --> MR[register M] --> ALU[add or subtract<br/>48 bits]
+  C[C, 48 bits] --> ALU
+  PCIN[PCIN<br/>from the slice below] --> ALU
+  ALU --> PR[register P] --> OUT[P, 48 bits]
+  PR -->|accumulate| ALU
+  PR --> PCOUT[PCOUT<br/>to the slice above]
+```
+
+Four facts cover most of what you need:
+
+- **27 × 18 bits, signed.** An operand of 28 bits does not fit, and neither does an *unsigned* operand of 27.
+- **48 bits at the end**, so there is room to add up many products.
+- **Registers everywhere**, already paid for. They are what makes the slice fast.
+- **The dedicated wires** to the slice above, PCOUT to PCIN, are faster than any route through the fabric. Filters climb up a column on them.
+
+An XCZU48DR has 4,272 of these. At 307.2 MHz that is 1.3 trillion multiply-and-adds a second, if you can keep them all busy.
+
+## Count them by hand
+
+One multiplication takes one slice if the operands fit. If not, it is split into pieces, and every pair of pieces takes a slice. The top piece keeps the sign. The lower pieces are unsigned, and an unsigned piece has to leave the sign bit at 0, so it gets one bit less: 26 or 17.
+
+| Signed operands | Pieces | DSP slices |
+| --- | --- | --- |
+| 16 × 16 | 1 × 1 | 1 |
+| 18 × 18 | 1 × 1 | 1 |
+| 27 × 18 | 1 × 1 | 1 |
+| 28 × 18 | 2 × 1 | 2 |
+| 24 × 24 | 1 × 2 | 2 |
+| 32 × 32 | 2 × 2 | 4 |
+
+<Plot
+  data={widthFig}
+  alt="Steps of DSP slices against the width of a square signed multiplier: 1 up to 18 bits, 2 up to 27 bits, 4 up to 35 bits, 6 up to 52 bits."
+  caption="Counted by hand with dsp_count.py. A tool may save a slice on some sizes by doing a narrow piece in LUTs."
+/>
+
+The cliffs matter more than the averages. Going from 18 to 19 bits doubles the multipliers of a whole filter and improves nothing you can measure with a 14-bit converter.
+
+<NumericAnswer
+  id="f7-dsp-unsigned"
+  title="An unsigned gain"
+  prompt="You multiply a 16-bit signed sample by an 18-bit unsigned gain. How many DSP slices for one sample per clock?"
+  answer={1}
+  tolerance={0.01}
+  unit="slices"
+  traps={[
+    {value: 2, why: "The gain needs 19 bits once it has a sign bit, so it does not fit the 18-bit side. But the other side is 27 bits wide, and the sample fits the 18-bit side."},
+  ]}
+  explain="As a signed number the gain is 19 bits. Put it on the 27-bit side and the 16-bit sample on the 18-bit side: one slice. Synthesis tries both ways round. It cannot help when both operands are wide."
+/>
+
+<NumericAnswer
+  id="f7-dsp-symmetric"
+  title="Use the pre-adder"
+  prompt="A real filter has 96 taps, and the coefficients are symmetric: the first equals the last, and so on. One sample arrives on each clock. How many DSP slices with the pre-adder in use?"
+  answer={48}
+  tolerance={0.1}
+  unit="slices"
+  traps={[
+    {value: 96, why: "That multiplies twice by every coefficient. Add the two samples that share a coefficient first, and multiply once."},
+    {value: 192, why: "That would be a complex stream, or a mistake in the direction: the pre-adder saves multipliers."},
+  ]}
+  explain="Each pair of samples with the same coefficient is added in the pre-adder and multiplied once: 96 / 2 = 48 slices. The sum of two 16-bit samples is 17 bits and still fits easily."
+/>
+
+<NumericAnswer
+  id="f7-dsp-folding"
+  title="Use the spare clocks"
+  prompt="After decimation a real stream runs at 30.72 MSPS. The fabric clock is 491.52 MHz. A 64-tap filter without symmetry has to run on it. How few DSP slices can do it?"
+  answer={4}
+  tolerance={0.01}
+  unit="slices"
+  traps={[
+    {value: 64, why: "That is one slice for each tap, each of them busy on one clock in sixteen."},
+    {value: 1, why: "One slice does 16 multiplies between samples. The filter needs 64."},
+    {value: 16, why: "That is the number of clocks between samples. Divide the taps by it."},
+  ]}
+  explain="491.52 / 30.72 = 16 clocks for each sample. One slice can do 16 taps in that time, so 64 / 16 = 4 slices, with coefficients and samples in small memories. This is why a decimator belongs early in the chain: everything behind it can share hardware."
+/>
+
+## The registers are the point
+
+Here is what the data sheet allows, depending on which registers are in use:
+
+| Registers in the path | Limit, -2 | Limit, -1 |
+| --- | --- | --- |
+| All of them | 775 MHz | 645 MHz |
+| Input and output, no M register | 544 MHz | 456 MHz |
+| No M register and none behind the pre-adder | 410 MHz | 338 MHz |
+
+A multiplication takes time, and the M register cuts it in half. Take 491.52 MHz as an example. With all registers a -2 part has room to spare. Without M it passes on paper with 10 % in hand, and the same design on a -1 part fails. With neither register it fails on both, however well the rest of your design is placed.
+
+The registers are inside the slice. You do not instantiate them. You write ordinary registers around the multiplication, and synthesis pulls them in: one on each input, one after the product, one after the sum. That is three clocks of <Term>latency</Term>.
+
+<Limits id="f7-dsp-fmax" />
+
+### What keeps them out
+
+A register only moves into the slice if it behaves exactly like the one in there:
+
+| In your code | Why it does not fit | What you get |
+| --- | --- | --- |
+| An **asynchronous** reset | The registers in the slice only have a synchronous reset | All of them stay in the fabric |
+| A reset to a value other than zero | They can be cleared, not set | The same |
+| The product is used in two places | The M register has no way out of the slice except through the adder | M stays outside |
+
+Yosys shows the effect. For UltraScale+ it finds the right number of slices and leaves every register outside. It packs registers only for the older 7-series slice, which is 25 × 18 and works the same way:
+
+```text
+design                             LUT  LUTRAM     SRL      FF  CARRY8  BRAM36    URAM     DSP
+UltraScale+, multiplier alone
+  27 x 18 signed                     0       0       0     135       0       0       0       1
+  28 x 18 signed                    29       0       0     138       4       0       0       2
+  27 x 19 signed                    29       0       0     138       4       0       0       2
+  32 x 32 signed                   110       0       0     192    14.5       0       0       4
+7 series, registers packed too
+  mac, 25 x 18 + 48                  1       0       0       7       0       0       0       1
+  25 x 18, no reset                  0       0       0       0       0       0       0       1
+  25 x 18, asynchronous reset        0       0       0     129       0       0       0       1
+```
+
+The last three lines are the lesson. The multiply-accumulate, with three pipeline stages and a 48-bit sum, is **one slice and seven flip-flops**, and those seven are the control signals. The same multiplier with an asynchronous reset keeps all 129 registers in the fabric. Vivado packs the registers on UltraScale+ as well, and the rules are the same.
+
+<GutCheck
+  id="f7-gut-dsp-registers"
+  title="One slice and a lot of flip-flops"
+  ask="A single registered 25 x 18 multiplier gives this report. The DSP count is exactly what you expected. Are you done?"
+  call="check"
+  callWhy={{
+    believe: "The DSP column is right. Look at the one beside it and ask which registers those are.",
+    wrong: "It computes the right product. Ask how fast it can run.",
+  }}
+  reasons={[
+    "The flip-flops are the pipeline registers, sitting in the fabric instead of in the slice, so the slice runs without them",
+    {text: "A 25 x 18 multiplier should take two slices", why: "25 x 18 is exactly the size of a 7-series slice: one is right."},
+    {text: "There should be LUTs for the multiplication", why: "The slice does the whole multiplication. No LUTs is a good sign."},
+  ]}
+  reason={0}
+  tell="Flip-flops next to a DSP slice: 25 + 18 + 43 + 43 = 129, the widths of the inputs, the product and the output. The registers exist, so simulation is perfect, but the slice itself is a slow block of logic between them, good for half of its rated speed at best. I look for the word arst in the source, and it is usually there."
+>
+
+```text
+design                             LUT      FF     DSP
+25 x 18 signed, registered           0     129       1
+```
+
+</GutCheck>
+
+## How many can you add up?
+
+A 27 × 18 product is 45 bits, and the accumulator has 48. Every doubling of the number of terms needs one more bit in the worst case, so 3 spare bits allow $2^3$ = 8 terms:
+
+$$
+\text{terms} = 2^{\,48 - (a + b)}
+$$
+
+With 16 × 16 bits the product is 32 bits and $2^{16}$ = 65,536 terms are safe.
+
+This is the rule to use in your head, and it is careful by a factor of two. The largest product of two signed numbers is $2^{a-1} \times 2^{b-1} = 2^{a+b-2}$, and the accumulator holds up to $2^{47} - 1$. So the exact limit for 16 × 16 is 131,071 products, which is what `dsp_count.py` prints. Plan with the rule, and keep the factor of two as your margin.
+
+A sum that is longer than that does not fail loudly. It wraps, from a large positive number to a large negative one, and only for strong signals.
+
+<NumericAnswer
+  id="f7-acc-terms"
+  title="How long can it integrate?"
+  prompt="You multiply 18-bit samples by 18-bit coefficients and accumulate in the 48-bit register. By the worst-case rule, how many products can you add before it can wrap?"
+  answer={4096}
+  tolerance={0.5}
+  unit="products"
+  traps={[
+    {value: 12, why: "That is the number of spare bits: 48 - 36. Each one doubles the number of terms."},
+    {value: 8, why: "That is for a full 27 x 18 product. Yours is 36 bits."},
+    {value: 65536, why: "That is for 16 x 16."},
+    {value: 8191, tolerance: 1, why: "That is the exact limit, and it is right: 2^47 - 1 divided by the largest product, 2^34. The rule of spare bits asks for half of it, which leaves you a margin."},
+  ]}
+  explain="18 + 18 = 36 bits, 48 - 36 = 12 spare bits, 2^12 = 4,096 products, half of the exact limit of 8,191. At 307.2 MHz 4,096 products take 13 µs. Real signals are rarely at full scale, so it may work for much longer, and then fail on the one day the input is strong."
+/>
+
+<GutCheck
+  id="f7-gut-accumulator-wrap"
+  title="A power meter overnight"
+  ask="A block measures power by adding up 65,536 squares of an 18-bit sample in the 48-bit accumulator. It has given good numbers for weeks. Today a strong carrier appeared, and the log looks like this. What do you think?"
+  call="wrong"
+  callWhy={{
+    believe: "A sum of squares has a property that this log breaks.",
+    check: "You can settle it from the log. What can never happen to a sum of squares?",
+  }}
+  reasons={[
+    "A sum of squares cannot be negative, so the accumulator has wrapped",
+    {text: "The carrier is too close to full scale for the ADC", why: "That would clip the samples, which limits the power. It cannot make it negative."},
+    {text: "The reading at 10:02 is too small for a carrier", why: "It may be before the carrier appeared. The impossible number is in another line."},
+  ]}
+  reason={0}
+  tell="A negative power. Then the sum behind it: 18 x 18 bits leaves 12 spare bits, which the rule turns into 4,096 terms (8,191 at the very limit), and this adds 65,536. It worked for weeks because the input was weak. A tone of 80,000 gives 65,536 x 80,000² / 2 = 2.1 x 10¹⁴, and the register ends at 1.4 x 10¹⁴."
+>
+
+```text
+time    largest sample   sum of 65,536 squares
+10:01            3,200         335,544,448,880
+10:02           41,000      55,083,006,058,140
+10:03           80,000     -71,759,766,954,932
+```
+
+Printed by `labs/mac/power_meter.py`, which runs the accumulator's arithmetic on a simulated tone.
+
+</GutCheck>
+
+## Lab: line up the control
+
+`mac` adds up a burst of products. `first` marks the start of a burst and `last` marks the end. The arithmetic in the starter is right, and the result is wrong, because `first`, `last` and `in_valid` reach the accumulator two clocks before the product they belong to.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/mac/rtl/mac.vhd">{macVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/mac/rtl/mac.sv">{macSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd courses/f7-building-blocks/labs/mac
+make test HDL=vhdl      # or HDL=sv
+python3 dsp_count.py 16 16 --terms 4096
+```
+
+Look at how the accumulator starts a new sum. The code does not say "load the product **or** add it". It always adds, and `first` replaces the old sum by zero. That is one adder, and it is the one in the slice. Written as two separate branches, one that loads and one that adds, the same behaviour needs a wide multiplexer **after** the adder, and there is none in the slice.<FieldNote>When a multiply-accumulate does not fit into one slice, the multiplication is almost never the reason. Look at what happens to the sum: a saturation, a comparison or a multiplexer between the adder and its register pushes the whole accumulator out into the fabric.</FieldNote>
+
+<Quiz
+  id="f7-mac-pipeline"
+  title="Follow one product"
+  questions={[
+    {
+      prompt: "`a`, `b` and `first` are on the ports in clock n. After which edge has the accumulator taken this product in?",
+      choices: [
+        {text: "The first", why: "After the first edge the operands are only in their input registers."},
+        {text: "The second", why: "After the second edge the product is in the M register."},
+        "The third",
+      ],
+      answer: 2,
+      explain: "Inputs, product, sum: three registers, three edges. So `first` has to wait in two registers of its own, and the accumulator uses it at the third edge.",
+    },
+    {
+      prompt: "You remove the M register to save a clock of latency. What else has to change?",
+      choices: [
+        "The control signals need one register less, and the clock limit drops to 544 MHz on a -2 part",
+        {text: "Nothing, the tool adjusts the control signals", why: "The tool never moves your registers in a way that changes what the circuit does. Each delay is yours to keep in step."},
+        {text: "The product gets one bit narrower", why: "The register only holds the product. Its width does not depend on it."},
+      ],
+      answer: 0,
+      explain: "Latency is part of the interface. Change it in one path and every parallel path has to follow.",
+    },
+  ]}
+/>
+
+## Ways to get one
+
+| Way | Use it when |
+| --- | --- |
+| **Inference**: `a * b` with registers around it | Nearly always |
+| `use_dsp = "yes"` on the result | You want an adder or a counter in a slice, which synthesis would not do by itself |
+| **IP cores**: FIR Compiler, Complex Multiplier, FFT | You want a whole function, with a model that matches it bit for bit |
+| The `DSP48E2` <Term>primitive</Term> | You need a feature no code describes, such as the pattern detector |
+
+A complex multiplication is the one exception to "one multiplication, one slice" that you will meet every week. It is 4 multiplications, or 3 with some extra adders, and [F4](../f4-dsp-for-fpgas/index.md) builds it both ways.
+
+In Vivado, count the slices in the ARITHMETIC section of `report_utilization`. To see whether the registers moved in, open one slice in the synthesized design and look at its AREG, BREG, MREG and PREG properties: 1 or 2 means in use, 0 means empty. `report_methodology` also lists slices that run without their pipeline registers.
+
+<Ask id="f7-ask-dsp-registers" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/mac`.
+- [ ] You can count the slices for 25 × 18, 24 × 20 and 40 × 16. (1, 2 and 2.)
+- [ ] You can name the three registers of a fast multiply-accumulate and say how many clocks each control signal waits.
+- [ ] You know how many terms your accumulator can take at full scale.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `sum 0 of 1 products: p = 0, expected 15` | The accumulator acts before the product arrives | Delay `in_valid`, `first` and `last` by two registers |
+| The first sum is right and the next one is too large | `first` is delayed by a different number of clocks than `in_valid` | All three control signals take the same path |
+| `... sums went in and ... came out` | `out_valid` is not derived from the delayed `last` | Use the same delayed signals for it |
+| `expected one DSP slice` with many flip-flops | A reset, or a multiplexer after the adder | No reset on the data, and one adder as in the starter |
+
+## What to remember
+
+- 27 × 18 signed, 48-bit accumulator. Both operands above 18 bits means two slices or more.
+- One slice per multiplication per clock. Symmetry halves it, and spare clocks divide it.
+- Three registers: inputs, M, P. On a -2 part, all in use gives 775 MHz and no M register gives 544 MHz. On a -1 part it is 645 and 456 MHz.
+- No asynchronous resets near a multiplier, and no logic between the adder and its register.
+- Spare bits limit the sum: plan with $2^{48 - a - b}$ terms at full scale.
+
+<Sources
+  from={{}}
+  note={<>AMD UG579, <i>UltraScale Architecture DSP Slice User Guide</i> (structure, operand widths, guard bits, synchronous resets, time multiplexing). AMD DS926 (maximum frequencies by register use, 0.85 V). AMD UG949, <i>UltraFast Design Methodology Guide</i> (coding for DSP inference, resets). AMD UG901, <i>Vivado Design Suite User Guide: Synthesis</i> (<code>use_dsp</code>, multiply-accumulate inference). AMD DS889 (slice count).</>}
+/>
+
+<details>
+<summary>The multipliers behind the counts: <code>labs/mac/rtl/mults.sv</code></summary>
+
+<CodeBlock language="systemverilog" title="labs/mac/rtl/mults.sv">{multsSv}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The hand count: <code>labs/mac/dsp_count.py</code></summary>
+
+<CodeBlock language="python" title="labs/mac/dsp_count.py">{dspPy}</CodeBlock>
+
+</details>

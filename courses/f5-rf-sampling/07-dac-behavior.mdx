@@ -1,0 +1,297 @@
+---
+title: "DAC behavior: images, roll-off and mix mode"
+sidebar_label: "7. DAC behavior"
+sidebar_position: 7
+description: Why a DAC's output droops and repeats, how mix mode moves the power into the second Nyquist zone, what the inverse sinc filter costs, and which way to turn the level down.
+weight: useful
+matters: The transmit side has its own surprises, and most of them are visible on a spectrum analyzer within a minute. Knowing them in advance saves you from chasing a working DAC.
+engineer_review: pending
+rfsoc_book:
+  chapters: [11]
+  notebooks: [B3]
+  note: The chapter covers the RF-DAC from data input to output. Notebook B3 builds a zero-order hold and a reconstruction filter.
+image: /img/social/f5.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import dacLab from '!!raw-loader!./labs/dac/dac.py';
+import dacShapes from './figures/dac-shapes.json';
+import dacScreen from './figures/dac-screen.json';
+
+By the end of this module you can predict the level of a DAC's tone and of every image it makes, choose between its two output modes, decide whether the inverse sinc filter is worth its headroom, and say what you lose when you turn the output down in the digital domain or in the analog one.
+
+**You need:** [module 1](./01-nyquist-zones.mdx), and Python 3 with NumPy for the lab in `labs/dac`. No board.
+
+## A DAC draws steps
+
+Your samples are numbers at instants. The voltage between them is the DAC's choice, and the simplest choice is to hold each value until the next one arrives. The output is a staircase. This is the normal mode, <Term>NRZ</Term>.
+
+What is the spectrum of a staircase? Think of it in two stages. Ideal samples are a train of spikes, one per period $T = 1/f_s$, and their spectrum repeats for ever: a tone at $f$ is also there at $f_s - f$, $f_s + f$, $2f_s - f$ and so on, all equally strong. Then each spike is stretched into a step of width $T$. Stretching is a filter whose impulse response is a rectangle, and the response of that filter is
+
+$$
+|H(f)| = \frac{1}{T} \left| \int_0^T e^{-j 2\pi f t} \, dt \right| = \left| \frac{\sin(\pi f / f_s)}{\pi f / f_s} \right|
+$$
+
+the **sinc** shape. It starts at 1, falls to 0.637 or **−3.92 dB** at $f_s/2$, and is zero at $f_s$. So the staircase does two things to a signal: it makes the top of the band weaker, and it leaves **images**.
+
+### How strong is the first image?
+
+Take the ratio of the response at the image, $f_s - f$, to that at the tone, $f$. The sines are equal, because $\sin(\pi - x) = \sin x$. Only the denominators are left:
+
+$$
+\frac{\text{image}}{\text{tone}} = \frac{f}{f_s - f}
+$$
+
+No sine in sight. It is a formula for your head. At 4915.2 MSPS:
+
+| Tone | Roll-off of the tone | First image at | Image compared with the tone |
+| --- | --- | --- | --- |
+| 500 MHz | −0.15 dB | 4415.2 MHz | −18.9 dB |
+| 1000 MHz | −0.60 dB | 3915.2 MHz | −11.9 dB |
+| 1800 MHz | −2.01 dB | 3115.2 MHz | −4.8 dB |
+| 2400 MHz | −3.72 dB | 2515.2 MHz | −0.4 dB |
+
+<NumericAnswer
+  id="f5-dac-image-level"
+  title="Predict an image"
+  prompt="A DAC at 4915.2 MSPS in NRZ mode sends 1200 MHz. How far below the tone is the first image, in dB? Give a negative number."
+  answer={-9.82}
+  tolerance={0.05}
+  unit="dB"
+  traps={[
+    {value: -4.91, why: "These are voltages, so use 20 log10 of the ratio."},
+    {value: -12.24, why: "That divides by fs. The image is at fs − f = 3715.2 MHz."},
+    {value: -0.87, why: "That is the roll-off of the tone itself."},
+  ]}
+  explain="20 log10(1200 / 3715.2) = −9.82 dB. The roll-off of each is −0.87 and −10.69 dB, and the difference is the same."
+/>
+
+<GutCheck
+  id="f5-gut-dac-screen"
+  title="Three lines from one tone"
+  ask="An RF-DAC runs at 4915.2 MSPS in its normal mode and sends one 1800 MHz tone. There is no filter after it. This is the analyzer's screen. Is the DAC working?"
+  call="believe"
+  callWhy={{wrong: "Work out where the images of 1800 MHz should be before you call it a fault, and how strong.", check: "You can check it with one division: 1800 / 3115.2."}}
+  reasons={[
+    "The extra lines are at fs − f and fs + f, and the first is 4.8 dB down, just as f / (fs − f) says",
+    {text: "They are harmonics, which every DAC has", why: "Harmonics of 1800 MHz would be at 3600 and 5400 MHz. These are at 3115 and 6715."},
+    {text: "The lines are all above 2457.6 MHz, so they do not matter", why: "They matter to everything connected to the DAC. That they are images is why they are expected, not why they are harmless."},
+  ]}
+  reason={0}
+  tell="Before you touch a DAC's settings, write down fs − f and fs + f. If the strangers on the screen are there, the DAC is fine and the filter is missing. A real fault would be an image that is much stronger than the formula, or a line at neither place."
+>
+
+<Plot data={dacScreen} alt="Spectrum analyzer trace from 0 to 8 GHz with lines at 1800 MHz at minus 5 dBm, 3115 MHz at minus 10 dBm and 6715 MHz at minus 16 dBm" caption="Simulated: an ideal NRZ staircase with a noise floor added. A real RF-DAC also loses about 3 dB by 6 GHz." />
+
+</GutCheck>
+
+<Limits id="f5-dac-image" />
+
+No digital filter can remove an image, because it is not in the samples: it is made by the steps, afterwards. You need an analog low-pass filter. Its job gets easier the further the image is from the tone, and that is a good reason to run a DAC faster than the signal needs. A 1500 MHz tone at 4915.2 MSPS has its image at 3415 MHz, 7.2 dB down. At 8847.36 MSPS the image is at 7347 MHz, 13.8 dB down, and the roll-off of the tone shrinks from 1.4 to 0.4 dB.<FieldNote>When you order the filter, give two numbers: the highest frequency it must pass and the image frequency it must stop, with the rejection you need there. "A 2 GHz low-pass" describes half of a filter. The image is at a known place and a known level, so the other half is arithmetic.</FieldNote>
+
+## Mix mode: sending the image on purpose
+
+Now look at it from the other side. If the DAC makes a copy in the second zone anyway, could that copy be the product? Put a band-pass filter on it and you can transmit 3115 MHz from a converter that computes 1800. The trouble is that NRZ is weak there and slopes steeply.
+
+<Term>Mix mode</Term> fixes the shape. For the second half of each sample period the DAC outputs the **negative** of the value. Each step becomes a step up and a step down. The same integral, over the two halves with opposite signs, gives
+
+$$
+|H_\text{mix}(f)| = \left| \frac{\sin^2(\pi f / 2f_s)}{\pi f / 2f_s} \right|
+$$
+
+It is zero at 0 Hz, and across the second zone it stays between −3.9 and −2.8 dB: strong and nearly flat.
+
+<Plot data={dacShapes} alt="Output level against frequency for NRZ, mix mode, and NRZ with inverse sinc. NRZ falls from 0 dB to minus 3.9 at fs/2 and to nothing at fs. Mix mode starts from nothing, crosses NRZ at fs/2 and stays near minus 3 dB through the second zone. NRZ with inverse sinc is flat to about 2.2 GHz" caption="Computed from the two formulas and PG269's inverse sinc coefficients, at 4915.2 MSPS." />
+
+The two curves cross exactly at $f_s/2$. Below it use NRZ, above it use mix mode. The lab draws the actual waveform, step by step, and measures it:
+
+```bash
+cd courses/f5-rf-sampling/labs/dac
+python3 dac.py 1415.2
+python3 dac.py 1415.2 --mode mix
+```
+
+```text
+1415.2 MHz samples at 4915.2 MSPS, NRZ
+       MHz   zone   formula   drawn and measured
+    1415.2      1    -1.22     -1.22 dB
+    3500.0      2    -9.08     -9.08 dB
+    6330.4      3   -14.23    -14.23 dB
+    8415.2      4   -16.70    -16.69 dB
+1415.2 MHz samples at 4915.2 MSPS, mix mode
+       MHz   zone   formula   drawn and measured
+    1415.2      1    -7.49     -7.49 dB
+    3500.0      2    -2.81     -2.81 dB
+    6330.4      3    -7.96     -7.96 dB
+    8415.2      4   -22.97    -22.96 dB
+```
+
+At 3500 MHz mix mode is 6.3 dB stronger than NRZ. But look at the first line too: the copy at 1415.2 MHz is only 4.7 dB below the one you want. Mix mode changes which copy is strongest. It does not remove the others. You still need the filter.
+
+And the second zone is mirrored, as it was for the ADC. To send a signal the right way round at 3500 MHz, the samples must hold it reversed at 1415.2 MHz. As in [module 6](./06-frequency-planning.mdx), the sign of the NCO does that.
+
+<Quiz
+  id="f5-which-mode"
+  title="Pick the mode"
+  questions={[
+    {
+      prompt: "You need a 2.7 GHz signal from an RF-DAC at 4915.2 MSPS. Which output mode, and what do the samples contain?",
+      choices: [
+        {text: "NRZ, with samples at 2.7 GHz", why: "Samples at 4915.2 MSPS cannot hold 2.7 GHz: it is above fs/2. They hold 2.2152 GHz, and 2.7 comes out as an image."},
+        "Mix mode, with samples at 2215.2 MHz and the spectrum reversed",
+        {text: "Mix mode, with samples at 2215.2 MHz as they are", why: "The image at fs − f is mirrored. A modulated signal would leave the DAC reversed."},
+      ],
+      answer: 1,
+      explain: "2700 MHz is in zone 2, where mix mode gives −3.5 dB and NRZ −4.8. The bigger worry is the image at 2215.2 MHz, only 485 MHz away. At a higher sample rate this signal would be in zone 1 with the image far away, and that is the better plan.",
+    },
+    {
+      prompt: "You switch a DAC from NRZ to mix mode while watching a 500 MHz tone. What do you expect?",
+      choices: [
+        "The tone drops by about 16 dB, and the image at 4415.2 MHz rises by about 16",
+        {text: "The tone moves to 4415.2 MHz", why: "Both lines are always there. The mode changes how strong each one is."},
+        {text: "The tone disappears", why: "Nearly: mix mode is zero at 0 Hz and small at low frequency, but 500 MHz still gets out at −16 dB."},
+      ],
+      answer: 0,
+      explain: "At 500 MHz NRZ gives −0.1 dB and mix mode −16.0. At 4415.2 MHz NRZ gives −19.1 and mix mode −3.2. If someone hands you a board where a low tone is strangely weak, check the DAC's Nyquist zone setting first.",
+    },
+  ]}
+/>
+
+## The inverse sinc filter and its bill
+
+The roll-off across the first zone is a few dB. For a narrow signal that is only a level. For a wide one it is a slope across the band, and a modulated signal does not like slopes. The RF-DAC has a small digital filter in front of it that rises as the sinc falls. PG269 calls it the <Term>inverse sinc</Term> filter: 11 taps, flat within ±0.05 dB up to 89% of the first zone.
+
+It is not free. A digital filter cannot make the DAC's steps higher than full scale. It boosts the high frequencies, so to keep a boosted tone inside the range you must send it at a **lower** level to begin with:
+
+```bash
+python3 dac.py 1800 --inverse-sinc
+```
+
+```text
+1800.0 MHz samples at 4915.2 MSPS, NRZ, inverse sinc adding 1.99 dB
+       MHz   zone   formula   drawn and measured
+    1800.0      1    -0.02     -0.02 dB
+    3115.2      2    -4.79     -4.79 dB
+    6715.2      3   -11.46    -11.45 dB
+    8030.4      4   -13.01    -13.00 dB
+largest full-scale tone at this frequency without clipping: -1.99 dBFS
+```
+
+The output is flat, at the level of the **worst** frequency, not the best. The image rose with the tone. If you send a full-scale signal into the filter anyway, it saturates. PG269 says the block detects that and raises an interrupt, which helps only if somebody reads it.
+
+<NumericAnswer
+  id="f5-inverse-sinc-headroom"
+  title="The bill"
+  prompt="You turn on the inverse sinc filter for a signal that reaches up to 0.4 fs. The sinc has fallen by 2.42 dB there, and the filter makes up for it. Your samples peak at −1.0 dBFS at every frequency. How much must you turn them down, in dB, so that the filter never clips?"
+  answer={1.42}
+  tolerance={0.02}
+  unit="dB"
+  traps={[
+    {value: 2.42, why: "You already have 1 dB of room. Use it."},
+    {value: 3.42, why: "The 1 dB below full scale is room you have, not a debt. Subtract it."},
+    {value: 0, why: "−1.0 + 2.42 = +1.42 dBFS. That is above full scale."},
+  ]}
+  explain="−1.0 + 2.42 = +1.42 dBFS, so take off 1.42 dB. An alternative that costs no peak level: leave the filter off and correct the slope in your own signal, or run the DAC faster, where the slope is smaller."
+/>
+
+Mix mode has its own inverse filter on Gen 3, for the gentler curve in the second zone.
+
+## How strong is the output?
+
+Four things stand between 0 dBFS in the samples and dBm at the connector:
+
+1. **Full-scale current.** The RF-DAC is a current source. Gen 3 parts let you set the current, and AMD calls that <Term>VOP</Term>. DS926 gives a maximum of **+6.5 dBm** below 200 MHz at the highest current of 40.5 mA. Power goes with the square of the current, so 20 mA is $20 \log_{10}(20/40.5) = -6.1$ dB, or about +0.4 dBm.
+2. **The sinc**, or the mix mode curve.
+3. **The analog bandwidth.** −3 dB at 6 GHz.
+4. **The balun, traces and connector**, which you measure.
+
+<NumericAnswer
+  id="f5-dac-output"
+  title="Estimate the output"
+  prompt="An RF-DAC at 4915.2 MSPS in NRZ mode runs at 32 mA full-scale current. Full scale is +6.5 dBm at 40.5 mA and low frequency. Ignoring the board and the analog bandwidth, what power does a full-scale 2000 MHz tone have, in dBm? The sinc takes 2.51 dB there."
+  answer={1.94}
+  tolerance={0.1}
+  unit="dBm"
+  traps={[
+    {value: 2.97, why: "Power goes with the square of the current, so use 20 log10(32/40.5) = −2.05 dB."},
+    {value: 3.99, why: "That leaves out the lower current: 32 mA instead of 40.5."},
+    {value: 4.45, why: "That leaves out the roll-off at 2000 MHz."},
+  ]}
+  explain="6.5 − 2.05 − 2.51 = +1.94 dBm. Expect to measure less: the output network, the balun and the cable all take their share."
+/>
+
+### Which way down?
+
+You need 10 dB less output. You can scale the samples by 10 dB, or lower the full-scale current. Folklore says that the analog way is better because it keeps all the bits. Check folklore against the data sheet. DS926, typical, 3.5 GHz output at 9 GSPS in low noise mode:
+
+| | Full scale, 32 mA | Samples 10 dB down, 32 mA | Full scale, 6.4 mA |
+| --- | --- | --- | --- |
+| Signal level | reference | −10 dB | −14 dB |
+| Noise density | −155.8 dBm/Hz | −161.6 dBm/Hz | −163.2 dBm/Hz |
+| Second harmonic | −59.4 dBc | −58.6 dBc | −63.7 dBc |
+| Third harmonic | −60.2 dBc | −60.4 dBc | −69.4 dBc |
+
+Two lessons are in there. First, **noise**: both ways lower it, by less than they lower the signal. Scaling the samples loses 4.2 dB of signal to noise for 10 dB. Lowering the current loses 6.6 dB for 14 dB. That is about the same for each dB, so at this frequency the folklore is wrong. Second, **distortion**: scaling the samples did nothing for the harmonics, and lowering the current improved the third by 9 dB. There the folklore is right.
+
+Notice what the harmonics did **not** do. Module 5 said that a second harmonic gets 1 dB better, in dBc, for each dB of back-off. Here 10 dB changed nothing. The rule comes from a smooth curve $a_2 x^2$, and these numbers say that the DAC's error is not of that kind: it shrinks only as fast as the signal. Switching errors, current sources that do not match, and unequal paths for the P and N outputs can all do that. AMD does not say which one sets the numbers here, but it does warn that the second harmonic depends strongly on the balun and the traces outside the chip. Know the rule, and know which parts obey it.
+
+<Quiz
+  id="f5-dac-backoff"
+  title="Backing off"
+  questions={[
+    {
+      prompt: "A transmitter fails its emission limit because of the RF-DAC's second harmonic, by 4 dB. Somebody suggests sending the samples 4 dB lower. Will the harmonic drop by 8 dB?",
+      choices: [
+        {text: "Yes: a second harmonic falls 2 dB for each dB", why: "That holds for a smooth nonlinearity, such as an amplifier's. The data sheet shows that this DAC's harmonic stays at about the same dBc."},
+        "No. Expect it to fall about 4 dB along with the signal, which just meets the limit at the cost of 4 dB of output. A filter is the better answer",
+        {text: "No, it will not change at all", why: "In dBc it will not. In dBm it falls with the signal."},
+      ],
+      answer: 1,
+      explain: "DS926 at 3.5 GHz: −59.4 dBc at full scale and −58.6 dBc with the samples 10 dB down. The limit is in dBm or dBc depending on the rule, so read which one it is before you decide.",
+    },
+  ]}
+/>
+
+<Limits id="f5-dac-noise" />
+
+## A note on datapath modes
+
+Above 7.0 GSPS the RF-DAC's up-converter cannot keep up with the full rate. Gen 3 then runs it at half the DAC's rate and adds one more doubling filter at the end, the image rejection filter. That filter can pass the lower copy or the upper one, and each choice has a usable range: PG269 gives about 0 to 0.2 $f_s$ for the low-pass setting and 0.3 to 0.45 $f_s$ for the high-pass one, with images 60 dB down. If you plan a fast DAC, check that your band is not in the gap between them, from 0.2 to 0.3 $f_s$.
+
+<Ask id="f5-ask-dac-image" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/dac`.
+- [ ] You can say where the first two images of any tone are, and how strong the first one is, without a computer.
+- [ ] You can say what the inverse sinc filter costs at the top of your band.
+- [ ] You can explain why a loopback into an ADC at the same rate never shows an image ([course 101, module 4](../c101-first-light/04-nyquist-and-calibration.mdx)).
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `the samples can only hold frequencies between 0 and fs/2` | The tone asked for is above `fs/2` | Give the folded frequency, `fs - f`, and use `--mode mix` |
+| On a bench, the tone is 16 dB too weak at low frequency | The DAC is in mix mode | Set its Nyquist zone to 1 |
+| On a bench, the image is stronger than the formula | The tone is losing level: a high-pass element, a bad cable, or a filter on the wrong output | Measure the tone with a second instrument or another cable |
+| Harmonics appear when the inverse sinc filter is on | The filter is saturating | Lower the samples by the filter's gain at the top of your band |
+
+<details>
+<summary>The lab: <code>labs/dac/dac.py</code></summary>
+
+<CodeBlock language="python" title="labs/dac/dac.py">{dacLab}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Holding samples gives sin(x)/x: −3.92 dB at `fs/2`, nothing at `fs`.
+- The first image is at `fs - f`, and it is 20 log10(f / (fs − f)) from the tone. Close to `fs/2` it is almost as strong as the tone.
+- Images need an analog filter. A faster DAC makes that filter easier.
+- Mix mode is strong and flat in zone 2, and the zone 1 copy is still there.
+- Inverse sinc buys flatness with headroom. VOP helps distortion more than noise. Check folklore against the table.
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269</a>: RF-DAC Nyquist zone operation, inverse sinc filter (coefficients, flatness, overflow), variable output power, datapath modes and image rejection filter. AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc/RF-DAC-Performance-Characteristics">DS926</a>: RF-DAC electrical characteristics (output power, current range, bandwidth, sample rate limits) and the performance table for ZU4xDR in low noise mode (NSD, HD2, HD3). The two output shapes are derived on the page and checked by the lab against a drawn waveform.</>}
+/>

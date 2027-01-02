@@ -1,0 +1,114 @@
+- id: c160-worst-case-gain
+  quantity: Worst-case gain of a low-pass filter with a gain of 1
+  context: Sum of the absolute values of the coefficients, windowed-sinc designs of 16 to 63 taps
+  unit: times
+  zones:
+    - {upto: 0.999, verdict: wrong, says: "Impossible. The sum of absolute values is at least as large as the sum, and the sum is the gain at DC, which is 1. A coefficient is missing or the scaling is off."}
+    - {upto: 1.2, verdict: normal, says: "A short or a gentle filter. One more bit still covers it."}
+    - {upto: 2, verdict: normal, says: "Usual for a sharp low-pass: 1.76 for this lesson's 63 taps. Give the output one more bit left of the point, or saturate on purpose."}
+    - {upto: 4, verdict: check, says: "Large for a low-pass. Plot the response: a notch, a high-pass or a very sharp edge can do this, and so can a typing mistake in one coefficient."}
+    - {verdict: wrong, says: "Not a low-pass with a gain of 1. Check that all coefficients share one scale factor."}
+  basis: simulated
+  why: "The worst input has, at every moment, the sign of the coefficient it meets, so every product adds up. A sine cannot do that, which is why a tone sweep misses it."
+  lesson: c160-model-based/hdl-coder-fixed-point
+- id: c160-dsp-per-tap
+  quantity: DSP slices per filter tap
+  context: Real FIR, one sample per clock, coefficients that can change, UltraScale+
+  unit: DSP per tap
+  zones:
+    - {upto: 0.45, verdict: check, says: "Fewer than symmetry can give. Either the tool built constant coefficients from shifts and adds, or one DSP is shared between taps and the filter takes several clocks per sample."}
+    - {upto: 0.55, verdict: normal, says: "Symmetry is being used: two samples are added first and multiplied once."}
+    - {upto: 1.1, verdict: normal, says: "One multiplication per tap, and both inputs fit in 27 by 18 bits."}
+    - {upto: 2.2, verdict: check, says: "One input is wider than the DSP takes. Find which type grew past 27 or 18 bits, and whether it needs to."}
+    - {upto: 4.5, verdict: wrong, says: "Both inputs are too wide, 32 by 32 bits for example. A type was left at a default."}
+    - {verdict: wrong, says: "Look for double precision in the design, or for one more loop around the filter than you meant."}
+  basis: simulated
+  why: "A DSP48E2 multiplies 27 by 18 bits. One bit more on either side needs a second slice, and too wide on both sides needs four. Counted with Yosys; Vivado splits wide products in other ways, and the steps come at the same widths."
+  lesson: c160-model-based/hdl-coder-fixed-point
+- id: c160-stream-rate
+  quantity: Samples accepted per clock by a generated AXI4-Stream core
+  context: Fully parallel design, source always valid, receiver always ready, measured over 1000 clocks
+  unit: samples per clock
+  zones:
+    - {upto: 0.45, verdict: wrong, says: "The core shares hardware between steps, or stalls. Look for resource sharing, a serial filter, or an enable with a period."}
+    - {upto: 0.55, verdict: wrong, says: "Every second clock is lost: the classic handshake bug, where one side waits to see the other before it moves."}
+    - {upto: 0.985, verdict: check, says: "Small, regular losses. Something upstream pauses at packet or frame borders."}
+    - {upto: 1.0001, verdict: normal, says: "One per clock. A few clocks at the start do not count."}
+    - {verdict: wrong, says: "More than one per clock through a port one sample wide cannot happen. You are counting clocks at another rate."}
+  basis: arithmetic
+  why: "A port that carries one sample can move at most one per clock. A converter at 307.2 MSPS on a 307.2 MHz clock needs all of them, so 0.99 is already a broken design."
+  lesson: c160-model-based/axi-stream-ip-core
+- id: c160-sim-slowdown
+  quantity: How many times slower than real time a simulation runs
+  context: One filter or FFT at 307.2 MSPS on an ordinary computer, processor time
+  unit: times
+  zones:
+    - {upto: 1, verdict: wrong, says: "Faster than the hardware. Check how many samples were really simulated, and whether the model works on whole frames at a much lower rate."}
+    - {upto: 60, verdict: normal, says: "Array code, or a small compiled model: 15 to 17 for NumPy and 39 for Verilator here. Good for statistics over millions of samples."}
+    - {upto: 2000, verdict: normal, says: "One sample at a time in an interpreted language, about 550 here, or compiled RTL of a large block, 1,150 for a 4096-point FFT. Sample-based models live in this zone."}
+    - {upto: 1000000, verdict: normal, says: "Event-driven simulation of every register: 23,000 for a 16-tap filter here, and more for anything larger."}
+    - {verdict: check, says: "More than a second for every microsecond. Look for waveform dumping of every signal, warnings printed in a loop, or a testbench that does more work than the design."}
+  basis: simulated
+  why: "The hardware does all its operations at once and the simulator does them one after another, so the factor grows with the size of the design. Measured with the lab on a 2.6 GHz server core."
+  lesson: c160-model-based/soc-blockset
+- id: c160-slow-path
+  quantity: Delay of the logic between two registers that load once in 8 clocks
+  context: 307.2 MHz clock, multicycle constraint of 8, both registers on the same enable
+  unit: clock periods
+  zones:
+    - {upto: 1, verdict: normal, says: "Fits in one clock. The constraint is not needed, and without it you have one promise less to keep."}
+    - {upto: 7.5, verdict: normal, says: "Allowed, as long as the registers that feed this logic load on the same enable. That is the line to check in the source."}
+    - {upto: 8, verdict: check, says: "Right at the limit. Vivado must report positive slack at 8 periods with real clock uncertainty."}
+    - {verdict: wrong, says: "Longer than the enable allows. The result is loaded before it is ready, whatever the simulation says."}
+  basis: arithmetic
+  why: "The result has from one enable to the next to settle. That holds only if the inputs hold still for just as long. If they change every clock, the budget is one clock, and no constraint can change that."
+  lesson: c160-model-based/vitis-model-composer
+- id: c160-fabric-rate
+  quantity: Sample rate through logic that takes one sample per clock
+  context: General fabric logic on an UltraScale+ RFSoC, speed grade −2
+  unit: MSPS
+  zones:
+    - {upto: 250, verdict: normal, says: "Comfortable for generated code with its pipelining options on."}
+    - {upto: 400, verdict: normal, says: "The usual range of RFSoC designs, the capstone at 307.2 among them. Expect to pipeline."}
+    - {upto: 550, verdict: check, says: "Possible for small, hand-placed or DSP-only paths. Plan two samples per clock before you plan a timing fight."}
+    - {verdict: wrong, says: "Do not plan general logic at this clock. Carry several samples per clock: divide the rate by 2, 4 or 8 and multiply the width."}
+  basis: rule-of-thumb
+  why: "At 307.2 MHz a path has 3.26 ns for a register, a few levels of logic and the wires between them. The rule assumes ordinary generated logic in a partly full chip; single DSP or memory blocks run faster."
+  lesson: c160-model-based/apexia-fabric
+- id: c160-tone-vs-model
+  quantity: Tone level of a generated chain minus the golden model
+  context: Same samples, tone 20 dB or more above the noise, both averaged the same way
+  unit: dB
+  zones:
+    - {upto: -3, verdict: wrong, says: "−6.02 is a factor of two in amplitude: a lost bit, or a scaling stage too many. −3.01 is a factor of two in power: half of the frames are missing from the average, or its shift is one too large."}
+    - {upto: -0.05, verdict: check, says: "More than rounding can do. Compare the window: 16 bits, periodic, and applied to the right sample."}
+    - {upto: 0.05, verdict: normal, says: "Two correct chains agree here to better than 0.01 dB. A real HDL Coder FFT in this chain showed 0.0000."}
+    - {upto: 3, verdict: check, says: "Too strong. Look for a window that is missing, or off by a few samples."}
+    - {verdict: wrong, says: "+6.02 is the window's factor of one half missing. +12 or more is a binary point in the wrong place."}
+  basis: simulated
+  why: "Rounding errors are random and about 100 dB below the tone, so they cannot move it. Anything you can see in its level comes from a factor, and factors in binary hardware are usually powers of two."
+  lesson: c160-model-based/capstone
+- id: c160-floor-vs-model
+  quantity: Noise floor of a generated chain minus the golden model
+  context: Same samples, mean power of all bins away from the tone, in dB
+  unit: dB
+  zones:
+    - {upto: -0.3, verdict: wrong, says: "Too good. Bins are rounding to zero. Count the zeros: with 18-bit FFT data it was 99.7 % of them, and the floor read 7 dB low."}
+    - {upto: 0.3, verdict: normal, says: "The word length adds nothing you can see."}
+    - {upto: 3, verdict: check, says: "Extra noise: a word too short, or frames that start at the wrong sample. Look whether the first run after a reset is clean."}
+    - {verdict: wrong, says: "Not rounding. A frame that begins with stray samples, a window out of step, or an overflow."}
+  basis: simulated
+  why: "The noise in the samples is the same in both chains, so the floor must be too. The floor moves before the tone does, which makes it the better alarm."
+  lesson: c160-model-based/capstone
+- id: c160-hand-vs-generated
+  quantity: Resources of a generated block divided by a good hand-written one
+  context: The same function, the same word lengths, the same rate, both built in Vivado
+  unit: times
+  zones:
+    - {upto: 0.5, verdict: check, says: "They probably do not do the same thing. Compare word lengths, rate and what happens on overflow."}
+    - {upto: 1.5, verdict: normal, says: "Where a well-set-up model lands, and sometimes below 1, when the library has a better algorithm than you wrote."}
+    - {upto: 3, verdict: check, says: "Usually types, not the generator. Look for words that grew and for copies of a block that could be shared."}
+    - {verdict: wrong, says: "A default type, floating point, or one copy of the hardware for every setting. Find it in the resource report before you blame the tool."}
+  basis: rule-of-thumb
+  why: "The generator writes ordinary registers and multipliers. What differs is how many the model asked for. In this course a generated 4096-point FFT needs 20 multipliers and the capstone's hand-written one 40."
+  lesson: c160-model-based/when-model-based-wins

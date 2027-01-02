@@ -1,0 +1,306 @@
+---
+title: "VUnit and OSVVM: the same bench in VHDL"
+sidebar_label: "5. VUnit and OSVVM"
+sidebar_position: 5
+description: Build the bench of module 1 again in VHDL, with VUnit's ready-made AXI4-Stream source and sink, a queue as the scoreboard, and OSVVM coverage that chooses the next test by itself.
+tools: [vunit, ghdl]
+weight: useful
+matters: Teams that design in VHDL often test in VHDL too, and these are the two open libraries they use. The ideas carry over to UVM, where the same parts have other names.
+engineer_review: pending
+image: /img/social/f3.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import runPy from '!!raw-loader!./labs/vunit-osvvm/run.py';
+import starterTb from '!!raw-loader!./labs/vunit-osvvm/tests/tb_packet_sum.vhd';
+
+By the end of this module you can take a testbench architecture you know from Python and build it in VHDL, connect ready-made stream drivers instead of writing your own, and use coverage that steers the stimulus instead of only counting it.
+
+**You need:** [module 1](./01-testbench-architecture.mdx), [module 4](./04-random-and-coverage.mdx), and enough VHDL to read a process. [F2 module 16](../f2-vhdl/16-verification-frameworks.mdx) introduces VUnit's test cases and `run.py`, and this page builds on it. If your team writes its tests in Python and you have no plan to change that, read this page once and skip the lab.
+
+## The same four parts
+
+Nothing about the architecture changes with the language. Here is the bench of module 1 in both:
+
+| Part | cocotb, module 1 | VHDL, this module |
+| --- | --- | --- |
+| Driver | Your class `Driver` | `axi_stream_master`, from VUnit |
+| Sink | Your coroutine `sink` | `axi_stream_slave`, from VUnit |
+| Knobs for gaps and stalls | `gap=0.3`, `stall=0.6` | `new_stall_config(0.3, 1, 3)` |
+| Model | `predict` in Python | A running sum in a VHDL procedure |
+| Scoreboard | A list, and a loop with `assert` | A `queue_t`, and `check_equal` |
+| Coverage | `fcov.py` | OSVVM's `CoveragePkg` |
+| Runs the tests | `make`, through a Python runner | `run.py`, VUnit's Python runner |
+| Stops a hang | `timeout_time=1` | `test_runner_watchdog(runner, 1 ms)` |
+
+The design is the same too: `packet_sum.vhd`, with the same seven planted bugs. So you can compare the two ways of working line by line.
+
+## Ready-made drivers
+
+A <Term>verification component</Term> is a driver or a monitor for a standard interface that somebody has already written and tested. VUnit brings them for AXI4-Stream, AXI4, AXI4-Lite, Avalon, Wishbone and UART. `vu.add_verification_components()` in `run.py` compiles them.
+
+You describe each one with a constant, and connect it like any other entity:
+
+```vhdl
+constant GAPS   : stall_config_t := new_stall_config(real(GAP_PERCENT) / 100.0, 1, 3);
+constant SOURCE : axi_stream_master_t := new_axi_stream_master(data_length => 16, stall_config => GAPS);
+...
+source_vc : entity vunit_lib.axi_stream_master
+  generic map (MASTER => SOURCE)
+  port map (aclk => clk, tvalid => s_valid, tready => s_ready, tdata => s_data, tlast => s_last);
+```
+
+The three numbers of the stall configuration are the chance of a pause before each beat, and the shortest and the longest pause in clocks.
+
+From then on your test does not touch the pins. It talks to the component by name:
+
+```vhdl
+push_axi_stream(net, SOURCE, x"0005", tlast => '0');   -- returns at once
+pop_axi_stream(net, SINK, data, last);                 -- waits until a beat has arrived
+```
+
+`push` puts the beat into the source's own queue and returns in zero time. The source works through the queue clock by clock while your process goes on. `pop` blocks. This is the split between transactions and pins from module 1, and `net` is the signal that carries the messages between them.
+
+The ready-made source does one thing that the Python one does not. Whenever `tvalid` is 0, it drives `tdata` with `'X'`. If your design uses the data when it should not, unknowns spread through it, and a check fails at once. A hand-written driver usually leaves the last value on the bus, and hides the same fault.
+
+<FieldNote>On a real board an idle bus holds the last value, or the next one, or noise from the logic in front of it. So a design that looks at tdata without tvalid can work for months. Driving X, or random junk, in every idle clock is one of the cheapest improvements to any testbench. In cocotb it is one more line in the driver.</FieldNote>
+
+## A queue for a scoreboard
+
+The main process sends packets and remembers what must come out. VUnit's `queue_t` holds values of any type, in order:
+
+```vhdl
+push(expected, total);                                          -- in send, once per packet
+...
+while not is_empty(expected) loop                               -- in check_all
+  pop_axi_stream(net, SINK, got, last);
+  check_equal(to_integer(signed(got)), pop_integer(expected), "packet " & integer'image(checks));
+  checks := checks + 1;
+end loop;
+wait for 20 * PERIOD;
+check_equal(m_valid, '0', "a total too many is waiting at the output");
+check(checks > 0, "nothing was compared");
+```
+
+The three rules of module 1 are all there. Every value is compared. Too many outputs are noticed by the line after the wait. Zero checks is a failure. And too few outputs? Then `pop_axi_stream` waits for a beat that never comes, and the watchdog ends it.
+
+<GutCheck
+  id="f3-gut-watchdog"
+  title="It only needs more time"
+  ask="This test used to finish after 325 ns of simulated time. After a change in the design it ends like this. A colleague suggests raising the limit from 1 ms to 10 ms. Is it just a slow test?"
+  call="wrong"
+  callWhy={{
+    believe: "Compare the two times. How many times longer than usual did it already wait?",
+    check: "The two numbers you have are enough. A design does not become three thousand times slower.",
+  }}
+  reasonPrompt="What does the time tell you?"
+  reasons={[
+    "1 ms is about 3,000 times the normal run, so the test is not slow: it is waiting for an output that will never come",
+    {text: "The limit was too tight from the start", why: "It left a factor of 3,000. That is generous."},
+    {text: "fs is the wrong unit for a timeout", why: "VUnit prints the time in femtoseconds. 1000000000000 fs is 1 ms."},
+  ]}
+  reason={0}
+  tell="Compare the time at which a test gives up with the time at which it used to finish. A factor of two may be a slower design. A factor of a thousand is a deadlock or a lost transaction. So leave the limit alone, and ask which item the test was waiting for. That is why a check that names the packet, just before each blocking call, pays for itself the first time this happens. In this case the design never raised m_valid."
+>
+
+```text
+   1000000000000 fs - runner    -   ERROR - Test runner timeout after 1000000000000 fs.
+fail (P=0 S=0 F=1 T=1) lib.tb_packet_sum.no_stalls.simple (0.7 seconds)
+```
+
+</GutCheck>
+
+## Configurations: the same tests, other conditions
+
+The stall knobs are generics of the testbench, so `run.py` can run every test case under different conditions without a new line of VHDL:
+
+<CodeBlock language="python" title="labs/vunit-osvvm/run.py">{runPy}</CodeBlock>
+
+Two configurations and three test cases make six simulations. Each starts fresh.
+
+This is worth more than it looks. In the lab, the starter testbench has two thin test cases and nothing else. It still catches five of the seven bugs of module 1, where the first Python test caught one. Nobody had to think of gaps or stalls. The components and the two configurations brought them along. What is left over are the two bugs that no amount of stalling can show: the lost sign and the narrow adder. Those need the right *numbers*, and choosing them is your part.
+
+## Coverage that steers
+
+In module 4 you weighted the random numbers, ran, and watched the coverage climb. Most of the vectors went into bins that were already full. OSVVM turns this around. It knows which bins are still empty, so it picks the next case **from those**:
+
+```vhdl
+cov := NewID("length x samples");
+AddCross(cov, 2,
+         GenBin(1) & GenBin(2, 15, 1) & GenBin(16, 127, 1) & GenBin(128, 255, 1) & GenBin(256),
+         GenBin(0) & GenBin(1) & GenBin(2) & GenBin(3) & GenBin(4));
+
+while not IsCovered(cov) loop
+  point := GetRandPoint(cov);        -- a random choice among the bins that still need hits
+  ...                                -- send a packet of length point(1) and kind point(2)
+  ICover(cov, point);                -- count it
+end loop;
+```
+
+- `GenBin(2, 15, 1)` is one bin for the range 2 to 15. Within the range, `GetRandPoint` picks at random.
+- `AddCross(cov, 2, a, b)` makes a bin for every pair, and asks for two hits in each.
+- `GetRandPoint` returns one value for each side of the cross, out of a bin that is not yet full.
+- `IsCovered` is true when every bin has reached its goal.
+
+OSVVM calls this intelligent coverage. The list of cases that matter has become the generator.
+
+<GutCheck
+  id="f3-gut-fifty"
+  title="Exactly fifty"
+  ask="25 bins with a goal of two hits each, filled by random choice, and coverage closes after exactly 50 packets. In module 4, coverage took far longer than the number of bins. Do you believe it?"
+  call="believe"
+  callWhy={{
+    check: "Ask what the random choice is made from. Can it ever pick a bin that is already full?",
+    wrong: "It would be suspicious if every bin were equally likely each time. Is that how GetRandPoint chooses?",
+  }}
+  reasons={[
+    "Each choice is made only among bins that still need a hit, so no packet is wasted, and 25 × 2 = 50 is the only possible answer",
+    {text: "It was a lucky seed", why: "Every seed gives 50. With equally likely bins, 20,000 trials gave anything from 69 to 444 and never 50."},
+    {text: "The stop condition must be wrong", why: "IsCovered asks for two hits in every bin, which 50 steered packets give exactly."},
+  ]}
+  reason={0}
+  tell="Know the two limits. Steered coverage needs exactly bins times goal. Uniform choice needs more, here 142 on average. Less than bins times goal is impossible. So 50 is right, 45 would be a bug in the counting, and 142 would mean that the steering is switched off. A result that is exactly the theoretical best is suspicious only when nothing in the method explains it."
+>
+
+```text
+50 totals checked
+coverage closed after 50 packets
+```
+
+</GutCheck>
+
+<Limits id="f3-steered-draws" />
+
+<NumericAnswer
+  id="f3-steered-count"
+  title="How many packets?"
+  prompt="You cross 6 packet lengths with 4 kinds of sample and 3 stall patterns, and ask OSVVM for 5 hits in every bin. How many packets does a loop with GetRandPoint send before IsCovered is true?"
+  answer={360}
+  tolerance={0.5}
+  unit="packets"
+  traps={[
+    {value: 72, why: "That is the number of bins. Each needs 5 hits."},
+    {value: 65, why: "A cross multiplies: every length with every kind with every pattern. Adding 6 + 4 + 3 counts three separate lists."},
+  ]}
+  explain="6 × 4 × 3 = 72 bins, times 5 hits, is 360, and not one more. Crosses grow quickly. Before you add a fourth list, ask whether the combinations really matter or only the values."
+/>
+
+Steering has a price. It visits what is on your list and nothing else with any special care. If the list is too short, it closes sooner and finds less. And hitting each bin twice is a low goal for a bin as wide as "length 16 to 127". So the bins of the lab include a kind called *anything*, for the same reason that module 4 kept a uniform half.
+
+<Parsons
+  id="f3-osvvm-loop"
+  prompt="Order the coverage loop. Two lines do not belong."
+  lines={[
+    "AddCross(cov, 2, lengths, kinds);",
+    "while not IsCovered(cov) loop",
+    "  point := GetRandPoint(cov);",
+    "  send(point(1), lo, hi);",
+    "  ICover(cov, point);",
+    "end loop;",
+    "check_all;",
+  ]}
+  distractors={[
+    {text: "  point := (rnd.RandInt(1, 256), rnd.RandInt(0, 4));", why: "That draws uniformly and ignores which bins are still empty. It works, and takes about three times as many packets, or far more: length 1 has a chance of 1 in 256."},
+    {text: "while packets < 50 loop", why: "A fixed count says nothing about what was reached. Let the coverage decide."},
+  ]}
+/>
+
+## Seeds in VHDL
+
+`rnd.InitSeed(rnd'instance_name)` seeds the generator from the position of the variable in the design. So every run is the same, which is right for a test that runs on every change. It also means that running it a hundred times teaches you nothing new. To try other sequences, add a `SEED` generic, seed with `rnd'instance_name & integer'image(SEED)`, and let `run.py` add one configuration per seed. Module 7 explains when you want which.
+
+## Which one should you use?
+
+Both work. The choice is about people more than about tools.
+
+| | cocotb | VUnit with OSVVM |
+| --- | --- | --- |
+| Tests are written in | Python | VHDL |
+| Golden models | NumPy and SciPy, in the same file | VHDL again, or vectors from files |
+| Design language | VHDL, Verilog, mixed | VHDL first |
+| Ready-made components | cocotbext packages | VUnit's and OSVVM's own |
+| Strong at | DSP, protocols, quick experiments | Structured suites next to VHDL designs, simulators without a Python interface |
+
+For signal processing, a model in NumPy next to the test is hard to beat, and this course uses cocotb for that reason. If your company designs in VHDL and its engineers do not write Python every day, VUnit is the better start: its runner is useful even for the plain VHDL testbenches you already have.
+
+UVM, which you will meet in chip companies, is the same architecture once more, in SystemVerilog classes. The driver is a driver, the monitor is a monitor, and a sequencer produces the transactions. Open simulators are only beginning to support it, so this course does not teach it. What you learn here is the part that carries over.
+
+<Quiz
+  id="f3-vunit-quiz"
+  title="Reading a VUnit bench"
+  questions={[
+    {
+      prompt: "`send` pushes 256 beats into the source with `push_axi_stream`, and returns. How much simulated time has passed?",
+      choices: [
+        {text: "256 clocks, one for each beat", why: "That is how long the source will take to send them. Your process does not wait for it."},
+        "None: the beats are in the source's queue, and it sends them while the main process goes on",
+        {text: "It depends on the stall configuration", why: "That changes how long the sending takes, not how long the push takes."},
+      ],
+      answer: 1,
+      explain: "So a process can queue a whole test in zero time and then do nothing but check. It also means that an error shows up long after the line that caused it, which is why messages should name the packet.",
+    },
+    {
+      prompt: "In the starter, `unsigned_samples` gets through although the coverage is 100 %. Why?",
+      choices: [
+        {text: "OSVVM's coverage is unreliable", why: "It counted correctly. Every bin on the list was hit ten times."},
+        "The list has bins for the length only, and every sample ever sent was between 0 and 100",
+        {text: "The scoreboard does not compare signed numbers", why: "It does. But no total ever depended on a negative sample."},
+      ],
+      answer: 1,
+      explain: "This is the lesson of module 4 in another language. 100 % of a short list. Cross the length with the kind of sample, and the two missing bugs have nowhere to hide.",
+    },
+  ]}
+/>
+
+## Lab: complete the plan
+
+<details>
+<summary>The testbench you start from: <code>tests/tb_packet_sum.vhd</code></summary>
+
+<CodeBlock language="vhdl" title="labs/vunit-osvvm/tests/tb_packet_sum.vhd">{starterTb}</CodeBlock>
+
+</details>
+
+1. Run `make test`. The first run compiles VUnit and OSVVM, which takes a while. Then `make grade`: five of seven.
+2. Add bins for the missing lengths. Does the grade change? Explain why not.
+3. Turn the list into a cross of length and kind of sample. Write the `case` that picks `lo` and `hi` for each kind.
+4. `make grade`: seven of seven. Look at how many packets it took.
+
+```bash
+cd ~/rfsoc-university/courses/f3-verification/labs/vunit-osvvm
+make test
+make grade
+python3 run.py -v "*stalls.covered*"     # one test, with everything it prints
+make solution
+```
+
+<Ask id="f3-ask-cocotb-or-vunit" />
+
+## Check your work
+
+- [ ] `make grade` ends with seven of seven.
+- [ ] `coverage closed after ...` prints exactly the number of bins times your goal.
+- [ ] You can name, for each of the four parts in module 1, the VHDL that does its job here.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `Test runner timeout after ...` | A `pop` waits for a beat that never comes | Look for a packet without `tlast => '1'` on its last beat, or for a design that lost one |
+| `packet 0 - Got ... Expected ...` on the good design | `expected` and the packets are not in the same order, or the sum includes the wrong samples | Push the total after the loop that sends the packet |
+| The grader says `no test ran`, with compile errors above | Your testbench does not compile | Run `make test` and read the first error |
+| `make grade` is slow the first time | VUnit compiles its own library and OSVVM for each output folder | Leave `build/` in place between runs |
+| A change in `run.py` has no effect | The name filter on the command line does not match | `python3 run.py --list` prints the names |
+
+## What to remember
+
+- Driver, monitor, model and scoreboard are the same in every language.
+- Use ready-made components for standard interfaces. Good ones drive X when nothing is valid.
+- Put conditions such as stalls into generics, and let the runner multiply the tests.
+- Steered coverage closes in bins times goal. It is as good as the list, and no better.
+- A timeout at a thousand times the normal run is a lost item, not a slow test.
+
+<Sources
+  from={{}}
+  note={<>The <a href="https://vunit.github.io/">VUnit documentation</a>: the run library, check, queues, and verification components (<a href="https://vunit.github.io/verification_components/user_guide.html">user guide</a>). <a href="https://osvvm.github.io/">OSVVM</a>, <i>CoveragePkg User Guide</i> (AddCross, GetRandPoint, intelligent coverage). The behaviour of the AXI4-Stream source when idle was read in VUnit's source. The uniform-choice figures come from a simulation of 20,000 runs. All tool output on this page came from the lab, on GHDL.</>}
+/>

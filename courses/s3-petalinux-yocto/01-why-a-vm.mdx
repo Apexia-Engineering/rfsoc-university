@@ -1,0 +1,281 @@
+---
+title: "Why a dedicated VM or container"
+sidebar_label: "1. Why a VM"
+sidebar_position: 1
+description: Decide between PetaLinux and AMD's EDF, size a build machine for it, and check a host in ten seconds before you lose an afternoon to it.
+tools: [petalinux, vivado]
+weight: reference
+matters: Most failed first builds are host problems, and every one of them can be seen before you start.
+engineer_review: pending
+tool_check: pending
+image: /img/social/s3.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import checkHost from '!!raw-loader!./labs/host-check/check_host.py';
+
+By the end of this module you can say which of AMD's two Linux build systems to use and why, size a machine for it, and tell from one screen of output whether a host will finish the build.
+
+**You need:** nothing yet. To follow along, any Linux machine or virtual machine with Python 3.
+
+## Two tools, and one of them is ending
+
+To put your own Linux on an RFSoC you build four things: the boot files, a kernel, a <Term>device tree</Term> that describes your board, and a <Term>root file system</Term>. AMD has two tool sets for that.
+
+- **<Term>PetaLinux</Term>** is the one that most tutorials, and many companies, use. You run `petalinux-create`, `petalinux-config` and `petalinux-build`, and it drives the build for you.
+- **<Term>EDF</Term>**, the Embedded Development Framework, is the replacement. It is AMD's set of layers for the <Term>Yocto Project</Term>, with ready-made images. You run the Yocto Project's own tools.
+
+They are less different than they look, because PetaLinux has always been a wrapper around the Yocto Project.
+
+**PetaLinux has reached its end.** AMD's reference guide for the 2026.2 release calls it the final release, and tells readers to move new work to EDF. AMD's product page says the same, and adds that existing releases stay available for download. The PYNQ project has already moved: the boot files in its image for the RFSoC 4x2 are built with EDF, not PetaLinux.
+
+So which one should you learn?
+
+| Your situation | Use | Why |
+| --- | --- | --- |
+| A new product, or learning from scratch | EDF | It is where fixes and new boards will appear |
+| A ZCU208 or ZCU216, and you want Linux today | EDF's ready image for your board | You build nothing |
+| A company project that already uses PetaLinux | PetaLinux, the release it was made with | Changing tools in the middle of a project is its own project |
+| You want to understand what either one does | Both, in this course | What you learn about boot files, device trees and logs is the same |
+
+Modules 2 and 3 use PetaLinux, [module 4](./04-yocto-and-edf.mdx) builds the same thing with EDF, and modules 5 to 7 apply to both.
+
+<Quiz
+  id="s3-which-tool"
+  title="Which tool?"
+  questions={[
+    {
+      prompt: "Your team ships an instrument whose Linux was built with a four-year-old PetaLinux release. You must add a kernel option this week. What do you do?",
+      choices: [
+        {text: "Move the project to EDF first, since PetaLinux has ended", why: "That changes the kernel, the libraries and the boot files at once, for a one-line change due this week. Plan the move as its own project."},
+        "Build it with the same PetaLinux release on a machine set up for it, and plan the move to EDF separately",
+        {text: "Install the newest PetaLinux and open the project in it", why: "Each release goes with one Vivado release, and it brings a new kernel. You would be testing far more than your option."},
+      ],
+      answer: 1,
+      explain: "A finished product is rebuilt with the tools that made it. That is also why you archive the installer, the board support package and the virtual machine itself.",
+    },
+  ]}
+/>
+
+## Why not your everyday machine
+
+You can build on your own Linux laptop. People stop doing it, for five reasons:
+
+1. **The tools are tied to a few Linux versions.** PetaLinux lists the exact Ubuntu, AlmaLinux, Rocky Linux and openSUSE releases it supports, down to the point release: 22.04.3 to 22.04.5 and 24.04.3 for Ubuntu. Your laptop upgrades; the project's tools do not.
+2. **They are tied to each other.** A PetaLinux release accepts only hardware exported from the Vivado release with the same number. Two projects can need two complete sets.
+3. **They want system settings changed**, such as making `/bin/sh` point to bash. That is fine on a build machine and annoying on your own.
+4. **They fill the disk.** The next section shows how much.
+5. **You will want to go back.** A virtual machine has snapshots. Take one the day the first build works, and every later mistake costs you two minutes.
+
+<FieldNote>The machine is part of the source code. If nobody can recreate the build host, nobody can rebuild the product, and you find out on the day a customer needs a fix. Keep the recipe for the host in the same repository as the project.</FieldNote>
+
+| Where you build | Good for | Watch out for |
+| --- | --- | --- |
+| **Virtual machine** | PetaLinux. A full Ubuntu you can snapshot, with any settings it asks for | Give it a fixed, generous disk. Growing one later is fiddly |
+| **Container** | EDF, and builds that run by themselves. AMD publishes one, `xilinx/edf`, with the host packages already in it | Work in a folder mounted from the host, or the build vanishes with the container |
+| **WSL 2 on Windows** | Trying things out | The Yocto Project allows it and does not test it. Stay inside the Linux disk: `/mnt/c` is a Windows file system and builds fail there |
+| **A server or cloud machine** | Teams, and large builds | A network drive cannot hold the build's temporary folder |
+
+AMD's tools need an `x86_64` processor. An Apple or other Arm laptop can only run them through slow emulation, so use a remote machine.
+
+## How big
+
+These are the published minimums. The last two rows are the same project, a few years apart:
+
+| For | Free disk | Memory | Cores | Source |
+| --- | --- | --- | --- | --- |
+| PetaLinux | 100 GB | 8 GB | 8 | AMD UG1144 |
+| Yocto series 5.0, "Scarthgap" | 90 GB | 8 GB | 4 | Yocto Project manual |
+| Yocto series 6.0, "Wrynose" | 140 GB | 32 GB | 4 | Yocto Project manual |
+
+PetaLinux is built on Scarthgap. EDF moved from Scarthgap to Wrynose with the release tagged `v26.11`, so **the same work now asks for four times the memory**. Read the minimum for the release you will use, not the one in an old tutorial.
+
+**Why so much disk?** Because a build is not one program. AMD's example of a PetaLinux build has 16,327 separate tasks. Most of their results are fetched ready-made, and 2,619 run on your machine. Each of those leaves its source code, objects, packages and logs behind. The disk image you wanted is about 0.4 GB, compressed. If you run short, one line in `conf/local.conf` deletes each package's work folder as soon as the package is done:
+
+```text
+INHERIT += "rm_work"
+```
+
+You lose the ability to look inside a finished package's folder, which you will only miss when you debug one.
+
+**Why so much memory?** The build starts one job per processor core. Each job can be a compiler or a linker that wants a gigabyte or more. So cores and memory go together: 32 cores with 16 GB is a worse build machine than 8 cores with 16 GB.
+
+<NumericAnswer
+  id="s3-disk-plan"
+  title="Plan a disk"
+  prompt="You will build EDF offline on one machine: a build folder with the 140 GB minimum free, plus AMD's two cache bundles, 40.7 GiB of sources and 107 GiB of finished results. How much disk is that in GB? (1 GiB = 1.0737 GB)"
+  answer={298.6}
+  tolerance={1}
+  unit="GB"
+  traps={[
+    {value: 287.7, why: "That adds GiB to GB. A GiB is 7% larger, which is 11 GB here."},
+    {value: 140, why: "The bundles are on top of the build folder, not inside its minimum."},
+    {value: 158.6, why: "That is the two bundles. Add the build folder."},
+  ]}
+  explain="(40.7 + 107) × 1.0737 = 158.6 GB, plus 140 GB is 298.6 GB, before you unpack a second copy of anything. Online builds fetch only the parts they need, so most people never download the bundles."
+/>
+
+<NumericAnswer
+  id="s3-ram-per-job"
+  title="Memory per job"
+  prompt="A virtual machine has 24 cores and 16 GB of memory. The build starts one job per core. How much memory is there for each job, in GB?"
+  answer={0.67}
+  tolerance={0.02}
+  unit="GB"
+  traps={[
+    {value: 1.5, why: "That is cores divided by gigabytes. Divide the memory by the jobs."},
+    {value: 16, why: "All the jobs share the 16 GB."},
+  ]}
+  explain="16 / 24 = 0.67 GB. When several large links meet, the machine runs out, and the kernel kills one of them. Either add memory or set BB_NUMBER_THREADS and PARALLEL_MAKE to 12."
+/>
+
+<Limits id="s3-build-disk" />
+
+<Limits id="s3-build-ram" />
+
+## Set up the machine
+
+For this course, make a virtual machine in the tool you already use (VirtualBox, VMware, Hyper-V, virt-manager) with:
+
+- **Ubuntu Server or Desktop 24.04 LTS**, 64-bit. PetaLinux lists one point release of it, 24.04.3, and so does the Vivado this course uses. Ordinary updates take you past it. That usually works, and it is the first thing to remember when something odd happens.
+- **8 cores or more, and 32 GB of memory.** With 16 GB, use 8 cores.
+- **300 GB of disk.** A disk that grows on demand is fine, as long as the real drive under it has the space.
+- **A normal user account.** Both tools refuse to build as root.
+
+If Vivado will live in the same machine, add its disk space too; see [S2](../s2-vivado-vitis/index.md).
+
+Prefer a container, and want EDF only? This is AMD's own way in, with a work folder on your disk:
+
+```bash
+mkdir -p ~/yocto/edf
+docker run --rm -it -v ~/yocto/edf:/home/amd-edf/edf -w /home/amd-edf/edf \
+    xilinx/edf:ubuntu2404-26.11
+```
+
+The image runs as a user with ID 1000, so the folder must belong to that ID. The tag ends in the EDF release: use the one that goes with your Vivado ([module 4](./04-yocto-and-edf.mdx)).
+
+## Check it in ten seconds
+
+`labs/host-check` reads the machine and compares it with the published minimums. It changes nothing and needs no root:
+
+```bash
+cd courses/s3-petalinux-yocto/labs/host-check
+python3 check_host.py --dir ~/             # where you will build
+python3 check_host.py --flow yocto-wrynose --dir ~/
+```
+
+<GutCheck
+  id="s3-gut-host"
+  title="Will this host build it?"
+  call="wrong"
+  callWhy={{
+    believe: "Count the STOP lines. Each one ends the build, most of them after you have waited a while.",
+    check: "There is nothing left to check: four lines say STOP, and each names a reason the build cannot finish.",
+  }}
+  reasons={[
+    {text: "Two cores are too few", why: "Two cores make it slow, not impossible. The tool marks it CHECK for that reason."},
+    "Root, 41 GB of disk, no UTF-8 locale and missing tools each stop a build on their own",
+    {text: "`/bin/sh` is dash", why: "PetaLinux asks for bash, and that is one command to fix. It is not what ends this build."},
+  ]}
+  reason={1}
+  tell="Read the STOP lines and ignore the rest until they are gone. Disk is the cruel one: the other three fail in the first minute, and a full disk fails hours in, with a message about whatever file it was writing."
+>
+
+We ran the check in a small cloud container:
+
+```text
+Ubuntu 24.04.5 LTS, checked for petalinux, building in /home/claude/rfsoc-university/courses/s3-petalinux-yocto/labs/host-check
+  OK     processor        x86_64
+  CHECK  system           Ubuntu 24.04.5
+         PetaLinux lists Ubuntu 22.04.3 to 22.04.5 and 24.04.3, AlmaLinux 8.10 and 9.4, Rocky Linux 9.6, openSUSE Leap 15.4.
+  STOP   user             root
+         BitBake and the PetaLinux installer refuse to run as root. Use a normal account.
+  STOP   free disk        41 GB
+         The documented minimum is 100 GB. The build will stop part way with a full disk.
+  OK     memory           7.8 GB
+  CHECK  cores            2
+         The documents ask for 8. It works, and it is slow.
+  OK     file system      ext2/ext3
+  OK     path             72 characters
+  CHECK  /bin/sh          dash
+         PetaLinux wants bash: sudo ln -sf bash /bin/sh. Module 2 says why not dpkg-reconfigure.
+  STOP   locale           no en_US.utf8
+         sudo locale-gen en_US.UTF-8, then export LC_ALL=en_US.UTF-8.
+  OK     user namespaces  allowed
+  OK     python3          3.13
+  OK     gcc              13
+  STOP   host tools       6 missing
+         sudo apt install chrpath diffstat gawk socat texinfo zstd
+NOT READY: 4 to fix, 3 to look at
+```
+
+</GutCheck>
+
+Notice one line that looks wrong and is fine. This machine was sold as 8 GB and reports 7.8: the firmware and the kernel keep some for themselves. Every machine reports a little less than its label.
+
+<GutCheck
+  id="s3-gut-killed"
+  title="A compiler that crashed"
+  call="check"
+  callWhy={{
+    believe: "The report blames a package, and the kernel's line names a different culprit.",
+    wrong: "The package may be perfectly fine. Nothing here shows a fault in its code, so find out what killed the compiler first.",
+  }}
+  reasons={[
+    {text: "The package has a bug", why: "A bug in the source gives a compiler error with a file and a line number. Here the compiler itself was killed."},
+    {text: "The compiler is broken", why: "It compiled thousands of files before this one. Something outside it ended it."},
+    "The kernel ran out of memory and killed the largest process, which was a compiler",
+  ]}
+  reason={2}
+  tell="Killed is the word. A compiler that finds a mistake says error, with a line number. One that was killed did nothing wrong. Run sudo dmesg and look for 'Out of memory' at the same minute, then run fewer jobs. It will fail in a different package each time, which is the other sign."
+>
+
+An example of the two places to look, in the format GCC and the kernel use:
+
+```text
+In the build log:
+    g++: fatal error: Killed signal terminated program cc1plus
+    compilation terminated.
+
+In sudo dmesg, the same minute:
+    Out of memory: Killed process 48213 (cc1plus) total-vm:2513412kB, anon-rss:2291044kB, ...
+```
+
+</GutCheck>
+
+<Ask id="s3-ask-petalinux-or-yocto" />
+
+## Check your work
+
+- [ ] You can say, in one sentence each, when you would use PetaLinux and when EDF.
+- [ ] `check_host.py` ends with `READY` on the machine you will use.
+- [ ] You have taken a snapshot of the clean machine.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `check_host.py` says the file system is `v9fs`, `9p` or `fuseblk` | You are in a Windows or macOS folder shared into Linux | Build under your Linux home folder |
+| The disk is smaller than you gave the virtual machine | The installer often makes a partition that uses only part of the disk | `lsblk` shows the gap. On Ubuntu Server: `sudo lvextend -r -l +100%FREE /dev/ubuntu-vg/ubuntu-lv` |
+| Memory shows 31.3 GB, not 32 | The kernel and the firmware keep some | Nothing to fix |
+| The container cannot write to the mounted folder | Your user ID is not 1000 | `sudo chown 1000:1000 ~/yocto/edf` |
+
+<details>
+<summary>The lab: <code>labs/host-check/check_host.py</code></summary>
+
+<CodeBlock language="python" title="labs/host-check/check_host.py">{checkHost}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- PetaLinux has had its final release. New work goes to EDF. Old projects stay on the release that made them.
+- The build host is part of the project: one virtual machine or container per tool set, with a snapshot.
+- Disk: 100 GB or more, on a local Linux file system. Memory: 8 GB is the floor for PetaLinux, 32 GB for the newest Yocto series.
+- Cores multiply the memory you need. Aim for at least 1 GB per job.
+- `Killed` means memory. A real compile error has a line number.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1144, <a href="https://docs.amd.com/r/en-US/ug1144-petalinux-tools-reference-guide">PetaLinux Tools Reference Guide</a> (final-release note, installation requirements, build example). AMD, <a href="https://www.amd.com/en/products/software/adaptive-socs-and-fpgas/embedded-software/petalinux-sdk.html">PetaLinux product page</a> (retirement timeline). <a href="https://edf.docs.amd.com/en/latest/">AMD EDF documentation</a>: PetaLinux to EDF migration guide, downloads (bundle and image sizes), build container. Yocto Project Reference Manual, System Requirements, for series <a href="https://docs.yoctoproject.org/scarthgap/ref-manual/system-requirements.html">5.0</a> and <a href="https://docs.yoctoproject.org/wrynose/ref-manual/system-requirements.html">6.0</a>. <a href="https://github.com/Xilinx/PYNQ/tree/master/sdbuild">PYNQ's image build scripts</a> and the 4x2 board folder in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>. The host report was produced by running the lab.</>}
+/>

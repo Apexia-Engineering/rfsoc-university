@@ -1,0 +1,360 @@
+---
+title: "Distributed RAM and SRLs"
+sidebar_label: "4. Distributed RAM and SRLs"
+sidebar_position: 4
+description: LUTs used as small memories and shift registers. When they beat block RAM, what a reset costs, and how to line up two paths of different length.
+tools: [ghdl, iverilog, cocotb, yosys]
+weight: useful
+matters: Every pipelined design is full of short delays. Done right each one is a handful of LUTs, and done carelessly they are the largest thing on the chip.
+engineer_review: pending
+tool_check: pending
+image: /img/social/f7.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import delayVhd from '!!raw-loader!./labs/delay-line/rtl/delay_line.vhd';
+import delaySv from '!!raw-loader!./labs/delay-line/rtl/delay_line.sv';
+import smallVhd from '!!raw-loader!./labs/delay-line/rtl/small_ram.vhd';
+import smallSv from '!!raw-loader!./labs/delay-line/rtl/small_ram.sv';
+import costPy from '!!raw-loader!./labs/delay-line/lut_cost.py';
+import costFig from './figures/delay-cost.json';
+
+By the end of this lesson you can build small memories and long delays out of LUTs, say what they cost, choose between them and a block RAM, and explain why one unnecessary reset can multiply the size of a delay by twenty.
+
+**You need:** lessons [2](./02-luts-flip-flops-and-carry.mdx) and [3](./03-block-ram-and-ultraram.mdx) and their tools.
+
+## A LUT is a memory already
+
+A <Term>LUT</Term> is 64 bits of memory with the answers to a logic function in it. In about half of the chip's CLBs, the design can also **write** those bits while it runs. Such a LUT can be one of two things:
+
+- **<Term>distributed RAM</Term>**: a small memory with an address. Up to 64 words in one LUT.
+- **<Term>SRL</Term>**: a shift register. Up to 32 places in one LUT.
+
+An XCZU48DR has 13.0 Mb of distributed RAM. Divide by 64 bits and you get about 213,000 LUTs, half of the 425,280. A report calls them *LUT as Memory*, and they are still LUTs: what you use here is gone for logic.
+
+## Distributed RAM
+
+It differs from a block RAM in one way that matters: **the read does not wait for the clock**. Put an address on it and the data comes out after a LUT's delay, in the same cycle. Writes still happen on the clock edge.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/delay-line/rtl/small_ram.vhd">{smallVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/delay-line/rtl/small_ram.sv">{smallSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+### Count it
+
+A memory needs a write address and a read address. In each group of eight LUTs, one is spent on bringing in the write address, so a <Term>simple dual port</Term> memory gets this much out of eight LUTs:
+
+| Depth | Width from 8 LUTs | Width from 4 LUTs |
+| --- | --- | --- |
+| up to 32 words | 14 bits | 6 bits |
+| 33 to 64 words | 7 bits | 3 bits |
+
+Deeper memories repeat this for every 64 words, and then need more LUTs to choose between the groups. That is where distributed RAM stops being cheap:
+
+| 32 bits wide | By hand | Yosys |
+| --- | --- | --- |
+| 32 words | 20 LUTs | 24 |
+| 64 words | 40 LUTs | 40 |
+| 256 words | 160 LUTs, plus the choice | 160 + 36 |
+| The same 256 words in block RAM | half a block | |
+
+<NumericAnswer
+  id="f7-lutram-count"
+  title="A small table"
+  prompt="A table holds 64 words of 14 bits. One side writes, another side reads at its own address. How many LUTs?"
+  answer={16}
+  tolerance={0.1}
+  unit="LUTs"
+  traps={[
+    {value: 14, why: "One LUT for each bit would be right if reads and writes shared one address. A separate write address costs one LUT in every eight."},
+    {value: 8, why: "Eight LUTs hold 14 bits only up to 32 words. At 64 words they hold 7."},
+    {value: 896, why: "That is the number of bits. It would be the answer in flip-flops."},
+  ]}
+  explain="At 64 words, eight LUTs hold 7 bits. Fourteen bits take two groups: 16 LUTs, two CLBs. As flip-flops it would be 896 of them and a large multiplexer."
+/>
+
+### LUTs or a block?
+
+| Depth | Use | Because |
+| --- | --- | --- |
+| Up to 64 words | Distributed RAM | A block RAM would be nearly empty, and it is far away |
+| 65 to about 256 | Either | Depends on which one you have left |
+| More than that | Block RAM | 1,024 × 32 is one block, or several hundred LUTs |
+
+Two more reasons can decide it. If the data must be there in the **same clock** as the address, only distributed RAM can do it. And if you need **many narrow memories at once**, such as 64 channels with a 16-word table each, block RAM would take half a block for each channel and be almost empty.
+
+<Limits id="f7-lutram-depth" />
+
+## SRL: a delay in one LUT
+
+Delays are everywhere in signal processing. A multiplier takes three clocks, so the signal beside it has to wait three clocks. One channel goes through a filter with 40 clocks of latency, and its timestamp has to arrive at the same moment.
+
+Written as flip-flops, 32 bits delayed by 100 clocks is 3,200 of them. But nobody looks at the 98 values in the middle. A LUT used as a shift register moves 32 bits along by one place on every clock and shows one of them, which is all a delay needs:
+
+$$
+\text{LUTs} = W \times \left\lceil \frac{\text{delay} - 1}{32} \right\rceil
+$$
+
+The −1 is a flip-flop on the output, which most designs want because an SRL is slow: its data comes out 0.39 ns after the clock edge on a -2 part, against 0.08 ns for a flip-flop.
+
+<Plot
+  data={costFig}
+  alt="Cost of a 32-bit delay against its length, on a log scale. Flip-flops rise in a straight line to 6,400 at 200 clocks. LUTs used as shift registers go up in steps of 32: 32 LUTs up to 33 clocks, 64 up to 65, 224 at 200 clocks."
+  caption="Counted by hand. The steps are 32 clocks long, because each LUT holds 32 places."
+/>
+
+<NumericAnswer
+  id="f7-srl-count"
+  title="Count an SRL delay"
+  prompt="A complex sample, 16 bits of I and 16 bits of Q, must wait for 66 clocks. With a flip-flop on the output, how many LUTs?"
+  answer={96}
+  tolerance={0.1}
+  unit="LUTs"
+  traps={[
+    {value: 64, why: "64 places fit in two LUTs a bit, and the output flip-flop makes 65. Sixty-six needs a third LUT for each bit."},
+    {value: 2112, why: "That is 32 x 66: every place as a flip-flop."},
+    {value: 48, why: "That is for I alone. A complex sample is 32 bits."},
+  ]}
+  explain="(66 - 1) / 32 = 2.03, so 3 LUTs a bit, and 32 x 3 = 96 LUTs plus 32 flip-flops. At 65 clocks it would have been 64 LUTs. If you control the latency of the other path, one clock less saves a third of this."
+/>
+
+For very long delays, use a memory as a ring: write at a counter, and read the same address just before you overwrite it. A 32-bit delay of 500 clocks is 512 LUTs as an SRL, and half a block RAM as a ring.
+
+### One reset too many
+
+An SRL has a clock, an enable and a data input. **It has no reset.** If the code resets the data, synthesis cannot use one, because the circuit would behave differently. It builds flip-flops and says nothing.
+
+These are two versions of the same delay. They simulate the same, apart from the reset:
+
+```text
+design                            LUT  LUTRAM     SRL      FF
+32 x 20 delay, data reset           0       0       0     640
+32 x 20 delay, no data reset        0       0      32      20
+32 x 100 delay, data reset          0       0       0    3200
+32 x 100 delay, no data reset       0       0     128     100
+```
+
+The 20 and 100 flip-flops in the good versions are the `valid` bit, which does need its reset.
+
+<GutCheck
+  id="f7-gut-stale-data"
+  title="Old data after a reset"
+  ask="This is a 4-clock delay line in simulation. Clock 7 is a reset, and for four clocks afterwards q still shows data from before it. Is this design right?"
+  call="believe"
+  callWhy={{
+    check: "Look at the column beside q before you go looking for a bug.",
+    wrong: "The values are old, and the design says so. What is out_valid while they are there?",
+  }}
+  reasons={[
+    "out_valid is low on every clock where q is old, so nothing downstream uses it",
+    {text: "The reset is asynchronous, so the data takes a while to clear", why: "The reset is synchronous, and the data is not cleared at all. It moves on until it falls out of the end."},
+    {text: "Four clocks are too short to matter", why: "One wrong sample can matter a great deal. What makes this right is that the samples are marked as invalid."},
+  ]}
+  reason={0}
+  tell="New engineers reset everything because a clean waveform feels safer. Look at valid instead: data is only data while valid is high. The bug to worry about is the opposite one, where valid was given the same treatment as the data and comes out of reset as X, or as a 1 left over from before."
+>
+
+```text
+clock  rst  in_valid  d     out_valid  q
+    4    0         1  14            1  10
+    5    0         1  15            1  11
+    6    0         1  16            1  12
+    7    1         0  17            1  13
+    8    0         1  18            0  14
+    9    0         1  19            0  15
+   10    0         1  1a            0  16
+   11    0         1  1b            0  17
+   12    0         1  1c            1  18
+   13    0         1  1d            1  19
+```
+
+</GutCheck>
+
+<GutCheck
+  id="f7-gut-3200-ff"
+  title="A block that only waits"
+  ask="A hierarchical report gives this line for a block called align_delay. The design is at 40 % and meets timing. What do you do?"
+  call="check"
+  callWhy={{
+    believe: "It works, and nobody is in trouble. But say out loud what the block is for and what it is made of.",
+    wrong: "It does its job correctly. The question is whether it has to cost this much.",
+  }}
+  reasons={[
+    "3,200 flip-flops and no LUTs as memory: 32 bits by 100 clocks with every place reset or read",
+    {text: "A delay line should have a DSP slice", why: "It has nothing to multiply."},
+    {text: "No block RAM was used", why: "For 100 clocks that is right: an SRL would be the better choice. The clue is that there is neither."},
+  ]}
+  reason={0}
+  tell="A round number that factors into a width and a length, and a zero under LUT as Memory. It takes one line of code to fix. At 40 % full it can wait, and the sensible thing is to write it down: when the design grows to 75 %, about 3,100 flip-flops are yours to take back."
+>
+
+| Instance | LUTs as logic | LUTs as memory | Flip-flops | Block RAM |
+| --- | --- | --- | --- | --- |
+| `align_delay` | 0 | 0 | 3,200 | 0 |
+
+</GutCheck>
+
+<Limits id="f7-delay-luts" />
+
+<Quiz
+  id="f7-srl-rules"
+  title="SRL or not?"
+  questions={[
+    {
+      prompt: "Which of these stop a delay line from becoming SRLs?",
+      choices: [
+        "A reset on the data",
+        "Reading three of the places at the same time, for example for an FIR filter",
+        {text: "A clock enable shared by the whole delay line", why: "An SRL has an enable input. One enable for all places is fine."},
+        {text: "A length that is not a power of two", why: "The read address picks any place from 1 to 32."},
+      ],
+      answer: [0, 1],
+      explain: "An SRL shows one place at a time and has no reset. A filter needs all its taps at once, so its samples live in flip-flops, or better, in the registers inside the DSP slices.",
+    },
+    {
+      prompt: "A delay line sits on the critical path. Synthesis gave you an SRL with no flip-flop after it. What helps?",
+      choices: [
+        {text: "Use a faster clock buffer", why: "There is no faster one, and the clock is not what is late."},
+        "Take the last place out of the SRL and make it a flip-flop",
+        {text: "Use a block RAM", why: "Without its output register a block RAM is slower still: 1.02 ns to its output on a -2 part."},
+      ],
+      answer: 1,
+      explain: "0.39 ns to the SRL's output against 0.08 ns for a flip-flop. The total delay stays the same, because one place moves from the LUT to the flip-flop. In Vivado the attribute `srl_style = \"srl_reg\"` asks for it.",
+    },
+  ]}
+/>
+
+## Lining up two paths
+
+This is what the delay lines are for. Two signals leave together, go through blocks of different latency and meet again. The short path needs a delay equal to the difference.
+
+```mermaid
+flowchart LR
+  IN[sample + valid] --> F[filter, 23 clocks] --> M[multiply, 3 clocks] --> OUT[output]
+  IN --> D[delay line, ? clocks] --> C[gain select, 2 clocks] --> OUT
+```
+
+<NumericAnswer
+  id="f7-align-paths"
+  title="How long is the delay?"
+  prompt="In the diagram, how many clocks must the delay line be for both paths to arrive together?"
+  answer={24}
+  tolerance={0.01}
+  unit="clocks"
+  traps={[
+    {value: 23, why: "That matches the filter alone. The multiplier is in the long path too, and the gain select already takes two clocks of the short one."},
+    {value: 26, why: "That is the whole long path. Two of those clocks are already spent in the gain select."},
+    {value: 28, why: "The gain select is in the short path, so it reduces the delay that is missing."},
+  ]}
+  explain="23 + 3 = 26 clocks on the long path, 2 on the short one: 24 are missing. Write the latency of every block in its header comment. Nobody can do this sum from memory six months later."
+/>
+
+A delay that is wrong by one clock rarely looks broken. In a plot of a filtered tone you will see nothing at all. In a mixer, where I and Q each travel their own path, one clock of difference turns up as an image of the signal at the wrong side of zero.<FieldNote>To find an alignment error, send one sample of 1 and zeros all around it. Every path then shows one pulse, and you can count clocks by eye. A tone hides the mistake, because a delayed tone is still a tone.</FieldNote>
+
+## Ways to get one
+
+| You want | How |
+| --- | --- |
+| Distributed RAM | An array with a read outside the clocked process. Force it with `ram_style = "distributed"` |
+| An SRL | A shift register with no reset and one output. Steer it with `srl_style`, or forbid it with `shreg_extract = "no"` |
+| Either as a macro | `xpm_memory_sdpram` with `MEMORY_PRIMITIVE => "distributed"`, and a read latency of 0 for a read in the same clock |
+
+Vivado starts using SRLs at three places. Below that, flip-flops are just as good. There is one case where you **forbid** SRLs: the flip-flops of a <Term>synchronizer</Term>. An SRL in their place would not do the job at all. The attribute `ASYNC_REG` on the synchronizer registers keeps them as flip-flops and close together.
+
+## Lab: a delay line in 32 LUTs
+
+Move the data and `valid` along, and reset only what has to be reset.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/delay-line/rtl/delay_line.vhd">{delayVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/delay-line/rtl/delay_line.sv">{delaySv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd courses/f7-building-blocks/labs/delay-line
+make test HDL=vhdl      # or HDL=sv
+python3 lut_cost.py --delay 200 --width 32
+make report             # the table above, from Yosys
+```
+
+```text
+32 bits delayed by 200 clocks
+  flip-flops    6400 FF, if every place is reset or read
+  SRL            224 LUT and 32 FF on the output
+  block RAM      0.5 BRAM36 and a counter of 8 bits  (1 x RAMB18 as 512 x 36)
+```
+
+<Parsons
+  id="f7-delay-order"
+  title="The body of a delay line"
+  prompt="Put the lines of the clocked process in order. Two lines do not belong in a delay line that should use SRLs."
+  lines={[
+    "data <= d & data(1 to DELAY - 1);",
+    "if rst = '1' then",
+    "  valid <= (others => '0');",
+    "else",
+    "  valid <= in_valid & valid(1 to DELAY - 1);",
+    "end if;",
+  ]}
+  distractors={[
+    {text: "  data <= (others => (others => '0'));", why: "This clears every place of the data at once. There is no such input on an SRL, so the whole delay becomes flip-flops."},
+    {text: "  valid <= valid(1 to DELAY - 1);", why: "This drops the new valid bit, and the lengths of the two sides no longer match."},
+  ]}
+  explain="The data line stands outside the if, because reset must not touch it. Valid is one bit wide, so resetting all of its places costs DELAY flip-flops and no more."
+/>
+
+<Ask id="f7-ask-delay-line" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/delay-line`, including the test that counts SRLs.
+- [ ] You can count the LUTs of a 24-bit delay of 40 clocks. (48, and 24 flip-flops.)
+- [ ] You can say what is on the output of your delay line during the clocks after a reset.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `out_valid is X; was it ever reset?` | `valid` is not reset | Put `valid` inside the `if rst` |
+| `out_valid is wrong for a delay of 20` | The shift is one place too long or too short | The newest sample goes to place 1, the output is place `DELAY` |
+| `expected about 32 shift-register LUTs, got {...}` with 640 in `ff` | The data is reset | Move the data line out of the `if rst` |
+| It passes with `DELAY = 2` and fails with 20 | A place is written by hand instead of in a loop or a slice | Use the whole array in one assignment |
+
+## What to remember
+
+- Half of the LUTs can also be memory: 64 words of RAM or 32 places of shift register each.
+- Distributed RAM reads in the same clock. It suits up to 64 words. Beyond a few hundred, use a block.
+- A delay costs one LUT per bit for every 32 clocks, if nothing resets the data.
+- Reset `valid`, never the data. Old data with `valid` low is correct.
+- A count that equals width × length in flip-flops is a delay line with one reset too many.
+
+<Sources
+  from={{}}
+  note={<>AMD UG574, <i>UltraScale Architecture Configurable Logic Block</i> (distributed RAM shapes, shift registers, what they do not support). AMD UG901, <i>Vivado Design Suite User Guide: Synthesis</i> (<code>ram_style</code>, <code>srl_style</code>, <code>shreg_extract</code>, the minimum length of 3). AMD DS889 (13.0 Mb of distributed RAM). AMD DS926 (block RAM clock-to-output). SRL and flip-flop delays: the timing data of <a href="https://github.com/Xilinx/RapidWright">RapidWright</a>, AMD Research, Apache 2.0, slow corner, speed grade -2.</>}
+/>
+
+<details>
+<summary>The hand count: <code>labs/delay-line/lut_cost.py</code></summary>
+
+<CodeBlock language="python" title="labs/delay-line/lut_cost.py">{costPy}</CodeBlock>
+
+</details>

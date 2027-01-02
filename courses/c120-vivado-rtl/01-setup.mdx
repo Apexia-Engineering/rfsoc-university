@@ -1,0 +1,448 @@
+---
+title: "Setup: board files, project modes, rebuild scripts"
+sidebar_label: "1. Setup"
+sidebar_position: 1
+description: Make a Vivado project for the RFSoC 4x2 with the processor in it from three text files, predict what it should contain, and judge the finished build before it reaches a board.
+tools: [vivado, ghdl, iverilog, cocotb]
+weight: useful
+matters: A project that only builds on your computer is not finished work, and a build that nobody judged is how bad bitstreams reach boards.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+rfsoc_book:
+  chapters: [13]
+  note: Where block designs and scripted builds sit among the other ways to program an RFSoC.
+image: /img/social/c120.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import coreVhd from '!!raw-loader!./labs/first-build/rtl/first_build.vhd';
+import coreSv from '!!raw-loader!./labs/first-build/rtl/first_build.sv';
+import buildTcl from '!!raw-loader!./labs/first-build-vivado/build.tcl';
+import libTcl from '!!raw-loader!./labs/tcl/c120.tcl';
+import gateStart from '!!raw-loader!./labs/first-build/gate.py';
+import gateDone from '!!raw-loader!./labs/first-build/solution/gate.py';
+
+By the end of this module one command turns a few text files into a bitstream for the RFSoC 4x2 with the processor in it, and a second program decides whether that bitstream may go on the board. Every design in this course is built and judged in this way.
+
+**You need:** Vivado with a license that covers RFSoC and the board file, both from [S2](../s2-vivado-vitis/index.md). The lab needs only Python and the free simulators from [S1](../s1-free-sim-tools/index.md). The Vivado steps are written from AMD's documents and from published 4x2 projects, and wait for a run on a licensed machine.
+
+## The design
+
+S2 ended with a blinky on the board's own 100 MHz clock. It ignored the processor. From here on the processor is part of everything, because it starts first, it loads the logic, and it usually makes the clock:
+
+```mermaid
+flowchart LR
+  subgraph BD[Block design: system]
+    PS[Processor system] -- pl_clk0 --> RST[Processor<br/>System Reset]
+    PS -- pl_resetn0 --> RST
+  end
+  RST -- resetn --> CORE[first_build<br/>27-bit counter]
+  PS -- clk --> CORE
+  CORE --> LED[Four LEDs]
+```
+
+The part on the left is a <Term>block design</Term>: AMD's blocks and the wires between them. The part on the right is your own HDL:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/first-build/rtl/first_build.vhd">{coreVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/first-build/rtl/first_build.sv">{coreSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+The four LEDs are a small diagnosis. `led(3)` needs only a loaded bitstream. `led(2)` needs the reset to be released. The other two need a clock. When something is wrong, the first LED that is dark tells you how far you got.
+
+**Our HDL stays outside the block design.** You can also drop a VHDL or Verilog file onto the drawing as a *module reference*. AMD's guide lists the limits of that: the top level of such a module cannot be SystemVerilog or VHDL-2008, and it cannot contain another module reference. There is a better reason too. A block design runs only in Vivado. Everything you keep outside it also runs in a free simulator, in seconds, and that is where you find most of your bugs.
+
+## Why a project this time
+
+S2 explained [project mode and non-project mode](../s2-vivado-vitis/08-tcl-first.mdx). The blinky used non-project mode. This course uses a project, for one practical reason: block designs. Each block in the drawing is synthesized on its own, in a run of its own, and Vivado's project keeps track of which of them are out of date. PYNQ's base design for this board and Real Digital's example are both built as projects from Tcl.
+
+So we use a project and treat it like an object file. **It is an output.** A script makes it, nobody edits it, and you can delete it at any time.
+
+| In git | Not in git | Why not |
+| --- | --- | --- |
+| `*.vhd`, `*.sv` | `<project>.xpr` | Changes whenever somebody opens it |
+| `*.xdc` | `<project>.gen/` | Everything the block design generates |
+| `build.tcl` and the Tcl of the block design | `<project>.runs/` | Logs, checkpoints, reports, the bitstream |
+| `expect.json`, your predictions | `<project>.cache/`, `.Xil/`, `vivado.log` | Working files |
+| Software and tests | `*.bit`, `*.hwh`, `*.xsa` | Publish them as a release, with the commit they came from |
+
+<Quiz
+  id="c120-what-to-commit"
+  title="Is it in the recipe?"
+  questions={[
+    {
+      prompt: "You changed the width of a FIFO in the block design by clicking in the Vivado window, and the build works. What do you commit?",
+      choices: [
+        {text: "The .xpr file and the .bd file, because that is where the change is", why: "The change is in there, and nobody can review it. The next person who runs your script also gets the old width."},
+        "The same change in the Tcl script, after a build from an empty folder has passed",
+        {text: "The new bitstream", why: "Then the bitstream and the sources in git no longer belong together, and nobody can make that bitstream again."},
+      ],
+      answer: 1,
+      explain: "Use the window to find the setting. Vivado prints the command for every click in its journal, and `write_bd_tcl` writes the whole drawing as Tcl. Copy what you need into the script, delete the project, and build again. Only that last step proves that the recipe is complete.",
+    },
+    {
+      prompt: "A script made by `write_bd_tcl` stops at once in a newer Vivado. What happened?",
+      choices: [
+        "The script checks the Vivado version it was written with, and refuses another one",
+        {text: "Tcl changed between the versions", why: "Tcl itself changes very slowly. This is a check that Vivado put into the script on purpose."},
+        {text: "The board file is missing", why: "That gives a different error, later, when the project asks for the board."},
+      ],
+      answer: 0,
+      explain: "The start of such a script holds the version in `scripts_vivado_version`. Its message tells you to run the script in that version, open the design in the new one, upgrade the IP, and write the script again. Deleting the check also works sometimes. The IP versions in the script can then still be too old.",
+    },
+  ]}
+/>
+
+## The script, from the top
+
+Here is the whole of it. It leans on `c120.tcl`, a small library that all Vivado labs of modules 1 to 5 share. You find it at the end of this page.
+
+<CodeBlock language="tcl" title="labs/first-build-vivado/build.tcl">{buildTcl}</CodeBlock>
+
+Five things happen.
+
+**1. An empty project for the right chip.** `c120::project` asks first whether this Vivado knows the part and the board. Then it creates the project for `xczu48dr-ffvg1517-2-e` and sets `board_part`. Setting the board also sets the part, to the one written in the board file, so the script compares the two.
+
+**2. The processor, with its <Term>board preset</Term>.** The preset is the reason to have a board file at all. Real Digital's holds 187 settings for the processor: the memory chips, the 33.33333 MHz reference, and which pin belongs to the SD card, the serial port and Ethernet. No number in it can be guessed. What it does **not** hold are constraints for your own pins, so those still go into an XDC file.
+
+The preset also switches on two AXI ports from the processor to the logic. A port that is on needs a clock on its clock pin, even if nobody uses it. This design has nothing to read or write, so both go off.
+
+**3. The wires.** `c120::wire` connects any number of pins and stops with a message when a name does not exist. The reset goes through AMD's *Processor System Reset* block. It is active low on the way in and on the way out, and it holds the reset for 16 clocks after configuration, whatever its input does.
+
+**4. Close the drawing.** `validate_bd_design` is the compile step of a block design. Then Vivado writes a <Term>wrapper</Term>, an HDL file called `system_wrapper`, and our top level uses that like any other component.
+
+**5. Build and measure.** Two runs, each followed by a question, because [waiting for a run does not tell you whether it worked](../s2-vivado-vitis/08-tcl-first.mdx). Then the script opens the result and writes `numbers.json`.
+
+One line deserves an honest comment. The preset is applied with `apply_bd_automation`, the command behind the green bar in the window. AMD's manual recommends `write_bd_tcl` output for scripts instead, because the rule behind that bar may change. We use it for this single step, since it reads the preset from your board file, and then check that the memory settings really arrived.
+
+<Parsons
+  id="c120-project-order"
+  title="From nothing to a bitstream"
+  prompt="Put the steps of the project build in order. Two lines do not belong."
+  lines={[
+    "create_project first_build ./first_build -part $part",
+    "create_bd_design system",
+    "apply_bd_automation ... $ps    ;# the board preset",
+    "connect_bd_net ...",
+    "validate_bd_design",
+    "make_wrapper -files $bd -top -import",
+    "launch_runs synth_1",
+    "wait_on_run synth_1",
+    "if {[get_property PROGRESS [get_runs synth_1]] ne \"100%\"} { exit 1 }",
+    "launch_runs impl_1 -to_step write_bitstream",
+  ]}
+  distractors={[
+    {text: "create_clock -period 10.000 [get_ports pl_clk0]", why: "pl_clk0 is not a port of your top level, it comes from inside the chip. The processor IP brings its own clock constraint."},
+    {text: "open_project ./first_build/first_build.xpr", why: "The script makes the project from nothing. Opening an old one would let yesterday's leftovers into today's build."},
+  ]}
+  explain="The drawing must be complete before it is validated, and validated before it is wrapped, because the wrapper's ports come from it. The question after synthesis comes before implementation, which would otherwise start on a failed run."
+/>
+
+## What a healthy build looks like
+
+Start it with `make test` in `labs/first-build-vivado`. This is what you should see along the way, and what should make you look twice:
+
+| Phase | Healthy | Look twice |
+| --- | --- | --- |
+| Block design | `validate_bd_design` returns without an error | Any message with "not assigned" or "not connected" |
+| Generate | A folder `first_build.gen` with HDL for every block | It asks to upgrade IP: your Vivado is newer than the versions in the script |
+| Synthesis | Several runs: one for each AMD block, and `synth_1` for your code. The first build is the slow one | `synth_1` ends after seconds: it found little to build |
+| Implementation | `impl_1` passes `opt_design`, `place_design`, `route_design`, `write_bitstream` | It stops at `write_bitstream`: a pin has no location or no I/O standard |
+| Reports | In `first_build.runs/impl_1/`, a timing summary that ends in `_timing_summary_routed.rpt` | Only a file from synthesis is there |
+
+The second build is faster, because the AMD blocks did not change and their results are used again. That is also a trap: if you change a setting in the drawing and the build is *as fast as before*, ask whether your change was used.
+
+### Warnings everybody has
+
+A block design always prints warnings. These are some that AMD documents, and what they ask of you:
+
+| Message | It says | You |
+| --- | --- | --- |
+| `[BD 41-1306]` | You wired one pin of an interface by hand, so that pin is no longer part of the interface | Expected, if you did it on purpose. Module 2 does |
+| `[BD 41-235]` | Two connected pins differ in width, and only the lower bits are joined | AMD calls it usually harmless. Check once that the lower bits are the ones you want |
+| `[BD 41-1356]` | A slave has no address in a master's map | **Fix it.** Software cannot reach that block |
+| `[BD 41-971]` | Two slaves have overlapping addresses | **Fix it** |
+| `[Vivado 12-4739]`, `[Common 17-55]` | A constraint found no object, and was dropped | **Fix it.** [S2](../s2-vivado-vitis/08-tcl-first.mdx) shows why this is the worst of all |
+
+<GutCheck
+  id="c120-gut-overridden"
+  title="Overridden by the user"
+  ask="Your script connects the two channels of an AXI GPIO block to plain ports. Vivado answers with this. A colleague says the GPIO will not work. Would you build on?"
+  call="believe"
+  callWhy={{
+    wrong: "Read the second sentence again. It describes exactly what the script asked for.",
+    check: "What would you check? The message names the pin, and the script wires that pin itself, two lines further down.",
+  }}
+  reasons={[
+    "You connected that pin by itself on purpose. The warning says that it now has to be wired by hand, and the script does wire it",
+    {text: "It is only a warning, and warnings can be ignored", why: "This one would be serious in another design: if you tap one wire of an AXI bus for an ILA, you have just cut that wire out of the bus."},
+    {text: "The GPIO block fixes the connection itself", why: "Nothing repairs it. If nobody wires the pin, it stays open."},
+  ]}
+  reason={0}
+  tell="The same message can be noise or a disaster, and what decides is whether you meant it. For a plain wire such as a GPIO pin it is routine. On a TVALID or AWVALID it means that the handshake no longer arrives at the other end."
+>
+
+```text
+WARNING: [BD 41-1306] The connection to interface pin /axi_gpio_0/gpio2_io_i is being overridden by the user. This pin will not be connected as a part of interface connection GPIO2.
+```
+
+The text is the example in AMD's guide to block designs, UG994.
+
+</GutCheck>
+
+## Predict, then look
+
+Before you build, write down what should come out. For this design that is quick: the counter has 27 bits, so your own block has **27 registers**, no memory and no DSP. It lives in `expect.json`, next to the part and the clock:
+
+```json
+{
+  "part": "xczu48dr-ffvg1517-2-e",
+  "clocks": {"clk_pl_0": 10.0},
+  "core_registers": 27
+}
+```
+
+Count **your own block**, not the whole chip. In the S2 blinky a lost design showed up as 0 registers in total. Here the processor's reset block and AMD's other helpers have registers of their own, so the total looks healthy even when your code is gone.
+
+<Limits id="c120-core-registers" />
+
+<GutCheck
+  id="c120-gut-empty-core"
+  title="44 registers"
+  ask="The build finished, timing is met, and there are no critical warnings. Your design should have 27 registers. Is 44 close enough, given that AMD's blocks also need some?"
+  call="wrong"
+  callWhy={{
+    believe: "Which of the 44 are yours? One line in the table answers that.",
+    check: "The check has been done for you. Look at the line for your own block.",
+  }}
+  reasons={[
+    {text: "44 is more than 27, so a register was copied", why: "Then your own block would have more than 27. It has none."},
+    "Your own block has 0 registers and 0 LUTs. All 44 belong to other blocks, and the counter was removed",
+    {text: "8.6 ns of slack is too much for a 10 ns clock", why: "It is a lot, and it is possible for a nearly empty design. Here it is a second hint, because what is left is trivial."},
+  ]}
+  reason={1}
+  tell="A total hides a hole. Always ask for the number of your own instance. An empty block has one of two causes: its outputs go nowhere, or its clock or reset is tied to a constant. Both are wiring mistakes in the top level."
+>
+
+```text
+registers, whole design      44
+registers, instance core      0
+LUTs, instance core           0
+WNS                       8.600 ns on a 10.000 ns clock
+critical warnings             0
+```
+
+Made up for this exercise, from the lab's file `bad-06-empty-core.json`.
+
+</GutCheck>
+
+## Read the timing summary in the right order
+
+The report has one table that everybody looks at. Here is a real one, from a routed design that AMD publishes with its Vitis tutorials:
+
+<GutCheck
+  id="c120-gut-one-picosecond"
+  title="One picosecond"
+  ask="644,174 paths were checked, and the worst of them has one picosecond to spare. Hold has nothing to spare at all. Would you release this?"
+  call="believe"
+  callWhy={{
+    wrong: "How is slack defined? It is what remains after every uncertainty has been taken off. So what does 0.001 mean?",
+    check: "You should always check the clock table and the unconstrained paths. Nothing in this table gives a special reason for doubt, though.",
+  }}
+  reasons={[
+    "Slack already includes the worst voltage, the worst temperature and the clock's jitter, so zero or more is a full pass",
+    {text: "One picosecond is less than the error of the calculation", why: "The calculation is built to be pessimistic. Its error is already on your side."},
+    {text: "Only setup matters, and setup is positive", why: "Hold matters more: you can rescue a setup failure with a slower clock, and a hold failure with nothing. But a hold slack of 0.000 is a pass as well."},
+  ]}
+  reason={0}
+  tell="The router works until every path passes, and then it stops. So the worst slack of a demanding design is often nearly zero, and that looks worse than it is. What should worry you is a small margin that turns negative after every small change: then the design is at its limit, and module 13 is for you."
+>
+
+```text
+    WNS(ns)   TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints   WHS(ns)   THS(ns)  THS Failing Endpoints
+    -------   -------  ---------------------  -------------------   -------   -------  ---------------------
+      0.001     0.000                      0               644174     0.000     0.000                      0
+```
+
+Shortened, from `Module_04_AI_Engine_and_PL_Integration` in AMD's Vitis-Tutorials repository. The design is for another family, the report is the same.
+
+</GutCheck>
+
+<NumericAnswer
+  id="c120-fmax-from-wns"
+  title="What could it run at?"
+  prompt="Your design is constrained to a 10.000 ns clock, and WNS after routing is 7.900 ns. At what frequency would its slowest path just pass, in MHz?"
+  answer={476.2}
+  tolerance={0.5}
+  unit="MHz"
+  traps={[
+    {value: 126.6, why: "That is 1 / 7.9 ns. The slack is what is left over. The path itself takes 10 − 7.9 = 2.1 ns."},
+    {value: 55.9, why: "You added the slack to the period. A positive slack means the path is shorter than the period."},
+    {value: 100, why: "That is the clock it was checked at. The question is how much faster it could go."},
+  ]}
+  explain="The slowest path takes 10.0 − 7.9 = 2.1 ns, and 1 / 2.1 ns = 476 MHz. Take it as an estimate. The tool had no reason to make this path any shorter, and other limits, such as the clock buffers, come into play at high frequencies."
+/>
+
+Now the more dangerous report, the one in which all numbers are good. AMD's analysis guide says it plainly: a path without a constraint is not analyzed, and its slack is **infinite**. Infinite is not negative, so it never shows up as a failure. Three cases, from obvious to hidden:
+
+1. **No clock at all.** WNS has no value. You would notice that, unless a script looked for you.
+2. **A wrong clock.** WNS has a value and the value is huge. Compare the period in the clock table with the board.
+3. **One clock of several is missing.** WNS has a perfectly ordinary value, because the other clocks are checked.
+
+The third is the one that gets through:
+
+<GutCheck
+  id="c120-gut-half-constrained"
+  title="A very normal slack"
+  ask="No failing path, a comfortable margin, no critical warning. Ready for the board?"
+  call="wrong"
+  callWhy={{
+    believe: "Every line above 'registers without a clock' describes the part of the design that was checked. What about the rest?",
+    check: "The report has already told you: 12 registers have no clock. You do not need another test to know that they were never timed.",
+  }}
+  reasons={[
+    {text: "A hold slack of 31 ps is too small", why: "It is typical. Hold slack is a few tens of picoseconds in nearly every design."},
+    "12 registers have no clock, so no path into them was checked, and the good slack belongs to the others",
+    {text: "7.9 ns of slack on a 10 ns clock is impossible", why: "It means the slowest path takes 2.1 ns, which is normal for a small design."},
+  ]}
+  reason={1}
+  tell="Read a timing summary from the bottom up. First the registers without a clock and the unconstrained endpoints, which must both be zero. Then the clock table: are all clocks there, with the periods of the board? WNS comes last. Until the first two are right, it is a number about a part of your design."
+>
+
+```text
+clock table                clk_pl_0   10.000 ns
+WNS                         7.900 ns
+WHS                         0.031 ns
+failing endpoints               0
+critical warnings               0
+registers without a clock      12
+unconstrained endpoints        12
+```
+
+Made up for this exercise, from the lab's file `bad-05-half-constrained.json`.
+
+</GutCheck>
+
+PYNQ's own build has a check for this board's base design, and it is short: it searches the routed report for the sentence *All user specified timing constraints are met.* That is a fine check for a design whose constraints are known to be complete. Notice the two words in the middle, though. The sentence is about the constraints you **wrote**.<FieldNote>When somebody tells you that timing is met, ask how many unconstrained endpoints there are. If they know the number, you can trust the rest. If they have to look it up, sit down with them while they do.</FieldNote>
+
+## Lab: the gate
+
+`gate.py` reads `numbers.json` and `expect.json` and says GO or STOP. The one you get is the gate that most people write first. It looks for negative slack:
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/first-build
+make judge
+```
+
+```text
+== builds/bad-01-setup-fails.json
+STOP: setup timing fails by 0.214 ns
+== builds/bad-02-no-clock.json
+GO: every check passed
+== builds/bad-03-hold-fails.json
+GO: every check passed
+  ...
+```
+
+Ten of the 13 builds in that folder must not reach a board, and nine of the ten get through. The numbers are made up, one fault in each, and the faults are real ones. Write the checks that are missing until `make test` passes:
+
+- Compare the part, and every clock you expect, with what the build used.
+- Treat a value that is missing (`None`) as a reason to stop. **A number nobody could read is not a pass.**
+- Compare your own registers with your prediction.
+- Let the three good builds through. One has a slack of 0.001 ns and one a hold slack of exactly 0.
+
+The tests also run `build.tcl` in a pretend Vivado, a few hundred lines of Tcl that know the pins of these blocks. It cannot tell you about timing. It does catch a misspelled pin, an address used twice, or a clock pin left open, and it takes a second where the real tool takes minutes.
+
+<Ask id="c120-ask-rebuild" />
+
+## Run it for real
+
+With Vivado on your `PATH`:
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/first-build-vivado
+make test                 # builds from nothing, then asks the gate
+make gui                  # makes only the project, and opens it to look around
+```
+
+`make test` starts by deleting the old build folder. That is on purpose. If your result depends on something that was left over, you want to know today.
+
+Then load it from PYNQ, with the board started from [the S4 image](../s4-pynq-bringup/index.md):
+
+```bash
+make board IP=192.168.3.1       # copies the .bit and the .hwh to the board
+```
+
+```bash
+# on the board, over SSH
+sudo -i                         # a root shell, with PYNQ's own Python
+cd /home/xilinx
+python3 -c "from pynq import Overlay; Overlay('first_build_top.bit')"
+```
+
+Plain `sudo python3` is not enough: it reaches Ubuntu's Python, which has no `pynq` ([110, module 1](../c110-pynq/01-setup.mdx)).
+
+`led(3)` and `led(2)` light up. `led(0)` beats about 45 times a minute, and `led(1)` twice as fast.
+
+## Check your work
+
+- [ ] `make test` passes in `labs/first-build` with your own `gate.py`, and you can say for each of the ten bad builds what would have happened on the board.
+- [ ] You can name what goes into git, and why the project file does not.
+- [ ] With Vivado: `make test` in `labs/first-build-vivado` ends with `GO: every check passed`, and your core has 27 registers.
+- [ ] You cloned the repository into a second folder, ran the same command there, and got the same verdict.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `this Vivado does not know xczu48dr-ffvg1517-2-e` | The device family was not installed, or the license does not cover it | [S2, modules 3 and 4](../s2-vivado-vitis/index.md) |
+| `no board file realdigital.org:rfsoc4x2:part0:1.0` | The board file is not where Vivado looks | [S2, module 7](../s2-vivado-vitis/07-board-files.mdx) |
+| `the board preset did not apply` | The project has no `board_part`, or the automation rule changed in your Vivado | Apply the preset in the window, run `write_bd_tcl`, and compare |
+| A message that an IP version was not found | Your Vivado has a newer version of that block | Change the number in the list at the top of `c120.tcl`, and read the block's change log |
+| The build works for you and fails for a colleague | Something in your folder is not in git | Clone into an empty folder and run the script there |
+| `led(3)` is on and the other LEDs are dark | The logic has no clock | Module 2 explains when `pl_clk0` runs |
+
+<details>
+<summary>The shared library: <code>labs/tcl/c120.tcl</code></summary>
+
+<CodeBlock language="tcl" title="labs/tcl/c120.tcl">{libTcl}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The starter gate</summary>
+
+<CodeBlock language="python" title="labs/first-build/gate.py">{gateStart}</CodeBlock>
+
+</details>
+
+<details>
+<summary>One good answer (try it yourself first)</summary>
+
+<CodeBlock language="python" title="labs/first-build/solution/gate.py">{gateDone}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- The project is an output. If a clean clone and one command do not rebuild it, something is missing from git.
+- Keep your own HDL outside the block design. Then a free simulator can test it.
+- Predict the registers of your own block before you build, and count that block, never the total.
+- Slack of 0.001 ns is a pass. Slack of infinity is not.
+- Read a timing summary from the bottom: registers without a clock, then the clock table, then WNS.
+
+<Sources
+  from={{}}
+  note={<>AMD UG892, <i>Design Flows Overview</i> (project and non-project mode); UG994, <i>Designing IP Subsystems Using IP Integrator</i> (messages BD 41-1306, 41-235, 41-971 and 41-1356, limits of module references, revision control); UG835, <i>Tcl Command Reference</i> (run progress, <code>apply_bd_automation</code>); UG906, <i>Design Analysis and Closure Techniques</i> (timing summary sections, infinite slack); PG164 (Processor System Reset). Board file, pins and example design: <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a>. The build scripts of the base design: <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>, <code>boards/RFSoC4x2/base</code>. The timing table: <a href="https://github.com/Xilinx/Vitis-Tutorials">Vitis-Tutorials</a>.</>}
+/>

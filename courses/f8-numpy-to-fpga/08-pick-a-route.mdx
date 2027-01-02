@@ -1,0 +1,311 @@
+---
+title: "Pick a route: RTL, HLS or a generator"
+sidebar_label: "8. Pick a route"
+sidebar_position: 8
+description: Build the same filter by hand, from Amaranth and as C++ for HLS, hold all three to the same eight samples, and choose between them by what each one controls, costs and hides.
+tools: [iverilog, cocotb, yosys, vitis]
+weight: useful
+matters: Teams argue about tools for months. A small filter, built three ways and tested once, settles most of it in an afternoon.
+engineer_review: pending
+tool_check: pending
+rfsoc_book:
+  chapters: [13]
+  note: The book walks through the design tools for RFSoC radio projects, AMD's and others.
+image: /img/social/f8.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import handSv from '!!raw-loader!./labs/two-bugs/solution/smooth3.sv';
+import amaranthPy from '!!raw-loader!./labs/routes/amaranth/smooth3.py';
+import hlsStart from '!!raw-loader!./labs/routes/work/smooth3.cpp';
+import hlsDone from '!!raw-loader!./labs/routes/solution/smooth3.cpp';
+import hlsTcl from '!!raw-loader!./labs/routes/hls/run_hls.tcl';
+
+By the end of this module you can say which way you would take a given algorithm into an FPGA, and give reasons that have nothing to do with taste. You will have seen one filter come out of three routes, and the one test that does not care which route it was.
+
+**You need:** [module 4](./04-two-bugs.mdx), whose filter and eight samples come back here. Everything on this page runs with free tools, except the last step of the HLS route, which needs Vitis. That step was written from AMD's documentation and has not been run yet.
+
+## Route zero: do not write it
+
+Before you choose a language, look for the block. A plain FIR filter, an <Term>FFT</Term>, a DMA engine or a clock crossing exists as a configurable <Term>IP core</Term> in Vivado, tested by more people than will ever test yours. Our 31-tap filter is one dialog box in AMD's FIR Compiler, and a clamp behind it: the core's guide lists several ways to round off the low bits, and none to saturate at the top.
+
+Everything in modules 2 to 5 still applies to it. The core rounds in one way or another, it has a latency, and it has to match your golden model. Write your own block when the function is unusual, when you need to see inside, or when you are learning. The last one is why this course writes its own.
+
+## What no route does for you
+
+The routes differ in how you describe the hardware. They do not change what has to be true of it. Whichever you take, four things are yours:
+
+- **State.** Something has to remember the last samples (module 1).
+- **Widths and rounding** (modules 2 and 3).
+- **Behavior in time:** gaps, stalls, and how many samples per clock (modules 4 and 6).
+- **The proof** (module 5).
+
+Every item on that list turns up again below, in a different costume. Here is the same smoothing filter three times:
+
+<Tabs groupId="f8-route">
+<TabItem value="rtl" label="By hand" default>
+<CodeBlock language="verilog" title="labs/two-bugs/solution/smooth3.sv">{handSv}</CodeBlock>
+</TabItem>
+<TabItem value="amaranth" label="Amaranth">
+<CodeBlock language="python" title="labs/routes/amaranth/smooth3.py">{amaranthPy}</CodeBlock>
+</TabItem>
+<TabItem value="hls" label="C++ for HLS">
+<CodeBlock language="cpp" title="labs/routes/solution/smooth3.cpp">{hlsDone}</CodeBlock>
+</TabItem>
+</Tabs>
+
+## RTL by hand
+
+You say what every register does on every clock. Nothing is decided for you, and nothing is hidden. When a timing report names a path, you know the line.
+
+The price is that you write everything, the handshakes and the pipeline balancing included. A change of architecture, from one sample per clock to four, is a rewrite and not a setting.
+
+It is also the one you cannot skip. All the other routes end in Verilog or VHDL, and the day something goes wrong on the board, that is what you will be reading.
+
+## HLS: C++ that becomes hardware
+
+With <Term>high-level synthesis</Term> you write a C++ function and add instructions for the tool, called pragmas. `PIPELINE II=1` asks for a loop that starts a new pass on every clock. The number is the <Term>initiation interval</Term>. Vitis HLS decides where the registers go, and if it cannot reach the interval you asked for, it prints a warning and builds the best it can. The interval counts inside the loop. Our loop has four passes, and between two calls it has to drain and start again, so the function can take more than four clocks for four samples. Longer blocks make that loss small, and the pragma's `rewind` option can remove it when the loop is all there is in the function. The report gives both intervals, for the loop and for the function. Read the second one too.
+
+If you ported Python to C before, this looks like home. That is the strength of it and the danger. Here is a careful C port of the filter, called twice with four samples each:
+
+```bash
+cd ~/rfsoc-university/courses/f8-numpy-to-fpga/labs/routes
+make csim
+```
+
+<GutCheck
+  id="f8-gut-hls-start"
+  title="C++ that a good programmer wrote"
+  ask="The code compiles without a warning and the formula is the right one. Six of eight outputs are correct. Would this work in hardware?"
+  call="wrong"
+  callWhy={{
+    believe: "Two of eight are wrong, on the simplest test there is. Hardware built from this code will have the same two.",
+    check: "You have seen this pattern twice already. Which output number does the trouble start at, and how long are the blocks?",
+  }}
+  reasonPrompt="What is the cause of the two wrong outputs?"
+  reasons={[
+    "The second call starts at output 4 with an empty memory: the delay registers are local variables, and they die when the function returns",
+    {text: "The division rounds toward zero", why: "That bug is in the code as well. But −32 is not −65 rounded the wrong way. Something larger is going on first."},
+    {text: "HLS cannot handle negative numbers", why: "Outputs 6 and 7 are negative and right. This is plain C++, and it was compiled with g++."},
+  ]}
+  reason={0}
+  tell="The errors start at output 4, and four is the block length. It is the block bug of module 1. In C++ the cure is the word static, which makes the variables outlive the call, and in hardware turns them into registers. And once that is fixed, output 4 becomes −64, because C's / rounds toward zero: the math bug of module 4, hidden behind the first one until now. New language, same two bugs."
+>
+
+```text
+   n      x   want    got
+   0    127     31     31
+   1    127     95     95
+   2    127    127    127
+   3   -128     63     63
+   4   -128    -65    -32   <--
+   5   -128   -128    -96   <--
+   6      0    -96    -96
+   7      0    -32    -32
+2 of 8 outputs wrong
+```
+
+</GutCheck>
+
+### The type decides the rounding
+
+HLS brings its own number types. `ap_fixed<W, I>` is a signed number of `W` bits with `I` of them in front of the point, and it does the shifting for you. It also makes two decisions for you, and both defaults are the cheap ones: **drop the low bits, and wrap on overflow.**
+
+| Code | Value in | Value out |
+| --- | --- | --- |
+| `int q = -257 / 4` | −64.25 | −64 |
+| `ap_int<10> s = -257; s / 4` | −64.25 | −64 |
+| `ap_fixed<8,8> y = ...` | −64.25 | **−65** |
+| `ap_fixed<8,8> y = ...` | 130.5 | **−126** |
+| `ap_fixed<8,8,AP_RND,AP_SAT> y = ...` | 130.5 | 127 |
+
+These were run with g++ and AMD's open-source headers. Dividing an integer rounds toward zero and narrowing a fixed-point number rounds down, in the same file, one line apart. Write the rounding and the overflow mode into every type at a block's output. Then the next reader knows it was a decision.
+
+<NumericAnswer
+  id="f8-ap-wrap"
+  title="The default overflow"
+  prompt="The value 300 is assigned to an `ap_fixed<8,8>` with the default modes. What does it hold?"
+  answer={44}
+  tolerance={0.1}
+  traps={[
+    {value: 127, why: "That is what AP_SAT would do. The default is AP_WRAP."},
+    {value: -212, why: "300 − 512 = −212 does not fit 8 signed bits either. Subtract 256 until the value is between −128 and 127."},
+    {value: 255, why: "An ap_fixed is signed, so 8 bits end at 127."},
+  ]}
+  explain="300 − 256 = 44. The low 8 bits are kept. It is a small, positive, harmless-looking number, and that is what makes wrapping hard to spot."
+/>
+
+<GutCheck
+  id="f8-gut-csim-pass"
+  title="C simulation passes"
+  ask="After the fixes, C simulation says this. Is the block ready to go into the design?"
+  call="check"
+  callWhy={{
+    believe: "The arithmetic is right. But g++ ran it, and g++ has no clock.",
+    wrong: "The result is right, as far as it goes. What has not been tested yet?",
+  }}
+  reasons={[
+    "It proves the arithmetic. It says nothing about the initiation interval, the latency or what happens when the input pauses",
+    {text: "Eight samples are too few to prove the arithmetic", why: "You should run the frozen vectors as well. But a million samples in C simulation would still tell you nothing about time."},
+    {text: "C++ and hardware round differently", why: "For these types they give the same bits. That is the promise of C simulation, and co-simulation checks it."},
+  ]}
+  reason={0}
+  tell="C simulation is module 2: a golden model in C++. Next comes synthesis. Read the interval and the latency in the report before anything else. Then co-simulation, which runs the generated RTL against the same main(), and measures both. And then put the generated RTL into the cocotb bench, because only that one sends gaps. What has not been looked at yet is where the surprises are."
+>
+
+```text
+   4   -128    -65    -65
+   5   -128   -128   -128
+   6      0    -96    -96
+   7      0    -32    -32
+0 of 8 outputs wrong
+```
+
+</GutCheck>
+
+<Limits id="f8-hls-interval" />
+
+<details>
+<summary>The Vitis HLS script, not yet run: <code>hls/run_hls.tcl</code></summary>
+
+Run it with `vitis-run --mode hls --tcl run_hls.tcl` in the `hls` folder. Course [140](../c140-hls/index.md) is where HLS is taught properly.
+
+<CodeBlock language="tcl" title="labs/routes/hls/run_hls.tcl">{hlsTcl}</CodeBlock>
+
+</details>
+
+## Generators: a program that writes RTL
+
+Amaranth is a Python library. Chisel and SpinalHDL are libraries for Scala. People sometimes file them under HLS, and that is a mistake. **You still say what every register does on every clock.** What you gain is a real programming language around it: loops, functions, classes and tests that build the hardware for you.
+
+Read the Amaranth tab again. `m.d.sync` is a clocked assignment. `m.d.comb` is wiring. The Python runs once, on your computer, and leaves a netlist behind. No Python runs in the FPGA, and no NumPy either.
+
+Two things are pleasant if you come from Python. Sums are as wide as they need to be, so nothing wraps inside an expression. And `//` rounds down in hardware as it does in Python, because the designers made it so. The generated Verilog shows what that takes: it subtracts 3 from negative sums before it divides. The widths have one trap left. Assign a 12-bit sum to an 8-bit signal and the top bits are dropped without a word. <FieldNote>Look at the generated file before you commit to a generator. Not to judge its beauty, but because that is what you will see in the timing report and in the logic analyzer. Good generators keep the names of your signals. In Amaranth they survive only if each signal is created on a line of its own: write two in one tuple, and they come out as `$signal` and `$signal$1`.</FieldNote>
+
+Does the convenience cost logic? Yosys on both versions:
+
+<GutCheck
+  id="f8-gut-same-cells"
+  title="Exactly the same size"
+  ask="Fifty lines of SystemVerilog by hand, and a file that a Python library wrote. The cell counts are identical. Too neat to be true?"
+  call="believe"
+  callWhy={{
+    wrong: "Work out the flip-flops you expect. Two delay registers, one output register, one valid bit.",
+    check: "You can check half of it in your head. How many registers does this filter need?",
+  }}
+  reasons={[
+    "Both describe the same registers: 8 + 8 + 8 for the data and 1 for valid is 25, and the logic between them is the same sum",
+    {text: "Yosys always gives the same count for the same function", why: "It does not. Two descriptions with different registers give different hardware, even if the outputs agree."},
+    {text: "Small designs are always the same size", why: "Small designs can differ by a factor of two if one of them has a register too many or a wider sum."},
+  ]}
+  reason={0}
+  tell="Count the registers on paper first. 25 is what the filter needs, so 25 is what both should have, and there was no room for a difference. At the same level of description, a generator has no overhead. Do not expect 25 from HLS: there the tool decides where the registers go, and it adds some for its interfaces."
+>
+
+```text
+                 LUT  flip-flops   DSP
+by hand           20          25     0
+Amaranth          20          25     0
+```
+
+</GutCheck>
+
+## MATLAB and Simulink
+
+If your algorithm lives in MATLAB and not in NumPy, HDL Coder turns MATLAB functions and Simulink models into Verilog, SystemVerilog or VHDL. It comes with help for the step this course did by hand, from floating point to fixed point. It is a commercial tool, and it needs Fixed-Point Designer and MATLAB Coder next to it. Simulink is where its streaming style feels most natural: you wire blocks that each take a sample per clock, and you see the delays.
+
+The same rules hold. It generates exactly what the model says, and a model that wraps makes hardware that wraps. Course [160](../c160-model-based/index.md) covers it, and [150](../c150-casper/index.md) covers CASPER, which is built on Simulink too and is common in radio astronomy.
+
+## Choose
+
+| | By hand | HLS | Generator | HDL Coder |
+| --- | --- | --- | --- | --- |
+| You write | Every register | C++ and pragmas | Every register, from a program | Blocks or MATLAB |
+| The tool decides | Nothing | Registers, sharing, interfaces | Nothing | Some of the pipelining, if you let it |
+| Good at | Interfaces, timing, odd structures | Long arithmetic, trying out architectures | Many versions of one design | Teams that live in MATLAB |
+| Bugs hide in | Handshakes, pipeline balance | C types, loops that carry a value, interfaces | Same as by hand | Sample times, widths set by default |
+| Cost | Free simulators | Needs Vitis | Free, open source | Commercial |
+| You must still read | Your own RTL | Reports, and generated RTL | Generated RTL | Generated RTL |
+
+The table describes the tools. The list below is opinion: it is how we would lean, and a good engineer can argue with every line of it.
+
+- **The block talks to a converter, a memory or a clock boundary:** by hand.
+- **Forty lines of arithmetic that you will rearrange ten times:** HLS. Changing one pragma beats rewriting a pipeline.
+- **The same filter in 30 sizes:** a generator.
+- **You know C well, HDL hardly at all, and there is a deadline:** HLS for the arithmetic, IP cores around it, and learn to read RTL meanwhile.
+- **You want to be hired as an FPGA engineer:** by hand first. Every other route ends in RTL that somebody has to read, and that somebody is worth more to a team. Do not take our word for it. Open ten job adverts that you would like to answer, and count how many ask for VHDL or SystemVerilog, how many for HLS, and how many for both.
+
+<Quiz
+  id="f8-which-route"
+  title="Which route would you take? (Our opinion, with reasons)"
+  questions={[
+    {
+      prompt: "A team of four DSP engineers, all fluent in MATLAB and none in HDL, needs a modulator whose design will change monthly. They own the licenses. Which route fits best?",
+      choices: [
+        {text: "RTL by hand, because it gives the best control", why: "Control is worth little to people who cannot use it yet, and every monthly change becomes a rewrite."},
+        "HDL Coder from their Simulink model, with one person who learns to read the RTL it makes",
+        {text: "Amaranth, because it is free", why: "They would have to learn Python, hardware design and a small library at once. The license is not their expensive part."},
+      ],
+      answer: 1,
+      explain: "Choose by who will change the design next year. Their reference model is the source of the hardware here, and that removes a whole translation step. One person who can read RTL is the insurance.",
+    },
+    {
+      prompt: "You need to move samples from a 307.2 MHz converter clock to a 250 MHz processing clock without losing any. Which route?",
+      choices: [
+        {text: "HLS, with two functions", why: "An HLS function describes work, not the relation between two clocks."},
+        {text: "A Python script that generates the synchronizers", why: "You would write a generator for one fixed thing that already exists."},
+        "A FIFO core from the vendor, or careful RTL, plus the math: 307.2 million samples per second do not fit one per clock at 250 MHz",
+      ],
+      answer: 2,
+      explain: "A clock crossing is solved, tested and in the catalog. And check the rates before the tool: the slower side needs two samples per clock.",
+    },
+  ]}
+/>
+
+## Lab: one filter, three routes, one test
+
+Fix the C++ version in `work/smooth3.cpp`:
+
+<CodeBlock language="cpp" title="labs/routes/work/smooth3.cpp">{hlsStart}</CodeBlock>
+
+```bash
+make csim         # the eight numbers
+make test         # your C++, then the hand-written and the generated RTL on the module 4 bench
+make resources    # the cell counts, if you have Yosys
+```
+
+The RTL versions run the full test of module 4, gaps and stalls included. The bench never learns where the Verilog came from, and it does not need to. **That is the real answer to the tool question: with a golden model and a good testbench you can change your mind later.**
+
+To change the Amaranth version, install it with `pip install amaranth amaranth-yosys` and run `make amaranth`. The Verilog it writes is committed, so the lab works without it.
+
+<Ask id="f8-ask-rtl-or-hls" />
+
+## Check your work
+
+- [ ] `make csim` prints `0 of 8 outputs wrong`.
+- [ ] `make test` ends with `3 passed`.
+- [ ] You can name one block from your own work for each route, with the reason.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Outputs 4 and 5 are wrong | The memory is lost between calls | `static int8_t d1 = 0;` and the same for `d2` |
+| Only output 4 is wrong, −64 and not −65 | `/ 4` rounds toward zero | `>> 2` |
+| `No module named amaranth` | It is not part of the course environment | `pip install amaranth amaranth-yosys`, or leave the committed file as it is |
+| `make amaranth` changes the file although the Python is the same | You have another release of the generator | Nothing to fix, as long as `make test` passes |
+
+## What to remember
+
+- Look for an IP core first. Hold it to the same golden model as your own code.
+- HLS decides the timing. Generators do not: they are RTL with a better language around it.
+- `static` keeps state in HLS. `/` rounds toward zero, `ap_fixed` rounds down and wraps.
+- C simulation proves arithmetic. Only the RTL can show gaps, intervals and latency.
+- Choose by who will maintain it. Keep the test independent of the route.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1399, <i>Vitis HLS User Guide</i>: <a href="https://docs.amd.com/r/en-US/ug1399-vitis-hls/pragma-HLS-pipeline">pragma HLS pipeline</a> (the interval, and <code>rewind</code>), <a href="https://docs.amd.com/r/en-US/ug1399-vitis-hls/Overview-of-Arbitrary-Precision-Fixed-Point-Data-Types">fixed-point data types</a> (the default modes), <a href="https://docs.amd.com/r/en-US/ug1399-vitis-hls/vitis-v-and-vitis-run-Commands">vitis-run</a> and C/RTL co-simulation. AMD PG149, <i>FIR Compiler</i> (output rounding). AMD's <a href="https://github.com/Xilinx/HLS_arbitrary_Precision_Types">open-source <code>ap_int</code> and <code>ap_fixed</code> headers</a>, used for the table. <a href="https://amaranth-lang.org/docs/amaranth/latest/">Amaranth documentation</a>. <a href="https://www.chisel-lang.org/docs/explanations/motivation">Chisel, Motivation</a>. <a href="https://spinalhdl.github.io/SpinalDoc-RTD/">SpinalHDL documentation</a>. MathWorks, <a href="https://www.mathworks.com/help/hdlcoder/index.html">HDL Coder</a> and its <a href="https://www.mathworks.com/support/requirements/hdl-coder.html">product requirements</a>. Cell counts from Yosys in <code>labs/routes</code>.</>}
+/>

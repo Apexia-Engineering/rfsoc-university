@@ -1,0 +1,316 @@
+---
+title: Debug and gotchas
+sidebar_label: "13. Debug and gotchas"
+sidebar_position: 13
+description: Find the first broken layer between your logic and your program, look at a board that no longer answers over JTAG, make the kernel talk, and know the faults of this course by their fingerprints.
+tools: [python, pytest, vitis, petalinux]
+weight: useful
+matters: On a system with this many layers, the order in which you look decides whether a fault costs an hour or a week, and that order can be learned.
+board_check: pending
+tool_check: pending
+engineer_review: pending
+image: /img/social/c130.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/pl-doctor/app/doctor.py';
+
+By the end of this module you can take a system that does not work, with logic, clocks, a boot chain, a kernel, a driver and a program in it, and find the lowest layer that is broken, without guessing and without changing anything first.
+
+**You need:** modules 7 to 12. The lab runs on made-up boards. For the JTAG part: a board with its USB cable in, and Vitis.
+
+## Go up, not around
+
+Each layer of this system stands on the one below. So a fault in a low layer shows up in all the layers above it, in costume. A dead clock chip looks like a driver that times out, which looks like a web page that says *no data*.
+
+People start where they see the fault, at the top, and look around there. It is faster to start at the bottom. Ask each layer one question that it can answer by itself:
+
+| Layer | The question | Ask it with |
+| --- | --- | --- |
+| 1. Power and boot | Which image is running? | the FSBL's banner, `multiboot`, `uname -v` |
+| 2. Clocks | Does each chip answer, and is it locked? | `systemctl status rf-up` |
+| 3. PL | Is a bitstream loaded? Is it mine? | `cat /sys/class/fpga_manager/fpga0/state`, and a version register |
+| 4. Device tree | Is the node there, and switched on? | `/proc/device-tree` |
+| 5. Driver | Does a driver have the device? | `ls -l /sys/bus/platform/devices/*/driver` |
+| 6. Interrupt | Is it the right number, and does it count? | `/proc/interrupts`, twice |
+| 7. Data | Is it new, and is it mine? | a counter or a test pattern from the PL |
+| 8. Program | What does it think is going on? | its log |
+| 9. Network | Did it arrive? | the receiver's count of lost packets |
+
+None of these questions changes anything. That is the second rule: **look before you touch.** A restart removes the evidence, and a restart that helps teaches you nothing.
+
+<Parsons
+  id="c130-layer-order"
+  title="Where do you start?"
+  prompt="The web page says no data. Put your first looks in the order that finds the cause fastest. One does not belong."
+  lines={[
+    "systemctl status rf-up: are the clocks up?",
+    "cat /sys/class/fpga_manager/fpga0/state",
+    "is the block's node in /proc/device-tree, and does its device have a driver?",
+    "cat /proc/interrupts, twice, a second apart",
+    "curl localhost:8080/api/health: what does the server say?",
+  ]}
+  distractors={[{text: "reboot, and see whether it goes away", why: "Keep it for the end. If it helps, you have lost the evidence, and the fault will be back next week at a customer's."}]}
+/>
+
+## The lab: write the doctor
+
+`labs/pl-doctor` turns layers 3 to 6 into a program. It reads only files that Linux keeps anyway, and it never touches the block, so it cannot hang. You write the one function that matters, the order of the questions:
+
+<CodeBlock language="python" title="labs/pl-doctor/app/doctor.py">{starter}</CodeBlock>
+
+```bash
+cd courses/c130-vitis-linux/labs/pl-doctor
+make test
+```
+
+The tests give it two healthy boards, thirteen with one fault each, and one with three. With three, only the lowest counts. On a real board you run it as root:
+
+```bash
+python3 pl_doctor.py 0xA0000000 0x10000 "pl_ps_irq0[0]" uio_pdrv_genirq
+```
+
+```text
+interrupt: listens to GIC 153, and the block drives 121. The device tree wants the GIC's number minus 32.
+```
+
+<GutCheck
+  id="c130-gut-three-faults"
+  title="Three problems at once"
+  call="check"
+  callWhy={{
+    believe: "All three are true. But is it likely that three things broke in the same night?",
+    wrong: "Nothing in the list is wrong. It is a list of effects, and it has a cause.",
+  }}
+  reasons={[
+    "The bitstream is not loaded, and the other two follow from that: start with the lowest layer and the rest may vanish",
+    {text: "Three faults need three people", why: "First find out whether there are three. One dead layer explains everything above it."},
+    {text: "The time-out is the most serious, because it is what the user sees", why: "It is the highest layer, so it is the last place to look for a cause."},
+  ]}
+  reason={0}
+  tell="When a list of faults gets long, I get hopeful. Independent faults are rare, and one fault low down makes a long list. I repair the lowest and make the list again before I even read the others. A tool that reports everything it finds should at least sort it by layer."
+>
+
+The night build's report:
+
+```text
+spectrumd        FAIL   no spectrum in 10 s
+/proc/interrupts FAIL   no interrupt from spectrum in 60 s
+fpga0/state      FAIL   unknown
+```
+
+An example for this page.
+
+</GutCheck>
+
+## When the board does not answer any more
+
+A read from logic that has no clock can stop a processor core for good. The serial console freezes, the network is dead, and no log tells you anything, because the program that writes the log is waiting too. <Term>JTAG</Term> still works. It reaches the chip through its own door.
+
+`xsdb`, which comes with Vitis, connects and lists what it finds:
+
+```tcl
+connect
+targets                                  ;# the four A53, the two R5F, the PMU, the PSU, the PL
+targets -set -filter {name =~ "Cortex-A53 #0"}
+stop                                     ;# can this core still be stopped?
+rrd pc                                   ;# where is it?
+bt                                       ;# how did it get there?
+```
+
+Three answers, and each one is a finding:
+
+- **It stops, and `pc` is in your program or the kernel.** It was running. Look at the code there: a loop that waits for something.
+- **It will not stop.** The core is in the middle of an access that nobody answers. You have a bus problem, not a software problem. The last address your program used is the one to look at.
+- **`targets` shows no processor at all.** Power, or the boot mode, or the cable.
+
+Then read memory without the help of the stuck core, through the PSU target:
+
+```tcl
+targets -set -filter {name =~ "PSU"}
+mrd -force 0xFFCA3010                    ;# PCAP status: bit 3 is DONE
+mrd -force 0xFFD80528                    ;# CSU_BR_ERROR (module 11)
+```
+
+Do not read the PL's addresses this way while you suspect the PL. The debugger's read can hang just like the program's.<FieldNote>Give every design of yours a version register that runs on the processor's own clock, such as pl_clk0, and not on the clock of the converters. With it you can always ask two questions apart: is my logic loaded, and is the sample clock running. If both are behind one dead clock, the board can only tell you that it is dead.</FieldNote>
+
+## Make the kernel talk
+
+Most drivers know much more than they print. You can switch on their debug messages one file at a time, while the system runs:
+
+```bash
+mount -t debugfs none /sys/kernel/debug           # if it is not there already
+echo 'file xilinx_dma.c +p' > /sys/kernel/debug/dynamic_debug/control
+echo 'file dd.c +p'         > /sys/kernel/debug/dynamic_debug/control
+dmesg -w
+```
+
+`dd.c` is the kernel's own matchmaker between devices and drivers. With its messages on, you see which driver was tried for which device. The kernel needs `CONFIG_DYNAMIC_DEBUG` for this, and AMD's default configuration leaves it out, so add it to the kernel you develop with.
+
+Two more files answer the question *why has this driver not started*:
+
+```bash
+cat /sys/kernel/debug/devices_deferred
+```
+
+```text
+ff010000.serial
+fd0e0000.pcie	platform: supplier fd400000.phy not ready
+```
+
+That is a capture from the model board of module 8. The second device waits for a third one, and says which. The first gives no reason at all, which happens too.
+
+The other is the kernel's log itself, when something went badly wrong. Read an <Term>oops</Term> from the top: the first line says what happened, `pc :` says in which function, and the call trace says how it got there. Everything below the first oops may be a consequence of it. Only the first one counts.
+
+<Quiz
+  id="c130-debug-tools"
+  title="Which tool?"
+  questions={[
+    {
+      prompt: "The serial console stops in the middle of a line when your program reads its first register. Nothing answers, not even the network. What do you use?",
+      choices: [
+        {text: "`dmesg`", why: "You would have to type it into a console that no longer answers."},
+        "`xsdb` over JTAG: try to stop the cores, and see which one cannot be stopped",
+        {text: "The ILA on the AXI bus, straight away", why: "A good second step, once you know which address was read. First find out whether a core is stuck at all."},
+      ],
+      answer: 1,
+      explain: "A core that waits for an answer from the bus cannot be helped by software. JTAG can at least tell you that this is what happened.",
+    },
+    {
+      prompt: "The DMA driver has started, and your transfers never finish. You want to see what the driver does, without rebuilding the kernel. What do you use?",
+      choices: [
+        "Dynamic debug for `xilinx_dma.c`, and the DMA's line in `/proc/interrupts`",
+        {text: "`printk` in the driver, and a new kernel", why: "That works, and it takes an hour. The messages are already in the driver."},
+        {text: "`strace` on your program", why: "It shows which system call waits. You know that already. It does not show what happens behind it."},
+      ],
+      answer: 0,
+      explain: "First the cheap look: does the interrupt count go up? Then let the driver tell you what it believes.",
+    },
+  ]}
+/>
+
+## The register window, and who may touch it
+
+AMD's default kernel lets root map any address through `/dev/mem`, and `devmem` is a handy tool: `devmem 0xA0000000 32` reads the core's ID. Other kernels are stricter. They refuse memory that Linux uses, and they refuse a window that a driver has claimed. So if `devmem` says *Operation not permitted* on an address that your driver owns, nothing is broken.
+
+And a word about that tool: it shows what a register says *now*. Some registers change when you read them. The status register of a timer, a FIFO's data register: one curious look with `devmem` takes the event away from your driver.
+
+<GutCheck
+  id="c130-gut-heisenbug"
+  title="It works when I watch"
+  call="check"
+  callWhy={{
+    believe: "It is not solved. It was made slower, and the fault needs speed.",
+    wrong: "He did see it work. The explanation is what is missing.",
+  }}
+  reasons={[
+    "The print keeps the processor busy for a while, and that pause hides a race: without it, the first look at done comes before the start has lowered it",
+    {text: "xil_printf flushes the cache", why: "It may push some lines out by accident. It is nothing to build on, and registers are not cached."},
+    {text: "The compiler optimizes differently with the print in place", why: "It can, and then a missing volatile is the fault. Worth a look, but the time is the more common reason."},
+  ]}
+  reason={0}
+  tell="A print is a delay with a side effect, and nobody knows how long the delay is. On bare metal the characters go into a buffer of 64 in the serial port. While there is room, a line costs microseconds. Once the buffer is full, each character waits 87 µs for the wire. So the same line can cost microseconds or milliseconds, depending on what was printed before it. Such a repair stops working when the code moves. So if a print repairs something, I have learned that the fault is about time, and I go and look for two things that happen in an order I assumed. I never leave the print in."
+>
+
+A colleague's message: *"Strange: with the debug line in it, every spectrum is right. Without it, I sometimes get the last one again. I left it in for now, so it is solved."*
+
+```c
+start_run(&core);
+xil_printf("started run %u, averages %u\r\n", n, 1u << k);
+while (!(read_status(&core) & DONE)) { }
+copy_result(&core);
+```
+
+A bare-metal program. An example for this page.
+
+</GutCheck>
+
+<Limits id="c130-uart-line" />
+
+## The faults of this course, by fingerprint
+
+Learn to recognize these. Each row is a fault that somebody will show you one day:
+
+| What you see | What it nearly always is | Module |
+| --- | --- | --- |
+| A driver starts, and its interrupt never comes | GIC number in the device tree: off by 32 | 8 |
+| A device without a driver, and no message | `compatible` does not match, or `of_id` is missing | 8, 9 |
+| The ID is right, and the data is all wrong or cannot be mapped | `reg` is too small | 8 |
+| The system freezes when a driver loads | empty PL, or a block without a clock | 8 |
+| Results are one run behind | the interrupt was switched on before the start, or a cached buffer | 4, 9 |
+| A run is faster than its samples | an old result | 9 |
+| The count of interrupts is far too high | the cause is not cleared | 5, 9 |
+| One core at 100%, and data at about 10 MB/s | uncached memory, read byte by byte | 9 |
+| Long runs of lost packets | the receiver was away | 10 |
+| Rates above 120 MB/s on a gigabit port | measured at the sender | 10 |
+| Time goes backwards | the wall clock was set | 10 |
+| A new BOOT.BIN is ignored after `reboot` | the chip is on its golden image | 11 |
+| State 6 on a tile | no clock. The clock chips were not programmed | 6, 7 |
+| Status reads all ones | nobody is there | 7 |
+| It fails on one start in twenty | a missing wait in the clock set-up | 7 |
+| It works after `reboot` and not after power-on | something kept its settings over the reboot | 7, 11 |
+
+<GutCheck
+  id="c130-gut-clean-doctor"
+  title="Every layer is fine"
+  call="believe"
+  callWhy={{
+    check: "The doctor has done its checks. What is left is a question that no file in Linux can answer.",
+    wrong: "Nothing contradicts it. A noise floor is what a healthy analyzer shows when nothing is connected.",
+  }}
+  reasons={[
+    {text: "The doctor must have a fault, because there is no signal", why: "It says nothing about signals. It says that the layers between the PL and the program are in order."},
+    "Every layer up to the program works, the floor has its usual level, and the strongest bin jumps about as noise does. So the cause is in front of the ADC",
+    {text: "The NCO is wrong, because the tone is missing", why: "Possible, and then it would be a setting and not a fault in a layer. First look whether a cable is connected."},
+  ]}
+  reason={1}
+  tell="A healthy floor is good news. A level that I know from a good day, and a peak that is somewhere else each time, mean that converter, filter, FFT and software are all at work. Dead systems show zeros, or a floor that is too perfect. So I walk along the cable from the SMA, and in most cases I do not have to walk far."
+>
+
+A user reports *no signal*. The doctor, and the client, say this:
+
+```text
+ok: every layer that Linux can see is fine. Read the ID register next
+seq 108 (+108), 256 averages: peak 1104.825 MHz, -102.36 dBFS, STATUS 0010, simulated
+seq 109 (+1), 256 averages: peak 1234.500 MHz, -102.43 dBFS, STATUS 0010, simulated
+seq 110 (+1), 256 averages: peak 1247.925 MHz, -102.39 dBFS, STATUS 0010, simulated
+```
+
+From the labs: the doctor on a healthy made-up board, and the simulated analyzer with nothing connected. On a board the level will be another one. Learn yours.
+
+</GutCheck>
+
+<Ask id="c130-ask-debug-order" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/pl-doctor`.
+- [ ] You can name the nine layers and one question for each.
+- [ ] You have a version register in your design, on a clock that does not depend on the RF clocks.
+- [ ] On a board: you have stopped a running core with `xsdb`, looked at its `pc`, and let it go on with `con`.
+- [ ] You have a saved log of a healthy start, to compare with the next one that is not.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `xsdb` finds no targets | No cable, no power, or another program holds the JTAG link | Close Vivado's hardware manager |
+| Linux crashes when you `stop` a core for a while | Timers ran on, and a watchdog or a network peer lost patience | Keep it short, or expect it |
+| `dynamic_debug/control` does not exist | The kernel was built without `CONFIG_DYNAMIC_DEBUG` | Switch it on in your kernel configuration |
+| `/sys/class/fpga_manager` is empty | No FPGA manager driver in this kernel | `CONFIG_FPGA_MGR_ZYNQMP_FPGA` |
+| The doctor says `interrupt: no line` while nothing is running | Some drivers ask for the interrupt only when the device is opened | Start your program first |
+
+## What to remember
+
+- Start at the lowest layer. One dead layer makes a long list above it.
+- Look first, touch later, and restart last.
+- A core that cannot be stopped is waiting for the bus.
+- A print that repairs a fault has told you that it is about time.
+- A healthy noise floor is a finding: everything behind the SMA works.
+
+That is the end of the course. You have taken a bitstream to an instrument that starts by itself, and you know what each layer says when it is unwell. Course [201](../c201-multi-tile-sync/index.md) aligns its channels, [220](../c220-multi-board-sync/index.md) gives its samples the right time, and [230](../c230-wideband-datapaths/index.md) makes it eight times as wide.
+
+<Sources
+  from={{}}
+  note={<>The kernel's documentation: <a href="https://docs.kernel.org/admin-guide/dynamic-debug-howto.html">dynamic debug</a>, <a href="https://docs.kernel.org/admin-guide/bug-hunting.html">bug hunting</a>, <a href="https://docs.kernel.org/driver-api/driver-model/binding.html">driver binding</a> and the <a href="https://docs.kernel.org/driver-api/fpga/fpga-mgr.html">FPGA manager</a>. AMD's <code>zynqmp-fpga.c</code> and <code>xilinx_defconfig</code> in <a href="https://github.com/Xilinx/linux-xlnx">linux-xlnx</a>. AMD UG1725, <i>Software Debugger Reference Guide</i>, for the XSDB commands. The FSBL's <code>xfsbl_hw.h</code> for the PCAP status register, and the serial port driver's <code>xuartps_hw.c</code> for what a print waits for, both in <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a>. The list of waiting devices is a capture from QEMU: <code>labs/uio/qemu/storm.txt</code>.</>}
+/>

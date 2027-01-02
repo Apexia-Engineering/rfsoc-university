@@ -5,31 +5,63 @@ sidebar_position: 4
 description: Concurrent signal assignment, conditional assignment with when and else, selected assignment with with and select, and why the order of statements does not matter.
 tools: [ghdl]
 image: /img/social/f2.png
+weight: core
+matters: "Habits from software break here first. Once you read `<=` as a wire and not as a step, most strange waveforms explain themselves."
+engineer_review: pending
 ---
 
 import CodeBlock from '@theme/CodeBlock';
 import selectVhd from '!!raw-loader!./labs/mux4/rtl/mux4_select.vhd';
+import evDrivers from '!!raw-loader!./labs/gut-checks/expected/four-drivers.txt';
+import evSameTime from '!!raw-loader!./labs/gut-checks/expected/same-time.txt';
 
-Module 1 promised that the statements in an architecture all run at once. This module makes that concrete. You will write the same multiplexer three ways, and see why VHDL needs three kinds of assignment to describe what a schematic shows with wires.
+Module 1 promised that the statements in an architecture all run at once. This module makes that concrete. You will write the same <Term>multiplexer</Term> three ways, and see why VHDL needs three kinds of assignment to describe what a schematic shows with wires.
 
 **You need:** module 3, and the virtual environment active.
 
 ## Concurrent statements
 
-Inside an architecture, between `begin` and `end`, every statement is **concurrent**: it describes a piece of hardware that is always working. Change an input and every statement that reads it responds, at once, as gates do.
+Inside an architecture, between `begin` and `end`, every statement is **<Term>concurrent</Term>**: it describes a piece of hardware that is always working. Change an input and every statement that reads it responds, at once, as gates do.
 
 ```vhdl
 carry <= a and b;
 sum   <= a xor b;
 ```
 
-These two lines are a half adder: an AND gate and an XOR gate side by side. Swap them and nothing changes, because there is no "first". The simulator gets the same effect by a trick: whenever a signal changes, it re-evaluates every statement that reads that signal, and repeats until nothing changes any more.
+These two lines are a half adder: an AND gate and an XOR gate side by side. Swap them and nothing changes, because there is no "first". The simulator gets the same effect by a trick: whenever a signal changes, it re-evaluates every statement that reads that signal, and repeats until nothing changes any more. Each round is called a <Term>delta cycle</Term>, and it takes no simulated time at all. <FieldNote>Some circuits never settle. `a <= not a;` is a loop of logic with no register in it. Once `a` is a 0 or a 1, GHDL goes round it 5,000 times and gives up: `simulation stopped @0ms by --stop-delta=5000`. It still ends with exit status 0, so read the message.</FieldNote>
+
+<GutCheck
+  id="f2-gut-same-time"
+  title="Two changes at once"
+  ask="A 2-to-1 multiplexer made of gates. Both inputs are 1 from 10 ns on, and at 20 ns `sel` goes from 1 to 0. A monitor prints every change of `y`. Do you trust this circuit?"
+  call="believe"
+  callWhy={{
+    check: "You can settle it from these lines. What is the last value of `y` at 20 ns, and what should it be?",
+    wrong: "With both inputs at 1, `y` should end at 1, and it does. What can you say about the time of the two changes?",
+  }}
+  reasons={[
+    "Both changes carry the same time, so the simulator needed two rounds to settle, and the last value is right",
+    {text: "The monitor printed the same change twice", why: "These are two changes: first to 0, then back to 1."},
+    {text: "`y` should not move at all, so the design has a bug", why: "Look at the code. When `sel` falls, one AND gate switches off at once, and the other can only switch on after `nsel` has changed."},
+  ]}
+  reason={0}
+  tell="Two events with one time stamp are delta cycles. In the first round `sel` switches one AND gate off. In the next, `nsel` switches the other one on. Only the last value at a given time counts, and it is right. Separate gates in hardware would show the same gap as a glitch well under a nanosecond long, and module 11 explains why registers make it harmless. Do worry if the signal is a clock: a process that waits for an edge will see this one."
+>
+
+```vhdl
+nsel <= not sel;
+y    <= (a and sel) or (b and nsel);
+```
+
+<CodeBlock language="text">{evSameTime}</CodeBlock>
+
+</GutCheck>
 
 ## The signal assignment operator
 
 `<=` reads as "is driven by". `sum <= a xor b;` connects the output of an XOR gate to the wire `sum`. Three consequences:
 
-- **A signal has one driver.** Two concurrent statements that both assign `sum` describe two gate outputs shorted together. Where they disagree, the simulator shows `'X'`, and Vivado reports a multi-driven net, which stops implementation.
+- **A signal has one <Term id="signal-driver">driver</Term>.** Two concurrent statements that both assign `sum` describe two gate outputs shorted together. Where they disagree, the simulator shows `'X'`, and Vivado reports a multi-driven net, which stops implementation.
 - **Assignments do not happen in order.** `x <= y; y <= x;` is not a swap. It is two wires crossing.
 - **There is no `=` for assignment.** `=` compares; `<=` assigns, and also means "less than or equal" inside an expression. The context decides which.
 
@@ -42,7 +74,36 @@ y <= d(0) when sel = "00" else
      d(3);
 ```
 
-Conditions are tested top to bottom and the first true one wins. That ordering is real hardware: a chain of 2-to-1 multiplexers, the first condition nearest the output. Use `when ... else` when you want priority, for example an interrupt that beats a normal request. The final `else` covers everything left, so the output is always driven.
+Conditions are tested top to bottom and the first true one wins. That ordering is real hardware: a chain of 2-to-1 multiplexers, the first condition nearest the output. Use `when ... else` when you want priority, for example an <Term>interrupt</Term> that beats a normal request. The final `else` covers everything left, so the output is always driven.
+
+<GutCheck
+  id="f2-gut-four-drivers"
+  title="Four short lines"
+  ask="Somebody split the multiplexer into four lines, one for each input. Would you accept this output?"
+  call="wrong"
+  callWhy={{
+    believe: "Five of the eight rows are right. What do the other three have in common?",
+    check: "No need to run anything. Compare the rows that show X with the value of the selected bit of `d`.",
+  }}
+  reasons={[
+    {text: "`sel` is not defined at those moments", why: "The table shows `sel`, and it is a clean pair of 0s and 1s in every row."},
+    {text: "The multiplexer was never reset", why: "There is no register here to reset. And a value that was never set shows as U, not X, and it does not come and go."},
+    "`y` is X exactly when the selected bit is 1, because the other three lines are driving 0 at the same time",
+  ]}
+  reason={2}
+  tell="An X that comes and goes with the data means two drivers. Each of these lines drives `y` all the time, and three of them always say 0. When the selected bit is 0 they all agree, so the wire looks healthy, and a test with mostly zeros could pass. Search the file for every line that assigns the signal. There must be one. Here the cure is a single conditional assignment with three `else`s, like the one above."
+>
+
+```vhdl
+y <= d(0) when sel = "00" else '0';
+y <= d(1) when sel = "01" else '0';
+y <= d(2) when sel = "10" else '0';
+y <= d(3) when sel = "11" else '0';
+```
+
+<CodeBlock language="text">{evDrivers}</CodeBlock>
+
+</GutCheck>
 
 ## Selected assignment: with and select
 
@@ -122,7 +183,11 @@ cd ~/rfsoc-university/courses/f2-vhdl/labs/mux4
 make test
 ```
 
-One test runs on all three designs: 16 data words times 4 selects. When all three pass, you have proved three different descriptions build the same function. Synthesis would likely turn all three into the same lookup table.
+One test runs on all three designs: 16 data words times 4 selects. When all three pass, you have proved three different descriptions build the same function. Synthesis would likely turn all three into the same <Term id="lut">lookup table</Term>. Yosys, a free synthesis tool, does: it reports one LUT for each version.
+
+<Limits id="f2-mux4-luts" />
+
+<Ask id="f2-ask-multiple-drivers" />
 
 ## What to remember
 

@@ -6,6 +6,12 @@ description: Map every RF port of the RFSoC 4x2 to its converter tile and to the
 image: /img/social/c101.png
 tools: [pynq]
 board_check: pending
+weight: useful
+matters: "Nobody interviews you on this board's connectors, but every measurement you make depends on knowing which one you are looking at. Predict the map, then prove it: that habit carries to any board."
+engineer_review: pending
+rfsoc_book:
+  chapters: [3]
+  note: "The chip behind the connectors."
 ---
 
 By the end of this module you can name every connector on the RFSoC 4x2's RF edge, say which converter tile inside the chip it reaches, match it to the channel numbers the base overlay uses, and read the board's power rails from Python. Every later module points at ports and channels by these names, so this map is worth getting right once.
@@ -14,11 +20,11 @@ By the end of this module you can name every connector on the RFSoC 4x2's RF edg
 
 ## The chip and what the board brings out
 
-The board is built on the **Zynq UltraScale+ RFSoC XCZU48DR-1FFVG1517E**, a Gen 3 RFSoC. Inside are three things that matter to this course:
+The board is built on the **Zynq UltraScale+ <Term>RFSoC</Term> XCZU48DR-2FFVG1517E**, a Gen 3 RFSoC. The 2 after the dash is the <Term>speed grade</Term>: Real Digital's schematic (marked Prototype) and one PYNQ page say 1 instead, so if you meet a 1, read the marking on the chip's package.<FieldNote>It is worth a look if you plan to run anything near its limit. AMD's data sheet allows the DACs 9.85 GSPS in grade 2 and 8.92 in grade 1, and the logic is slower in grade 1 as well. Nothing in this course goes above 4.9152 GSPS, so 101 is the same on both.</FieldNote> Inside are three things that matter to this course:
 
-- a **processing system (PS)**: four Arm Cortex-A53 cores running Linux and PYNQ;
-- **programmable logic (PL)**: the FPGA fabric, where overlays live;
-- **RF data converters**: 8 RF-ADCs (14-bit, up to 5 GSPS) and 8 RF-DACs (14-bit, up to 9.85 GSPS), grouped into **tiles** of two converters each.
+- a **<Term>processing system</Term> (PS)**: four Arm Cortex-A53 cores running Linux and PYNQ;
+- **<Term>programmable logic</Term> (PL)**: the FPGA fabric, where overlays live;
+- **RF data converters**: 8 RF-ADCs (14-bit, up to 5 GSPS) and 8 RF-DACs (14-bit, up to 9.85 GSPS), grouped into **<Term>tiles</Term>** of two converters each.
 
 The 4x2 wires **4 RF-ADCs and 2 RF-DACs** to SMA connectors. The rest stay unused inside the chip. Everything else on the board hangs off either the PS or the PL:
 
@@ -47,7 +53,7 @@ Nine SMA connectors carry RF and clocks:
 | SYNC IN | sync input for multi-board work | into the board's clock circuit |
 | PPS | pulse-per-second input | to the PL, through a comparator |
 
-Each tile holds two converters, but only one DAC in each of tiles 228 and 230 is wired to an SMA. Every RF port goes through a MACOM MABA-011118 balun, rated for 10 MHz to 10 GHz, which turns the single-ended 50 Ω SMA into the differential pair the converter needs.
+Each tile holds two converters, but only one DAC in each of tiles 228 and 230 is wired to an SMA. Every RF port goes through a MACOM MABA-011118 <Term>balun</Term>, rated for 10 MHz to 10 GHz, which turns the single-ended 50 Ω SMA into the <Term>differential pair</Term> the converter needs.
 
 Tile numbers come from the chip's own naming: RF-ADC tiles are 224 to 227 and RF-DAC tiles 228 to 231, the numbers you see in Vivado and in PYNQ's drivers.
 
@@ -62,18 +68,20 @@ base.radio.transmitter.get_channel_description()
 base.radio.receiver.get_channel_description()
 ```
 
-The overlay builds these lists from its hardware, so with the base overlay you should see:
+The overlay builds these lists from its hardware, so with the base overlay you should see the first three columns below. The last one comes from the pin table in Real Digital's manual, which says which converter input each SMA is wired to:
 
-| Overlay channel | Tile | Block |
-| --- | --- | --- |
-| transmitter 0 | 228 | 0 |
-| transmitter 1 | 230 | 0 |
-| receiver 0 | 224 | 0 |
-| receiver 1 | 224 | 1 |
-| receiver 2 | 226 | 0 |
-| receiver 3 | 226 | 1 |
+| Overlay channel | Tile | Block | SMA |
+| --- | --- | --- | --- |
+| transmitter 0 | 228 | 0 | **DAC_B** |
+| transmitter 1 | 230 | 0 | **DAC_A** |
+| receiver 0 | 224 | 0 | **ADC_D** |
+| receiver 1 | 224 | 1 | **ADC_C** |
+| receiver 2 | 226 | 0 | **ADC_B** |
+| receiver 3 | 226 | 1 | **ADC_A** |
 
-Put the two tables together and the transmitters are settled: **transmitter 0 is DAC_B** (tile 228) and **transmitter 1 is DAC_A** (tile 230). Receivers 2 and 3 are ADC_A and ADC_B, and receivers 0 and 1 are ADC_C and ADC_D, but which of each pair is which comes down to how the board routes each tile's two blocks. Find out the reliable way: by experiment.
+So **transmitter 0 is DAC_B** and **transmitter 1 is DAC_A**, and the receivers run backwards: channel 3 is ADC_A and channel 0 is ADC_D.<FieldNote>One more thing about ADC_D. AMD's multi-tile sync notebook for this board multiplies that channel by −1 before it compares it with the others. Its comment says that the polarity is swapped on this board. A level or a spectrum never shows this. A phase comparison between channels shows it as 180 degrees.</FieldNote> The numbers follow the chip's order and the letters follow the board's edge, and nobody promised that they would agree.
+
+That is what the documents say. Before you build on it, confirm it by experiment.
 
 <Quiz
   id="c101-which-port"
@@ -97,30 +105,32 @@ Put the two tables together and the transmitters are settled: **transmitter 0 is
         {text: "DAC_A or DAC_B", why: "The DACs are outputs. A receiver channel reads an RF-ADC."},
       ],
       answer: 1,
-      explain: "Receiver channel 0 is tile 224, block 0, and tile 224 serves ADC_C and ADC_D.",
+      explain: "Receiver channel 0 is tile 224, block 0, and tile 224 serves ADC_C and ADC_D. The pin table narrows it down to ADC_D.",
     },
   ]}
 />
 
-## Map the ADC blocks yourself
+## Confirm the map
 
-Your loopback from S4 already answers the open question. Rerun the smoke test:
+Your loopback from S4 already tests half of it. Write down what you expect first: DAC_B goes to ADC_B, so transmitter 0 should be heard on receiver 2, and DAC_A goes to ADC_A, so transmitter 1 should be heard on receiver 3. Then rerun the smoke test:
 
 ```bash
 cd /home/xilinx/jupyter_notebooks/rfsoc-university/courses/s4-pynq-bringup/labs/smoke-test
 python3 smoke_test.py --board
 ```
 
-Its last line names the pairs, such as `DAC 0 -> ADC 3`. Transmitter 0 is DAC_B, and your cable runs from DAC_B to ADC_B, so the receiver channel on that line **is** ADC_B. Do the same for DAC 1 and ADC_A. Then shut the board down, move the DAC_B cable's far end from ADC_B to ADC_C, boot, and run it again: the new pair names ADC_C, and ADC_D is the one channel left.
+Its last line names the pairs, and it should read `DAC 0 -> ADC 2, DAC 1 -> ADC 3`. Now the other half. Shut the board down, move the DAC_B cable's far end from ADC_B to ADC_C, and say what you expect before you boot and run it again: `DAC 0 -> ADC 1`. ADC_D is then the one channel left.
 
-Write the finished map on a label and keep it with the board. Put the cable back on ADC_B when you are done; later modules assume the S4 loopback.
+| SMA | Tile | Receiver channel, from the documents | Receiver channel, from your run |
+| --- | --- | --- | --- |
+| ADC_A | 226 | 3 | |
+| ADC_B | 226 | 2 | |
+| ADC_C | 224 | 1 | |
+| ADC_D | 224 | 0 | |
 
-| SMA | Tile | Receiver channel (from your run) |
-| --- | --- | --- |
-| ADC_A | 226 | |
-| ADC_B | 226 | |
-| ADC_C | 224 | |
-| ADC_D | 224 | |
+If your run disagrees with the documents, check both ends of each cable, run it once more, and then believe the run. Please [tell us](https://github.com/Apexia-Engineering/rfsoc-university/issues/new) as well. Write the finished map on a label and keep it with the board. Put the cable back on ADC_B when you are done; later modules assume the S4 loopback.
+
+<Ask id="c101-ask-port-map" />
 
 ## Read the power rails
 
@@ -133,7 +143,7 @@ for name in ['VADC_AVCC', 'VADC_AVCCAUX', 'VDAC_AVCC', 'VDAC_AVCCAUX', 'VDAC_AVT
     print(f"{name:14} {rails[name].voltage.value:6.3f} V")
 ```
 
-The image's self-test checks these same rails against these limits:
+The ones that feed the converters come from <Term id="ldo">LDOs</Term>, for quiet. The image's self-test checks these same rails against these limits:
 
 | Rail | What it feeds | Self-test range |
 | --- | --- | --- |
@@ -143,28 +153,59 @@ The image's self-test checks these same rails against these limits:
 | VDAC_AVCCAUX | RF-DAC auxiliary | 1.62 to 1.98 V |
 | VDAC_AVTT | RF-DAC output termination | 2.25 to 2.75 V |
 
-VDAC_AVTT deserves a second look. The RF-DAC has two output modes, and the data sheet ties them to this rail: **2.5 V gives the 20 mA mode** and 3.0 V the 32 mA mode, which can drive a few dB more power. Your reading tells you which mode your DACs are in. [Module 2](./02-rf-safety.mdx) uses that.
+These limits are wide.<FieldNote>The self-test asks whether a supply is there, give or take 10%. The data sheet asks for 3%, and it calls 1.000 V the absolute maximum for VADC_AVCC. So 1.01 V would pass the self-test and be too high for the chip. Know which question a check is asking before you rely on its answer.</FieldNote> Judge your own readings by the chip's data sheet instead:
+
+<Limits id="c101-adc-rail" />
+
+<GutCheck
+  id="c101-gut-rails-high"
+  title="Every supply is high"
+  ask="These are real readings, stored in AMD's own power monitor notebook for this board. Would you put a signal into it?"
+  call="believe"
+  callWhy={{check: "You can check it from here. Work out 3% above each nominal value and compare.", wrong: "High compared with what? The chip does not care about the nominal value. It cares about the limits."}}
+  reasons={[
+    "Each reading is above nominal but inside the data sheet's 3%",
+    {text: "All of them are high by about the same amount, so the monitor chips must be off and the real voltages are nominal", why: "The monitors are good to about 0.5%, which cannot explain 2 or 3%. The voltages really are a little high."},
+    {text: "The self-test passes all of them", why: "It does, but it would also pass values the data sheet forbids. It is the data sheet that makes these acceptable."},
+  ]}
+  reason={0}
+  tell="Compare with the limit, not with the nominal value. The limits are 0.953, 1.854 and 2.575 V, so everything fits, though VADC_AVCC has 1 mV to spare. That is worth a note and another look when the board is warm. Supplies are often set a little high on purpose, because some voltage is lost in the copper on the way to the chip."
+>
+
+| Rail | Nominal | Reading |
+| --- | --- | --- |
+| VADC_AVCC | 0.925 V | 0.952 V |
+| VADC_AVCCAUX | 1.800 V | 1.824 V |
+| VDAC_AVCC | 0.925 V | 0.948 V |
+| VDAC_AVCCAUX | 1.800 V | 1.832 V |
+| VDAC_AVTT | 2.500 V | 2.540 V |
+
+</GutCheck>
+
+VDAC_AVTT deserves a second look. The RF-DAC's output current is a setting, and this rail is its supply. The two belong together: **2.5 V with 20 mA, 3.0 V with 32 mA**, which drives about 4 dB more power. AMD warns against 3.0 V with 20 mA, because it can exceed the chip's maximum ratings. So your reading tells you which current your DACs should be set to. [Module 2](./02-rf-safety.mdx) reads the setting itself, and the two must agree.
 
 <NumericAnswer
   id="c101-avtt-mode"
   title="Which DAC mode?"
-  prompt="`rails['VDAC_AVTT'].voltage.value` reads 2.497. Which output mode is the RF-DAC in? Answer with its full-scale current in mA."
+  prompt="`rails['VDAC_AVTT'].voltage.value` reads 2.496. Which output mode belongs with this supply? Answer with its full-scale current in mA."
   answer={20}
   tolerance={0.1}
   unit="mA"
   traps={[
     {value: 32, why: "The 32 mA mode needs DAC_AVTT at 3.0 V. This rail is at 2.5 V."},
   ]}
-  explain="2.5 V on DAC_AVTT is the 20 mA mode. The data sheet's DAC output power figures are quoted separately for the two modes, so this tells you which column applies to your board."
+  explain="2.5 V on DAC_AVTT goes with the 20 mA mode. For this chip the data sheet gives +6.5 dBm at its largest current, 40.5 mA. Power goes with the square of the current, so at 20 mA it is 20 log10(20 / 40.5) = 6.1 dB less: about +0.4 dBm."
 />
+
+<Limits id="c101-dac-avtt" />
 
 The PMBus notebook in the base overlay's board folder (`rfsoc4x2_pmbus.ipynb`) goes further: it records a rail's power over time while the CPU works, as a plot.
 
 ## Check your work
 
 - [ ] You can name the tile behind every RF SMA without looking.
-- [ ] Your map of receiver channels to ADC_A to ADC_D comes from your own smoke-test runs.
-- [ ] You know your RF-DACs' output mode from VDAC_AVTT.
+- [ ] Your own smoke-test runs have confirmed which receiver channel is ADC_A, ADC_B, ADC_C and ADC_D.
+- [ ] You know which output current belongs with your VDAC_AVTT reading.
 
 ## If it does not work
 
@@ -175,5 +216,5 @@ The PMBus notebook in the base overlay's board folder (`rfsoc4x2_pmbus.ipynb`) g
 
 <Sources
   from={{}}
-  note={<>Real Digital, <a href="https://www.realdigital.org/hardware/rfsoc-4x2">RFSoC 4x2</a> Reference Manual Rev A6 (connectors, tile mapping, baluns, memory, power monitors). <a href="https://www.rfsoc-pynq.io/rfsoc_4x2_overview.html">RFSoC 4x2 overview</a> (device, PS and PL connections). The base overlay's block design and <code>rfsystem</code> driver in the <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ repository</a> (channel order). AMD DS926 (RF-DAC output modes and DAC_AVTT). The PYNQ 4.0.0 self-test's rail limits for the RFSoC 4x2.</>}
+  note={<>Real Digital, <a href="https://www.realdigital.org/hardware/rfsoc-4x2">RFSoC 4x2</a> Reference Manual Rev A6 (connectors, pin table, baluns, memory, power monitors and supplies). <a href="https://www.rfsoc-pynq.io/rfsoc_4x2_overview.html">RFSoC 4x2 overview</a> (device, PS and PL connections). The base overlay's block design and <code>rfsystem</code> driver in the <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ repository</a> (channel order). AMD's base overlay notebooks for the same board (channel order, recorded supply readings) and its <a href="https://github.com/Xilinx/RFSoC-MTS">multi-tile sync notebook</a> (polarity of ADC_D). AMD DS926 (RF-DAC output power, DAC_AVTT, supply limits, sample rates by speed grade). AMD PG269 (output current modes and the supply that goes with each). TI INA220 data sheet. The PYNQ 4.1.0 self-test's rail limits for the RFSoC 4x2.</>}
 />

@@ -1,0 +1,355 @@
+---
+title: "The DSP48E2 slice: widths, registers and balance"
+sidebar_label: "2. The DSP48E2 slice"
+sidebar_position: 2
+description: What fits in one DSP48E2, how its pipeline registers set the clock rate, how to balance the paths through it, and how to read a slice count.
+tools: [ghdl, iverilog, cocotb]
+weight: useful
+matters: An RFSoC has 4,272 of these and every filter, mixer and FFT is built from them, so knowing what one holds tells you whether a design will fit and how fast it can run.
+engineer_review: pending
+tool_check: pending
+image: /img/social/f4.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import pipelinePuzzle from './exercises/dsp-pipeline.wave.json';
+import macVhd from '!!raw-loader!./labs/dsp48/rtl/dsp48_mac.vhd';
+import macSv from '!!raw-loader!./labs/dsp48/rtl/dsp48_mac.sv';
+import macModel from '!!raw-loader!./labs/dsp48/dsp48_model.py';
+
+By the end of this module you can say whether a multiplication fits in one <Term>DSP48E2</Term>, draw the registers inside it and balance every path that runs through them, and explain a slice count in a report that does not match the number of multiplications you wrote.
+
+**You need:** [module 1](./01-number-formats.mdx) and the same environment. Work in `labs/dsp48`. One optional step uses Yosys, a free synthesis tool: `pip install yowasp-yosys`.
+
+## What is in the slice
+
+The XCZU48DR on the RFSoC 4x2 and the ZCU208 has 4,272 DSP slices, and so does the XCZU49DR on the ZCU216. Each slice is a fixed piece of silicon with this shape:
+
+```mermaid
+flowchart LR
+  A["A, 27 bits"] -->|AREG| PA(("+"))
+  D["D, 27 bits"] -->|DREG| PA
+  PA -->|ADREG| MUL(("×"))
+  B["B, 18 bits"] -->|"BREG, one or two"| MUL
+  MUL -->|"MREG, 45 bits"| ALU(("+"))
+  C["C, 48 bits"] -->|CREG| ALU
+  PCIN["PCIN, from the slice below"] --> ALU
+  ALU -->|PREG| P["P, 48 bits"]
+  P -->|accumulate| ALU
+  P --> PCOUT["PCOUT, to the slice above"]
+```
+
+- The <Term>pre-adder</Term> adds A and D in 27 bits. (The A port itself is 30 bits wide. The top three only matter when the multiplier is not in use.)
+- The multiplier takes **27 by 18 bits, both signed**, and makes 45 bits.
+- The adder at the end is 48 bits wide. It can add the product to C, to its own output P, or to PCIN, the result of the slice below. It can also add a constant called RND, which is there for rounding.
+- Every name that ends in REG is a <Term>register</Term> you can switch on or off.
+
+The path from PCOUT to PCIN is a <Term>cascade</Term>: fixed wires that only reach the next slice in the same column. That is what makes long filters fast, and module 3 is built on it.
+
+Two limits are easy to miss. The pre-adder has no saturation, so AMD's guide tells you to keep A and D to 26 bits if their sum must not wrap. And the multiplier is signed. An unsigned number needs a zero in front of it to be read as positive, which costs one bit.
+
+<Quiz
+  id="f4-dsp-fits"
+  title="One slice or more?"
+  questions={[
+    {
+      prompt: "Which of these multiplications fit the 27 × 18 multiplier of one DSP48E2, with no help from logic outside?",
+      choices: [
+        "Signed 27 × 18",
+        "Signed 24 × 16",
+        {text: "Unsigned 18 × 18", why: "Each operand needs a leading zero, so this is a signed 19 × 19 multiply. One port takes 27 bits, but the other takes only 18."},
+        "Unsigned 26 × 17",
+        {text: "Signed 25 × 25", why: "The second operand is wider than 18 bits. The tool builds it from two slices."},
+      ],
+      answer: [0, 1, 3],
+      explain: "Signed operands must fit 27 and 18 bits. Unsigned operands must fit 26 and 17, because of the leading zero.",
+    },
+  ]}
+/>
+
+Do not take that on trust. `packing.py` asks Yosys to build each multiplication for UltraScale+ and counts the slices:
+
+```bash
+python3 packing.py --sizes
+```
+
+```text
+multiply            DSP48E2 slices
+signed   16 x 16     1
+signed   18 x 18     1
+signed   27 x 18     1
+unsigned 18 x 18     2
+unsigned 26 x 17     1
+signed   28 x 18     2
+signed   25 x 25     2
+signed   32 x 32     4
+```
+
+One footnote, before somebody shows you a report that disagrees. UG579 also lists 27 × 19 and 28 × 18 as possible in one slice, with the C port in use and only limited rounding. The one extra bit makes one extra partial product, which is built from LUTs and added through C. Yosys does not do this. So an unsigned 18 × 18 that shows up as one slice and a row of LUTs is not a miscount either.
+
+<GutCheck
+  id="f4-gut-two-slices"
+  title="Twice as many as you wrote"
+  call="believe"
+  callWhy={{
+    wrong: "The tool counted correctly. Ask how wide an 18-bit unsigned number is once it is written as a signed one.",
+    check: "The widths on the page are enough to explain it. Add the sign bit and compare with the ports.",
+  }}
+  reasons={[
+    "Unsigned 18-bit operands need 19 signed bits, and the B port has 18, so each product takes two slices",
+    {text: "The tool duplicated the multipliers to meet timing", why: "Duplication for timing copies registers to cut fan-out. It does not double every multiplier by exactly two."},
+    {text: "Half of them are rounding adders", why: "Possible in principle, but this design has no rounding, and the widths already explain the factor."},
+  ]}
+  reason={0}
+  tell="A factor of exactly two over the whole design is a width problem, not an optimization. Check for `unsigned` and for a bus one bit too wide before you blame the tool. Declaring the samples signed, or trimming one operand to 17 bits, brings it back to 24."
+>
+
+A window stage multiplies 24 channels of unsigned 18-bit samples by unsigned 18-bit coefficients. The report, with the counts Yosys gives for these widths, says:
+
+```text
+multiplications in the source:  24
+DSP slices used:                48
+```
+
+</GutCheck>
+
+## The registers decide the clock
+
+Between two registers sits logic, and the longest stretch of it sets the fastest clock. Inside the slice AMD has measured those stretches for you. The data sheet lists one limit for each way of using the registers. For a multiplication in a Gen 3 RFSoC at 0.85 V:
+
+| Registers in use | -2E speed grade | -1E speed grade |
+| --- | --- | --- |
+| All of them | 775 MHz | 645 MHz |
+| No AD register, with the pre-adder | 565 MHz | 468 MHz |
+| No M register | 544 MHz | 456 MHz |
+| Neither M nor AD | 410 MHz | 338 MHz |
+
+A missing M register costs 30% of the clock rate. UG579 says it plainly: a multiplier needs a three-stage pipeline for full speed, and if you can afford only one or two registers, M should be one of them. With the pre-adder the full pipeline is four stages, because the AD register comes on top.
+
+<FieldNote>The speed grade is part of every timing result. The board files and the public projects for the RFSoC 4x2 build for xczu48dr-ffvg1517-2-e, and so do the labs here. The marking on the package is what settles it for the board in your hands. Timing that closes only for the faster grade says nothing about a slower chip.</FieldNote>
+
+<Limits id="f4-dsp48-fmax" />
+
+<GutCheck
+  id="f4-gut-fmax-too-high"
+  title="Comfortably fast"
+  call="wrong"
+  callWhy={{
+    believe: "Positive slack only means something if the paths were checked against the right clock. Compare 847 MHz with what the slice can do at this speed grade.",
+    check: "You will have to check, but you already know the number cannot be true. The data sheet has the limit.",
+  }}
+  reasons={[
+    "No path through a multiplier can run at 847 MHz in a -2 part, where the slice itself stops at 775 MHz",
+    {text: "847 MHz is not a multiple of the converter clock", why: "It is not, and that does not matter. Fmax is a limit, not a clock you would use."},
+    {text: "Positive slack is always suspicious", why: "Positive slack is what you want. The claim is suspicious because of its size."},
+  ]}
+  reason={0}
+  tell="Anything above the data sheet limit of the block means the analysis did not see the block. The usual causes are a clock that was never constrained, so paths were not timed, or a path that somebody declared false. Ask Vivado how many endpoints have no clock before you read the slack."
+>
+
+A filter for an xczu48dr-ffvg1517-2-e was built without a constraints file. Somebody works out from the longest path in a hand-made list of cells:
+
+```text
+slowest path found:      1.18 ns
+estimated Fmax:          847 MHz
+multipliers in the path: 1 (DSP48E2)
+```
+
+</GutCheck>
+
+## Balance: every path the same length
+
+Turn on registers and a new kind of bug appears. A, D and B enter the slice together. A and D pass AREG or DREG and then ADREG: two registers before the multiplier. If B passes only one, the multiplier sees today's sum and tomorrow's coefficient. Every number is right, every width is right, and the answer is wrong.
+
+The rule is simple: **everything that meets must have passed the same number of registers.** That is why the slice has two B registers. With the pre-adder in use, B needs both.
+
+The same is true for control. A signal that says "start a new sum" has to arrive at the adder together with the product it belongs to, so it needs its own little delay line.
+
+<WaveDraw puzzle={pipelinePuzzle} />
+
+<NumericAnswer
+  id="f4-dsp-control-delay"
+  title="How long is the delay for first?"
+  prompt="In a slice with AREG, ADREG, MREG and PREG all on, a control bit enters together with A. It must choose, at the input of the 48-bit adder, whether that sample's product starts a new sum. How many registers must it pass before it reaches the adder?"
+  answer={3}
+  tolerance={0.1}
+  unit="registers"
+  traps={[
+    {value: 4, why: "Four is the delay to P. The adder sits before PREG, so its control must arrive with M, after three registers."},
+    {value: 2, why: "That is where the multiplier's input is. The product still has to go through MREG."},
+  ]}
+  explain="AREG, ADREG, MREG: the product is in M after three clocks, and the adder uses it there. In the real slice, OPMODE has a register of its own, OPMODEREG, which counts as one of the three."
+/>
+
+A test that catches this costs almost nothing: **one product with zeros on both sides.** Send (3 + 4) × 5 alone. If B is early or late it meets a zero, and the answer is 0 instead of 35. Long random tests find the same bug, but they do not tell you what it is.
+
+<Quiz
+  id="f4-dsp-constant-hides"
+  title="Why did the first test pass?"
+  questions={[
+    {
+      prompt: "A multiply-accumulate has one B register too few. It is tested with a fixed coefficient of 7 and random samples, and passes. Why?",
+      choices: [
+        "A coefficient that never changes looks the same at every delay",
+        {text: "Random samples average the error away", why: "Averages do not come into it. The test compares every result."},
+        {text: "The bug only shows at high clock rates", why: "This is a wrong count of registers, so it shows at any clock rate, in simulation too."},
+      ],
+      answer: 0,
+      explain: "A constant input hides every alignment bug on its path. So does a symmetric test pattern. Change everything on every clock in at least one test.",
+    },
+  ]}
+/>
+
+## 48 bits is a lot, and it ends
+
+The product is 45 bits and the accumulator is 48. AMD's guide counts three <Term>guard bits</Term>, and $2^3 = 8$, so eight products of full width are always safe. The exact limit is a little further. The largest product there is comes from the two most negative operands: $-2^{26} \times -2^{17} = 2^{43}$. The accumulator holds up to $2^{47} - 1$, so 15 of them fit and the sixteenth wraps to the most negative number.
+
+With narrower data there is room to spare.
+
+<NumericAnswer
+  id="f4-dsp-guard-16"
+  title="How many 16-bit products?"
+  prompt="You accumulate products of signed 16-bit samples and signed 16-bit coefficients in P. How many worst-case products fit before the 48-bit accumulator can wrap?"
+  answer={131071}
+  tolerance={1}
+  traps={[
+    {value: 65536, tolerance: 1, why: "48 − 32 = 16 guard bits is the safe rule. But the largest product is 2^30, not 2^31, so you get one more doubling."},
+    {value: 65535, tolerance: 1, why: "48 − 32 = 16 guard bits is the safe rule. But the largest product is 2^30, not 2^31, so you get one more doubling."},
+    {value: 8, why: "That is for operands that fill the ports, 27 by 18 bits. Here the products are much smaller."},
+    {value: 32768, tolerance: 1, why: "Count again from the largest product, (−2^15)² = 2^30, and the largest value P can hold, 2^47 − 1."},
+  ]}
+  explain="(−2^15)² = 2^30, and 2^47 / 2^30 = 2^17 = 131072. That many would reach 2^47, one more than fits, so 131071 is the limit. At 300 MHz that is 0.44 ms of accumulating, so a power meter that integrates for a second needs more bits."
+/>
+
+## Rounding for free
+
+Module 1 showed that cutting bits leaves half a step behind. The fix is to add half a step first, and the slice can do that without any extra logic. Put the constant in RND or on the C port and add it once per result. For a product with 15 bits to drop, the constant is $2^{14}$ = 16384. That gives half-up rounding. The slice can also round to even, using its pattern detector to spot the exact halves. AMD's synthesis guide (UG901) has coding examples for that in both languages; follow their shape closely, or the detector ends up in LUTs.
+
+<FieldNote>Add the constant once per sum, not once per product. Adding it with every term of a 64-term sum puts in 32 output steps of offset instead of removing half of one.</FieldNote>
+
+## What the tool puts where
+
+You describe multiplications and registers in ordinary HDL, and synthesis decides what goes inside the slice. That is called <Term>inference</Term>, and it is what AMD recommends for most designs. It works when your registers sit where the slice has registers and use a synchronous reset or none, because the slice has no asynchronous one.
+
+Here is what that looks like with Yosys. The module computes `(a + d) * b` and accumulates:
+
+```bash
+python3 packing.py
+```
+
+```text
+(a + d) * b, accumulated       DSPs   FFs  LUTs  AREG  DREG  ADREG  BREG  MREG  PREG
+all registers, 7 series           1     0     0     1     1      1     2     1     1
+no M register, 7 series           1     2     0     1     1      1     2     0     1
+no input registers, 7 series      1     1     0     0     0      0     0     1     1
+all registers, UltraScale+        1   200    72     0     0      0     0     0     0
+```
+
+Read it line by line. In the first row everything disappeared into the slice: no flip-flops and no LUTs left outside. In the last row the same source cost 200 flip-flops and 72 LUTs, and no register inside the slice is on. The RTL did not change. Yosys knows how to pack registers and adders into the 7 series slice, and for UltraScale+ it maps only the multiplier. So the DSP count is the same and the result is much slower.
+
+That is the lesson to take to Vivado: **the slice count does not tell you whether the slice is used well.** AREG, BREG, MREG and the others are attributes of every DSP48E2 in the netlist, so you can ask for them in the Tcl console after synthesis, for example `get_property MREG [get_cells -hier -filter {REF_NAME == DSP48E2}]`. A zero there is a clock rate you gave away.
+
+<Quiz
+  id="f4-dsp-async-reset"
+  title="Registers left outside"
+  questions={[
+    {
+      prompt: "You add an asynchronous reset to every register of a working multiply-accumulate. The arithmetic does not change. What happens to the slice?",
+      choices: [
+        {text: "Nothing, because a reset is not arithmetic", why: "The registers inside the slice can only be reset synchronously, so registers with an asynchronous reset cannot live there."},
+        "The pipeline registers move out of the slice into ordinary flip-flops, and the clock rate drops",
+        {text: "Synthesis stops with an error", why: "It is legal code. The tool builds what you asked for, outside the slice."},
+      ],
+      answer: 1,
+      explain: "UG579 describes the slice's resets as synchronous. Use a synchronous reset in datapaths, or better none at all: a pipeline flushes itself in a few clocks, and only the control bits need a known start.",
+    },
+  ]}
+/>
+
+<Ask id="f4-ask-dsp48" />
+
+## Sharing one slice
+
+A slice that runs at 500 MHz does 500 million multiplications a second. If your samples arrive at 10 MSPS, most of that is idle time, and one slice can do the work of many by taking turns. The number of slices you need is
+
+$$
+\text{slices} = \frac{\text{multiplications per sample} \times \text{sample rate}}{\text{clock rate}}
+$$
+
+rounded up. At RF sample rates the fraction goes the other way: 4915.2 MSPS at 307.2 MHz means 16 samples in every clock, and so 16 times the multipliers ([super sample rate](./10-super-sample-rate.mdx), later in this course).
+
+<NumericAnswer
+  id="f4-dsp-time-share"
+  title="Share the multipliers"
+  prompt="A channel at 12.288 MSPS needs 96 multiplications for every output sample. The logic runs at 307.2 MHz. How many DSP slices are enough?"
+  answer={4}
+  tolerance={0.1}
+  unit="slices"
+  traps={[
+    {value: 96, why: "That is one slice per multiplication. Each slice has 25 clocks per sample, so it can do 25 of them."},
+    {value: 3.84, tolerance: 0.01, why: "Right arithmetic, but you cannot build 0.84 of a slice. Round up."},
+    {value: 3, why: "Three slices do 75 multiplications per sample. 21 are left over."},
+  ]}
+  explain="307.2 / 12.288 = 25 clocks per sample, and 96 / 25 = 3.84, so 4 slices. They are busy 96% of the time."
+/>
+
+## Lab: balance the pipeline
+
+The starter `dsp48_mac` computes the sum of `(a + d) * b` from the sample marked `first` to the one marked `last`. Its arithmetic is correct. Two of its paths are too short.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/dsp48/rtl/dsp48_mac.vhd">{macVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/dsp48/rtl/dsp48_mac.sv">{macSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd courses/f4-dsp-for-fpgas/labs/dsp48
+make test HDL=vhdl        # or HDL=verilog
+```
+
+Work on one test at a time. `one_product` finds the missing B register. `back_to_back_sums` finds the other one: it sends two sums with no gap, so a clear that comes one clock early or late moves one product into the wrong sum. Then 2,000 random clocks are compared with a Python model that has the same registers under the same names, and the last test walks the accumulator and the pre-adder over their edges.
+
+<details>
+<summary>The model: <code>labs/dsp48/dsp48_model.py</code></summary>
+
+<CodeBlock language="python" title="labs/dsp48/dsp48_model.py">{macModel}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes, and you can point at the register that fixed each test.
+- [ ] You can say what the operand widths of one slice are, signed and unsigned.
+- [ ] You can name the fastest clock for your board's speed grade with all registers on, and without the M register.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `one_product` gives 0 instead of 35 | B reaches the multiplier before the pre-adder's result | Add the second B register |
+| The two sums come out as 30 and 120 instead of 60 and 90 | `first` clears the sum one clock early, so the last product of the first sum starts the second one | Delay `first` by one more register |
+| `p` is unknown (`X`) for ever in simulation | The accumulator was never given a start value: the first sample had no `first` | Mark the first sample, or ignore `p` until the first `done` |
+| In Vivado the multiply uses a slice but the registers are in fabric | Asynchronous reset, or a register in a place where the slice has none | Use synchronous or no resets, and match the diagram at the top of this page |
+
+## What to remember
+
+- One slice: a 27-bit pre-adder, a signed 27 × 18 multiplier, a 48-bit accumulator. Unsigned operands lose one bit.
+- All registers on is the only way to the data sheet's clock rate. Without the M register you lose almost a third.
+- Everything that meets must have passed the same number of registers, control bits included.
+- A single product between zeros is the fastest alignment test there is.
+- A slice count twice too large is a width. Flip-flops around a slice are registers that did not fit inside.
+
+<Sources
+  from={{}}
+  note={<>AMD UG579, <i>UltraScale Architecture DSP Slice User Guide</i> (ports, widths, registers, guard bits, pre-adder limits, rounding, pipelining advice). AMD UG901, <i>Vivado Design Suite User Guide: Synthesis</i> (convergent rounding examples). AMD DS926, <i>Zynq UltraScale+ RFSoC Data Sheet: DC and AC Switching Characteristics</i> (the clock limits). AMD DS889, <i>Zynq UltraScale+ RFSoC Data Sheet: Overview</i> (slice counts). The board files in <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a> and <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (the part the RFSoC 4x2 projects name). The resource tables were made with Yosys by <code>labs/dsp48/packing.py</code>; nothing on this page has been run in Vivado.</>}
+/>

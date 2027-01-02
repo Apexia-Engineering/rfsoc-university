@@ -1,0 +1,413 @@
+---
+title: Measuring alignment and repeatability
+sidebar_label: "4. Measuring alignment"
+sidebar_position: 4
+description: Measure the delay between two channels two independent ways, tell a delay from an inverted wire or an NCO, work out the best precision the noise allows, and know how many restarts prove anything.
+tools: [python]
+weight: core
+matters: Anyone can claim their channels are aligned, and the engineer who can say by how much, how surely and how often is the one whose number gets used.
+engineer_review: pending
+image: /img/social/c201.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import skewPy from '!!raw-loader!./labs/skew/skew.py';
+import lines from './figures/phase-lines.json';
+import noise from './figures/noise-limit.json';
+import bias from './figures/parabola-bias.json';
+import repeat from './figures/repeatability.json';
+
+By the end of this module you can take a capture from two channels and state their skew with an error bar, catch the cases where a popular check says "aligned" and is wrong, separate the board's skew from your cables', and say what ten clean restarts prove. They prove less than you think.
+
+**You need:** Python 3 with NumPy, and SciPy for one short example. The lab, `labs/skew`, is the measuring tool for the rest of this course.
+
+## One tone, and what it cannot see
+
+Split one signal to two channels. A delay of $\tau$ in the second channel turns its phase by
+
+$$
+\Delta\varphi = -360\,f\,\tau \quad\text{degrees}
+$$
+
+The minus sign is only a convention: later means the phase falls behind. So measure the phase, divide by $360 f$, and you have the delay. At 1 GHz, −7.2 degrees is 20 ps.
+
+The trouble is that a phase is only known up to a whole turn. At 1 GHz, 20 ps and 1020 ps look the same. One tone can only tell delays apart within half a period either way, $\pm 1/(2f)$, which at 1 GHz is ±500 ps, or about two and a half samples.
+
+This bites in practice. AMD's example notebook for MTS plays a 250 MHz tone at 4000 MSPS, correlates two channels and prints `MTS Successful` if the peak is at zero. The tone repeats every 16 samples. Here is that same check, given slips it ought to catch:
+
+```python
+import numpy as np
+from scipy.signal import chirp, fftconvolve
+
+n = np.arange(32768)
+tone = lambda k: np.sin(2 * np.pi * 250 / 4000 * (n - k))
+sweep = lambda k: chirp((n - k) / 4e9, 250e6, n.size / 4e9, 500e6)
+
+for slip in (0, 1, 8, 16, 32):
+    row = []
+    for signal in (tone, sweep):
+        corr = fftconvolve(signal(slip), signal(0)[::-1], mode='full')
+        row.append(int(np.argmax(corr)) - (n.size - 1))
+    print(f"true slip {slip:3d}   found with a 250 MHz tone {row[0]:3d}   with a sweep {row[1]:3d}")
+```
+
+```text
+true slip   0   found with a 250 MHz tone   0   with a sweep   0
+true slip   1   found with a 250 MHz tone   1   with a sweep   1
+true slip   8   found with a 250 MHz tone  -8   with a sweep   8
+true slip  16   found with a 250 MHz tone   0   with a sweep  16
+true slip  32   found with a 250 MHz tone   0   with a sweep  32
+```
+
+<GutCheck
+  id="c201-gut-mts-successful"
+  title="32 dots and a smile"
+  call="check"
+  callWhy={{
+    believe: "The result may well be right. But this test would print the same thing if the tiles were 16 samples apart.",
+    wrong: "Nothing here is wrong. It is incomplete: the test has a blind spot exactly where a FIFO fault would put the error.",
+  }}
+  reasons={[
+    "A 250 MHz tone at 4000 MSPS repeats every 16 samples, and two FIFO words are 16 samples, so that slip is invisible",
+    {text: "32 captures are not enough", why: "All 32 come from the same start, so they say the same thing 32 times. And no number of captures of this tone would show a slip of 16."},
+    {text: "A correlation cannot measure a tone", why: "It measures this one well within ±8 samples. You saw it find the slip of 1."},
+  ]}
+  reason={0}
+  tell="I compare the period of the test signal with the size of the faults I expect. Tiles slip by words, so a tone whose period is a whole number of words is the worst choice there is. Switch the notebook to its chirp, which is one commented-out line away, or use several tones, and run it once more."
+>
+
+The last cell of the ZCU208 notebook, played with its default 250 MHz sine wave:
+
+```text
+................................
+MTS Successful
+```
+
+(In this version the last line is printed even when a capture fails. The failure has a line of its own above it.)
+
+</GutCheck>
+
+## Many tones: the slope is the delay
+
+Measure the phase at several frequencies and the whole turns sort themselves out. For a pure delay the points lie on a straight line through zero:
+
+$$
+\Delta\varphi(f) = \varphi_0 - 360\,\tau f
+$$
+
+The <Term>phase slope</Term> gives the delay. The point where the line meets 0 Hz, $\varphi_0$, tells you whether it *is* only a delay. This is the best trick in the module, because different faults have different lines:
+
+<Plot data={lines} alt="Phase against frequency for four cases: a nearly flat line for 12 ps of cable, a steep falling line for one sample, a flat line at 180 degrees for swapped wires and a flat line at 65 degrees for an NCO phase" caption="Simulated: four faults, measured with the lab's tool. Delays slope through zero. A swapped pair and an NCO phase are flat, and no delay can imitate them." />
+
+| Line | Meaning |
+| --- | --- |
+| slopes, passes through 0° at 0 Hz | delay: cable, FIFO, word boundary |
+| flat at 180° | P and N swapped in one channel |
+| flat at any other angle | NCO phase |
+| slopes and misses 0° | delay and one of the two above, or a delay in front of a mixer, plotted against the frequency behind it |
+| wavy | a balun, a filter or a reflection |
+
+On an RFSoC 4x2 you will meet the second line: the inputs marked ADC_C and ADC_D are wired with the opposite polarity to ADC_A and ADC_B. The board's schematic shows P on N and N on P for both inputs of tile 224. It is harmless once you know, and a mystery if you try to fix it with a delay.
+
+<NumericAnswer
+  id="c201-two-tone-slope"
+  title="Slope by hand"
+  prompt="You measure −62.0 degrees at 700 MHz and −152.0 degrees at 1700 MHz, and you know that no turn is missing between them. What is the skew, in ps?"
+  answer={250}
+  tolerance={0.5}
+  unit="ps"
+  traps={[
+    {value: 246.03, why: "That is −62.0 degrees divided by 360 x 700 MHz, one tone on its own. It includes the offset at 0 Hz. Use the difference between the two tones."},
+    {value: 248.4, why: "That is the second tone on its own. Use the difference between the two."},
+    {value: -250, why: "A falling phase means the second channel is late, which we count as positive."},
+  ]}
+  explain="The slope is −90 degrees per 1000 MHz. 90 / (360 x 1000 MHz) = 250 ps. Going back to 0 Hz gives −62 + 63 = +1 degree, close enough to zero for a pure delay. 250 ps is one sample at 4000 MSPS."
+/>
+
+### Choose the tones
+
+Two rules pull in opposite directions:
+
+- **Close together**, so that you cannot lose a turn. Two tones $\Delta f$ apart are unambiguous up to $\pm 1/(2\,\Delta f)$.
+- **Far apart**, so that the slope is sharp. The same phase error matters less over a wider span.
+
+So use both: a close pair at the bottom and the rest spread out. The lab uses eleven tones from 211 to 1433 MHz, with the closest two 18 MHz apart. And avoid frequencies with a large common divisor. Tones at 210, 230, 310 MHz and so on look harmless, but they are all odd multiples of 10 MHz, so the whole capture repeats every 50 ns, upside down. The lab's first version was fooled by exactly that.
+
+<NumericAnswer
+  id="c201-tone-spacing"
+  title="How close is close enough?"
+  prompt="At 4915.2 MSPS you want to recognize any skew up to 64 samples either way. What is the largest spacing of the closest pair of tones, in MHz?"
+  answer={38.4}
+  tolerance={0.1}
+  unit="MHz"
+  traps={[
+    {value: 76.8, why: "That spacing turns a full circle over 64 samples. You need to tell +64 from −64, which is a range of 128 samples, so half of that."},
+    {value: 19.2, why: "That covers ±128 samples. It works, and it is stricter than you need."},
+  ]}
+  explain="64 samples are 13.02 ns. 1 / (2 x 13.02 ns) = 38.4 MHz."
+/>
+
+Run the tool on a simulated capture with one fabric word of skew, 12 ps of extra cable, and one channel upside down:
+
+```bash
+cd courses/c201-multi-tile-sync/labs/skew
+python3 skew.py --simulate --skew 8 --invert --cable 12
+```
+
+```text
+SIMULATED: 4915.2 MSPS, 16384 samples, 11 tones at 60 dB SNR each
+   tone MHz   phase difference
+      211.0     +55.455 deg
+      229.0     +44.832 deg
+      313.0      -4.751 deg
+      449.0     -85.026 deg
+      587.0    -166.481 deg
+      733.0    +107.341 deg
+      887.0     +16.443 deg
+     1031.0     -68.556 deg
+     1171.0    -151.192 deg
+     1307.0    +128.533 deg
+     1433.0     +54.161 deg
+phase slope         +1639.605 ps = +8.0590 samples of 203.45 ps
+cross-correlation   +1639.604 ps = +8.0590 samples
+intercept at 0 Hz    -180.000 deg, points within 0.001 deg rms of the line
+reads as           +8 whole samples and +12.00 ps (+2.52 mm of cable at 0.7 c)
+                   180 deg at 0 Hz: one channel is inverted. That is wiring, not time
+noise limit        0.0013 ps rms from the slope
+```
+
+The column of phases looks like noise to the eye. The fit turns it into three separate facts, and each has its own cure.
+
+One warning about frequency. If your channel has a mixer, use the frequency that the signal had where it was delayed. A cable delays it at RF: 10 ps is 12.6 degrees at 3.5 GHz, and it is still 12.6 degrees after you have mixed it down to 20 MHz. A FIFO comes after the mixer: a slip of 2 ns turns the same 20 MHz signal by 14.4 degrees, whatever the RF was. The slope gives the right delay in both cases. The value at 0 Hz tells them apart. Plotted against the frequency behind the mixer, a FIFO slip goes through zero and a cable does not.
+
+## Cross-correlation: a second opinion
+
+<Term>Cross-correlation</Term> slides one capture over the other and looks for the best match. It needs no list of tones, so it works on any wideband signal. Its peak gives whole samples. For the rest you need something between the points.
+
+Fitting a parabola through the top three points is quick, popular and slightly wrong, because the true peak is not a parabola:
+
+<Plot data={bias} alt="Error of the parabola method against the true fraction of a sample: an S-shaped curve up to 7.9 ps. The cross-spectrum method stays at zero" caption="Simulated, without noise. The parabola is off by up to 7.9 ps, always in the same direction for the same skew. More averaging does not help: this is bias, not noise." />
+
+The lab uses the phase of the cross spectrum instead: take out the whole samples, then fit the slope of what is left. It is the phase slope method again, with every frequency in the signal as a tone. Two rules keep it honest. Search only the lags your hardware could produce, and distrust a result that the other method does not confirm.
+
+## How good can it be?
+
+Noise moves each phase reading. How far? Correlate $N$ samples with a cosine. The tone of amplitude $A$ adds up in step, and noise of variance $\sigma^2$ does not, so the error in each of the two components of the phasor has a variance of $2\sigma^2/N$. Only the part at right angles to the phasor turns it. With $\mathrm{SNR} = A^2/2\sigma^2$, the variance of one channel's phase is
+
+$$
+\sigma_\varphi^2 = \frac{2\sigma^2/N}{A^2} = \frac{1}{N \cdot \mathrm{SNR}} \quad\text{rad}^2
+$$
+
+Two channels have independent noise, so the difference has twice that:
+
+$$
+\sigma_{\Delta\varphi} = \sqrt{\frac{2}{N \cdot \mathrm{SNR}}}, \qquad \sigma_\tau = \frac{\sigma_{\Delta\varphi}}{2\pi f}
+$$
+
+This is the <Term>Cramer-Rao bound</Term>. No unbiased method, however clever, does better with the same samples. The lab's tests run hundreds of noisy captures and land on it:
+
+<Plot data={noise} alt="Skew error against SNR on a log scale: two parallel falling lines for 1024 and 16384 samples, with four measured points sitting on the upper line" caption="Simulated: the limit for one 1 GHz tone, and the spread of 200 captures at each of four noise levels." />
+
+With 16384 samples and 50 dB of SNR at 1 GHz it gives 0.002 degrees, or 5.6 femtoseconds. That is about a thousandth of a millimetre of cable, so on any decent signal the noise is not your problem. Two other things are.
+
+The first is **a second copy of the signal**. Leakage from the next channel, or an echo between a splitter and a balun that do not match well, adds a weak copy with another phase. A copy $r$ times as strong turns the tone by up to $r$ radians. At −60 dB that is 0.06 degrees, or 0.16 ps at 1 GHz. At −40 dB it is 0.6 degrees and 1.6 ps. Averaging does not touch it. But it turns each tone by a different amount, so it shows as points that miss the line by more than the noise explains. When that happens, believe the scatter and not the formula. Tiles that each run their own PLL add their wander on top.
+
+The second is your hands. Touch a cable, retighten a connector, warm one side of the board, and you will see changes hundreds of times larger than the noise.<FieldNote>The quickest honest error bar: measure, undo and redo one connector, and measure again. The difference is what your skew is worth. Quote that, not the spread of a hundred captures taken without touching anything.</FieldNote>
+
+<NumericAnswer
+  id="c201-sigma-skew"
+  title="Your error bar"
+  prompt="You have 4096 samples per channel, a 2 GHz tone and 40 dB of SNR in each channel. What is the smallest possible standard deviation of the skew, in ps?"
+  answer={0.0176}
+  tolerance={0.0004}
+  unit="ps"
+  traps={[
+    {value: 0.0124, why: "That is one channel. The skew is a difference of two noisy phases, so multiply by the square root of 2."},
+    {value: 0.176, why: "40 dB is a power ratio of 10,000. You used 100, the amplitude ratio."},
+    {value: 0.0352, why: "That is at 1 GHz. At 2 GHz the same phase error is half the time."},
+  ]}
+  explain="sqrt(2 / (4096 x 10,000)) = 2.21 x 10⁻⁴ rad, which is 0.0127 degrees. Divide by 2π x 2 GHz and you get 17.6 fs."
+/>
+
+<GutCheck
+  id="c201-gut-too-precise"
+  title="Two decimal places"
+  call="wrong"
+  callWhy={{
+    believe: "Compute the limit first: 1024 samples, 20 dB, 1 GHz. It is 0.70 ps per capture.",
+    check: "No new measurement is needed. The sheet gives the samples, the SNR and the frequency, and they settle it.",
+  }}
+  reasons={[
+    "With these samples and this SNR, a single capture cannot be better than 0.70 ps, so a repeatability of 0.02 ps is not a measurement of two noisy channels",
+    {text: "12 ps is too small to measure at 1 GHz", why: "12 ps is 4.3 degrees at 1 GHz, 17 times the noise. The value is fine. The error bar is not."},
+    {text: "Six repeats are too few to quote a spread", why: "Six give a rough one, perhaps 30 percent off. They cannot make it 35 times too small."},
+  ]}
+  reason={0}
+  tell="When the spread is smaller than the noise allows, the captures were not independent. The usual causes are the same buffer read six times, or the second channel copied from the first. I check whether two captures are bit for bit equal. It takes one line: np.array_equal."
+>
+
+An example of a test report. Tone 1 GHz, 1024 samples per capture, SNR 20 dB in each channel, no averaging:
+
+| Capture | 1 | 2 | 3 | 4 | 5 | 6 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Skew, ps | 12.01 | 12.03 | 12.00 | 12.04 | 11.99 | 12.02 |
+
+"Skew 12.02 ps, repeatable to ±0.02 ps."
+
+For comparison, six honest captures under the same conditions from the lab's simulator: 12.79, 13.00, 10.82, 12.29, 13.07 and 12.88 ps.
+
+</GutCheck>
+
+<Limits id="c201-skew-precision" />
+
+## Board or cable?
+
+After a good sync the whole samples are gone, and what is left is a few picoseconds that never change. Is that MTS failing?
+
+<GutCheck
+  id="c201-gut-leftover"
+  title="Synchronized, and still not zero"
+  call="believe"
+  callWhy={{
+    check: "You can, and the next section shows how. But 50 restarts with the same few picoseconds already tell you what kind of thing this is.",
+    wrong: "MTS works in whole samples of 250 ps. It cannot make or remove 14 ps.",
+  }}
+  reasons={[
+    "The leftovers are fractions of a sample and do not change over 50 restarts: fixed paths such as cables, baluns and traces, which MTS cannot see",
+    {text: "0.02 ps of spread is beyond what the noise allows", why: "These captures have 8192 samples and eleven tones at 39 dB each, for which the limit is 0.021 ps. The spread sits right on it. Work it out before you say impossible."},
+    {text: "MTS needs a target latency to reach zero", why: "A target changes the common delay of all tiles. It does nothing to the difference between them."},
+  ]}
+  reason={0}
+  tell="Two questions from module 1: does it change at restart, and is it a whole number of samples? No and no means analog. 14 ps is 3 mm of cable. MTS ends at the converter's sampler, and everything between your antenna and that sampler is yours to measure once and correct."
+>
+
+Fifty simulated restarts of a ZCU208 with the script from module 6. Channels are named tile and converter, all against `00`:
+
+```text
+50 runs, restarted by: reload
+   02  median     +1.77 ps   spread without jumps  0.019 ps rms,  0.084 ps peak to peak
+   10  median     +0.17 ps   spread without jumps  0.024 ps rms,  0.122 ps peak to peak
+   12  median    +13.99 ps   spread without jumps  0.023 ps rms,  0.099 ps peak to peak
+   20  median     +3.27 ps   spread without jumps  0.023 ps rms,  0.102 ps peak to peak
+  jumps on 0 of 50 runs
+```
+
+"MTS says it succeeded, but channel 12 is still 14 ps off."
+
+</GutCheck>
+
+To split the leftover between board and cables, swap the two cables at the board's connectors and measure again. Call the board's skew $b$ and the cables' $c$. The first measurement is $b + c$. After the swap the cables count the other way, and you read $b - c$. Half the sum is the board. Half the difference is the cables.
+
+<NumericAnswer
+  id="c201-cable-swap"
+  title="Who owns the skew?"
+  prompt="Two channels measure +31.0 ps. You swap the two cables at the board and measure −9.0 ps. How much of the skew belongs to the board, in ps?"
+  answer={11}
+  tolerance={0.05}
+  unit="ps"
+  traps={[
+    {value: 20, why: "That is the cables' part, half of the difference."},
+    {value: 22, why: "That is the sum. The board is in both measurements, so halve it."},
+    {value: 40, why: "That is the difference, which is twice the cables' part."},
+  ]}
+  explain="(31 + (−9)) / 2 = 11 ps for the board, (31 − (−9)) / 2 = 20 ps for the cables, which is about 4 mm of length difference."
+/>
+
+## How many restarts?
+
+A fault that appears on some starts is a question of statistics. If each start fails with probability $p$, then $n$ starts all look fine with probability $(1-p)^n$. A board that fails once in 50 starts passes ten in a row 82 percent of the time.
+
+Turn it round. After $n$ clean starts, the largest $p$ you cannot rule out at 95 percent confidence solves $(1-p)^n = 0.05$. For more than a few starts that is close to $3/n$, the rule of three:
+
+| Clean starts | You may claim, at 95 % confidence |
+| --- | --- |
+| 3 | fails on fewer than 63 % of starts |
+| 10 | fewer than 26 % |
+| 30 | fewer than 9.5 % |
+| 100 | fewer than 3.0 % |
+| 300 | fewer than 1.0 % |
+
+<NumericAnswer
+  id="c201-restarts-needed"
+  title="One in two hundred"
+  prompt="You want to claim, with 95 percent confidence, that a jump happens on fewer than one start in 200. How many clean starts do you need? Use the exact formula or the rule of three."
+  answer={598}
+  tolerance={3}
+  traps={[
+    {value: 200, why: "With a jump rate of 1 in 200, 200 starts pass clean 37 percent of the time. That is a coin toss, not a proof."},
+    {value: 300, why: "That is enough for one in 100."},
+    {value: 190, why: "95 percent of 200 has no meaning here. Solve (1 − 1/200)^n = 0.05."},
+  ]}
+  explain="ln(0.05) / ln(1 − 0.005) = 597.6, so 598 starts. The rule of three gives 3 x 200 = 600. At 30 seconds each that is five hours, which is why this test is a script that runs overnight."
+/>
+
+Here is a board with a marginal PL SYSREF over 500 starts. Nothing on a single screen would have told you:
+
+<Plot data={repeat} alt="Skew against power-up number: 488 points on a line near zero and 12 points about 2000 picoseconds above or below it" caption="Simulated: MTS runs and returns 0 on every start. Twelve of 500 starts are off by exactly one fabric clock, 2 ns." />
+
+<Limits id="c201-clean-restarts" />
+
+Not every restart tests the same thing:
+
+| Restart | What starts anew | Good for |
+| --- | --- | --- |
+| call the sync again | delay scans, dividers, FIFOs | hundreds of quick trials of the driver |
+| load the overlay again | the above, tiles, MMCMs, and usually the clock chips | most of what can go wrong |
+| cut the power | everything, from cold | the claim you actually want to make |
+
+Count them separately, and write down for each one the reported latencies, the delays, the chosen codes, the measured skew of every channel and the temperature. When the one bad start comes, that line is the only evidence you will get.
+
+<Quiz
+  id="c201-restart-kind"
+  title="Which restart found it?"
+  questions={[
+    {
+      prompt: "1000 repeats of the sync call are clean. 40 overlay reloads are clean. 25 power cycles show 3 jumps of one fabric clock. Where do you look?",
+      choices: [
+        {text: "In the driver: 3 jumps in 1065 trials is a rare driver bug", why: "Do not pool them. The jumps come from one kind of restart only, and that is the clue."},
+        "At what only a power cycle changes: the phase in which the clock chips start, and a cold board",
+        {text: "Nowhere: 3 in 1065 is below one percent", why: "On the restart your customer will use, it is 3 in 25."},
+      ],
+      answer: 1,
+      explain: "A power cycle restarts the clock chip and everything starts cold. Both can move PL SYSREF against the PL clock. Measure its setup and hold margin, as in module 2.",
+    },
+  ]}
+/>
+
+<Ask id="c201-ask-prove-alignment" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/skew`.
+- [ ] You can look at a phase-against-frequency plot and name the fault.
+- [ ] You can compute the noise limit of a skew measurement before you run it.
+- [ ] You can say how many clean restarts a claim needs.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `ambiguous beyond +-...` from the tool | The closest two tones are too far apart for the skew you allow | Add a tone near another one |
+| Slope and correlation disagree by more than a few noise limits | A wrong tone list, clipping, or a path that is not a pure delay | Plot the residuals, and check the capture's level first |
+| The intercept is neither 0 nor 180 degrees | An NCO phase, or baluns at the edge of their band | [Module 5](./05-dac-multi-tile-sync.mdx) for the NCO. For a balun, use tones in the middle of its band |
+| The sign of a skew flips | You swapped the two channels, or the tone is in an even Nyquist zone, where the spectrum is mirrored | Keep test tones in zone 1 |
+
+<details>
+<summary>The tool: <code>labs/skew/skew.py</code></summary>
+
+<CodeBlock language="python" title="labs/skew/skew.py">{skewPy}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- One tone cannot see a slip of one of its periods. Never test tiles with a tone whose period is a whole number of words.
+- The slope of phase against frequency is the delay. The value at 0 Hz tells you whether it is only a delay.
+- Compute the noise limit first. A result better than it is a mistake. A result much worse than it is usually leakage, an echo or a connector.
+- Whole samples that change are digital. Fractions that stay are cables, and MTS cannot fix them.
+- $n$ clean restarts prove a failure rate below about $3/n$. Ten prove very little.
+
+<Sources
+  from={{}}
+  note={<>S. M. Kay, <i>Fundamentals of Statistical Signal Processing: Estimation Theory</i>, Prentice Hall, 1993, chapter 3 (the Cramer-Rao bound for the phase of a sinusoid). G. C. Carter, "Coherence and time delay estimation", Proceedings of the IEEE, 1987 (delay from the cross spectrum). J. A. Hanley and A. Lippman-Hand, "If nothing goes wrong, is everything all right?", JAMA, 1983 (the rule of three). The stability check is in the notebooks of <a href="https://github.com/Xilinx/RFSoC-MTS">Xilinx/RFSoC-MTS</a>. The polarity of ADC_C and ADC_D is in Real Digital's RFSoC 4x2 schematic (sheet 27) and in the notebooks of <a href="https://github.com/strath-sdr/rfsoc_mts">strath-sdr/rfsoc_mts</a>. AMD XAPP1349 (trace mismatch in degrees). All captures on this page are simulated.</>}
+/>

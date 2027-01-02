@@ -6,7 +6,7 @@ THD, SINAD, SFDR and ENOB, and turn dBFS into dBm with a signal generator.
 
     python3 measure.py --simulate                      a simulated 1500 MHz tone with harmonics
     python3 measure.py --board --tone 1500             DAC_A into ADC_A (PYNQ image, as root)
-    python3 measure.py --calibrate -20 -23.4           generator dBm, measured dBFS: the offset
+    python3 measure.py --calibrate 0 -29.1 --cable-loss 20.5   generator dBm, measured dBFS: the offset
 
 Frequencies in MHz. Needs NumPy, and the first-capture and nyquist labs next door.
 """
@@ -192,7 +192,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gain", type=float, default=0.25)
     ap.add_argument("--n", type=int, default=16384)
     ap.add_argument("--tx", type=int, default=1)
-    ap.add_argument("--rx", type=int, default=2)
+    ap.add_argument("--rx", type=int, default=3)     # ADC_A
     args = ap.parse_args(argv)
     if args.calibrate:
         off = calibrate(*args.calibrate, cable_loss_db=args.cable_loss)

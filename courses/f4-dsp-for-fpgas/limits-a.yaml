@@ -1,0 +1,135 @@
+# Left and right limits for F4 modules 1 to 6. Each one is worked out on its lesson page or cited.
+- id: f4-sqnr-12bit
+  quantity: SNR of a sine rounded to 12 bits
+  context: sine at full scale, all noise from 0 to half the sample rate counted, nothing else in the record
+  unit: dB
+  zones:
+    - {upto: 50, verdict: wrong, says: "More than 20 dB is missing. Look for wrapping, or for samples packed in the wrong order. Plot 50 raw samples before you touch the spectrum."}
+    - {upto: 73, verdict: check, says: "Is the sine really at full scale? Each dB below full scale costs one dB. If it is at full scale, something rounds more than once, or cuts bits instead of rounding."}
+    - {upto: 75, verdict: normal, says: "Right: 6.02 x 12 + 1.76 = 74.0 dB."}
+    - {verdict: wrong, says: "Better than 12 bits can give. Either the data is not 12-bit at this point, or the noise was counted in a narrower band than you think."}
+  basis: arithmetic
+  why: "Rounding leaves an error spread evenly over one step, which has a power of 1/12 of a step squared. Against a full-scale sine that is 6.02 N + 1.76 dB. For another word length, move every boundary by 6.02 dB per bit."
+  lesson: f4-dsp-for-fpgas/number-formats
+- id: f4-rounding-offset
+  quantity: Average error after dropping bits
+  context: busy signal that uses many codes, no clipping, measured in steps of the output word
+  unit: LSB
+  zones:
+    - {upto: -0.55, verdict: wrong, says: "Truncation leaves at most half a step. More than that is a real offset, or bits cut in several places one after the other."}
+    - {upto: -0.02, verdict: check, says: "Near -0.5 means the bits were cut off, not rounded. Harmless in some places, a false line at 0 Hz in others. Decide, do not assume."}
+    - {upto: 0.02, verdict: normal, says: "No offset: rounding to even, or no bits dropped at all."}
+    - {upto: 0.26, verdict: check, says: "Half-up rounding after dropping only a few bits: +0.25 for one bit, +0.125 for two, and half as much for each bit after that."}
+    - {verdict: wrong, says: "No rounding mode pushes up this far. The offset was in the signal before you rounded it, or a rounding constant was added twice."}
+  basis: arithmetic
+  why: "Cutting k bits loses between 0 and 1 - 2^-k of a step, so the average loss is (1 - 2^-k) / 2. Adding half a step first moves that to + 2^-k / 2. Sending exact halves to the even neighbour removes the rest."
+  lesson: f4-dsp-for-fpgas/number-formats
+- id: f4-dsp48-fmax
+  quantity: Clock rate claimed for a path through a DSP48E2
+  context: RFSoC Gen 3 part, -2E speed grade at 0.85 V, multiplier in use
+  unit: MHz
+  zones:
+    - {upto: 410, verdict: normal, says: "Within reach even with no M and no AD register inside the slice. The rest of the design decides."}
+    - {upto: 544, verdict: normal, says: "Needs at least one of the M and AD registers inside the slice. Check the synthesis report for registers that were left outside it."}
+    - {upto: 775, verdict: check, says: "Above 565 MHz only with every register in the slice turned on; from 544 to 565 MHz the M register is a must. The wires and the logic around the slice usually set a lower limit first."}
+    - {verdict: wrong, says: "Faster than the slice itself. Timing was not really analysed: look for a missing clock constraint, or a false path that hides the real one. In the slower -1E grade the limit is 645 MHz."}
+  basis: datasheet
+  source: "DS926, DSP48 Slice Switching Characteristics, columns -2E and -1E at 0.85 V."
+  why: "The data sheet gives the slice's own limit for each way of pipelining it. Nothing around it can make it faster."
+  lesson: f4-dsp-for-fpgas/dsp48e2
+- id: f4-dsp-count-fir64
+  quantity: DSP slices for a 64-tap symmetric FIR
+  context: one real sample per clock, one clock per sample, data to 26 bits, coefficients to 18 bits
+  unit: slices
+  zones:
+    - {upto: 23, verdict: check, says: "Too few for 32 different coefficients. Zero and power-of-two coefficients need no multiplier, and small ones may sit in LUTs. Count the coefficients before you celebrate."}
+    - {upto: 33, verdict: normal, says: "32 pairs, one pre-adder and one multiplier each, and perhaps one slice to round."}
+    - {upto: 65, verdict: check, says: "One multiplier per tap. The symmetry is not being used: either the code never adds the pairs, or the sum of a pair no longer fits the port."}
+    - {verdict: wrong, says: "More than one slice per tap. An operand is wider than 27 or 18 bits, or unsigned and one bit too wide, so each product is built from two slices."}
+  basis: arithmetic
+  why: "Taps divided by clocks per sample, divided by two for symmetry. Every multiplier count should be explained by those three numbers and the operand widths."
+  lesson: f4-dsp-for-fpgas/fir-architectures
+- id: f4-fir-stopband-16bit
+  quantity: Highest gain in the stop band
+  context: 64-tap low-pass, 16-bit coefficients with a step of 1/32768 (Q1.15) and a gain of 1 at 0 Hz, measured with enough output bits
+  unit: dB
+  zones:
+    - {upto: -96, verdict: wrong, says: "Deeper than 16-bit coefficients allow. This is the response of the double-precision design, not of the filter you built. Compute it from the integers."}
+    - {upto: -68, verdict: normal, says: "What 16-bit coefficients can do with 64 taps. The errors alone average -83 dB, and their peaks come out about 10 dB higher."}
+    - {upto: -40, verdict: check, says: "The design asked for less, the filter has too few taps, or the coefficients lost bits on the way: 10-bit ones give about this."}
+    - {verdict: wrong, says: "Hardly a filter. Check the order of the coefficients and the alignment of the delay lines: a gain that is right at 0 Hz proves neither."}
+  basis: arithmetic
+  why: "Rounding puts an error of 1/12 step squared on each coefficient. Over 64 taps that is 7.3 dB above 1/32768, which is -83 dB on average at any frequency, whatever the design was. A narrow filter with small coefficients can be scaled up to fill its word: each bit gained that way moves every boundary down by 6 dB."
+  lesson: f4-dsp-for-fpgas/fir-architectures
+- id: f4-cic-droop-4
+  quantity: Gain at the edge of the band, against 0 Hz
+  context: CIC with 4 stages, decimating by 8 or more, band edge at 0.25 of the output rate
+  unit: dB
+  zones:
+    - {upto: -4.0, verdict: wrong, says: "More droop than four stages have. Five give -4.5 dB. Is there a fifth stage, or did you measure at a higher frequency than you think?"}
+    - {upto: -3.4, verdict: normal, says: "-3.6 dB: each stage loses 0.9 dB at a quarter of the output rate. A short FIR after the CIC puts it back."}
+    - {upto: -0.5, verdict: check, says: "Less than four stages give. Three give -2.7 dB. The band edge is lower than you think, or a stage is missing."}
+    - {verdict: wrong, says: "A CIC cannot be flat this far out. This is the response after a correction filter, or the sweep never left the middle of the band."}
+  basis: arithmetic
+  why: "Each stage is a boxcar with the response sin(pi f) / (pi f), with f in output rates. At 0.25 that is 0.900, or -0.91 dB, and the stages multiply."
+  lesson: f4-dsp-for-fpgas/multirate
+- id: f4-nco-spur-10bit
+  quantity: Largest spur of an NCO
+  context: 10 phase bits into the sine table, no dither, 16-bit output, measured without leakage from the tone
+  unit: dBc
+  zones:
+    - {upto: -66, verdict: check, says: "Better than 10 phase bits usually give. Fine if the tuning word leaves nothing to cut, or if dither is on. Try a tuning word with its lowest bit set."}
+    - {upto: -56, verdict: normal, says: "-60.2 dBc is typical and -56.3 dBc is the worst tuning word there is."}
+    - {upto: -40, verdict: check, says: "Fewer phase bits reach the table than you think, or the output is clipping. Count the address bits, not the accumulator bits."}
+    - {verdict: wrong, says: "Far worse than truncation. Look for a quadrant with the wrong sign or a table that runs the wrong way, and plot one cycle."}
+  basis: arithmetic
+  why: "Each phase bit that reaches the table is worth 6.02 dB, and the worst tuning word costs 3.92 dB more. Move the boundaries by 6.02 dB for each extra bit."
+  lesson: f4-dsp-for-fpgas/nco-cordic
+- id: f4-cordic-gain
+  quantity: Length of the output vector over the length of the input
+  context: CORDIC rotator, 8 stages or more, nothing correcting its gain
+  zones:
+    - {upto: 0.99, verdict: wrong, says: "A CORDIC only makes vectors longer. Something after it divides or drops a bit too many."}
+    - {upto: 1.01, verdict: check, says: "The gain has been corrected somewhere, often inside a vendor's core. Find out where before you correct it again."}
+    - {upto: 1.64, verdict: wrong, says: "Not a gain any number of stages gives. Look for clipping, or for a stage that is skipped."}
+    - {upto: 1.65, verdict: normal, says: "1.6468, whatever the angle."}
+    - {verdict: wrong, says: "Stage 0 is done twice, or a shift by i became a shift by i - 1."}
+  basis: arithmetic
+  why: "Stage i stretches the vector by sqrt(1 + 4^-i), and always does so, whichever way it turns. The product over all stages settles at 1.6468."
+  lesson: f4-dsp-for-fpgas/nco-cordic
+- id: f4-fft-floor-4096
+  quantity: Mean noise floor of ideal 12-bit data
+  context: 4096-point FFT of a real record, full-scale sine, Hann window, 0 dBFS at a full-scale sine
+  unit: dBFS per bin
+  zones:
+    - {upto: -107, verdict: wrong, says: "Lower than 12 bits can give. Check how the FFT is scaled, and whether the data is really 12-bit."}
+    - {upto: -103, verdict: normal, says: "-105.4: the 74 dB of 12 bits, plus 33.1 dB for 2048 bins, less 1.8 dB for the window."}
+    - {upto: -88, verdict: check, says: "9 to 12 effective bits. Right for a real converter, wrong for a pure simulation of 12 bits."}
+    - {verdict: wrong, says: "Under 9 effective bits. Clipping, wrapping, or a floor made of leakage because there is no window."}
+  basis: arithmetic
+  why: "Take the SNR of the word length, add 10 log10(N/2) because the noise spreads over that many bins, and take off the window's noise bandwidth. Four times the length lowers the floor by 6 dB."
+  lesson: f4-dsp-for-fpgas/fft
+- id: f4-fft-floor-error
+  quantity: Noise floor you measured, minus the floor you computed
+  context: fixed-point FFT, floor averaged over many empty bins, tones left out, same window in both numbers
+  unit: dB
+  zones:
+    - {upto: -3, verdict: wrong, says: "Too quiet. The noise got smaller than the last bit inside the FFT and was rounded to zero, and weak signals went with it. Count the bins that are exactly zero."}
+    - {upto: 2, verdict: normal, says: "The input's own noise sets the floor, which is what you want."}
+    - {upto: 20, verdict: check, says: "Something else sets the floor: truncation inside the FFT, leakage with no window, or an input noisier than you assumed. Double the length. If the floor does not fall by 3 dB, it is the FFT."}
+    - {verdict: wrong, says: "Not rounding. Look for overflow in a stage, for a wrong order of the bins, or for clipping before the FFT."}
+  basis: arithmetic
+  why: "The floor per bin follows from the SNR, the number of bins and the window. A correct FFT adds so little that the two numbers agree within the scatter of your average."
+  lesson: f4-dsp-for-fpgas/fft
+- id: f4-fft-latency-1024
+  quantity: Clocks from the first input sample to the first output bin
+  context: streaming 1024-point FFT, one sample per clock, no gaps
+  unit: clocks
+  zones:
+    - {upto: 1022, verdict: wrong, says: "Impossible. Bin 0 is the sum of all 1024 samples, so nothing can come out before the last one is in. You are looking at the previous frame."}
+    - {upto: 1300, verdict: normal, says: "Bit-reversed output: one frame of delay lines plus the pipeline registers."}
+    - {upto: 2600, verdict: normal, says: "Natural order: another frame goes into the memory that sorts the bins."}
+    - {verdict: check, says: "More than two frames and a pipeline. Is the input really continuous, or is this a burst architecture that loads, computes and unloads in turn?"}
+  basis: arithmetic
+  why: "The delay lines of a streaming radix-2 FFT add up to N - 1 samples. Sorting the output costs up to N more. Registers add a few per stage."
+  lesson: f4-dsp-for-fpgas/fft

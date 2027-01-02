@@ -1,0 +1,107 @@
+# Left and right limits for 150, modules 1 to 5. STYLE.md, "Judging results", says how to write them.
+- id: c150-clock-plan
+  quantity: Error of the fabric clock against the one you typed
+  context: "RFSoC 4x2 platform block, worked out from the two clock fields or measured with a counter over 30 s"
+  unit: "%"
+  zones:
+    - {upto: -1.6, verdict: wrong, says: "Further off than CASPER's search ever lands between 150 and 400 MHz. The board sends another clock than the one in the RFPLL PL Clock Rate field."}
+    - {upto: -0.02, verdict: wrong, says: "The MMCM cannot make your clock, and you got the nearest one. Run clockplan.py. If you see this only in estimate_fpga_clock(), look again: delay cannot make that one low."}
+    - {upto: 0.02, verdict: normal, says: "The clock you asked for. What is left is the difference between two crystals, and your computer's clock is one of them."}
+    - {upto: 1.6, verdict: wrong, says: "The nearest clock again, on the high side: 250 MHz from 122.88 gives +1.58 %. Measure it over 30 s, so that network delay drops out."}
+    - {verdict: wrong, says: "Not from this search. Exactly +100 % is a wrong divider in the clock chip. +1.7 % is a clock of 125 MHz where the form says 122.88."}
+  basis: arithmetic
+  why: "CASPER's Python tries M = 8 to 64 in steps of 2, and whole dividers, and takes the nearest result. We ran it for every whole megahertz from 150 to 400: the worst error is 1.58 %. Two ordinary crystals agree to some tens of parts per million, which is a few thousandths of a per cent."
+  lesson: c150-casper/platform-block
+
+- id: c150-counter-pace
+  quantity: "Counts per second of a free-running register, divided by the clock you expect"
+  context: "Two reads a few seconds apart, with your own time stamps, and less than one wrap between them (17.5 s for 32 bits at 245.76 MHz)"
+  unit: "x"
+  zones:
+    - {upto: 0.001, verdict: wrong, says: "It does not count. Read sys_clkcounter as well: if that stands still too, no clock arrives. If that runs, your counter is held by its enable or its reset."}
+    - {upto: 0.98, verdict: wrong, says: "Too slow for the clock. Either the counter wrapped between your reads, or the clock is another one. Read again with a shorter gap: a wrap changes the answer, a clock does not."}
+    - {upto: 1.02, verdict: normal, says: "The clock runs, and it is the right one to within the accuracy of your time stamps."}
+    - {verdict: wrong, says: "No counter can gain on its own clock. Your time stamps are not where the reads are, or the clock is faster than you think. If the value jumps about, it is byte order."}
+  basis: arithmetic
+  why: "The counter adds exactly one in every clock cycle, so counts divided by seconds is the clock. Time stamps taken in Python are good to a few milliseconds, which over two seconds is a few tenths of a per cent. The 2 % on each side is generous."
+  lesson: c150-casper/registers-and-first-compile
+
+- id: c150-bram-share
+  quantity: Block RAMs taken by your shared memories and snapshots
+  context: "RFSoC 4x2, 1,080 blocks. Counted by hand before the build, or read from the utilization report after it"
+  unit: "% of the chip"
+  zones:
+    - {upto: 0.09, verdict: check, says: "Less than one block. The memory was built from ordinary logic, or it was removed because nothing uses it. Look for its name in the report."}
+    - {upto: 15, verdict: normal, says: "A few memories and modest snapshots. CASPER's published spectrometer uses 12 % for its two snapshots alone."}
+    - {upto: 50, verdict: check, says: "Usually snapshots. Half the depth is half the cost. Filter banks and FFTs need block RAMs too, and they cannot be made shallower."}
+    - {upto: 100, verdict: check, says: "It may fit and still miss timing, because the tool has no freedom left to place anything."}
+    - {verdict: wrong, says: "It does not fit. A factor of eight here is often bits taken for bytes."}
+  basis: arithmetic
+  why: "A block holds 32,768 bits and is at most 36 bits wide when both ports are independent. So 2^14 words of 128 bits need 64 blocks, and two such snapshots 128 of 1,080."
+  lesson: c150-casper/registers-and-first-compile
+
+- id: c150-clock-from-counts
+  quantity: "Size of the difference between the clock from acc_cnt and the clock in the .fpg"
+  context: "Both times taken when acc_cnt changes, at least 30 s apart, about 1 ms for each read"
+  unit: "ppm"
+  zones:
+    - {upto: 0.05, verdict: check, says: "Better than this method can do. Once is luck. Every time means that you compare the clock with itself, or that your script prints the value from the file."}
+    - {upto: 60, verdict: normal, says: "Two ordinary crystals, and one read in 30 s, which is another 30 ppm."}
+    - {upto: 400, verdict: check, says: "You caught a change late, or one of the two clocks is poor. Wait 300 s: an error of the method shrinks ten times, a wrong clock does not."}
+    - {verdict: wrong, says: "Not the clock you think. 15,800 ppm is the MMCM's nearest clock to 250 MHz. About 9,000 ppm after 30 s is one missed step of acc_cnt: you did not wait for a change."}
+  basis: arithmetic
+  why: "The count is exact, so the error is the error of the time. One read of 1 ms in 30 s is 33 ppm. One whole accumulation of 273 ms in 30 s is 9,100 ppm. Crystals for ordinary electronics agree to some tens of ppm."
+  lesson: c150-casper/casperfpga
+
+- id: c150-floor-follows
+  quantity: How far the noise floor falls when you take away 10 dB of input noise
+  context: "Noise from outside, at least 20 dB above the converter's own (switch the source off to check), and a 10 dB attenuator"
+  unit: "dB"
+  zones:
+    - {upto: 1, verdict: wrong, says: "This floor does not come from the input. It is made by rounding in the FFT, or you are looking at the converter's own noise. Switch the source off and compare."}
+    - {upto: 9.4, verdict: check, says: "Part of the floor is made further down the chain: rounding in the FFT, or the converter. Find out which by changing one thing, the shift word for example."}
+    - {upto: 10.6, verdict: normal, says: "The floor follows the input. So it is a measurement."}
+    - {upto: 12, verdict: check, says: "A little too much. The noise is near the last bit somewhere. Look for channels that are exactly 0."}
+    - {verdict: wrong, says: "No attenuator takes away more than it says. The noise has fallen below the last bit of the FFT or of the accumulator, and is rounded to zero or cut off."}
+  basis: arithmetic
+  why: "Noise powers add. With the outside noise 20 dB above the converter's, the sum falls from 101 to 11 parts, which is 9.6 dB. In our 18-bit model the last step before the noise vanished took 19 dB for 10."
+  lesson: c150-casper/dsp-library
+
+- id: c150-fft-lsb
+  quantity: "Size of the noise in I or Q of one channel, at the output of the FFT"
+  context: "18-bit FFT, rounding switched on, RMS over many spectra and quiet channels"
+  unit: "LSB"
+  zones:
+    - {upto: 0.5, verdict: wrong, says: "More than two values in three round to zero. You see the arithmetic and not the antenna. More bits, or fewer halvings."}
+    - {upto: 2, verdict: check, says: "The FFT's own rounding is part of what you see: at 1 LSB the floor reads about 1.1 dB too high, at 2 LSB 0.3 dB."}
+    - {upto: 26000, verdict: normal, says: "The noise stands on many steps, and its peaks fit. Now ask the same about your strongest line."}
+    - {verdict: check, says: "Full scale is 131,072. Noise has peaks of five times its RMS once in about two million values, and here they no longer fit. One more halving costs you nothing."}
+  basis: simulated
+  why: "In our integer model an FFT that halves at every stage adds an error of 0.54 LSB to I and to Q. Powers add: 10 log10(1 + (0.54/q)^2) for noise of q LSB. The upper end is full scale divided by five. For 24 bits it is 64 times higher, and the lower limits stay where they are."
+  lesson: c150-casper/dsp-library
+
+- id: c150-snapshot-bytes
+  quantity: "Bytes stored, from the lower 31 bits of a snapshot's status register"
+  context: "CASPER's spectrometer: 2^14 words of 128 bits, we tied to 1, read a millisecond or more after the trigger"
+  unit: "bytes"
+  zones:
+    - {upto: 0.5, verdict: wrong, says: "Nothing was stored. No trigger came, or we is never high, or there is no clock. man_trig=True and man_valid=True tell you which."}
+    - {upto: 262143, verdict: check, says: "Not full after a millisecond, where 67 µs are enough. So we is high only now and then. That can be what you want: work out how long it must take."}
+    - {upto: 262144, verdict: normal, says: "Full: 2^14 × 16 bytes. Bit 31 should be 0 now."}
+    - {verdict: wrong, says: "More than the memory holds. You probably left bit 31 in: 2,147,483,648 on its own means armed, and nothing stored yet."}
+  basis: arithmetic
+  why: "Depth times width: 16,384 words of 16 bytes are 262,144 bytes. At one word on each clock of 245.76 MHz that takes 66.7 µs."
+  lesson: c150-casper/snapshots-bram-ethernet
+
+- id: c150-retry-share
+  quantity: Share of your passes over the memories that you must repeat because acc_cnt changed
+  context: "acc_cnt read before and after each pass, at least 1000 passes, at random moments"
+  unit: "%"
+  zones:
+    - {upto: 0.02, verdict: check, says: "Never, or nearly never. Does acc_cnt move at all? Or is the script timed so that it always reads just after a change? That is fine, until the timing drifts."}
+    - {upto: 15, verdict: normal, says: "The time of one pass divided by the time of one accumulation. 5 ms of 273 ms makes 1.8 %."}
+    - {upto: 90, verdict: check, says: "It works, and wastes most of the effort. Accumulate longer, or read all memories in fewer and larger reads."}
+    - {verdict: wrong, says: "A pass takes as long as an accumulation, so you can never get a whole spectrum. Without the check, every spectrum you stored is torn."}
+  basis: arithmetic
+  why: "A new spectrum arrives at a moment that has nothing to do with your script. The chance that it falls into a pass of length T_read is T_read divided by T_acc."
+  lesson: c150-casper/snapshots-bram-ethernet

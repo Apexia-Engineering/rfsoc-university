@@ -5,11 +5,17 @@ sidebar_position: 9
 description: Moore and Mealy machines, the two-process and one-process ways to write them, state encoding including one-hot, and a sequence detector to build.
 tools: [ghdl]
 image: /img/social/f2.png
+weight: core
+matters: "Almost every controller you write or debug is a state machine, and drawing one on a whiteboard is a common interview task."
+engineer_review: pending
 ---
 
+import CodeBlock from '@theme/CodeBlock';
 import seqPuzzle from './exercises/seq-detect.wave.json';
+import evVisits from '!!raw-loader!./labs/gut-checks/expected/visits.txt';
+import evHundred from '!!raw-loader!./labs/gut-checks/expected/matches-lost.txt';
 
-Module 4 suggested building designs from small blocks that each follow a sequence of steps. A **finite state machine** is how you write those steps in hardware. It remembers where it is in the sequence (its **state**), and at every clock edge it looks at its inputs and decides where to go next. Traffic lights, serial receivers, bus controllers and the breakfast routine from module 4 are all state machines.
+Module 4 suggested building designs from small blocks that each follow a sequence of steps. A **<Term>finite state machine</Term>** is how you write those steps in hardware. It remembers where it is in the sequence (its **state**), and at every clock edge it looks at its inputs and decides where to go next. Traffic lights, serial receivers, bus controllers and the breakfast routine from module 4 are all state machines.
 
 **You need:** modules 7 and 8, and the virtual environment active.
 
@@ -23,7 +29,7 @@ Every state machine is the same three pieces of hardware:
 | **Next-state logic** | Combinational | From the current state and the inputs, works out the next state |
 | **Output logic** | Combinational | Works out the outputs |
 
-There are two kinds of machine, and the difference is the output logic. In a **Moore** machine the outputs depend on the state alone, so they change only after a clock edge. In a **Mealy** machine they also depend on the inputs, so they can change in the middle of a cycle, as soon as an input does. Moore outputs are a cycle slower but glitch-free and easy to time; Mealy outputs react sooner. This course uses Moore machines unless there is a reason not to.
+There are two kinds of machine, and the difference is the output logic. In a **<Term>Moore</Term>** machine the outputs depend on the state alone, so they change only after a clock edge. In a **<Term>Mealy</Term>** machine they also depend on the inputs, so they can change in the middle of a cycle, as soon as an input does. Moore outputs are a cycle slower, but they change only just after a clock edge, which makes them easy to time; Mealy outputs react sooner. <FieldNote>A Moore output that is worked out from several state bits, such as `found` below, can still glitch for a moment right after the edge, because the bits do not all arrive at the same time. Inside the clock domain that is harmless. Before such an output drives a pin or an asynchronous reset, put it through a flip-flop.</FieldNote> This course uses Moore machines unless there is a reason not to.
 
 ## A worked example: detect 1011
 
@@ -74,9 +80,31 @@ found <= '1' when state = got_1011 else '0';   -- Moore output
 
 The state type is an **enumeration** (module 8): you name the states and synthesis picks the bits. Because `next_state_logic` is combinational, every branch must assign `next_state`, or you get a latch (module 7). The conditional assignment inside a `case` branch is VHDL-2008; module 15 covers it with the rest of the 2008 additions.
 
+<GutCheck
+  id="f2-gut-state-visits"
+  title="Where does it spend its time?"
+  ask="Somebody added counters to their 1011 detector and ran 2,000 random bits through it. Does this look like a working machine?"
+  call="wrong"
+  callWhy={{
+    believe: "One line is very different from the other four.",
+    check: "You can settle it with one estimate. How often should 1011 come up in 2,000 random bits, if each bit is a coin flip?",
+  }}
+  reasons={[
+    {text: "The states are not visited equally often", why: "They should not be. A 1 leads to `got_1` from several states, so that one is the most common."},
+    "`got_1011` is never entered, so no arrow leads to it",
+    {text: "2,000 bits are not enough to meet 1011", why: "Four given bits come up once in 16 tries, so you can expect about 125 of them."},
+  ]}
+  reason={1}
+  tell={"Look for the zero. A state with no visits is either unreachable or untested, and 2,000 random bits rule out untested: 1011 comes up about 125 times. So follow the arrow that should lead there, out of `got_101` on a 1. In this machine it goes back to `got_1`. Counting the visits to each state takes ten lines in a simulation, and it points at the one wrong arrow. \"`found` never goes high\" would have left you searching through all five states."}
+>
+
+<CodeBlock language="text">{evVisits}</CodeBlock>
+
+</GutCheck>
+
 ## Writing it: one process
 
-First Steps prefers a single clocked process, with the `case` statement inside the `rising_edge` test, and finds the multi-process styles harder to read. Both are common, and you will meet both in other people's code. In one process, there is no `next_state`: each branch assigns `state` directly, and every output assigned in the process becomes a register, so outputs appear one cycle later than in the two-process Moore version. That is often what you want anyway: registered outputs cannot glitch.
+First Steps prefers a single clocked process, with the `case` statement inside the `rising_edge` test, and finds the multi-process styles harder to read. Both are common, and you will meet both in other people's code. In one process, there is no `next_state`: each branch assigns `state` directly, and every output assigned in the process becomes a register. An output that you set in the branch of a state therefore appears one cycle later than in the two-process Moore version. If you cannot afford that cycle, set the output in the branch that moves to the state. Registered outputs cannot glitch, so this is often what you want anyway.
 
 Pick one style per project and stick to it. The labs use two processes because the three parts stay easy to see.
 
@@ -84,7 +112,7 @@ Pick one style per project and stick to it. The labs use two processes because t
 
 ## State encoding and one-hot
 
-Synthesis has to turn `got_none` to `got_1011` into bits. **Binary** encoding numbers them, so five states need three flip-flops. **One-hot** encoding gives every state its own flip-flop and keeps exactly one of them at `'1'`. That uses more flip-flops, but the next-state logic for each bit usually becomes a small OR of a few terms, which is fast. FPGAs have flip-flops to spare, which is why Free Range VHDL gives one-hot a section of its own.
+Synthesis has to turn `got_none` to `got_1011` into bits. **Binary** encoding numbers them, so five states need three flip-flops. **<Term>One-hot</Term>** encoding gives every state its own flip-flop and keeps exactly one of them at `'1'`. That uses more flip-flops, but the next-state logic for each bit usually becomes a small OR of a few terms, which is fast. FPGAs have flip-flops to spare, which is why Free Range VHDL gives one-hot a section of its own.
 
 Vivado picks an encoding for you. To choose yourself, set the `fsm_encoding` attribute on the state signal:
 
@@ -108,7 +136,7 @@ attribute fsm_encoding of state : signal is "one_hot";   -- or "sequential", "gr
 Two habits keep a state machine out of trouble:
 
 - **Reset it.** Without a reset, the state register starts wherever the hardware powers up. Every machine in this course resets to its idle state.
-- **Plan for impossible states.** Five states in three flip-flops leaves three bit patterns that name no state, and a one-hot register can end up with two bits set. In normal operation neither happens, but a glitch on a clock or a radiation upset can put the register there. A `when others` branch only helps if synthesis keeps it, and with an enumeration it usually does not. For designs that must recover, Vivado's `fsm_safe_state` attribute adds logic that steers the machine back to a known state.
+- **Plan for impossible states.** Five states in three flip-flops leaves three bit patterns that name no state, and a one-hot register can end up with two bits set. In normal operation neither happens, but a glitch on a clock or a <Term>radiation upset</Term> can put the register there. A `when others` branch only helps if synthesis keeps it, and with an enumeration it usually does not. For designs that must recover, Vivado's `fsm_safe_state` attribute adds logic that steers the machine back to a known state.
 
 <Quiz
   id="f2-fsm"
@@ -122,7 +150,7 @@ Two habits keep a state machine out of trouble:
         {text: "Yes, if you add the input to the sensitivity list", why: "The sensitivity list does not change what the hardware computes."},
       ],
       answer: 1,
-      explain: "Reacting within the cycle is exactly what a Mealy output does. Moore trades that cycle for glitch-free outputs.",
+      explain: "Reacting within the cycle is exactly what a Mealy output does. Moore trades that cycle for outputs that change only after a clock edge.",
     },
     {
       prompt: "In a two-process machine, one branch of the combinational `case` forgets to assign `next_state`. What happens?",
@@ -147,6 +175,32 @@ make test      # hand-picked streams with overlaps, then 2,000 random bits
 ```
 
 If a test fails, it prints the last few bits it sent. Find the state the machine should be in after them, and compare with your branch for that state; the fallback rows in the table are the usual culprits.
+
+<GutCheck
+  id="f2-gut-hundred-matches"
+  title="About right?"
+  ask="Another detector, and another 2,000 random bits. This test only counts, and compares with nothing. One pattern of four bits in sixteen is 1011, so you expect about 125. Do you trust this machine?"
+  call="check"
+  callWhy={{
+    believe: "100 is not absurd, but it is 25 below what you expect. How far does a count like this usually wander?",
+    wrong: "This number alone cannot convict it. A right machine gives 100 or fewer about once in 150 runs.",
+  }}
+  reasons={[
+    "100 is too far from 125 to ignore and too close to be proof, so this number cannot decide it",
+    {text: "The count has to be exactly 125", why: "The bits are random, so the count varies from run to run. Most runs land between 115 and 135."},
+    {text: "Random bits are no use for testing a state machine", why: "They are very useful, if something checks the output after every bit. The lab's test does that."},
+  ]}
+  reason={0}
+  tell="Before you judge a count, ask how far it may wander. For rare events the spread is about the square root of the count, so here about 10. That puts 100 two and a half spreads below the middle: suspicious, and not proof. Two things settle it. Run ten times as many bits, where 1,250 and 1,000 can no longer be confused. Or better, compare with a model after every bit. This machine is in fact broken. On a 0 it goes from `got_101` back to the start and forgets the 10 it has just seen, so it misses one match in five."
+>
+
+<CodeBlock language="text">{evHundred}</CodeBlock>
+
+</GutCheck>
+
+<Limits id="f2-1011-matches" />
+
+<Ask id="f2-ask-fsm-stuck" />
 
 ## What to remember
 

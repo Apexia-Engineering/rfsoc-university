@@ -1,0 +1,307 @@
+---
+title: "A polyphase channelizer"
+sidebar_label: "10. Channelizer"
+sidebar_position: 10
+description: Split a 307.2 MHz band into 16 channels with eight multipliers per rail and a small FFT, and recognize the three ways a channelizer goes wrong.
+tools: [python, vitis]
+weight: useful
+matters: Channelizers sit in satellite receivers, base stations and radio telescopes, and their classic faults still show the right channel number.
+engineer_review: pending
+tool_check: pending
+image: /img/social/c140.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import responseFig from './figures/m10-response.json';
+import commutatorFig from './figures/m10-commutator.json';
+import filtersSrc from '!!raw-loader!./labs/channelizer/src/filters.h';
+import topSrc from '!!raw-loader!./labs/channelizer/src/channelizer.cpp';
+import modelSrc from '!!raw-loader!./labs/channelizer/model.py';
+
+By the end of this module you have a kernel that splits 307.2 MHz of spectrum into 16 channels of 19.2 MHz, one sample in and one channel output out on every clock. You can derive which tap meets which sample, and you can tell its three typical faults apart from a list of channel levels.
+
+**You need:** modules [8](./08-fir-mixer-nco.mdx) and [9](./09-fft-and-averaging.mdx). The idea of a <Term>polyphase</Term> filter is in [F4](../f4-dsp-for-fpgas/index.md), and it is derived again here. Work in `labs/channelizer`.
+
+## Sixteen receivers for the price of one
+
+Suppose you want all 16 channels at once. Module 8 has the brute-force answer: 16 tuners. Each one mixes its channel to 0 Hz, filters it, and keeps one output of 16. Almost everything these tuners compute is thrown away, and they all do nearly the same work. The first half of that is easy to cure: a filter can compute only the outputs it keeps, as the one in [module 11](./11-rfdc-streams.mdx) does. The second half stays: sixteen filters with the same taps work on the same samples, each turned by another oscillator.
+
+Write down what channel $k$ needs, and the waste becomes visible. The <Term>prototype filter</Term> $h$ has 128 taps, which is 8 times 16. Number the samples as frames of $M = 16$: sample $r$ of frame $n$ is $x[nM + r]$. When frame $n$ is complete, channel $k$ gives
+
+$$
+y_k[n] = \sum_{l=0}^{127} h[l]\; x[nM + 15 - l]\; e^{-j2\pi k (nM + 15 - l)/M}
+$$
+
+That is mix, filter and decimate in one line: the newest sample, $r = 15$, meets tap 0. Now sort the sum by the place $r$ that each sample had in its frame. A tap belongs to place $r$ and to a frame that is $p$ frames old if $l = 15 - r + 16p$. The mixer's phase only depends on $r$, because whole frames are whole turns. So it can be pulled out of the inner sum:
+
+$$
+y_k[n] = \sum_{r=0}^{15} e^{-j2\pi k r/16} \underbrace{\sum_{p=0}^{7} h[15 - r + 16p]\; x[(n-p)M + r]}_{\text{branch } r}
+$$
+
+The inner sum does not contain $k$. It is the same for all channels: 16 short filters of 8 taps, one for each place in the frame. The outer sum is a 16-point DFT. That is the whole trick:
+
+- The filters run once, for all channels together.
+- All 16 mixers together are one small <Term>FFT</Term>.
+
+```mermaid
+flowchart LR
+  X["307.2 MSPS<br/>one sample per clock"] --> F["branch filters<br/>8 taps, 16 sets"] --> T["16-point FFT"] --> S["sort"] --> Y["channel 0, 1, 2 ... 15<br/>19.2 MSPS each"]
+```
+
+<NumericAnswer
+  id="c140-pfb-dsp"
+  title="What does it cost?"
+  prompt="The kernel takes one complex sample per clock at an II of 1. The branch filters need one multiplier per tap of a branch, on I and on Q. The 16-point FFT has four stages, and the last two need no multiplier. How many DSP slices do you expect, with four per complex product?"
+  answer={24}
+  tolerance={0.1}
+  unit="slices"
+  traps={[
+    {value: 264, why: "That gives each of the 128 taps its own multipliers. The branches take turns: only 8 taps per rail are at work on any clock."},
+    {value: 272, why: "That gives each of the 128 taps its own multipliers, and multipliers to all four FFT stages. Only 8 taps per rail are at work on any clock, and the last two stages have the twiddles 1 and −j."},
+    {value: 16, why: "That is the filters. The first two stages of the FFT have twiddles."},
+    {value: 32, why: "You counted four FFT stages with multipliers. The last two only have the twiddles 1 and −j."},
+    {value: 12, why: "You counted one rail of the filters with one stage. The taps are real, so I and Q need 8 multipliers each."},
+  ]}
+  explain="2 × 8 for the filters and 2 × 4 for the FFT: 24. Sixteen tuners in the style of module 8 would need 16 × 4 for the mixers alone."
+/>
+
+## The commutator is a counter
+
+Books draw a rotating switch at the input, the <Term>commutator</Term>, that hands the samples to the branches one after the other. In hardware nothing rotates. A counter `r` runs from 0 to 15 and picks the taps and the place in the delay lines. One set of 8 multipliers serves all branches in turn.
+
+The only thing that can go wrong is the direction. The formula says: the sample that arrives first in its frame, $r = 0$, is the oldest one when the frame is complete. Its age is 15. Tap $l$ belongs to the sample of age $l$. So place $r$ needs the taps
+
+$$
+h[15 - r],\quad h[31 - r],\quad h[47 - r],\ \dots
+$$
+
+The counter goes up and the tap number goes down. It is easy to write `tap[p][r]` here, and that is the most common mistake in channelizers.
+
+<NumericAnswer
+  id="c140-pfb-tap"
+  title="Which tap?"
+  prompt="A sample arrives at place 5 of its frame (counting from 0). Two frames later, when that later frame is complete, which tap of the prototype filter multiplies it?"
+  answer={42}
+  tolerance={0.1}
+  traps={[
+    {value: 37, why: "That is 5 + 2 × 16: the place, not the age. Place 5 is followed by ten more samples in its frame, so its age is 10 and not 5."},
+    {value: 26, why: "That is one frame later: 10 + 16."},
+    {value: 10, why: "That is the tap when its own frame is complete. Two frames later the sample is 32 samples older."},
+  ]}
+  explain="At the end of its own frame the sample is 15 − 5 = 10 samples old. Two frames later it is 10 + 32 = 42 samples old, and tap 42 belongs to a sample of that age."
+/>
+
+## The kernel
+
+<CodeBlock language="cpp" title="labs/channelizer/src/channelizer.cpp">{topSrc}</CodeBlock>
+
+The FFT stages are those of module 9, with 16 in place of 4096. Two processes are new: the filter bank in front and the sorting behind.
+
+**The filter bank** has 7 delay lines with 16 places each. On every clock it reads place `r` of all seven, multiplies, and passes each sample on to the next older line. A place comes round again after 16 clocks, so the promise is `distance=M`. The lines are partitioned in the first dimension, because all seven are read on the same clock, and not in the second, because only one place of each is.
+
+**The sorting** has to turn bit-reversed order into natural order without a pause. The plain solution is a <Term>ping-pong buffer</Term>: write one frame while you read the one before, 32 words. There is a neater way with 16. Reading a word makes its place free, and the word that arrives on the same clock can take it. So use natural addresses for one frame and bit-reversed ones for the next, in turn.
+
+<Quiz
+  id="c140-pfb-sort"
+  title="Why one buffer is enough"
+  questions={[
+    {
+      prompt: "In the sorting buffer, frame 0 is stored at addresses 0, 1, 2 ... in order of arrival. Its bins are in bit-reversed order. At which addresses must the kernel read, while frame 1 arrives, so that bins 0, 1, 2 ... come out?",
+      choices: [
+        "At the bit-reversed addresses 0, 8, 4, 12 ..., and it writes frame 1 to the same places, where its bins then lie in natural order",
+        {text: "At 0, 1, 2 ..., because the FFT has already sorted them", why: "The FFT sends bin 0, bin 8, bin 4. Reading in the order of writing gives the same order again."},
+        {text: "It cannot: it must wait until frame 1 is complete", why: "Every bin of frame 0 is in the buffer when frame 1 begins. Only the places matter, and each one is read before it is written."},
+      ],
+      answer: 0,
+      explain: "Bin b of frame 0 arrived as number rev(b), so it lies at address rev(b). Frame 1 puts its own bin rev(n) at address rev(n), so frame 2 finds everything in natural order. Reversing twice gives back the original, and that is why two patterns are enough.",
+    },
+  ]}
+/>
+
+### Your part of the lab
+
+`src/filters.h` contains both processes, and each has one fault: the taps are picked with the wrong index, and the sorting does not sort.
+
+```bash
+cd courses/c140-hls/labs/channelizer
+make levels SRC=src        # your version: the level of all 16 channels for a tone at 59.5 MHz
+make levels                # the reference
+make test
+```
+
+<details>
+<summary><code>src/filters.h</code>, where you start</summary>
+
+<CodeBlock language="cpp" title="labs/channelizer/src/filters.h">{filtersSrc}</CodeBlock>
+
+</details>
+
+## What a healthy channelizer looks like
+
+<Plot data={responseFig} alt="Response of channels 2, 3 and 4. Each is flat near its centre, at 38.4, 57.6 and 76.8 MHz. Neighbours cross at minus 6 dB at 48 and 67.2 MHz, and fall below minus 80 dB before the next centre." caption="Three neighbouring channels, computed from the rounded taps. They cross at −6 dB, halfway between their centres." />
+
+Channel $k$ is centred at $k \times 19.2$ MHz from the centre of the band, and channels 8 to 15 are the negative frequencies. Each channel is <Term>critically sampled</Term>: 19.2 MHz wide and 19.2 MSPS. So nothing is wasted, and there is a price. Between two centres the filter needs room to fall, and there both channels hear the same signal.
+
+<GutCheck
+  id="c140-gut-edge"
+  title="One tone, two channels"
+  ask="A single tone of −6.0 dBFS at 67.2 MHz goes in. Channels 3 and 4 both show −12.0 dBFS, and no channel shows −6. Is the channelizer broken?"
+  call="believe"
+  callWhy={{
+    wrong: "Where do channels 3 and 4 meet? Look at the plot of the responses at that frequency.",
+    check: "The frequency of the tone is the check. Compute the centres of channels 3 and 4.",
+  }}
+  reasons={[
+    "67.2 MHz is exactly halfway between 57.6 and 76.8, where both filters are at −6 dB",
+    {text: "The FFT divides by 16, and that costs 6 dB", why: "The taps are scaled to make up for it. In the middle of a channel the tone reads −6.0."},
+    {text: "The tone is split because its frequency is not stable", why: "A tone with one frequency is enough. Both filters let half of its amplitude through."},
+  ]}
+  reason={0}
+  tell="−6 dB and −6 dB at the border is what the design says. A wrong channelizer would not be so symmetric. What I would ask is whether the customer knows it. Add the two channels as amplitudes and you get the tone back. Add them as powers and you are 3 dB short. And anyone who sits on the border should get an oversampled channelizer, in which the channels overlap."
+>
+
+```text
+channel    0 ... 2      3       4      5 ... 15
+level      < -107     -12.0   -12.0    < -107     dBFS
+```
+
+From the lab's model, which the kernel matches bit for bit.
+
+</GutCheck>
+
+Play with the trade. More taps per channel make steeper edges, and nothing moves the crossing point away from −6 dB:
+
+<ChannelizerExplorer start={{channels: 16, taps: 8, tone: 0.1, rate: 307.2}} />
+
+## Three faults, three pictures
+
+### The taps run the wrong way
+
+<GutCheck
+  id="c140-gut-commutator"
+  title="Right channel, wrong everything else"
+  ask="Two versions of the kernel get the same tone at 59.5 MHz. Both find it in channel 3, where it belongs. Design A reads −6.6 dBFS and design B −6.0. The author of design A says that half a decibel is within tolerance. Would you take design A?"
+  call="wrong"
+  callWhy={{
+    believe: "Do not look at channel 3. Look at channels 2 and 4, and remember what the prototype filter was designed for.",
+    check: "The plot shows all the channels you need. What does the filter promise for the neighbours?",
+  }}
+  reasons={[
+    "The filter stops 80 dB, and design A leaks into the next channel only 12 dB below the tone",
+    {text: "Half a decibel is too much for a digital design", why: "True, and worth a question. But it is the small symptom. The neighbours are 70 dB too high."},
+    {text: "The tone is not in the middle of channel 3", why: "It is 1.9 MHz away from the centre, where the filter is flat. Design B shows that it can be done."},
+  ]}
+  reason={0}
+  tell="The peak is the least interesting number of a channelizer, because almost any mistake still finds it. I look at the neighbours. A filter designed for 80 dB shows about 80, or it is not that filter. Here the taps inside each frame are used in reverse, so every sample meets a tap that is up to 15 places off. The FFT still adds the branches up in the right rhythm, and that is why the channel number is right."
+>
+
+<Plot data={commutatorFig} alt="Levels of 16 channels for two designs. Design B has channel 3 at minus 6 dBFS, channels 2 and 4 near minus 90 and the rest near minus 110. Design A has channel 3 at minus 6.6, its neighbours at minus 19 and minus 22, and all others between minus 26 and minus 35." caption="A tone at 59.5 MHz and −6 dBFS. Simulated." />
+
+</GutCheck>
+
+<Limits id="c140-channel-leakage" />
+
+Choose the test frequency with care. Repeat this test with a tone at 67.2 MHz, exactly on a <Term>channel edge</Term>, and both designs read −12.0 in two channels and less than −107 in all others. They are identical there. A tone in the exact middle of a channel hides the fault as well. Each place in the frame then sees the same value in every frame, so its branch only multiplies by the sum of its 8 taps, and that sum is nearly the same for all 16 branches. Test a little off centre, and random data on top, against the model.<FieldNote>Round numbers make poor test signals. The middle of a channel, the middle of a bin, a quarter of the sample rate: these are the places where errors cancel. Add an odd megahertz or two on principle.</FieldNote>
+
+### The channels are not sorted
+
+<GutCheck
+  id="c140-gut-scrambled"
+  title="Three right, three wrong"
+  ask="A new version has clean channels: 81 dB between a tone and its neighbours. You step a generator through the band. Some channels are right and some are not. Is a wire loose, is the generator at fault, or is it something else?"
+  call="wrong"
+  callWhy={{
+    believe: "Nine and fifteen are right, three and twelve have changed places. Would you hand this to a user?",
+    check: "You could step through the other channels as well, and you would learn nothing new. Write the numbers you have in binary.",
+  }}
+  reasons={[
+    "3 is 0011 and 12 is 1100: each channel number is read backwards, and 0, 6, 9 and 15 look the same from both ends",
+    {text: "Channels 3 and 12 are mirror images: I and Q are swapped", why: "A swap would send channel 3 to channel −3, which is 13. And channel 6 would not be right."},
+    {text: "The generator has an unstable frequency", why: "Then the result would change from one sweep to the next, and not follow a fixed rule."},
+  ]}
+  reason={0}
+  tell="Swaps in pairs, and a few that are right: that is bit reversal, before I have looked at any code. The ones that are right are the palindromes: 0000, 0110, 1001, 1111. With 16 channels those are four, so a lucky test passes every fourth time. A test with one tone in channel 6 would have shipped this."
+>
+
+```text
+generator (MHz)   true channel   strongest channel
+       1.9              0                0
+      59.5              3               12
+     117.1              6                6
+    -132.5              9                9
+     -74.9             12                3
+     -17.3             15               15
+```
+
+</GutCheck>
+
+### The band is mirrored
+
+If I and Q change places, or an inverse FFT stands where the forward one should be, channel $k$ becomes channel $16 - k$. Channel 3 turns into 13, channel 0 and channel 8 stay. The neighbours stay quiet. The same fault in the samples and in the FFT cancels, so test with a signal whose frequency you know from outside.
+
+<NumericAnswer
+  id="c140-pfb-channel"
+  title="Find the channel"
+  prompt="The band is centred at 1228.8 MHz. In which channel does a tone at 1096.3 MHz appear?"
+  answer={9}
+  tolerance={0.1}
+  traps={[
+    {value: 7, why: "The tone is 132.5 MHz below the centre, so its channel number is −7, and −7 is stored as 16 − 7."},
+    {value: 57, why: "Take the distance from the centre of the band first: 1096.3 − 1228.8 = −132.5 MHz."},
+    {value: 6, why: "Round to the nearest centre: 132.5 / 19.2 = 6.9, which is nearer to 7."},
+  ]}
+  explain="(1096.3 − 1228.8) / 19.2 = −6.9, so it is channel −7, which is number 16 − 7 = 9."
+/>
+
+Put the three side by side and you have a small diagnosis table:
+
+| Fault | Channel number | Neighbours |
+| --- | --- | --- |
+| Taps reversed inside a frame | Right | 12 to 22 dB below the tone |
+| Output not sorted | Bits reversed: 3 becomes 12, and 6 stays | Quiet |
+| I and Q swapped, or wrong FFT direction | Mirrored: 3 becomes 13 | Quiet |
+
+## Then, in Vitis HLS
+
+`hls_config.cfg` is prepared and has not been run. Expect an II of 1 in every loop, 24 DSP slices, and no block RAM at all: the longest memory has 16 words, which belong in LUTs. If the report shows block RAM, a small array got a large home, and `BIND_STORAGE` can move it.
+
+What if the band is wider? With eight samples per clock, the filter bank needs eight places of every frame at once, and the FFT must take eight inputs per clock. The structure stays, and the indices get harder. That is the subject of [course 230](../c230-wideband-datapaths/index.md).
+
+<Ask id="c140-ask-channelizer" />
+
+<details>
+<summary>The model: <code>model.py</code></summary>
+
+<CodeBlock language="python" title="labs/channelizer/model.py">{modelSrc}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes. One of the tests compares the model with a plain mixer, filter and decimator.
+- [ ] You can write the tap numbers for place 0 and for place 15 without looking.
+- [ ] You have seen `make sweep SRC=src` with only the taps corrected, and explained channels 3, 6, 9 and 12.
+- [ ] You know two test frequencies that would hide a reversed commutator.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The next channels are 12 dB below the tone | Taps in the wrong direction | Tap $15 - r$ for place $r$ |
+| Tones appear in the wrong channel, in pairs | Bit-reversed order | Sort, or label the output with the reversed counter |
+| The first 7 frames are weak | The delay lines fill | Normal. Ignore the first $P - 1$ frames |
+| `first difference in frame 0, channel 1` and nothing looks wrong | One rounding too many | Sum exactly, round once per branch |
+| The tone is 6 dB low and shows up in two channels | It lies on the edge between them | Normal. Move it towards the middle |
+
+## What to remember
+
+- A channelizer is one filter for all channels, cut into branches, and one FFT for all mixers.
+- The sample that arrives first is the oldest. Count places up and taps down.
+- Judge it by the neighbours and not by the peak. 80 dB of filter must show as about 80 dB.
+- Channels that swap in pairs mean bit reversal. Palindromes hide it.
+- At a channel edge, −6 dB in both channels is right.
+
+<Sources
+  from={{}}
+  note={<>F. J. Harris, C. Dick and M. Rice, "Digital receivers and transmitters using polyphase filter banks for wireless communications", IEEE Trans. Microwave Theory and Techniques 51(4), 2003. R. E. Crochiere and L. R. Rabiner, <i>Multirate Digital Signal Processing</i>, Prentice-Hall, 1983. AMD UG1399, <i>Vitis High-Level Synthesis User Guide</i> (array partitioning, DEPENDENCE, BIND_STORAGE). The formula for the branches is derived on this page and checked against a direct computation in the lab.</>}
+/>

@@ -1,0 +1,388 @@
+---
+title: "Lab: align every ADC tile on a ZCU216"
+sidebar_label: "7. Lab: align a ZCU216"
+sidebar_position: 7
+description: Write the pass criteria first, feed one signal to all four ADC tiles of a ZCU216, synchronize them, and collect enough restarts to say in one sentence how sure you are.
+tools: [pynq, python]
+weight: useful
+matters: Anyone can get one aligned plot. A test plan with limits, a record of restarts and an honest claim is what an employer, a customer or a reviewer will ask you for.
+board_check: pending
+engineer_review: pending
+image: /img/social/c201.png
+---
+
+By the end of this lab you have a file with one line for every restart of your board, and a sentence you can defend, such as: "All four ADC tiles agree to within 25 ps, the latency is 56 sample clocks on every start, and with 95 percent confidence fewer than one power-up in ten breaks either." Each part of that sentence comes from a step below.
+
+**You need:** [module 4](./04-measuring-alignment.mdx) for the measurements and [module 6](./06-open-mts-example.mdx) for the design. On a laptop that is all: every command here has a `--simulate` switch. For the real run: a ZCU216 that has passed [S7](../s7-zcu208-216-bringup/index.md), its CLK104 and XM655, a third Carlisle cable (the kit has two), a 2-way power splitter for 100 to 900 MHz, a few SMA cables, and AMD's ZCU216 image from [PYNQ's board list](https://www.pynq.io/index.html#boards), release 4.1.0 or newer. An RFSoC 4x2 owner needs only a splitter and cables: [see the end](#the-same-lab-on-an-rfsoc-4x2).
+
+## Know your numbers
+
+This board is not the ZCU208 with more connectors. It has sixteen slower ADCs, and every number in this lab follows from the slower clock:
+
+| | ZCU216, this design | Compare ZCU208 |
+| --- | --- | --- |
+| Sample rate | 2000 MSPS | 4000 MSPS |
+| One sample | 500 ps, 180° at 1 GHz | 250 ps, 90° |
+| One fabric word | 4 samples, 2 ns | 8 samples, 2 ns |
+| SYSREF, 5 MHz | every 400 samples | every 800 |
+| Distance between scan windows | about 83 codes, at 6 ps per code | about 41 |
+| Test tones | eleven, from 107 to 839 MHz | eleven, from 211 to 1433 MHz |
+
+One slipped sample is twice as bad here as on the ZCU208. On the other hand, the wide windows are easier to hit. (6 ps per code is the value in our simulation. Module 3 found about 5.5 in a log of AMD's, and showed how to measure yours.)
+
+## Write the pass criteria first
+
+Do this before you connect anything. Once you have seen the results you will find reasons to like them.
+
+| What | Pass | Where the limit comes from |
+| --- | --- | --- |
+| Driver status | 0 on every run | anything else is a fault by definition |
+| ADC latency | one number, equal to the target, for all tiles on all runs | this is what <Term>deterministic latency</Term> means |
+| Whole samples of skew | 0 on every channel and every run | MTS works in whole samples |
+| What is left, cables taken out | within ±25 ps | 5 mm of unequal path, 24 ps |
+| How much that moves from run to run | below 1 ps rms | the noise limit at the level you expect, see below |
+| Phase at 0 Hz | 0° or 180°, within 5°, and always the same one | a pure delay, or a swapped pair |
+| Runs | 50 repeats of the sync, 30 reloads, 30 power cycles | 30 clean ones exclude a jump rate above 9.5 % |
+
+<Ask id="c201-ask-acceptance-test" />
+
+## One signal, four tiles
+
+To compare ADC tiles, feed them the same signal. The DACs are not aligned yet, and you do not want their skew in your numbers.
+
+<Quiz
+  id="c201-one-source"
+  title="Choose the wiring"
+  questions={[
+    {
+      prompt: "Which wiring measures the skew between ADC tiles 0 and 1, and nothing else but cables?",
+      choices: [
+        {text: "DAC tile 0 to ADC tile 0, and DAC tile 1 to ADC tile 1, with equal cables", why: "Every reading is now DAC skew plus ADC skew. Module 5 showed how two faults can cancel in it."},
+        "One DAC output into a splitter, one leg to ADC tile 0 and the other to ADC tile 1",
+        {text: "Two signal generators on the same 10 MHz reference, one for each tile", why: "They agree in frequency. Their phases start anywhere, and drift."},
+      ],
+      answer: 1,
+      explain: "One source, so there is nothing to disagree about upstream of the splitter. What is left is the two legs, and those you can swap.",
+    },
+  ]}
+/>
+
+The splitter wants one cable in and the converters have two leads each, so use the XM655's <Term>balun</Term> circuits this time. The low band has four of them. Its label says 10 MHz to 1 GHz, which covers all eleven tones.
+
+```mermaid
+flowchart LR
+  D["DAC 228 channel 0, JHC1 pair 1"] --> B1["low balun circuit"] --> S["2-way splitter"]
+  S -- "leg A, stays" --> B2["low balun circuit"] --> A0["ADC 224 channel 0, JHC5 pair 1"]
+  S -- "leg B, moves" --> B3["low balun circuit"] --> A1["ADC 225 channel 0, JHC5 pair 3"]
+  B3 -.-> A2["ADC 226 channel 0, JHC7 pair 1"]
+  B3 -.-> A3["ADC 227 channel 0, JHC7 pair 3"]
+```
+
+1. Power off. Carlisle cables on **JHC1**, **JHC5** and **JHC7**. Cap every lead you do not use.
+2. Wire the DAC, the splitter and leg A as drawn. They stay for the whole lab.
+3. Wire leg B to ADC 225. You will move its two converter leads to 226 and 227 later, each time with the power off.
+
+The balun circuits contain the series capacitors, so you need no DC blocks here. If you ever connect a DAC lead straight to an ADC lead instead, you do: [S7 module 2](../s7-zcu208-216-bringup/02-power-fans-levels.mdx) explains what the DC level can do to the ADC.
+
+Clock cables: this design takes its two 500 MHz references at ADC tile 226 and DAC tile 230. By AMD's description of the CLK104, those two are fed through the board connector, and the design's ZCU216 notebook mentions no clock cables. So none should be needed. If all tiles stay without a clock, test that conclusion first.
+
+<Quiz
+  id="c201-missing-link"
+  title="Only two Carlisle cables"
+  questions={[
+    {
+      prompt: "You drive the ADCs from an external source and have only two Carlisle cables. First one of them is on JHC5, and tiles 224 and 225 agree. Then you power off, move it to JHC7, power on, and 226 and 227 agree. What do you know about all four tiles?",
+      choices: [
+        {text: "All four are aligned, because both pairs are", why: "Nothing connects the two pairs. 224 and 225 could both be 4 samples ahead of 226 and 227."},
+        "That each pair agrees, and nothing about one pair against the other",
+        {text: "Nothing, because the board was switched off in between", why: "The pairs were each measured properly, and a good sync should survive a power cycle. What is missing is a comparison across the pairs."},
+      ],
+      answer: 1,
+      explain: "Skew is always against something. To chain readings together, they must share a tile. With an external source you can put the two cables on JHC5 and JHC7 at the same time and compare 224 with all others. (Our script plays its own waveform from a DAC. With a generator you capture with the notebook's calls and use `skew.py`.) With the DAC as the source you need JHC1 too, and that is the third cable.",
+    },
+  ]}
+/>
+
+### Predict the level
+
+<NumericAnswer
+  id="c201-expected-level"
+  title="What should the ADC see?"
+  prompt="The waveform's highest peak is at −6 dBFS of the DAC. Suppose the DAC's full scale is 0 dBm at its pins and the ADC's is +1 dBm. Each balun circuit loses 0.8 dB, and the splitter loses 3.5 dB in all. What peak level does the ADC show, in dBFS?"
+  answer={-12.1}
+  tolerance={0.15}
+  unit="dBFS"
+  traps={[
+    {value: -11.1, why: "That is the level in dBm. The ADC's full scale is +1 dBm, so the same level is 1 dB lower in dBFS."},
+    {value: -11.3, why: "You counted one balun. There is one after the DAC and one in front of the ADC."},
+    {value: -10.1, why: "The ADC's full scale is higher than the DAC's, so the reading is lower, not higher."},
+    {value: -8.6, why: "That leaves out the splitter."},
+  ]}
+  explain="−6 + 0 − 0.8 − 3.5 − 0.8 = −11.1 dBm, and −11.1 − 1 = −12.1 dBFS. The two full-scale values are round numbers for the sum. Look yours up in DS926 for your supply voltage and frequency."
+/>
+
+Expect about 1 dB less than your sum. A DAC's output falls off towards its sample rate, and at 2000 MSPS the highest tone, 839 MHz, loses 2.7 dB. The peak of all eleven together loses 0.9 dB.
+
+A level that is wrong by 6 dB is one open lead of a pair. Wrong by more is a loose connector or the wrong pad. Settle it now. A timing measurement on a broken path gives a number too, and that number means nothing.
+
+<Limits id="c201-lab-level" />
+
+## First run
+
+Boot the board, open a root shell, and install the design as in module 6. Its `00_rfsoc_mts_setup` notebook has a cell that insists on PYNQ 4.0.0. On a 4.1.0 image that cell stops with an `AssertionError`. Skip it: what matters is the next check in the same cell, that `xrfdc` has the multi-tile calls.
+
+```bash
+cd courses/c201-multi-tile-sync/labs/board-mts
+python3 mts_board.py --simulate --board ZCU216           # all 16 channels, simulated
+python3 mts_board.py --board ZCU216 --log-level info     # the board, with the driver's full log
+```
+
+From the simulation, channel 0 of each tile:
+
+```text
+before sync: skew against channel 00
+   10     -996.79 ps =  -2 samples   +3.21 ps   at 0 Hz    -0.0 deg
+   20     -501.21 ps =  -1 samples   -1.21 ps   at 0 Hz    -0.0 deg
+   30    -4505.93 ps =  -9 samples   -5.93 ps   at 0 Hz    -0.0 deg
+  peaks -9.5 to -9.3 dBFS
+ADC sync: status 0, latency [48, 48, 48, 48], offset [4, 4, 0, 4], T1 codes [41, 38, 37, 35]
+after sync: skew against channel 00
+   10       +3.34 ps =  +0 samples   +3.34 ps   at 0 Hz    +0.0 deg
+   20       -1.10 ps =  +0 samples   -1.10 ps   at 0 Hz    +0.0 deg
+   30       -5.81 ps =  +0 samples   -5.81 ps   at 0 Hz    +0.0 deg
+  peaks -9.5 to -9.3 dBFS
+```
+
+On the board you see only the channels that carry a signal: `00` and the one on leg B. Then:
+
+1. **Take the cables out.** Note the reading for tile 225. Swap the two legs where they meet the converters' leads, P and N together, and read again. Half the sum is the tile with its leads, half the difference is the legs, as in [module 4](./04-measuring-alignment.mdx#board-or-cable). Put the legs back.
+2. **Move leg B** to tile 226, then to 227, and read both. Subtract the leg difference that you now know.
+3. **Visit every channel once.** Put leg B on channels 1, 2 and 3 of each tile in turn. Channels 1 and 3 come out on JHC6 and JHC8.
+
+<Quiz
+  id="c201-one-channel-per-tile"
+  title="Is channel 0 enough?"
+  questions={[
+    {
+      prompt: "You test restarts with channel 0 of each tile only. Why is it still worth looking at the other twelve channels once?",
+      choices: [
+        {text: "Because MTS aligns each channel separately, so each can fail separately", why: "It works tile by tile: one SYSREF capture, one set of dividers and one latency for the whole tile."},
+        "Because each channel has its own pair of leads and its own logic behind the FIFO, and those faults do not show in channel 0",
+        {text: "Because the other channels have a different sample clock", why: "All four share the tile's clock."},
+      ],
+      answer: 1,
+      explain: "A swapped pair or a slipped width converter belongs to one channel. They do not change from start to start, or they show in every start, so one look per channel finds them. Random start-up faults belong to the tile, so one channel per tile is enough for the long run.",
+    },
+  ]}
+/>
+
+## Choose the target
+
+With the automatic target, each start picks its own common latency. Collect some starts first:
+
+```bash
+python3 mts_board.py --board ZCU216 --runs 20 --restart reload --record reload.jsonl
+```
+
+The end of the report, from the same command with `--simulate`:
+
+```text
+  jumps on 0 of 20 runs
+  reported ADC latency: [44, 48] T1   not deterministic: set a target
+  before correction: 40 to 48 T1, so a target from 48 to 71 suits every start seen
+  with 95 % confidence the jump probability is below 13.9 %
+```
+
+The tiles agreed with each other on all 20 starts, and their common latency was 44 on some and 48 on others. 48 would work for every start seen so far, with nothing to spare. Twenty starts have not shown you the extremes, so leave room on both sides: 48 plus two words of 4 is **56**, which is 15 below the ceiling.
+
+```bash
+python3 mts_board.py --board ZCU216 --runs 30 --restart reload --target 56 --record reload56.jsonl
+```
+
+```text
+  jumps on 0 of 30 runs
+  reported ADC latency: [56] T1
+  before correction: 40 to 48 T1, so a target from 48 to 71 suits every start seen
+  with 95 % confidence the jump probability is below 9.5 %
+```
+
+Now look at the other numbers in that report. Are they too good?
+
+<GutCheck
+  id="c201-gut-quiet-board"
+  title="One ten-thousandth of a sample"
+  call="believe"
+  callWhy={{
+    check: "Checking is the right reflex, and the check is a formula, not another measurement. Put the numbers in: one tone alone gives 0.08 ps.",
+    wrong: "Module 4 had a spread that was 35 times smaller than the noise allows. Work this one out before you call it the same.",
+  }}
+  reasons={[
+    "4096 samples at 38.7 dB allow 0.08 ps with one tone at 500 MHz, and eleven tones do a little better, so 0.05 ps is just what the noise predicts",
+    {text: "It is believable because the tiles are synchronized", why: "Sync removes whole samples. It does nothing for the noise of a reading."},
+    {text: "It is believable because it is the average of 20 runs", why: "It is the spread between 20 single runs. An average would hide the spread, not shrink it."},
+  ]}
+  reason={0}
+  tell="Small is not suspicious. Smaller than the limit is. I work out sqrt(2 / (N x SNR)) and divide by 2 pi f. 38.7 dB is a ratio of 7400, so the phase is good to 0.26 milliradians, and at 500 MHz that is 0.08 ps. A simulated board has no temperature and no loose cables, so it sits right on the limit. A real board that does so for hours would surprise me."
+>
+
+Simulated, 20 reloads. 4096 samples, eleven tones from 107 to 839 MHz, each 38.7 dB above the noise of its channel:
+
+```text
+   10  median     +3.27 ps   spread without jumps  0.053 ps rms,  0.206 ps peak to peak
+   20  median     -1.13 ps   spread without jumps  0.058 ps rms,  0.223 ps peak to peak
+   30  median     -5.88 ps   spread without jumps  0.048 ps rms,  0.228 ps peak to peak
+```
+
+"The skew repeats to 0.05 ps. One sample is 500 ps."
+
+</GutCheck>
+
+<Limits id="c201-run-spread" />
+
+## The long run
+
+Three kinds of restart, three files:
+
+```bash
+python3 mts_board.py --board ZCU216 --target 56 --runs 50 --restart mts --record mts.jsonl
+python3 mts_board.py --board ZCU216 --target 56 --runs 30 --restart reload --record reload56.jsonl
+python3 mts_board.py --board ZCU216 --target 56 --runs 1 --record power.jsonl      # once after every power cycle
+python3 mts_board.py --report power.jsonl
+```
+
+The first two run alone. The third needs you, or a switchable mains socket and a start-up script. Shut Linux down with `shutdown -h now` before each power cut, wait the same time each time, and do at least a few from a cold board in the morning.<FieldNote>The first start of the day is the cheapest temperature test there is. The chip can start tens of degrees below where it settles, and a SYSREF edge that sits close to a limit moves with it. If all your starts come five minutes apart, you have tested one temperature thirty times.</FieldNote> Every line in the file holds the status, latencies, delays, codes, skews, temperature and time.
+
+Before you sit through 30 of them, see what they can catch. This is a board whose PL SYSREF arrives at a bad moment, 150 starts, simulated:
+
+```bash
+python3 mts_board.py --simulate --board ZCU216 --runs 150 --restart reload --arrival 1660
+```
+
+```text
+  jumps on 11 of 150 runs, 11 of them by whole fabric words of 4
+  reported ADC latency: [40, 44, 48] T1   not deterministic: set a target
+  before correction: 36 to 48 T1, so a target from 48 to 67 suits every start seen
+  with 95 % confidence the jump probability is below 11.8 %
+```
+
+The driver returned 0 on all 150.
+
+<NumericAnswer
+  id="c201-lucky-ten"
+  title="Ten good starts"
+  prompt="This board jumps on 11 of 150 starts. You switch it on 10 times and write down 10 clean results. How likely was that, in percent?"
+  answer={46.7}
+  tolerance={1}
+  unit="%"
+  traps={[
+    {value: 7.33, why: "That is the chance of a jump on one start. You want ten starts without any."},
+    {value: 92.67, why: "That is the chance of one clean start. Multiply it by itself ten times."},
+    {value: 53.3, why: "That is the chance of at least one jump in ten."},
+    {value: 26.7, why: "You subtracted 10 x 7.33 % from 100 %. The chances multiply, they do not add."},
+  ]}
+  explain="(1 − 11/150)^10 = 0.467. Almost half of all ten-start tests would pass this broken board. Thirty starts would pass it 10 % of the time, and that is why the table above asks for 30 as the least, not as plenty."
+/>
+
+<GutCheck
+  id="c201-gut-average-skew"
+  title="A small correction"
+  call="wrong"
+  callWhy={{
+    believe: "Ask how often the skew really was −73 ps. The table says never.",
+    check: "The table is the check. Two values, 2 ns apart, and nothing between them.",
+  }}
+  reasons={[
+    "The skew is never −73 ps: it is −6 ps or −2006 ps, so a mean describes no start at all, and correcting by it makes every start wrong",
+    {text: "150 runs are too few for a mean", why: "The mean is precise enough. It is the wrong question."},
+    {text: "359 ps is less than one sample, so MTS is working", why: "The standard deviation mixes two values that are four samples apart. It is not the size of anything."},
+  ]}
+  reason={0}
+  tell="I plot the values, or just count them, before I let anyone average. Two clusters mean two states, and the distance between them names the fault: 2000 ps is one fabric word. A mean and a sigma are for one cluster. So the report gives the median and the spread without jumps, and then counts the jumps."
+>
+
+Channel 30 over those 150 starts:
+
+| Skew, near | Starts |
+| --- | --- |
+| −6 ps | 145 |
+| −2006 ps | 5 |
+
+"Mean skew −73 ps, standard deviation 359 ps. We will add a correction of +73 ps."
+
+</GutCheck>
+
+## When a run fails
+
+Do not repeat the sync and hope. The record tells you which part to open:
+
+```mermaid
+flowchart TD
+  J["A channel moved"] --> W{"By how much?"}
+  W -- "whole words" --> T{"The whole tile?"}
+  W -- "1 to 3 samples" --> C["Compare the T1 codes of the tiles: module 3"]
+  W -- "a few ps" --> K["Cable, connector or temperature"]
+  T -- "yes" --> P["PL SYSREF timing: module 2"]
+  T -- "one channel only" --> L["Logic behind the FIFO: module 6"]
+  J --> R{"On which kind of restart?"}
+  R -- "only power cycles" --> Q["Clock chip start-up, or a cold board"]
+  R -- "every sync" --> P
+```
+
+For a marginal PL SYSREF the cure is in module 2: move its arrival at the clock chip, rebuild if you changed a constraint, and **start counting from zero**. The clean runs from before the change belong to a different board.
+
+## Write it up
+
+A result that lives in your terminal is gone next week. One page is enough:
+
+1. The setup: board, image, bitstream with its checksum, clock files, cable drawing, and the three cable lengths.
+2. The criteria table from the top of this page, with a column for what you measured.
+3. The claim, with its number of runs and the kind of restart.
+4. What you did not test: other sample rates, the DACs, other temperatures, a second board.
+5. The three record files.
+
+The claim for the simulated good board, as an example of the form: "All four ADC tiles aligned to within ±6 ps before cable correction, latency 56 T1, on 30 of 30 overlay reloads. With 95 percent confidence, fewer than 9.5 percent of reloads break either. No power cycles were tested." Keep the last sentence. A reader who knows what you left out believes the rest.
+
+## The same lab on an RFSoC 4x2
+
+Two ADC tiles instead of four, SMA connectors instead of pads, and no balun circuits to patch:
+
+1. DAC_A into the splitter. One leg to **ADC_A** (tile 226), the other to **ADC_D** (tile 224).
+2. The commands are the same with `--board RFSoC4x2`.
+3. Expect 180 degrees at 0 Hz on channel `d`. That input is wired with P and N swapped.
+4. One sample is 250 ps, one word is 8 samples. In the simulation, 20 reloads gave latencies of 80 to 96 before correction, so a target of 104 leaves one word of room.
+
+You cannot do the three-tile comparison, but everything about criteria, targets, restarts and claims is the same.
+
+## Check your work
+
+- [ ] Your criteria were written down before the first capture.
+- [ ] The level at the ADC is within 3 dB of what you predicted.
+- [ ] All sixteen channels have been looked at once.
+- [ ] Every run has status 0, the target latency, and no whole samples of skew.
+- [ ] You can state your claim with its confidence and the kind of restart.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `AssertionError` in the setup notebook | The cell asks for exactly PYNQ 4.0.0 | Skip the cell |
+| Only channel `00` in the table, or none | Leg B is open, or on the wrong pad | The level table above, then [S7 module 1](../s7-zcu208-216-bringup/01-kit-contents.mdx) for the pads |
+| `peaks` shows `weak` | One lead of a pair open, or a loose SMA | Fix it before you read any skew |
+| Status 16 after you set a target | The target is more than 31 above the lowest latency of that start | Lower it. The report prints the range |
+| Status 32 | The target is below the highest latency of that start | Raise it by a word |
+| The leg difference changes each time you reconnect | Connectors: dirt, or not tightened the same way | Clean them, use a torque wrench, and note the change as your measurement's error |
+| A jump once in many runs | A marginal PL SYSREF is the first suspect | The flowchart above |
+
+## What to remember
+
+- Write the limits before you measure.
+- One source and a splitter: then only tiles and cables are in the numbers.
+- Readings that share no tile cannot be joined.
+- Pin the latency with a target that has room above and below.
+- Count the jumps, never average them.
+- State the claim with its runs, its kind of restart and what you did not test.
+
+<Sources
+  from={{}}
+  note={<>The ZCU216 design and notebooks in <a href="https://github.com/strath-sdr/rfsoc_mts">strath-sdr/rfsoc_mts</a>. AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter/PL-SYSREF-Capture">PG269</a> v2.6 and the driver source <code>xrfdc_mts.c</code> (delay line, targets, status). AMD's wiki page on the <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/769228974/XM650+XM655+and+CLK104+Add-On+Cards+Hardware+Description">add-on cards</a> and <a href="https://docs.amd.com/r/en-US/ug1390-zcu216-eval-bd">UG1390</a> (pads, balun circuits, clock inputs). <a href="https://www.pynq.io/index.html#boards">PYNQ's board list</a> for the ZCU216 image. All printed results come from this course's simulated board, which runs AMD's driver source on our model of the tiles. Nobody has run this lab on hardware for us yet.</>}
+/>

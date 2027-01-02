@@ -1,0 +1,343 @@
+---
+title: "DAC playback from BRAM"
+sidebar_label: "12. DAC playback"
+sidebar_position: 12
+description: Play a waveform from block RAM over and over with no seam, choose tones and lengths that close the loop, put the samples in the right order, and recognize the two kinds of click in a spectrum.
+tools: [ghdl, iverilog, cocotb, vivado]
+weight: useful
+matters: A waveform player is the signal generator inside your own chip. It is in nearly every RFSoC design, and a loop that clicks ruins every measurement made with it.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+rfsoc_book:
+  chapters: [11]
+  note: Chapter 11 follows a sample through the DAC tile, from your stream to the analog output.
+image: /img/social/c120.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import starterV from '!!raw-loader!./labs/dac-player/rtl/dac_player.v';
+import starterVhd from '!!raw-loader!./labs/dac-player/rtl/dac_player.vhd';
+import wavegen from '!!raw-loader!./labs/dac-player/wavegen.py';
+import playerPuzzle from './exercises/player-latency.wave.json';
+import click from './figures/m12-click.json';
+import flatComb from './figures/m12-flat-comb.json';
+
+By the end of this module you can play any waveform that fits in a block RAM, in a loop without a seam. You can choose a tone and a length that fit each other, pack the samples in the order the DAC plays them, and tell from a spectrum whether a loop has a phase jump or a bad word.
+
+**You need:** [module 11](./11-adc-to-ddr.mdx), and the virtual environment active. The lab runs without Vivado and without a board.
+
+## The DAC never stops asking
+
+The ADC was a sender that cannot wait. The RF-DAC is a receiver that cannot wait. Once its tile has started, TREADY goes high and stays high, and the tile takes a word on every clock. The product guide adds one sentence that is easy to miss: the RF-DAC **does not use TVALID** to gate the data. Whatever is on TDATA is played.
+
+Two rules follow:
+
+- **Silence is a number.** To send nothing you have to send zeros. Lowering TVALID changes nothing at all.
+- **There is no good moment for a pause.** If the waveform is a loop, word 0 has to follow the last word on the very next clock.
+
+<Quiz
+  id="c120-tvalid-dac"
+  title="Stopping the waveform"
+  questions={[
+    {
+      prompt: "A player lowers TVALID when it is disabled and leaves the last word, 0x2CF3052D, on TDATA. The mixer's NCO is at 1228.8 MHz. What does a spectrum analyzer on DAC_A show?",
+      choices: [
+        {text: "Nothing: no valid data, no signal", why: "The RF-DAC does not look at TVALID. It plays the same word again and again."},
+        "A steady line at 1228.8 MHz",
+        {text: "Noise, because the DAC repeats an undefined value", why: "The value is well defined and constant. A constant has no noise."},
+      ],
+      answer: 1,
+      explain: "A constant I and Q is a signal at 0 Hz. The mixer moves it to the NCO frequency, and there it stands as a clean line: −9 dBFS for a word that was part of a −9 dBFS tone. Remember it as a symptom. A strong line at exactly the NCO frequency is often a player that stopped without sending zeros.",
+    },
+  ]}
+/>
+
+## The player
+
+```mermaid
+flowchart LR
+  CPU["Processor"] --> BC["AXI BRAM<br/>Controller"]
+  BC -->|"port A, 100 MHz"| RAM["waveform_ram<br/>16,384 words"]
+  P["dac_player"] -->|"address, port B, 307.2 MHz"| RAM
+  RAM -->|"data, 2 clocks later"| P
+  P -->|"a word on every clock"| DAC["RF-DAC tile"]
+  P -.->|"loop_start"| CAP["axis_capture"]
+```
+
+The RAM has two ports with two clocks, so the processor can fill it from its own side, and no other clock crossing is needed. 16,384 words of 32 bits take 16 block RAMs and hold 53.3 µs of complex samples at 307.2 MSPS.
+
+A block RAM with its output register answers two clocks after the address, and the player registers the answer once more. So every word comes out three clocks after its address went in. That delay does no harm as long as everything that belongs to a word is delayed with it:
+
+- `data_here` is `run`, two clocks later. It says whether the RAM's answer means anything, and if not, zeros go out.
+- `loop_start` is "the address is 0", delayed until word 0 is on the output. Use it to trigger a capture, and every capture begins at the same place in the waveform.
+
+<WaveDraw puzzle={playerPuzzle} />
+
+## Lab: take out the seam
+
+A state machine for this nearly writes itself: read up to the last word, stop, and if it is still enabled, start again. The starter in `labs/dac-player/rtl` does just that, and it clicks. It has two more faults. It repeats word 0 for ever when it should be silent, and its `loop_start` comes too early.
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/dac-player
+make test HDL=v        # or HDL=vhdl, or leave it out for both
+```
+
+<details>
+<summary>The starter: <code>labs/dac-player/rtl/dac_player</code></summary>
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="Verilog">
+
+<CodeBlock language="verilog" title="rtl/dac_player.v">{starterV}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="rtl/dac_player.vhd">{starterVhd}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+</details>
+
+The register that sets the length holds **the index of the last word**, not the number of words. A loop of 16,128 words needs 16,127. Writing the count instead plays one extra word, whatever was left in the RAM there, and that is a click you can hunt for a day. When you use somebody else's player, find out which of the two it wants before you do anything else.
+
+## Tones that close the loop
+
+A table plays on without a jump only if the signal after its last sample is the signal at its first. For a tone that means a whole number of cycles in the table. This is a <Term>coherent tone</Term>:
+
+$$
+f = f_\text{NCO} + k \frac{f_s}{N}, \qquad k \text{ a whole number}
+$$
+
+So a table of $N$ samples cannot hold any frequency you like. It offers a grid with a step of $f_s / N$. With 16,384 samples at 307.2 MSPS, the step is 18.75 kHz:
+
+```bash
+python3 wavegen.py tone --rf 1300
+```
+
+```text
+16384 samples, 53.33 us, grid 18.750 kHz
+3797 whole cycles: 1299.993750 MHz, -6.250 kHz from 1300
+first words: 0x00002D3F 0x2CF3052D 0x0A49D3F0 0xD567F0BD
+```
+
+<GutCheck
+  id="c120-gut-off-by-6khz"
+  title="Not quite 1300"
+  ask="You asked for 1300 MHz. The tool says 1299.99375, and a good spectrum analyzer on the DAC agrees with it to the last digit. A colleague wants to send the board back because its clock is off. Your call?"
+  call="believe"
+  callWhy={{
+    wrong: "Ask what the nearest frequency is that fits a whole number of times into 16,384 samples.",
+    check: "There is nothing left to check. Two independent sources agree, and the difference is a third of the grid step.",
+  }}
+  reasons={[
+    "The table can only hold multiples of 18.75 kHz, and the nearest one is 6.25 kHz below 1300 MHz",
+    {text: "A reference clock is never better than some parts per million", why: "True, and 6.25 kHz would be 4.8 parts per million. But then the analyzer and the arithmetic would not agree to the last digit."},
+    {text: "The NCO rounds its frequency", why: "The NCO has 48 bits. Its step at 4915.2 MSPS is about 17 µHz."},
+  ]}
+  reason={0}
+  tell="Before I blame a clock I divide the error by the grid step. 6.25 over 18.75 is one third, and a clean fraction like that comes from arithmetic, not from a crystal. A bad reference gives an error that grows with the frequency you choose, and that no round number explains."
+>
+
+```text
+asked for      1300.000000 MHz
+wavegen.py     1299.993750 MHz, -6.250 kHz from 1300
+```
+
+</GutCheck>
+
+What if you need 1300 MHz exactly? Then change the length. 71.2 / 307.2 is 89 / 384 in lowest terms, so every multiple of 384 samples holds a whole number of cycles:
+
+```bash
+python3 wavegen.py lengths --rf 1300
+python3 wavegen.py tone --rf 1300 --n 16128
+```
+
+```text
+1300 MHz closes in every multiple of 384 samples; the longest up to 16384 is 16128
+16128 samples, 52.50 us, grid 19.048 kHz
+3738 whole cycles: 1300.000000 MHz, +0.000 kHz from 1300
+first words: 0x00002D3F 0x2CF4052C 0x0A46D3EF 0xD566F0C2
+```
+
+A player does not care whether its length is a power of two. That is why `last` is a register and not a constant.
+
+<NumericAnswer
+  id="c120-exact-length"
+  title="A length for 1305.6 MHz"
+  prompt="The NCO is at 1228.8 MHz and the samples run at 307.2 MSPS. What is the shortest loop, in samples, that holds a tone at exactly 1305.6 MHz?"
+  answer={4}
+  tolerance={0.1}
+  unit="samples"
+  traps={[
+    {value: 384, why: "384 works, but it is the answer for 1300 MHz. Reduce 76.8 / 307.2 to lowest terms."},
+    {value: 16384, why: "That works too, because 4 divides it. The question asks for the shortest."},
+  ]}
+  explain="1305.6 − 1228.8 = 76.8 MHz, and 76.8 / 307.2 = 1/4: one cycle in 4 samples. Every multiple of 4 works. This is the same tone that was blind to lost beats in module 11, for the same reason."
+/>
+
+## Two kinds of click
+
+Take a loop of 1024 samples and put 237.33 cycles of a tone in it. At every loop start the phase jumps by a third of a turn, 300,000 times a second:
+
+<Plot data={click} alt="Spectrum from 1294 to 1306 MHz. The loop with 237.33 cycles shows lines every 0.3 MHz, the strongest at minus 10.7 and minus 16.7 dBFS around 1300 MHz, falling slowly to about minus 42 dBFS at the edges. The loop with 237 cycles shows one line at 1299.9 MHz at minus 9 dBFS and nothing else." caption="Simulated DAC output of two loops of 1024 samples. The tone that does not close is not a tone any more." />
+
+The line you asked for, at 1300.0 MHz, does not exist. What repeats every 3.33 µs can only have lines at multiples of 300 kHz from the NCO, and 1300.0 is not one of them. Its power went to the neighbours.
+
+The second kind of click is one bad word in an otherwise perfect loop:
+
+<GutCheck
+  id="c120-gut-flat-comb"
+  title="A very tidy floor"
+  ask="The DAC plays a loop of 1024 samples with a tone that closes, 237 whole cycles. The lines beside it are all at −69.2 dBFS, 300 kHz apart, as far as you can see to either side. Somebody puts it down to DAC spurs. Agreed?"
+  call="wrong"
+  callWhy={{
+    believe: "Converter spurs have all sorts of levels and land at places that depend on the tone. When did you last see forty of them in step?",
+    check: "You can go further than that. What repeats once in 3.33 µs, and has the same strength at every frequency?",
+  }}
+  reasons={[
+    "Equal lines at the loop rate across the whole band are an impulse once per loop: one wrong word in the table or at the seam",
+    {text: "The tone does not close, so the phase jumps", why: "A phase jump makes lines that fall away from the tone. These are flat, and the tone is at its full level."},
+    {text: "The noise floor of a 14-bit DAC looks like this", why: "Noise has no structure. These lines stand on a grid."},
+  ]}
+  reason={0}
+  tell="I look at two things, the spacing and the shape. 300 kHz is 307.2 MHz over 1024, so it happens once in every loop. Flat means that it is short, one sample. And the level checks out: one sample out of 1024 is 60.2 dB below the tone, and −9 minus 60.2 is −69.2. So one word is zero, or late. I would read back the first and last words of the table."
+>
+
+<Plot data={flatComb} alt="Spectrum from 1294 to 1306 MHz with a strong line at 1299.9 MHz at minus 9 dBFS and lines every 0.3 MHz, all at the same height of minus 69.2 dBFS." caption="Simulated: a loop of 1024 samples in which word 0 was replaced by zero." />
+
+</GutCheck>
+
+| | Phase jump | One bad word |
+| --- | --- | --- |
+| Lines at | The NCO plus multiples of $f_s / N$ | The NCO plus multiples of $f_s / N$ |
+| Shape | Falls away from the tone, 6 dB each time the distance doubles | Flat over the whole band |
+| Level | Depends on the jump: −10.7 and −16.7 dBFS for a third of a turn here | About $20 \log_{10} N$ below the tone for a word that became zero |
+| Cause | The tone does not fit the length, or the player drops or repeats a word | A word was not written, the loop is one too long, or the first word comes too late |
+
+<Limits id="c120-loop-comb" />
+
+<NumericAnswer
+  id="c120-bad-word-level"
+  title="One word in 16,384"
+  prompt="A loop of 16,384 samples with a tone at −9 dBFS has one word that is zero. At what level do the lines of the comb stand, in dBFS?"
+  answer={-93.3}
+  tolerance={0.3}
+  unit="dBFS"
+  traps={[
+    {value: -84.3, why: "That is the distance to the tone, in dBc. The tone itself is at −9 dBFS."},
+    {value: -51.1, why: "That uses 10 log10. One sample is a share of the amplitude, so it is 20 log10."},
+  ]}
+  explain="20 log10(16384) = 84.3 dB below the tone, and −9 − 84.3 = −93.3 dBFS. With lines only 18.75 kHz apart, an analyzer with a wide filter shows this as a raised floor and not as lines. Long loops hide their clicks well."
+/>
+
+## Which sample goes first?
+
+Our stream carries one complex sample per clock: I in bits 15 to 0, Q in bits 31 to 16. The tile sees two 16-bit words, and its rule is that word 0 sits in the lowest bits, even words are I, and odd words are Q.
+
+At higher rates there are more samples in a clock, and the same rule goes on. Interpolating by 2 needs 2457.6 MSPS of complex samples, eight in every 307.2 MHz clock, 256 bits:
+
+| Bits | 15 to 0 | 31 to 16 | 47 to 32 | 63 to 48 | ... | 255 to 240 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Holds | I of sample 0 | Q of sample 0 | I of sample 1 | Q of sample 1 | ... | Q of sample 7 |
+
+**The oldest sample is in the lowest bits**, on the ADC side and on the DAC side. In `wavegen.py` the function `beats()` does this packing. Reverse the order and a tone grows images at multiples of an eighth of the sample rate, which [F4](../f4-dsp-for-fpgas/index.md) shows and module 16 uses as a symptom.
+
+<NumericAnswer
+  id="c120-lane-bits"
+  title="Find the sample"
+  prompt="In a 256-bit word with eight complex samples, what is the lowest bit of the Q value of sample 3?"
+  answer={112}
+  tolerance={0.1}
+  traps={[
+    {value: 96, why: "That is where the I value of sample 3 starts. Q follows it, 16 bits higher."},
+    {value: 48, why: "That counts 16 bits per sample. A complex sample has 32."},
+    {value: 128, why: "That is sample 4. Counting starts at 0."},
+  ]}
+  explain="Sample 3 starts at 3 x 32 = 96. Its I value fills bits 111 to 96, and its Q value starts at bit 112."
+/>
+
+## How loud?
+
+The samples are fractions of full scale. A complex tone of amplitude 1.0 has I and Q that reach 32,767, and it drives the DAC to its full-scale current. Three things want room below that.
+
+**Sums.** Two tones of amplitude 0.35 each meet at a peak of 0.70. That is the largest sum of their amplitudes, not of their powers. `wavegen.py` refuses a table that would clip and says how far to back off.
+
+**Crest.** With many tones, the phases matter more than the number of tones. If all of them start at phase 0, they all peak together at the loop start:
+
+| Tones of equal level | Peak over average, all phases 0 | Peak over average, random phases |
+| --- | --- | --- |
+| 2 | 3.0 dB | 3.0 dB |
+| 4 | 6.0 dB | 3.4 dB |
+| 16 | 12.0 dB | 6.7 dB |
+| 64 | 18.1 dB | 7.4 dB |
+
+Computed for tones 50 grid steps apart, one draw of random phases. With 64 tones, choosing random phases lets you send 10 dB more power before anything clips.
+
+**The filters behind you.** The interpolation filters inside the tile draw a smooth curve through your samples, and between two samples at full scale that curve can go higher than either. AMD's guide says that every filter stage can overflow, most of all with full-scale data, and that it then saturates and raises a flag. Keep a few dB of <Term>back-off</Term>.
+
+<Limits id="c120-dac-peak" />
+
+<NumericAnswer
+  id="c120-two-tone-backoff"
+  title="Two equal tones"
+  prompt="You want two equal tones, and the peak of their sum may be at −3 dBFS at most. What is the highest level of each tone, in dBFS?"
+  answer={-9.02}
+  tolerance={0.05}
+  unit="dBFS"
+  traps={[
+    {value: -6, why: "That takes off 3 dB because there are two tones. The powers add 3 dB, but the peaks add 6 dB, because the amplitudes add."},
+    {value: -3, why: "Then the two peaks together reach +3 dBFS, and the table clips."},
+  ]}
+  explain="Each tone may have half the amplitude of the peak: 20 log10(0.5) = −6.02 dB. −3 − 6.02 = −9.02 dBFS."
+/>
+
+<details>
+<summary>The waveform maker: <code>labs/dac-player/wavegen.py</code></summary>
+
+<CodeBlock language="python" title="labs/dac-player/wavegen.py">{wavegen}</CodeBlock>
+
+</details>
+
+## On the board
+
+In `labs/rf-build` the player drives DAC_A, tile 230, which the RF Data Converter IP calls `s20_axis`. Interpolation is 16 and the mixer's NCO is at 1228.8 MHz, the mirror image of the receiver. The player runs on the clock of the **ADC** tile. That is allowed, because both tiles divide the same 491.52 MHz reference: the DAC's stream clock has to have the right frequency and must not drift, and it need not come from the DAC.<FieldNote>A shared clock also means that `loop_start` can trigger the capture with no crossing between them. Every capture of a loopback then starts at the same phase of the waveform, so you can subtract two captures, or average them sample by sample. With a software trigger you can do neither.</FieldNote>
+
+Rewriting the RAM while it plays is legal and ugly: for a few hundred microseconds the DAC plays half of the old table and half of the new one. The driver stops the player first, and waits until the running loop has ended.
+
+<Ask id="c120-ask-loop" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/dac-player` for your language.
+- [ ] `python3 wavegen.py click --rf 1300 --n 1024` shows lines at 1299.9 and 1300.2 MHz, and you can say why there is none at 1300.0.
+- [ ] You can give the lengths up to 2000 samples in which a 1300 MHz tone closes.
+- [ ] On the board: with the 16,128-sample loop, the spectrum beside the tone has no lines at 19.05 kHz and its multiples. Use a long capture, or the lines melt into one.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| A strong line at exactly the NCO frequency | The player stopped on a word that is not zero, or the table has an offset | Send zeros when idle; take the mean out of the table |
+| A comb that falls away from the tone | The tone does not close, or words are dropped at the seam | Check `k`; check that `last` is the length minus one |
+| A flat comb | One word is wrong | Read the table back, the first and last words first |
+| Images at multiples of fs / (samples per clock) | The order of the samples in a word | Oldest sample in the lowest bits |
+| The tone is on the wrong side of the NCO | I and Q are swapped | I in the low half of the word |
+| Nothing but the noise floor, although `play` is set | The player waits for TREADY, and the DAC tile has not started | Program the clock chips, then read the tile's state (module 9) |
+
+## What to remember
+
+- The RF-DAC takes a word on every clock and ignores TVALID. Silence means zeros.
+- Word 0 follows the last word on the next clock. The length register may want the last index, not the count.
+- A table of N samples holds tones on a grid of fs / N. Change N to hit a frequency exactly.
+- A falling comb is a phase jump. A flat comb is one bad word. Both stand at the loop rate.
+- Amplitudes add, so two tones need 6 dB each. Leave a few dB for the filters in the tile as well.
+
+<Sources
+  from={{}}
+  note={<>AMD PG269 v2.6, <i>Zynq UltraScale+ RFSoC RF Data Converter</i> (RF-DAC stream ports, TVALID not used, order of words, interpolation filter overflow, stream clock requirements). AMD UG573, <i>UltraScale Architecture Memory Resources</i> (block RAM shapes and output register). AMD PG078, <i>AXI Block RAM Controller</i>. F. J. Harris, "On the use of windows for harmonic analysis with the discrete Fourier transform", Proc. IEEE 66(1), 1978 (the window used in the figures).</>}
+/>

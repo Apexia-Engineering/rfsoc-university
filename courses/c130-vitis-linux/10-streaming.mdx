@@ -1,0 +1,311 @@
+---
+title: Streaming captures over the network
+sidebar_label: "10. Streaming captures"
+sidebar_position: 10
+description: Work out what a network link can carry before you write a line, stream samples over UDP and TCP with sequence numbers, and read from the pattern of the losses where they happen.
+tools: [python, pytest]
+weight: useful
+matters: Sooner or later every capture leaves the board over Ethernet, and the engineer who can say where the missing samples went is the one who gets asked.
+board_check: pending
+engineer_review: pending
+image: /img/social/c130.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import bufferFig from './figures/udp-buffer.json';
+import lossFig from './figures/loss-maps.json';
+import clockFig from './figures/clock-step.json';
+import account from '!!raw-loader!./labs/capture-stream/app/account.py';
+import packet from '!!raw-loader!./labs/capture-stream/src/packet.h';
+
+By the end of this module you can say what fits through a link and what does not, stream captures from a board to a computer with a header that survives loss, and tell from the pattern of missing packets whether to blame the cable, the switch or your own program.
+
+**You need:** two programs on one computer. The lab runs over the loopback interface and needs no board.
+
+## The sum you do first
+
+The capstone's receiver delivers 307.2 million complex samples a second, 4 bytes each. That is 1228.8 MB/s, or 9.83 Gb/s. The board's network port is gigabit Ethernet. So the plan to *stream everything* is off by more than a factor of ten, and no clever code will save it.
+
+What does fit? Count what goes over the wire for one full packet:
+
+| Part | Bytes |
+| --- | --- |
+| Gap between frames, preamble | 12 + 8 |
+| Ethernet header and checksum | 14 + 4 |
+| IPv4 header | 20 |
+| UDP header, or TCP header with timestamps | 8, or 32 |
+| Your data | 1472, or 1448 |
+| **On the wire** | **1538** |
+
+The link sends 1000 Mb/s including all of it. Your share is:
+
+$$
+\text{UDP: } \frac{1472}{1538} \times 1000 = 957 \text{ Mb/s} \qquad \text{TCP: } \frac{1448}{1538} \times 1000 = 941 \text{ Mb/s}
+$$
+
+This share is called the <Term>goodput</Term>. 941 is a number to know by heart. Every speed test on a healthy gigabit link shows it, give or take a few, and now you know why.
+
+A full link carries 1,000,000,000 / (1538 × 8) = **81,274 packets a second**, one every 12.3 µs. That is the number that decides how hard the processor works.
+
+<NumericAnswer
+  id="c130-max-msps"
+  title="How fast may the samples be?"
+  prompt="Each UDP packet carries a 32-byte header of your own and 1440 bytes of complex samples, 4 bytes each. What is the highest sample rate, in MSPS, that a gigabit link can carry without a pause?"
+  answer={29.26}
+  tolerance={0.1}
+  unit="MSPS"
+  traps={[
+    {value: 31.25, why: "That is 1000 Mb/s divided by 32 bits. It forgets all the headers."},
+    {value: 29.91, why: "That is 957 / 32. Your own 32-byte header takes its share too."},
+    {value: 58.5, why: "A complex sample is 4 bytes, I and Q with 16 bits each."},
+    {value: 234.1, why: "Check bits against bytes: 1440 bytes are 11,520 bits."},
+  ]}
+  explain="81,274 packets a second × 360 samples = 29.26 MSPS. So a stream at 307.2 / 16 = 19.2 MSPS fits, at 614 Mb/s of samples and 53,333 packets a second. The next one up, 307.2 / 8 = 38.4, does not."
+/>
+
+<GutCheck
+  id="c130-gut-1180"
+  title="Better than the link"
+  call="wrong"
+  callWhy={{
+    believe: "1180 MB/s are 9440 Mb/s. What kind of port does this board have?",
+    check: "The sum is short enough to do in your head. The link tells you the answer before you look at the program.",
+  }}
+  reasons={[
+    "A gigabit link carries at most 957 Mb/s of UDP data, about 120 MB/s: the program counted what it handed to the kernel, and not what arrived",
+    {text: "UDP cannot be faster than TCP", why: "It can, by a little: 957 against 941. The problem is a factor of ten."},
+    {text: "The sender should have used larger packets", why: "Larger packets gain 4%. Nothing gains a factor of ten."},
+  ]}
+  reason={0}
+  tell="Measure at the receiver, always. A UDP sender succeeds when the kernel has taken the packet, and the kernel may drop it a microsecond later. So the sender's rate is a wish, and the receiver's is a fact. Any number above 120 MB/s on this port is a wish."
+>
+
+A new sender on the board, tested against a computer on the same switch. `ethtool eth0` says `Speed: 1000Mb/s`.
+
+```text
+sent 1000000 packets of 1472 bytes in 1.25 s: 1178 MB/s
+```
+
+An example for this page.
+
+</GutCheck>
+
+<Limits id="c130-udp-goodput" />
+
+<Limits id="c130-tcp-goodput" />
+
+Three ways out, when it does not fit: send less (decimate, or send spectra as the capstone does), send bursts (capture into DDR fast, send it slowly), or use the other port. The 4x2 has a 100G cage connected to the PL, which course [150](../c150-casper/index.md) uses.
+
+## UDP or TCP?
+
+| | UDP | TCP |
+| --- | --- | --- |
+| A packet is lost | it is gone, and nobody is told | it is sent again, and everything behind it waits |
+| The receiver is too slow | packets are thrown away | the sender has to wait |
+| What arrives | packets, each one whole | a stream of bytes, cut anywhere |
+| Many receivers | yes, with multicast | one connection for each |
+| Use it for | live samples, where old ones are worthless | files, control, anything that has to be complete |
+
+People choose TCP so as not to lose anything. Think that through. The ADC does not wait. If the receiver is slow, TCP makes *your sender* wait, and the samples pile up in front of it until your buffer is full. Then they are lost there. **TCP does not remove the loss. It moves it into your program**, where you have to notice it yourself. That is why the header below has a flag for it.
+
+The third row hides the most common TCP bug in the world:
+
+```python
+data = conn.recv(1472)          # "one packet"
+```
+
+`recv` returns *up to* 1472 bytes. On your desk it nearly always returns all of them. Over a real network it returns 1448, and then 24, and from then on every header is in the wrong place. Keep a buffer, and take out whole records:
+
+```python
+data += conn.recv(1 << 18)
+whole = len(data) // PACKET * PACKET
+```
+
+## A header that survives
+
+<CodeBlock language="c" title="labs/capture-stream/src/packet.h">{packet}</CodeBlock>
+
+Each field answers a question that somebody will ask later:
+
+- **`seq`** counts packets. Without it you do not know that anything is missing.
+- **`first`** is the number of the first sample in the packet. With it, each packet has a place of its own. A lost packet leaves a hole of exactly 360 samples, and everything after it stays where it belongs. Without it you join the ends, and each loss shifts the rest of your record in time.
+- **`header_bytes`** lets you add fields next year, and old receivers skip them.
+- **`start_ns`** is the time of sample 0. It is the same in every packet, and the next section says why.
+
+<NumericAnswer
+  id="c130-wrap"
+  title="When does it wrap?"
+  prompt="Somebody saves 4 bytes and makes `first` a 32-bit number. At the capstone's 307.2 MSPS, after how many seconds does it start again from zero?"
+  answer={13.98}
+  tolerance={0.05}
+  unit="s"
+  traps={[
+    {value: 6.99, why: "That is for a signed 32-bit number, 2^31. It is a bug of its own."},
+    {value: 52846, why: "That is a packet counter at 81,274 packets a second. This one counts samples."},
+    {value: 223.7, why: "That is at 19.2 MSPS."},
+  ]}
+  explain="2^32 / 307,200,000 = 13.98 s. It passes every 10-second test and fails in the first real recording. A 32-bit packet counter at full gigabit rate wraps after 14.7 hours, so it passes the whole day's tests and fails at night. Use 64 bits for samples, and teach your receiver to handle the wrap of the packet counter."
+/>
+
+## Time does not come from the clock
+
+It is tempting to put `clock_gettime(CLOCK_REALTIME)` into each packet. Here is what that gives you, for a stream at a perfectly steady rate:
+
+<Plot data={clockFig} alt="Packet stamp minus sample time against time. It stays at zero until 24 seconds, then drops to minus 640 milliseconds and stays there." caption="Simulated. At 24 s the board's time service found that its clock was 640 ms fast, and set it back." />
+
+At 24 s, time went backwards. Nothing is broken. A board starts with a wrong idea of the time, a service such as NTP learns the right one from the network, and then it corrects the clock. Small errors are corrected slowly. Large ones, above 0.4 s for the service that systemd brings, in one step. Two packets sent 19 µs apart can now be 640 ms apart, in the wrong order.
+
+The rule is short. **The sample count is the clock.** It comes from the ADC, and it cannot jump. Read the wall clock once, at the start of the stream, and put that into `start_ns`. Then
+
+$$
+t_\text{sample} = t_\text{start} + \frac{\text{first}}{f_s}
+$$
+
+Inside your program, measure intervals with `CLOCK_MONOTONIC`, which is never set back.<FieldNote>A single wall-clock reading is only as good as the moment you take it: tens of microseconds with luck, milliseconds on a busy system. If you need the real time of a sample, let the hardware note its sample counter on a pulse per second. Course 220 does that.</FieldNote>
+
+<GutCheck
+  id="c130-gut-time-back"
+  title="A packet from the past"
+  call="check"
+  callWhy={{
+    believe: "The samples are probably all right, but then you should know why, and the stamps are certainly not usable as they are.",
+    wrong: "The data may be perfect. Look at which of the three columns disagrees with the other two.",
+  }}
+  reasons={[
+    "seq and first are in order, and only the stamp went back: the board's clock was set, and the samples are fine",
+    {text: "The network swapped two packets", why: "Then seq would be out of order too."},
+    {text: "The ADC stopped for a moment", why: "Then samples would be missing, and first counts on without a gap."},
+  ]}
+  reason={0}
+  tell="Three columns, and one disagrees: believe the two that come from the hardware's own count. And no network moves a stamp that was written before the packet left. To be sure, look for a time service message in the board's journal at that second. Then take the wall clock out of the packets."
+>
+
+Three packets in a row from a receiver's log:
+
+| seq | first | stamp of the packet |
+| --- | --- | --- |
+| 61244 | 22047840 | 14:02:11.902 316 |
+| 61245 | 22048200 | 14:02:11.902 335 |
+| 61246 | 22048560 | 14:02:11.264 353 |
+
+An example for this page.
+
+</GutCheck>
+
+## Loss comes in bursts
+
+Linux keeps arriving UDP packets in a <Term>socket buffer</Term> until your program reads them. By default it holds 212,992 bytes, and the kernel counts its own overhead in. We measured how many full packets that is: **92**. At full gigabit rate, 92 packets arrive in 1.13 ms.
+
+So your program may be away for about one millisecond. Python collecting garbage, a file being written, another process on the same core: all of them take longer. This is what happens when the reader sleeps for 5 ms:
+
+<Plot data={bufferFig} alt="Packets waiting against time. While the reader sleeps from 2 to 7 milliseconds, the default buffer fills in about one millisecond and stays at 92. The 4 megabyte buffer climbs to about 400 and then empties." caption="Computed for a gigabit link at full rate and a reader that is twice as fast as the link. While the lower line is flat, every packet that arrives is thrown away: 315 in a row." />
+
+Two lines of code fix most of it. Ask for a larger buffer, and check that you got it, because the system has a limit of its own:
+
+```python
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+got = s.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) // 2     # Linux reports double
+```
+
+With 4 MB we measured 3640 packets, which is 45 ms. If `got` is smaller than you asked for, raise `net.core.rmem_max` on that computer.
+
+Now you can read a pattern. Both of these streams lost 360 packets of 20,000:
+
+<Plot data={lossFig} alt="Two rows of dots. In stream A the lost packets are spread over the whole run. In stream B they form four solid blocks." caption="Simulated. Each dot is a lost packet. Both streams lost 1.8%." />
+
+- **Stream A** loses one packet here and one there. Something spoils single frames: a bad cable or connector, or a switch that is a little overloaded all the time. Look at the error counters of both ports: `ethtool -S eth0`.
+- **Stream B** loses long runs, and is perfect in between. Something stopped reading. Look at the receiving program, and at the counter that the kernel keeps for exactly this: `RcvbufErrors` in `/proc/net/snmp`, or `nstat -az UdpRcvbufErrors`.
+
+*"1.8% loss"* says neither. Always report the runs and not only the percentage.
+
+<GutCheck
+  id="c130-gut-burst"
+  title="A clean wire"
+  call="believe"
+  callWhy={{
+    check: "You have the check in front of you: three long runs, nothing between them, and no network in the way.",
+    wrong: "Loss on a loopback interface sounds impossible, because there is no wire. But which buffer do the packets wait in?",
+  }}
+  reasons={[
+    "Three runs of hundreds and not one single loss: the receiver was held up three times, and its buffer overflowed. That can happen without any cable",
+    {text: "15% loss is normal for UDP", why: "On a quiet link it should be zero. There is always a reason, and here it is visible."},
+    {text: "The ramp check says that every sample is right, so nothing was lost", why: "It checks the samples that arrived. The line above it says how many did not."},
+  ]}
+  reason={0}
+  tell="This is our own lab, on a busy computer with two cores. UDP loses packets inside one machine as easily as on a wire, because the place where they get lost is the buffer and not the cable. I like this result: the samples that did arrive are all in the right place, and the program says honestly what is missing."
+>
+
+Sender and receiver on the same computer, over the loopback interface. `make demo` in this module's lab:
+
+```text
+8518 packets, 1482 lost (14.82 %), 0 late, 0 twice
+lost in 3 runs: shortest 417, median 497, longest 568
+3066480 of 3600000 samples in place, 533520 left at zero
+211 Mb/s over 0.48 s
+ramp: every sample is right
+```
+
+</GutCheck>
+
+<Limits id="c130-loss-run" />
+
+## The lab
+
+`labs/capture-stream` has a sender in C for the board, a receiver in Python, and a relay that loses, swaps and repeats packets. Your part is the account. The starter is the version that everybody writes first:
+
+<CodeBlock language="python" title="labs/capture-stream/app/account.py">{account}</CodeBlock>
+
+It is right until a packet comes late. Then `seq - self.next` is negative, and the program reports a loss of −2 packets. Or until the counter wraps, and it reports 4 billion.
+
+```bash
+cd courses/c130-vitis-linux/labs/capture-stream
+make test
+make demo
+```
+
+The tests use made-up sequences first. Then they stream 2000 packets through the relay, across the wrap of the counter. At the end, every missing packet must be 360 zeros in the right place.
+
+On a board, `make sender` builds the C program. Let it talk to your computer:
+
+```bash
+# on the computer
+python3 src/capture.py udp 5005 --samples 20000000 --check-ramp
+# on the board
+./build/sender -n 60000 -r 19.2 udp 192.168.1.10 5005
+```
+
+It uses `sendmmsg()`, which hands 16 packets to the kernel in one call. At 53,333 packets a second that is 3,333 calls instead of 53,333, and the difference decides whether one Cortex-A53 core can do it. To send real samples, give `next_samples()` a pointer into your DMA buffer.
+
+<Ask id="c130-ask-lost-packets" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/capture-stream`.
+- [ ] You can derive 941 and 957 from the table, without looking at it again.
+- [ ] You know the sample rate of your design in Mb/s, and whether it fits.
+- [ ] Your receiver reports lost packets in runs, and the samples that are missing as zeros.
+- [ ] On a board: 19.2 MSPS for 60 s, no loss, and the ramp is right.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Nothing arrives, and the sender is happy | A firewall, or the wrong address. UDP does not tell you | `sudo tcpdump -i any udp port 5005` on the receiver |
+| Long runs of loss | The receiver was away for longer than its buffer lasts | A larger `SO_RCVBUF`. Write files in another thread |
+| Single losses, spread evenly | Cable, connector or switch | `ethtool -S` on both ends. Swap the cable first |
+| Exactly 94 Mb/s, whatever you do | The link runs at 100 Mb/s: 941 divided by 10 | `ethtool eth0`, then the cable |
+| The TCP receiver finds no magic number after a while | It took one `recv` for one packet | Keep a buffer and cut it into records |
+| `receive buffer: asked for 4194304, got ...` | The system's limit is lower | `sudo sysctl net.core.rmem_max=8388608` |
+
+## What to remember
+
+- Multiply the rate by the bits and compare with 957 or 941, before you write any code.
+- UDP loses packets and TCP loses time. The ADC waits for neither.
+- Give each packet the number of its first sample, in 64 bits. That is its time, too.
+- Loss in long runs is a slow reader. Loss one by one is a bad wire.
+- Believe the receiver's numbers, never the sender's.
+
+<Sources
+  from={{}}
+  note={<>IEEE 802.3 for the frame, preamble and gap. <a href="https://www.rfc-editor.org/rfc/rfc768">RFC 768</a> (UDP), <a href="https://www.rfc-editor.org/rfc/rfc9293">RFC 9293</a> (TCP) and <a href="https://www.rfc-editor.org/rfc/rfc7323">RFC 7323</a> (timestamps, 12 bytes in each segment). The manual pages <a href="https://man7.org/linux/man-pages/man7/udp.7.html">udp(7)</a>, <a href="https://man7.org/linux/man-pages/man7/socket.7.html">socket(7)</a>, <a href="https://man7.org/linux/man-pages/man2/sendmmsg.2.html">sendmmsg(2)</a> and <a href="https://man7.org/linux/man-pages/man2/clock_gettime.2.html">clock_gettime(2)</a>. The kernel's <a href="https://docs.kernel.org/networking/snmp_counter.html">SNMP counters</a>. The buffer sizes of 92 and 3640 packets were measured for this page on Linux over loopback; a network driver may count a little differently. The loss report is a capture from the lab.</>}
+/>

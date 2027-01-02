@@ -1,0 +1,357 @@
+---
+title: "Smoke test: compile, program, read a register"
+sidebar_label: "9. Smoke test"
+sidebar_position: 9
+description: Build CASPER's platform tutorial for the RFSoC 4x2, inspect the file before you load it, program the board, and judge the link, the clock and the logic from a few numbers.
+tools: [casper, python]
+tool_check: pending
+board_check: pending
+weight: useful
+matters: A smoke test you trust tells you on any bad day whether the setup or your design is to blame.
+engineer_review: pending
+image: /img/social/s5.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import wrapFig from './figures/counter-wrap.json';
+import smoke from '!!raw-loader!./labs/sim-board/smoke.py';
+
+By the end of this module you have built a small design for the RFSoC 4x2, looked inside the result, loaded it, and proved with six short checks that the network, the registers, the clock and the logic all work.
+
+**You need:** for part 1, everything from modules 2 to 5. For parts 2 and 3, `casperfpga` ([module 6](./06-casperfpga.mdx)) and a board with the CASPER image ([module 7](./07-platform-image.mdx)). **No licenses?** Skip part 1 and use the file that CASPER has already built. No board? Do part 3 on the simulated one.
+
+## The design
+
+CASPER's platform tutorial is a good smoke test because it does almost nothing, and each part tests something different:
+
+- a 27-bit counter that blinks an LED: the clock runs
+- two registers and an adder, whose sum goes to a third: the logic computes
+- a counter that software starts, stops and clears: control works in both directions
+
+Get the models and the prebuilt files. The download is about 120 MB:
+
+```bash
+cd ~/casper
+git clone --depth 1 https://github.com/casper-astro/tutorials_devel
+mkdir -p ~/casper/work && cp tutorials_devel/rfsoc/tut_platform/rfsoc4x2_tut_platform.slx ~/casper/work/
+```
+
+## Part 1: compile
+
+1. Run the doctor and the dry run ([module 5](./05-clone-and-configure.mdx)).
+2. Start with `cd ~/casper/mlib_devel && ./startsg`.
+3. In MATLAB:
+
+```matlab
+cd ~/casper/work
+open_system('rfsoc4x2_tut_platform')
+update_casper_blocks(bdroot)          % the model was saved with an older library
+```
+
+4. Double-click the yellow RFSoC 4x2 block. **User IP Clock Rate** must be 245.76, and **RFPLL PL Clock Rate** must be 122.88. Save the model.
+5. Type `jasper`, and press Enter.
+
+CASPER's tutorial gives 10 to 25 minutes for this design. A virtual machine takes longer. With what you learned in module 5, the time at which it stops is already half a diagnosis:
+
+<Limits id="s5-build-minutes" />
+
+If memory is short, type `jasper_frontend` instead. It does MATLAB's part and then prints a command for the rest. Copy it, close MATLAB, `source startsg startsg.local` in a terminal, and run the command there.
+
+### Finished is not the same as good
+
+A good build ends with two lines that begin with `Created`, one for the `.fpg` and one for the `.dtbo`. Both files are in `rfsoc4x2_tut_platform/outputs`, next to the model. The names carry the date and time.
+
+Before you copy them anywhere, look at the timing. CASPER's scripts do *not* stop a build that misses timing. They print a message and write the file anyway:
+
+```bash
+grep -E "CASPER-1|No timing violations" ~/casper/work/rfsoc4x2_tut_platform/vivado.log
+```
+
+<GutCheck
+  id="s5-gut-timing-created"
+  title="Backend complete"
+  ask="Would you load this file into an instrument?"
+  call="wrong"
+  callWhy={{
+    believe: "The last line says complete, and the file exists. Read the lines above it. One begins with ERROR.",
+    check: "The tool has checked already. A negative slack means that some path is slower than the clock.",
+  }}
+  reasons={[
+    "The worst setup slack is negative, so the design may fail at its own clock speed",
+    {text: "A critical warning is only a warning", why: "For Vivado it is: the build goes on. For the circuit it means that a signal arrives after the clock edge."},
+    {text: "The hold slack of 0.011 ns is too small", why: "Small and positive is normal for hold. The tool adds just enough delay and stops."},
+  ]}
+  reason={0}
+  tell="Complete means that every program finished, not that the result is good. A file with a timing violation loads, runs, and is often right, on your bench, today, at this temperature. Make it a habit: first the slack, then the file."
+>
+
+An example of the format, put together from the text in CASPER's scripts:
+
+```text
+CRITICAL WARNING: [CASPER-1] ERROR: Found timing violations => Worst Negative Slack: -0.112 ns
+CRITICAL WARNING: [CASPER-1] ERROR: Found timing violations => Total Negative Slack: -3.874 ns
+No timing violations => Worst Hold Slack: 0.011 ns
+Created .../outputs/my_spectrometer_2026-12-31_1404.fpg
+Created .../outputs/my_spectrometer_2026-12-31_1404.dtbo
+****************************************
+*  Backend complete!                   *
+****************************************
+```
+
+</GutCheck>
+
+A slack is a statement about one particular chip, so know which one. The library builds for the part `xczu48dr-ffvg1517-`**`2`**`-e`. The 2 is the <Term>speed grade</Term>: how fast that chip was found to be when it was tested. AMD's product page lists the RFSoC 4x2 with a −2, and the board files, PYNQ's base design and CASPER all build for it. This course follows them.
+
+One source disagrees. Real Digital's published schematic (marked Prototype) and bill of materials say −1, the slower grade. What is printed on the chip's own package settles it for your board. If a heatsink covers it, leave the heatsink on, and ask Real Digital with your serial number.
+
+If the answer is −2, and it should be, then a positive slack is a pass, and you can move on. If it ever says −1, the report describes a faster chip than yours. How much could that cost? AMD gives the top speed of a DSP block as 775 MHz in a −2 and 645 MHz in a −1. If every path slowed down by that ratio, a design at 245.76 MHz would need this much slack in hand:
+
+$$
+4.069\ \text{ns} \times \left(1 - \frac{645}{775}\right) = 0.68\ \text{ns}
+$$
+
+That scales every path like a DSP block, which is rough, because wires and logic have ratios of their own.<FieldNote>An estimate like this tells you whether to worry. It does not close timing. For a −1 chip the real answer is to change the part in one line of platforms/rfsoc4x2.yaml to xczu48dr-ffvg1517-1-e and build again. Nobody has tried that for this course yet.</FieldNote>
+
+<Limits id="s5-setup-slack" />
+
+<GutCheck
+  id="s5-gut-thin-margin"
+  title="Two tenths of a nanosecond"
+  ask="A spectrometer for the RFSoC 4x2, with a fabric clock of 245.76 MHz. A colleague finds 0.214 ns thin and wants a week to improve it. Would you load this build as it is?"
+  call="believe"
+  callWhy={{
+    check: "You have what you would check: the part in the report is the part on the board, and both slacks are positive.",
+    wrong: "Which line fails? Zero is the limit, and both numbers are on the good side of it.",
+  }}
+  reasons={[
+    "The report is for the chip on the board, and its worst case already includes heat, low voltage and slow silicon",
+    {text: "0.214 ns is 5 % of the clock period, and 5 % is the usual safety margin", why: "There is no such rule. +0.014 ns would be a pass too. The margin is inside the delays that the tool used."},
+    {text: "The hold slack is small, so the setup slack does not matter", why: "They are separate questions, and both must be positive. Hold slack of a few hundredths is how every healthy build ends."},
+  ]}
+  reason={0}
+  tell="First I read which part the report is for, then the sign, and then I stop. The tool works until the slack is positive and then loses interest, so a small positive number is what success looks like. A thin slack is a reason to keep the log, because the next change may use it up. It is no reason to spend a week."
+>
+
+An example of the format, with what is known about the board:
+
+```text
+part in the build     xczu48dr-ffvg1517-2-e
+chip on the board     XCZU48DR-2FFVG1517E
+
+No timing violations => Worst Negative Slack: 0.214 ns
+No timing violations => Worst Hold Slack: 0.013 ns
+```
+
+</GutCheck>
+
+## Part 2: look before you load
+
+If you have no licenses, this is where you come in. Your file is `tutorials_devel/rfsoc/tut_platform/prebuilt/rfsoc4x2/rfsoc4x2_tut_platform.fpg`.
+
+An <Term>.fpg file</Term> is half text. It starts with a list of every register and its address, and every setting of every CASPER block. After a line `?quit`, the configuration data follows, compressed. You can read the first part with `head -c 3600`. The lab reads all of it, and checks it:
+
+```bash
+cd ~/rfsoc-university/courses/s5-casper-setup/labs/fpg-check
+python3 fpg_check.py ~/casper/tutorials_devel/rfsoc/tut_platform/prebuilt/rfsoc4x2/rfsoc4x2_tut_platform.fpg
+```
+
+<GutCheck
+  id="s5-gut-small-fpg"
+  title="Under a tenth of a megabyte"
+  ask="The configuration data of this chip is 34 MB. The file is 99 kB. Is it whole?"
+  call="believe"
+  callWhy={{
+    check: "The report has done it. Look at the unpacked size, the chip ID and the checksum.",
+    wrong: "350 times smaller looks absurd until you ask what is inside. What does configuration data look like when nearly all of the chip is empty?",
+  }}
+  reasons={[
+    "The data unpacks to the full 34 MB with the right checksum, and an almost empty chip is almost all zeros",
+    {text: "An .fpg holds only the registers, and not the bitstream", why: "It holds both. The payload line is the bitstream, compressed."},
+    {text: "99 kB is the size of any .fpg", why: "CASPER's spectrometer for the same board is 1.7 MB. The fuller the chip, the less it compresses."},
+  ]}
+  reason={0}
+  tell="The unpacked size is fixed by the chip, and the packed size by how full the chip is. So a small file means a small design. What you cannot do is go below about 34 kB, because even 34 MB of pure zeros take that much. And you cannot go above 34.5 MB."
+>
+
+Real output, for the file that CASPER publishes:
+
+```text
+rfsoc4x2_tut_platform.fpg, 99,476 bytes
+ok    registers  11, with the sys block
+      board      rfsoc4x2 (xczu48dr), fabric 245.76 MHz from 122.88 MHz
+      built      12-Aug-2022 13:50:29, with Vivado 2020.2
+ok    payload    95,884 bytes, 34,437,356 unpacked
+ok    chip ID    0x04aa5093
+ok    checksum   of the payload against the header
+      dtbo       72 bytes, empty, as it should be
+```
+
+</GutCheck>
+
+<Limits id="s5-fpg-size" />
+
+Look at the line `built` too. An `.fpg` remembers which Vivado made it, so when two people get different results from "the same" design, compare that line first.
+
+The `.dtbo` is the other half. This design does not use the converters, so there is nothing to tell Linux, and 72 bytes is an empty <Term>device tree overlay</Term>. A design *with* converters needs a real one. `casperfpga` looks for it next to the `.fpg`, under the same name.<FieldNote>It builds that name from everything before the first dot in the file's name. So spec_v1.2.fpg makes it look for spec_v1.dtbo. Use underscores and not dots in the names of models, and copy the two files together.</FieldNote>
+
+<Limits id="s5-dtbo-size" />
+
+## Part 3: program and measure
+
+**First the clock, then the design.** The logic runs from a clock that a chip on the board supplies, and somebody has to set that chip up. CASPER's page for the 4x2 says that the image does it at boot. Its tutorial does it by hand. Do it by hand once, and you know that it is done:
+
+```bash
+ssh casper@192.168.2.140
+sudo ./bin/prg_rfpll -lmk /lib/firmware/rfsoc4x2_PL_122M88_REF_245M76.txt
+exit
+```
+
+Then run the smoke test from your laptop, with the environment from module 6:
+
+```bash
+cd ~/rfsoc-university/courses/s5-casper-setup/labs/sim-board
+make fpg
+python smoke.py 192.168.2.140 --fpg ~/casper/tutorials_devel/rfsoc/tut_platform/prebuilt/rfsoc4x2/rfsoc4x2_tut_platform.fpg
+```
+
+Without a board, run `make board` in one terminal and `make smoke` in another. A healthy run looks like this. It comes from the real `casperfpga` and the simulated board:
+
+```text
+client      casperfpga 0.4.4.dev1378+py38.f083e0b
+programmed  build/sim_platform.fpg
+PASS  registers     11 listed
+PASS  board ID      166, expected 166 for rfsoc4x2
+PASS  scratchpad    4 of 4 patterns held
+PASS  fabric clock  245.760 MHz, +0.000 % from the 245.76 MHz in the .fpg
+PASS  adder         15 + 35 = 50
+PASS  counter       reset 0, after about 0.5 s 123419816, still 123419816
+all checks passed
+```
+
+Read the order. It goes from things that depend on nothing to things that depend on everything. If the board ID is wrong, the script stops there, because no later line would mean anything.
+
+And look at the board. White LED 0 blinks. White **LED 3** is lit: CASPER's platform block connects it to the *locked* signal of the clock generator in the logic. So do not use LED 3 in designs of your own, and glance at it before you suspect anything else.
+
+<NumericAnswer
+  id="s5-count-blinks"
+  title="A clock meter made of light"
+  prompt="LED 0 shows the top bit of a 27-bit counter that runs at 245.76 MHz. How many times does it light up in 10 seconds?"
+  answer={18.3}
+  tolerance={0.4}
+  traps={[
+    {value: 36.6, why: "That counts every change. One blink is two changes: on, and off."},
+    {value: 9.16, why: "That is a 28-bit counter. The top bit of a 27-bit counter completes one blink every 2²⁷ cycles."},
+  ]}
+  explain="2²⁷ / 245.76 MHz = 0.546 s for each blink, so 18 in ten seconds. Count them. If you get about 9, the clock runs at half speed, and no computer was needed to find out."
+/>
+
+### The clock is wrong. Who is to blame?
+
+You take a design from a colleague who works on a ZCU208, change the board in the platform block, and build it. Everything works, but one line fails. This too is real output from the simulated board:
+
+```text
+PASS  board ID      166, expected 166 for rfsoc4x2
+PASS  scratchpad    4 of 4 patterns held
+FAIL  fabric clock  245.402 MHz, -1.839 % from the 250.0 MHz in the .fpg
+PASS  adder         15 + 35 = 50
+```
+
+Module 6 told you that *low* is never the network. So the clock really is different from what the file expects. Now look at the two numbers. 245.76 is the right clock **for a 4x2**. 250 is the right clock for a ZCU208. The board is fine. The *design* was built with the other board's numbers in the platform block, 250 and 125 instead of 245.76 and 122.88. It multiplies whatever comes in by two, and gets 245.76.
+
+Does it matter, if everything seems to work? Every frequency that you compute from 250 MHz will be 1.7% off, and a tone at 1000 MHz will seem to be at 1017. That is the kind of mistake that gets published.
+
+| Clock against the `.fpg` | What it means |
+| --- | --- |
+| 0 | No clock. The clock chip was not set up, or was set up after the design was loaded |
+| Half, double, or another simple ratio | A wrong divider somewhere, or not the file you think |
+| 1.7% low | A ZCU208's numbers in a 4x2's design: 245.76 / 250 |
+| Up to about 1% high, with `estimate_fpga_clock()` | The library's own delay. Nothing is wrong |
+| A different absurd number each time | Byte order ([module 6](./06-casperfpga.mdx)) |
+
+With no clock, the registers still work, because they run on a clock from the processor. Board ID right, scratchpad right, counter at zero: that pattern has exactly one meaning.
+
+### The counter went down
+
+<Plot data={wrapFig} alt="A sawtooth: the 32-bit clock counter rises to 4.29 billion in 17.48 seconds, drops to zero and rises again. Three points mark reads at 6, 14 and 22 seconds. The third is lower than the second." caption="Computed. A 32-bit counter at 245.76 MHz starts again every 17.48 s." />
+
+<GutCheck
+  id="s5-gut-counter-down"
+  title="Backwards"
+  ask="Three reads of sys_clkcounter, 8 seconds apart. Did the board reset itself?"
+  call="believe"
+  callWhy={{
+    check: "You can check it with one subtraction: add 2³² to the last value and see if the steps are equal.",
+    wrong: "A reset would start the count again from zero at some random moment. Compare the two steps first.",
+  }}
+  reasons={[
+    "The counter passed 2³² and started again. Both steps are the same size once you allow for that",
+    {text: "The reads arrived in the wrong order", why: "The library waits for each answer before it asks again."},
+    {text: "The clock slowed down", why: "Then the step would be smaller, and not negative."},
+  ]}
+  reason={0}
+  tell="The first step is 1,966,080,000. The second is 1,111,752,704 + 4,294,967,296 − 3,440,640,000, which is 1,966,080,000 again. Divide by 8 s and you have 245.76 MHz. Any free-running 32-bit counter in fabric will do this to you every few seconds, so always subtract modulo 2³²."
+>
+
+```text
+t =  6 s    1474560000
+t = 14 s    3440640000
+t = 22 s    1111752704
+```
+
+</GutCheck>
+
+<Ask id="s5-ask-smoke-test" />
+
+## Check your work
+
+- [ ] Built or prebuilt, `fpg_check.py` has no `FAIL` line for your file.
+- [ ] If you built it: the worst setup slack is positive, and you know which speed grade it was computed for.
+- [ ] All six checks pass, on a board or on the simulated one.
+- [ ] You counted the blinks.
+- [ ] You saved the `.fpg`, the `.dtbo` and the output of `smoke.py` together. This is the setup that works. Compare with it when something does not.
+- [ ] You took a snapshot of the virtual machine.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `There has to be exactly 1 XPS_XSG block on each chip level (sub)system` | No platform block, two of them, or the wrong window is in front | Click the model's top level, and build again |
+| `Block name can not contain whitespace` | A space in the name of a yellow or green block | Rename it. Use small letters, digits and underscores |
+| `Working directory has a space in the pathname.` | A folder such as `My Designs` | Move the work to a path without spaces |
+| MATLAB says `Running system generator ...` for hours | Model Composer hangs | Cancel the build. Check the list of toolboxes ([module 3](./03-matlab-simulink.mdx)). Try again |
+| `Vivado failed!` | The design, or a part that is not installed or licensed | Search `vivado.log` for the first line that begins with `ERROR` |
+| The `.fpg` is there, then the build fails | The last step: `xsct`, `dtc` or `XLNX_DT_REPO_PATH` | The `.fpg` is good. Fix the setting, and run only the last step, below |
+| `no programming informs yet. Odd?` | The board did not report that it was ready | `fpg_check.py` on the file, then power the board off and on |
+
+To run only the last step, repeat the command that MATLAB printed, without `--backend` and `--software`, and point it at the hardware file that Vivado left:
+
+```bash
+cd ~/casper/work
+python $MLIB_DEVEL_PATH/jasper_library/exec_flow.py -m $PWD/rfsoc4x2_tut_platform.slx \
+  --middleware --vitis --xsa $PWD/rfsoc4x2_tut_platform/myproj/myproj.runs/impl_1/top.xsa
+```
+
+It writes a `.dtbo` with a new time in its name. Rename it to match the `.fpg`. That turns a lost hour into a minute.
+
+<details>
+<summary>The smoke test: <code>labs/sim-board/smoke.py</code></summary>
+
+<CodeBlock language="python" title="labs/sim-board/smoke.py">{smoke}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Slack first, then the file. CASPER writes an `.fpg` even when timing fails.
+- A slack belongs to one part number. CASPER builds for the −2 chip that AMD lists for the 4x2. With that chip, positive is a pass.
+- The unpacked configuration data is always 34,437,356 bytes. The size of the `.fpg` only says how full the chip is.
+- Compare the clock with the number in the `.fpg`, never with one from memory.
+- Board ID right and counter stuck means: no fabric clock.
+- Keep one file that works, and what it printed when it did.
+
+You now have a working CASPER setup. Course [150](../c150-casper/index.md) starts where this page ends.
+
+<Sources
+  from={{}}
+  note={<>CASPER, <a href="https://casper-toolflow.readthedocs.io/projects/tutorials/en/latest/tutorials/rfsoc/tut_platform.html">RFSoC platform tutorial</a> and its page on the <a href="https://casper-toolflow.readthedocs.io/projects/tutorials/en/latest/tutorials/rfsoc/platforms/rfsoc4x2.html">RFSoC 4x2</a>; the prebuilt files and models in <a href="https://github.com/casper-astro/tutorials_devel">tutorials_devel</a>. Sizes, chip IDs and checksums were read out of all 23 prebuilt RFSoC files there. The source of <code>toolflow.py</code>, <code>exec_flow.py</code>, <code>gen_block_file.m</code>, <code>rfsoc4x2.py</code> and <code>platforms/rfsoc4x2.yaml</code> in mlib_devel, branch m2022a; the last step alone was run here with a stand-in for xsct. AMD's product page for the RFSoC 4x2 (the −2 part). Real Digital, RFSoC 4x2 bill of materials and schematic of 2021 (which say −1), and LED constraints. AMD DS926, <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc/DSP48-Slice-Switching-Characteristics">DSP48 switching characteristics</a>. Nothing on this page has been built with MATLAB and Vivado, or run on a board, for this course yet.</>}
+/>

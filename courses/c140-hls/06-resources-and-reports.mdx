@@ -1,0 +1,362 @@
+---
+title: "Resource mapping and reading reports"
+sidebar_label: "6. Resources and reports"
+sidebar_position: 6
+description: Predict the DSP slices and block RAMs of a kernel from its widths, read a synthesis report in six looks, and know how far its clock and its LUT count can be from the real ones.
+tools: [python, iverilog, vitis, vivado]
+weight: useful
+matters: A report is only useful to someone who already knows roughly what it should say.
+engineer_review: pending
+tool_check: pending
+image: /img/social/c140.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import estimateSrc from '!!raw-loader!./labs/resources/src/estimate.py';
+import macSrc from '!!raw-loader!./labs/resources/src/mac.cpp';
+import macH from '!!raw-loader!./labs/resources/src/mac.h';
+
+By the end of this module you can write down what a synthesis report should say before you open it: how many <Term>DSP slices</Term>, how many <Term>block RAMs</Term>, how many clocks. Then you read the report in six looks, and wherever it differs from your note you have a question worth asking. You also know which of its numbers are facts and which are guesses.
+
+**You need:** [module 2](./02-cpp-to-rtl.mdx), [module 4](./04-pragmas.mdx), and the DSP slice from [F4](../f4-dsp-for-fpgas/02-dsp48e2.mdx). Work in `labs/resources`.
+
+## Predict first
+
+Opening a report without an expectation is like reading a thermometer without knowing the season. Any number looks plausible. So do four small sums first. They take two minutes.
+
+### Multipliers
+
+One DSP48E2 multiplies a 27-bit by an 18-bit signed number. If both factors fit, a product is one slice. If one is wider, the tool cuts it into pieces and uses a slice for each. The lower pieces have no sign, so they carry one bit less: 26 bits on the wide port, 17 on the narrow one. For factors of $a$ and $b$ bits, with $a \ge b$:
+
+$$
+\text{slices} = \left(1 + \left\lceil \frac{a - 27}{26} \right\rceil\right) \cdot \left(1 + \left\lceil \frac{b - 18}{17} \right\rceil\right)
+$$
+
+where a negative value under a bracket counts as 0. We had Yosys build eight sizes for UltraScale+, and the rule gives all of them:
+
+```text
+signed product   DSP slices
+    16 x 16        1
+    18 x 18        1
+    27 x 18        1
+    19 x 19        2
+    28 x 18        2
+    25 x 25        2
+    32 x 32        4
+    35 x 27        4
+```
+
+A tool can do better. It can put a few spare bits into LUTs, or leave out a piece when you keep only part of the result. So read the rule as an upper estimate.
+
+Then share. With an II of $n$, one multiplier serves $n$ products:
+
+$$
+\text{DSP slices} = \left\lceil \frac{\text{products in one turn} \times \text{slices for each}}{\text{II}} \right\rceil
+$$
+
+<NumericAnswer
+  id="c140-dsp-predict"
+  title="A wide filter"
+  prompt="A filter with 32 taps and no symmetry works on I and Q, with 24-bit data and 20-bit real coefficients. It takes one complex sample in every clock. How many DSP slices does the rule predict?"
+  answer={128}
+  tolerance={0.1}
+  unit="slices"
+  traps={[
+    {value: 64, why: "20 bits do not fit the 18-bit port, so each product needs two slices."},
+    {value: 32, why: "I and Q each need their own filter, and each product is 24 × 20 bits."},
+    {value: 256, why: "Real coefficients do not mix I and Q. There are two products for each tap, not four."},
+  ]}
+  explain="32 taps × 2 rails × 2 slices = 128. With 18-bit coefficients it would be 64. Before you accept the 128, ask what the two extra bits are good for: F4 module 8 shows how to find out."
+/>
+
+### Memories
+
+A BRAM18 holds 18 Kb, in one of six shapes: 16384 × 1, 8192 × 2, 4096 × 4, 2048 × 9, 1024 × 18, or 512 × 36. Blocks go side by side for the width and end to end for the depth. So count with shapes, not with bits:
+
+```text
+words x bits     BRAM18
+  1024 x 16        1
+  1024 x 32        2
+  4096 x 16        4
+  4096 x 32        8
+ 16384 x 16       16
+```
+
+The last line holds 262,144 bits. Divided by 18,432 that is 14.2, and yet it takes 16. The ninth bit of each byte is no use to a 16-bit word at that depth.
+
+<NumericAnswer
+  id="c140-bram-predict"
+  title="A buffer for averages"
+  prompt="You keep 4096 averages of 48 bits. How many BRAM18 does the array take?"
+  answer={12}
+  tolerance={0.1}
+  unit="blocks"
+  traps={[
+    {value: 11, why: "That is the number of bits divided by 18,432 and rounded up. Blocks come in fixed shapes."},
+    {value: 6, why: "That is in blocks of 36 Kb. The report counts halves: look at the column's name, BRAM_18K."},
+    {value: 48, why: "That is the 16384 × 1 shape, one block for each bit. A wider shape needs fewer."},
+  ]}
+  explain="As 4096 × 4: 48 / 4 = 12 blocks side by side. 2048 × 9 and 1024 × 18 also give 12."
+/>
+
+Small arrays do not go into block RAM. Up to some dozens of words, LUTs used as memory are smaller and faster, and the tool picks them by itself. Very large ones may go into <Term>URAM</Term>, 4096 × 72 bits in one block, if you ask with `BIND_STORAGE`.
+
+### Clocks and rate
+
+You have both from module 2 and module 4. The clocks are $(N-1) \cdot \text{II} + D$. The rate is the clock, divided by the II, times the samples in one turn. `predict.py` does all four sums at once. This is the kernel of module 1, two products of 16 bits, and its two sample memories are outside the block:
+
+```bash
+cd ~/rfsoc-university/courses/c140-hls/labs/resources
+H140_SRC=solution python3 predict.py --trip 1024 --depth 4 --mul 16x16 --mul 16x16
+```
+
+```text
+clock        3.255 ns; the tool schedules into 2.376 ns of it (27 % uncertainty)
+loop         1027 clocks, 3.343 us
+throughput   307.2 MSPS while the loop runs
+DSP          2, 0.05 % of the part
+BRAM18       0, 0.00 % of the part
+FF           0 for partitioned arrays alone, 0.00 % of the part
+```
+
+What you cannot predict is the LUT count. More about that below.
+
+## The same function, twice
+
+F4 has a hand-written block that adds up $(a + d) \cdot b$ in one DSP slice, `dsp48_mac`. Here is the same function for HLS:
+
+<CodeBlock language="cpp" title="labs/resources/src/mac.cpp">{macSrc}</CodeBlock>
+
+The lab runs both, the C++ in `g++` and F4's SystemVerilog in Icarus Verilog, on 50 blocks of random data. Every sum is the same to the last bit. Now compare what each of them makes you decide:
+
+| | F4's RTL | The C++ |
+| --- | --- | --- |
+| Registers | four stages, placed by hand so that they match the slice | none, the tool places them |
+| Latency | 4 clocks, always | what the schedule needs: read the report |
+| When a sum starts and ends | `first` and `last` travel beside the data | the loop says it |
+| Width of $a + d$ | 27 bits, and it wraps if you go beyond | grows by a bit, by itself |
+
+The last row has a surprise in it:
+
+<GutCheck
+  id="c140-gut-one-product-two-slices"
+  title="One multiplication, two slices"
+  call="believe"
+  callWhy={{
+    wrong: "Count the bits of the sum before it goes into the multiplier. C++ types do not wrap by themselves.",
+    check: "The two rows of the table differ by one bit, and that is enough to explain it.",
+  }}
+  reasons={[
+    "27 bits plus 27 bits is 28 bits, and the multiplier's wide port takes 27",
+    {text: "The pre-adder needs a slice of its own", why: "It is part of the slice. In the other row the same addition costs nothing."},
+    {text: "The tool duplicated the multiplier to run faster", why: "It would not do that for one product in each clock. And then it would happen in both rows."},
+  ]}
+  reason={0}
+  tell="A factor of two in DSP slices is nearly always one bit too many. ap_int keeps every bit, which is safe, and it costs a whole slice here. Say that the inputs have 26 bits, or that the sum has 27, if you know that it does. Hand-written RTL goes wrong the other way: F4's block takes 27-bit inputs, needs one slice, and wraps without a word if the sum is too big."
+>
+
+Two versions of `p += (a + d) * b`, with an 18-bit `b`, built for UltraScale+ with Yosys:
+
+```text
+(a + d) * b, summed              DSP   FFs  LUTs  CARRY8
+a and d of 26 bits                 1   208   122      19
+a and d of 27 bits, sum of 28      2   212   152      27
+```
+
+</GutCheck>
+
+<FieldNote>The LUTs and flip-flops in that table come from Yosys, which leaves the two adders outside the slice. Vivado pulls them in when the registers are there. This is why tables from different tools cannot be compared, and why the DSP column is the one that carries over.</FieldNote>
+
+Even 48 bits end somewhere. The largest single product here is $2^{43}$, and sixteen of those overflow the accumulator. For random data that never happens in 64 terms. For a stuck input it does.
+
+## The report in six looks
+
+C synthesis writes its summary for the whole kernel and one report for each function. Six looks, in this order:
+
+1. **The target clock.** Is it yours? If it says 10 ns, stop here and fix the configuration ([module 1](./01-setup.mdx)).
+2. **Warnings.** An *II Violation* or a *Timing Violation* beside a loop. And in the log, *Target II* and *Final II*.
+3. **Question marks.** A latency of `?` means that the number of turns depends on the data ([module 2](./02-cpp-to-rtl.mdx)). Fine in some kernels, and a surprise in yours?
+4. **II and trip count of each loop.** Is the trip count what you wrote? If it is a quarter of it, the loop was unrolled by four. If the loop is missing, it was unrolled completely, or nobody used its result.
+5. **DSP and BRAM, against your note.** More than you expected: a width. Fewer: sharing, constants, or something is gone.
+6. **Interfaces.** Is there a TLAST? Is each register where your driver expects it? ([module 3](./03-interfaces.mdx)).
+
+Then look at the pragma report. It lists the pragmas that were ignored, and why. People discover in there that a misspelled variable name has cost them a week.
+
+<Quiz
+  id="c140-read-report"
+  title="What does this line tell you?"
+  questions={[
+    {
+      prompt: "The source has a loop `TAPS` with 16 turns inside a pipelined loop `SAMPLES`. The report lists `SAMPLES` only. What happened?",
+      choices: [
+        "The pipeline on `SAMPLES` copied the whole inner loop, so it is hardware now and not a loop any more",
+        {text: "`TAPS` was removed because its result is not used", why: "Possible, but then the DSP count would be near 0. Look there to tell the two apart."},
+        {text: "The report only shows outer loops", why: "It shows every loop that still exists, at any depth."},
+      ],
+      answer: 0,
+      explain: "AMD's guide says that pipelining a loop unrolls all loops inside it. Expect about 16 DSP slices at an II of 1.",
+    },
+    {
+      prompt: "You expected 64 DSP slices. The report says 60, and the results are right. What is the most likely reason?",
+      choices: [
+        {text: "A bug in the report", why: "Look at the coefficients first."},
+        "Four coefficients are zero, one, or a power of two, and need no multiplier",
+        {text: "The tool shares four of the multipliers", why: "At an II of 1 every multiplier is busy in every clock. There is nothing to share."},
+      ],
+      answer: 1,
+      explain: "Multiplying by a power of two is only wiring. F4 module 3 has a filter where exactly this happens.",
+    },
+  ]}
+/>
+
+## Facts and guesses
+
+Some numbers in the report are facts about the RTL it just wrote. The II, the latency in clocks, the trip counts and the register map will not change any more. Others are estimates of what Vivado will make of it: **the clock, the LUTs, the flip-flops**. AMD's guide says so itself. The tool cannot know how the logic will be optimized and how long the wires will be.
+
+Here is the timing part of a real report, from one of AMD's tutorials:
+
+<GutCheck
+  id="c140-gut-estimated-fmax"
+  title="548 MHz"
+  call="check"
+  callWhy={{
+    believe: "It is the right number for what it measures, which is logic without wires. It is not the speed of a placed design.",
+    wrong: "Nothing in the table is wrong. The uncertainty is 27 % of the target, and the rest is arithmetic.",
+  }}
+  reasons={[
+    "It is an estimate before placement, so the delay of the wires is not in it",
+    {text: "No FPGA runs at 548 MHz", why: "Some small, well-pipelined blocks do. The question is what this number includes."},
+    {text: "The estimate is better than the target, which means that the tool ignored the target", why: "It met the target with room to spare. That is what you want to see."},
+  ]}
+  reason={0}
+  tell="Redo the arithmetic: 1 / 1.822 ns = 548.8 MHz, and 3.20 − 1.822 = 1.378. So this 'slack' is measured against the full period, with nothing set aside for wires. Take the 0.86 off and 0.52 ns are left. Use the line to say 'the schedule is not the problem'. For a speed, run place and route, and quote the worst slack from that."
+>
+
+Synthesis results of a kernel that builds packets, target 312.5 MHz *(from a README in AMD's Vitis-Tutorials, shortened)*:
+
+```text
+Target clock period        3.20 ns
+Estimated clock period     1.822 ns
+Clock uncertainty          0.86 ns
+Worst negative slack      +1.378 ns
+Estimated Fmax             548.85 MHz
+```
+
+</GutCheck>
+
+<Limits id="c140-estimated-period" />
+
+### How far apart can they be?
+
+Three published comparisons give a feeling for it. All used older versions of the tool, called Vivado HLS then:
+
+- A study from 2018 built about 1300 variants of 65 designs, all the way to the routed chip. The estimated **LUT count was 4.5 times the real one on average, and 40 times in the worst case**. Estimates for DSP slices and block RAM were much closer. On whether a design would meet its clock, the tool was wrong for about one design in five or six.
+- A group from particle physics, also in 2018, found the estimates too high in general, and DSP counts right as long as a product fits in one slice. But for the clock it went the other way: a large block designed for **5 ns needed 8 ns** once it was placed.
+- A study from 2022 saw the clock period overestimated by up to 128 %, and LUTs by up to 300 %.
+
+So the LUTs are usually fewer than the report says. The clock can go either way: small kernels can end up faster than estimated, and big ones, where wires cross the chip, slower. Your own two or three builds will tell you more about your kind of design than any of these averages.
+
+<Limits id="c140-lut-ratio" />
+
+Even the next step, synthesis in Vivado, is not the end:
+
+<GutCheck
+  id="c140-gut-synth-fails-route-passes"
+  title="Worse before it gets better"
+  call="believe"
+  callWhy={{
+    wrong: "The order of the two numbers looks odd, but both are estimates of a kind until the wires exist. Which step knows them?",
+    check: "You could read the full timing report, and you should before you ship. The pattern itself is normal.",
+  }}
+  reasons={[
+    "After synthesis the wire delays are still guesses, and placement and routing can beat the guess",
+    {text: "The router removed logic to make the clock", why: "It moves and copies logic. It does not change what the circuit does."},
+    {text: "The constraint was changed between the two steps", why: "Both were measured against the same 2 ns."},
+  ]}
+  reason={0}
+  tell="Only the routed number counts, in both directions. 2.144 against a target of 2.000 after synthesis is a near miss, close enough that the router can win it back, and here it did: 1.984. It won by 16 picoseconds. So write down that this design has no margin, and expect trouble when its neighbours move in."
+>
+
+A 1024-point floating-point FFT in HLS, target 500 MHz on a Versal part *(from a README in AMD's Vitis-HLS-Introductory-Examples)*:
+
+```text
+                              target    post-synthesis    post-route    timing met
+interface_stream_float_ssr2   2.000 ns  2.144 ns          1.984 ns      yes
+```
+
+</GutCheck>
+
+### Get the real numbers
+
+*These steps follow AMD's documentation and have not been run for this page yet.*
+
+Place and route the kernel alone, before you build it into anything. In the configuration file, one line asks for the full run and not just synthesis:
+
+```ini
+[hls]
+vivado.flow=impl
+```
+
+```bash
+cd ~/rfsoc-university/courses/c140-hls/labs/vitis-hls
+make csynth  K=energy
+make impl    K=energy
+make reports K=energy
+```
+
+Put three columns next to each other: your prediction, the estimate, and the routed result. Keep that table with the project. After a few kernels you will know your own ratio, and that is worth more than ours.
+
+If timing fails, go back to the C++ and not to Vivado. The failing path ends in a register with a generated name, but the report also gives the source line. Usually one of four things helps: ask for a shorter clock period in HLS, so that the tool puts in more registers. Give the slow operation more stages, with `BIND_OP ... latency=`. Split a long chain of additions. Or make a number narrower.
+
+<FieldNote>Ask HLS for ten per cent more speed than you need, and give Vivado the real clock. The extra registers cost little, and they are there when the routing gets tight. If a kernel only closes with 30 % of extra demand, something in it is the problem, usually a multiplexer over a partitioned array or a memory that feeds everything at once.</FieldNote>
+
+## Lab: write the estimator
+
+`src/estimate.py` has four functions to finish. Three are one line. The tests compare `dsp_slices` and `bram18` with sixteen blocks that Yosys built, saved in `measured.json`:
+
+```bash
+make test
+```
+
+<CodeBlock language="python" title="labs/resources/src/estimate.py">{estimateSrc}</CodeBlock>
+
+When it passes, predict something of your own with `predict.py`. Then, if you have Vitis, check yourself.
+
+<Ask id="c140-ask-estimates" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/resources`.
+- [ ] You wrote down DSP, BRAM and clocks for the gain kernel of module 3 before you built it. (Two products of 16 × 16 bits, no memory, one clock for each sample.)
+- [ ] You can name the numbers in a synthesis report that will not change any more.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `dsp_slices(19, 19)` gives 1 | You compared with 27 only | The narrower factor has to fit 18 bits |
+| `bram18(16384, 16)` gives 15 | Bits divided by 18,432 | Try each shape and take the best |
+| Twice the DSP slices you predicted | One factor is a bit too wide, often after an addition | Trim the input, or cast the sum if you know its range |
+| No DSP slices at all | Small products went to LUTs, or the result is not used | Check the results first. `BIND_OP` with `impl=dsp` moves them back |
+| Block RAM count is zero, and FFs are in the thousands | The array was partitioned, by you or by the tool | Module 4, and the storage table of the report |
+
+<details>
+<summary>The types of the kernel: <code>labs/resources/src/mac.h</code></summary>
+
+<CodeBlock language="cpp" title="labs/resources/src/mac.h">{macH}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Write down DSP, BRAM, II and latency before you open the report.
+- A product fits one slice up to 27 × 18 bits, signed. One bit more doubles it.
+- Block RAMs come in shapes. Count with those.
+- II and latency are facts. Clock, LUTs and FFs are estimates.
+- The LUT estimate is usually too high. The clock can be wrong in both directions.
+- Only the routed design has a speed.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1399: <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Synthesis-Summary">Synthesis Summary</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Running-Implementation">Running Implementation</a> (what is estimated, and the implementation options), <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Implementation-Report">Implementation Report</a>, <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/DSP-Multi-Operation-Matching">DSP Multi-Operation Matching</a> and <a href="https://docs.amd.com/r/2026.1-English/ug1399-vitis-hls/Controlling-Operator-Pipelining">Controlling Operator Pipelining</a>. AMD UG579 (DSP48E2) and UG573 (block RAM shapes, UltraRAM). Timing table: <code>packet_sender/README.md</code> in AMD's <a href="https://github.com/Xilinx/Vitis-Tutorials">Vitis-Tutorials</a>. FFT table: <code>DSP/fft/readme.md</code> in AMD's <a href="https://github.com/Xilinx/Vitis-HLS-Introductory-Examples">Vitis-HLS-Introductory-Examples</a>. Estimates against routed designs: S. Dai and others, <a href="https://www.csl.cornell.edu/~zhiruz/pdfs/hls-qor-fccm2018.pdf">"Fast and Accurate Estimation of Quality of Results in High-Level Synthesis with Machine Learning"</a>, FCCM 2018; J. Duarte and others, <a href="https://arxiv.org/abs/1804.06913">"Fast inference of deep neural networks in FPGAs for particle physics"</a>, 2018; P. Goswami and D. Bhatia, <a href="https://arxiv.org/abs/2205.12397">"Predicting Post-Route Quality of Results Estimates for HLS Designs using Machine Learning"</a>, 2022.</>}
+/>

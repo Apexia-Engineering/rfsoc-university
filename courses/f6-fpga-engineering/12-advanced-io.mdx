@@ -1,0 +1,496 @@
+---
+title: "Fast I/O: input delays, DDR registers and source-synchronous links"
+sidebar_label: "12. Advanced and source-synchronous I/O"
+sidebar_position: 12
+description: Turn a chip's data sheet into input and output delay constraints with the right sign, capture double data rate inputs, and find and test the middle of the eye.
+tools: [vivado, ghdl, iverilog, cocotb, python]
+weight: reference
+matters: RFSoC puts the converters inside the chip, so many projects never need a fast parallel input. The day you connect an external converter, a camera or an Ethernet chip, this is the whole job. Getting the sign of an input delay wrong is a classic mistake at every level.
+engineer_review: pending
+tool_check: pending
+image: /img/social/f6.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import alignVhd from '!!raw-loader!./labs/source-sync/rtl/bit_align.vhd';
+import alignSv from '!!raw-loader!./labs/source-sync/rtl/bit_align.sv';
+import eyeFig from './figures/eye-scan.json';
+
+By the end of this module you can read another chip's data sheet and write the input and output delays for it, sign included. You can also say when that is no longer enough, and then find the middle of each bit by measurement.
+
+**You need:** [module 11](./11-timing-in-depth.mdx) for setup and hold, [module 10](./10-basic-io.mdx) for banks and I/O registers, and the lab `labs/source-sync`.
+
+Inside the chip, Vivado knows every delay. At the pins it knows half of the path. The other half is a trace on a board and a transistor in somebody else's chip, and **you** have to tell Vivado about them. That is all an input or output delay is: a description of the world outside. It moves nothing.
+
+## Three ways to send a clock along
+
+| Scheme | Where the clock comes from | Good up to about | Examples |
+| --- | --- | --- | --- |
+| <Term>System synchronous</Term> | One oscillator feeds both chips | 100 to 150 MHz | Slow converters, memory and processor buses |
+| <Term>Source synchronous</Term> | The sender sends its clock beside the data | 1.6 Gb/s per LVDS pair in this family, more for memory | DDR memory, fast converters, RGMII Ethernet, camera links |
+| Embedded clock | The receiver recovers it from the data itself | 28.2 Gb/s per lane in a -2 part, 25.8 in a -1 | GTY transceivers: 100 G Ethernet, JESD204 |
+
+The third kind has its own hardware, and [F7 module 14](../f7-building-blocks/14-gty-and-ethernet.mdx) covers it. This module is about the first two.
+
+## The first scheme: one clock for two chips
+
+An external chip answers on each rising edge of a 10 ns clock. Its data sheet says: data valid 1.5 to 5.0 ns after the clock edge (**Tco**, clock to out). The board adds wire to each of the three connections:
+
+```text
+                  0.4 to 0.5 ns
+ oscillator ------------------------> chip ---- data, 0.5 to 0.6 ns ----> FPGA pin
+     |                                                                      ^
+     +------------------------ clock, 0.4 to 0.5 ns ------------------------+
+```
+
+The question Vivado asks is: **how long after the clock edge, as the FPGA's clock pin sees it, does the data pin change?** Follow both wires. The data takes the clock's way to the chip, the chip's own delay and the data trace. The FPGA's clock edge is itself late by its own trace, so that part comes off:
+
+$$
+t_\text{in} = t_\text{clock to chip} + T_\text{co} + t_\text{data} - t_\text{clock to FPGA}
+$$
+
+- **Maximum**, for setup: everything that makes the data late at its largest, and the FPGA's clock at its earliest. 0.5 + 5.0 + 0.6 − 0.4 = **5.7 ns**.
+- **Minimum**, for hold: the reverse. 0.4 + 1.5 + 0.5 − 0.5 = **1.9 ns**.
+
+```bash
+cd courses/f6-fpga-engineering/labs/source-sync
+python io_budget.py system-in --period 10 --tco 1.5 5.0 --data-trace 0.5 0.6 \
+       --clk-to-chip 0.4 0.5 --clk-to-fpga 0.4 0.5
+```
+
+```text
+max = Tco 5 + data trace 0.6 + clock to chip 0.5 - clock to FPGA 0.4 = 5.700
+min = Tco 1.5 + data trace 0.5 + clock to chip 0.4 - clock to FPGA 0.5 = 1.900
+data is steady at the pin for 6.200 ns of every 10 ns
+left inside the FPGA for setup: 10 - 5.700 = 4.300 ns
+set_input_delay -clock [get_clocks sys_clk] -max 5.700 [get_ports {rx_d[*]}]
+set_input_delay -clock [get_clocks sys_clk] -min 1.900 [get_ports {rx_d[*]}]
+```
+
+Always write both lines. One line without `-max` or `-min` counts for setup and for hold alike, and no real chip answers in exactly one time.
+
+### The sign, once and for all
+
+An input delay is time that is **already used up** when the data reaches the pin. A large number leaves little for the FPGA. So the input delay of a normal system-synchronous chip is **positive**, and it is larger than nothing and smaller than the period.
+
+If you ever feel unsure, use this test: make the outside chip slower in your head. Does your constraint make life harder for the FPGA? If not, the sign is backwards.
+
+<GutCheck
+  id="f6-gut-backwards-sign"
+  title="Lots of room"
+  ask="The data sheet says that data comes up to 5.0 ns after the clock. A colleague wrote these constraints, and the interface passes setup with twelve nanoseconds to spare. He finds the hold result odd and wants to let the router fix it. Load it?"
+  call="wrong"
+  callWhy={{
+    believe: "12.3 ns of slack in a 10 ns period. Whatever was analysed, it was not this board.",
+    check: "The report has already told you: slack can never be larger than the requirement of a single-cycle path, and this one is.",
+  }}
+  reasonPrompt="What happened?"
+  reasons={[
+    {text: "The clock was constrained at half its frequency", why: "Then the requirement would read 20 ns. It is 10 ns, and right."},
+    "The input delay is negative: it says that the chip answers 5.7 ns before it is asked",
+    {text: "Max and min are swapped", why: "−5.7 really is smaller than −1.9, which is a second symptom. But swapping them would still say that data comes before the clock."},
+  ]}
+  reason={1}
+  tell="Setup slack above the clock period on an input: look at the sign of the delay. And it does damage in both directions. Setup is not checked at all in practice, and for hold the router adds wire to data that is already late. I read every input delay aloud: 'the data comes this long after the edge'. A negative number makes that sentence absurd at once."
+>
+
+```tcl
+set_input_delay -clock [get_clocks sys_clk] -max -5.700 [get_ports {rx_d[*]}]
+set_input_delay -clock [get_clocks sys_clk] -min -1.900 [get_ports {rx_d[*]}]
+```
+
+| Path from `rx_d[0]` to its register | Setup | Hold |
+| --- | --- | --- |
+| Requirement | 10.000 ns | 0.000 ns |
+| Slack | +12.300 ns | −0.400 ns |
+
+Computed for an FPGA whose own share of the path is 3.4 ns for setup and 1.5 ns for hold: 10 + 5.7 − 3.4, and −1.9 + 1.5. With the right sign the same FPGA has +0.9 ns and +3.4 ns.
+
+</GutCheck>
+
+<Limits id="f6-input-delay-share" />
+
+<NumericAnswer
+  id="f6-input-max"
+  title="Another chip, another board"
+  prompt="Period 12 ns. Tco is 1.0 to 6.5 ns, the data trace 0.7 to 0.9 ns, the clock to the chip 0.3 to 0.4 ns, the clock to the FPGA 0.6 to 0.8 ns. What is the input delay for -max, in ns?"
+  answer={7.2}
+  tolerance={0.005}
+  unit="ns"
+  traps={[
+    {value: 7, why: "You subtracted the longest clock trace to the FPGA. For the latest data, take the earliest clock edge: 0.6 ns."},
+    {value: 7.8, why: "You left out the clock's way to the FPGA. It is late too, and that helps you by at least 0.6 ns."},
+    {value: 4.8, why: "That is what is left for the FPGA: 12 − 7.2. The constraint describes the outside."},
+    {value: 1.2, why: "That is the value for -min."},
+  ]}
+  explain="6.5 + 0.9 + 0.4 − 0.6 = 7.2 ns. The minimum is 1.0 + 0.7 + 0.3 − 0.8 = 1.2 ns. What is left for the FPGA is 12 − 7.2 = 4.8 ns."
+/>
+
+### Sending: what the other chip needs
+
+For an output the roles turn round. Now the other chip has a setup and a hold time, and you tell Vivado how much of the period the outside needs:
+
+$$
+\begin{aligned}
+t_\text{out, max} &= t_\text{data} + T_\text{su} + t_\text{clock to FPGA} - t_\text{clock to chip} \\
+t_\text{out, min} &= t_\text{data} - T_\text{h} + t_\text{clock to FPGA} - t_\text{clock to chip}
+\end{aligned}
+$$
+
+with the worst end of each range, as before. For a chip with 2.0 ns of setup and 0.5 ns of hold on the same board, that gives −max 2.700 and −min −0.100. Here a **negative minimum is normal**. It says that the chip wants the old value to stay for 0.1 ns after the clock edge. Hold time enters with a minus sign, so a positive minimum would mean that the board alone takes care of it.
+
+### Where this scheme ends
+
+Look at what is left inside: 4.3 ns. From that the FPGA has to pay for its input buffer, its clock tree and the setup time of the register. The data sheet of the ZU48DR gives the sum for an input register with an MMCM in the clock path: in the -2 grade, data must be there 1.95 ns before the clock edge at the pin.
+
+<NumericAnswer
+  id="f6-system-sync-limit"
+  title="How fast can it go?"
+  prompt="Keep the chip and the board of the first example: input delay 5.7 ns at most. The FPGA needs the data 1.95 ns before the clock edge. What is the highest clock frequency for this input, in MHz?"
+  answer={130.7}
+  tolerance={0.5}
+  unit="MHz"
+  traps={[
+    {value: 175.4, why: "1000 / 5.7 leaves nothing at all for the FPGA."},
+    {value: 232.6, why: "4.3 ns was what the 10 ns period left over. It is not a period."},
+    {value: 512.8, why: "1000 / 1.95 is the FPGA alone. Both halves share one period."},
+  ]}
+  explain="5.7 + 1.95 = 7.65 ns, which is 130.7 MHz. Nothing inside the FPGA can change this much. The Tco of the chip and the traces use up the time."
+/>
+
+## The second scheme: bring your own clock
+
+The trouble with one shared clock is that the delays **add up**: to the chip, through the chip, and back. So let the sender pass its clock along with the data. Both leave through the same kind of output, both run along the board side by side, and both arrive late by the same amount. What counts now is only the **difference** between them, and that is tens or hundreds of picoseconds.
+
+Such links usually send a bit on both clock edges, which is called <Term>double data rate</Term>. The clock then has the same highest frequency as the data, so if the wires can carry one, they can carry the other.
+
+### Two registers in the pin
+
+You cannot use both edges of a clock in one ordinary flip-flop. Next to each pin sits a special one that can: `IDDRE1` for inputs, `ODDRE1` for outputs.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+```vhdl
+-- library unisim; use unisim.vcomponents.all;
+rx_reg : component iddre1
+  generic map (
+    ddr_clk_edge   => "SAME_EDGE_PIPELINED", -- both bits change together
+    is_cb_inverted => '1'                    -- CB is the same clock, inverted inside
+  )
+  port map (
+    c  => rx_clk,
+    cb => rx_clk,
+    d  => rx_d_pin,
+    r  => '0',
+    q1 => bit_rise,                          -- taken on the rising edge
+    q2 => bit_fall                           -- taken on the falling edge
+  );
+
+-- send the clock through the same kind of register as the data
+tx_clk_reg : component oddre1
+  port map (c => tx_clk, d1 => '1', d2 => '0', sr => '0', q => tx_clk_pin);
+```
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+```systemverilog
+IDDRE1 #(
+    .DDR_CLK_EDGE  ("SAME_EDGE_PIPELINED"),  // both bits change together
+    .IS_CB_INVERTED(1'b1)                    // CB is the same clock, inverted inside
+) rx_reg (
+    .C (rx_clk),
+    .CB(rx_clk),
+    .D (rx_d_pin),
+    .R (1'b0),
+    .Q1(bit_rise),                           // taken on the rising edge
+    .Q2(bit_fall)                            // taken on the falling edge
+);
+
+// send the clock through the same kind of register as the data
+ODDRE1 tx_clk_reg (.C(tx_clk), .D1(1'b1), .D2(1'b0), .SR(1'b0), .Q(tx_clk_pin));
+```
+
+</TabItem>
+</Tabs>
+
+Two choices in there matter. `SAME_EDGE_PIPELINED` hands over both bits on one rising edge, so your logic has a full period. In the mode `OPPOSITE_EDGE` the second bit appears on the falling edge and your logic has half. And the **clock goes out through an ODDR** with its inputs tied to 1 and 0. It looks like a detour. It is how the clock gets the same delay to its pin as the data to theirs.
+
+### Constraints for a DDR input
+
+A 500 Mb/s link has a 250 MHz clock: 4 ns per period, 2 ns per bit. Data sheets describe it in one of two ways.
+
+**The clock edge comes in the middle of the bit** (center-aligned). The data sheet says how long the data is valid before and after each clock edge. With 0.6 ns on each side:
+
+- The bit that is caught at one edge was sent after the edge before, 2 ns earlier. It becomes valid 0.6 ns before the capture edge, so 2 − 0.6 = **1.4 ns** after the launch edge. That is −max.
+- The bit before it stays valid for **0.6 ns** after that launch edge. That is −min.
+
+**Data and clock change together** (edge-aligned). The data sheet gives a skew, for example ±0.25 ns. Then −max is **0.25** and −min is **−0.25**. Here the negative number is right, because the data may really change a little before its clock edge. The FPGA must then move the clock by a quarter of a period before it can use it.
+
+**The edge-aligned case has a trap.** By default, Vivado counts an MMCM's phase shift in this family as extra clock delay and leaves the edges where they are ([module 11](./11-timing-in-depth.mdx)). Your circuit catches the data that was sent at 0 with the shifted edge at 1 ns. The analysis checks it against the next edge, 2 ns, plus the delay of 1 ns. So setup looks 2 ns better than it is, and hold seems to fail by 0.25 + 1 = 1.25 ns before you count any delay inside the FPGA. The router then tries to repair that with wire. For this one clock, set the property `PHASESHIFT_MODE` of the MMCM to `WAVEFORM`. Now the edges move: the requirement is 1.0 ns for setup and −1.0 ns for hold, and the data sheet's 0.25 ns comes off both, which leaves 0.75 ns on each side. `python slack.py --edges 2 2 --shift 1` in `labs/setup-hold` gives the two requirements. We worked this out from AMD's description of the two modes and have not run it, so look at the requirement in your own report first.
+
+Each clock period carries two bits, so each number is given twice, once for the falling edge:
+
+```tcl
+create_clock -name rx_clk -period 4.000 [get_ports rx_clk_p]
+set_input_delay -clock [get_clocks rx_clk] -max 1.400 [get_ports {rx_d[*]}]
+set_input_delay -clock [get_clocks rx_clk] -min 0.600 [get_ports {rx_d[*]}]
+set_input_delay -clock [get_clocks rx_clk] -max 1.400 [get_ports {rx_d[*]}] -clock_fall -add_delay
+set_input_delay -clock [get_clocks rx_clk] -min 0.600 [get_ports {rx_d[*]}] -clock_fall -add_delay
+```
+
+Without `-add_delay` the third line replaces the first, and half of your bits are not checked.<FieldNote>After you write I/O constraints, run report_timing from the ports for setup and hold and count the paths. A DDR input bit must show up with both clock edges. If you see only rising edges, an -add_delay is missing.</FieldNote>
+
+<NumericAnswer
+  id="f6-ddr-max"
+  title="A slower DDR link"
+  prompt="A center-aligned DDR input has a clock of 125 MHz. Its data is valid from 1.2 ns before to 0.9 ns after each clock edge. What is the input delay for -max, in ns?"
+  answer={2.8}
+  tolerance={0.005}
+  unit="ns"
+  traps={[
+    {value: 6.8, why: "You used the whole period of 8 ns. In DDR the next capture edge comes after half a period."},
+    {value: 1.2, why: "That is how long the data is valid before the capture edge. The delay counts from the launch edge, 4 ns earlier."},
+    {value: 3.1, why: "You subtracted the 0.9 ns after the edge. That one is the -min value itself."},
+  ]}
+  explain="One bit lasts 8 / 2 = 4 ns, so 4 − 1.2 = 2.8 ns. The value for -min is 0.9 ns. The data is steady for 2.1 of every 4 ns."
+/>
+
+### When the constraint cannot be met
+
+Our 500 Mb/s example has steady data for 1.2 ns of each 2 ns bit. Is that enough? The data sheet of the chip has a number for exactly this question, the **sampling window**. It adds up everything that can go wrong between an MMCM and a DDR input register, over temperature, voltage and production. It is **610 ps** in both speed grades, without package and clock tree skew.
+
+So this link has 1.2 − 0.61 = 0.59 ns in reserve for skew. It can be done with fixed timing. Now double the speed. A bit lasts 1 ns, the same uncertainty of 0.8 ns leaves 0.2 ns of steady data, and there is no clock phase that is right for every chip in every weather.
+
+The way out is to stop asking for one setting that fits all chips. **Let each board find its own.** The same data sheet gives 100 ps instead of 610 when the input is adjusted while it runs (-2 grade, native mode), because then the slow and the fast chip no longer have to share one setting.
+
+<NumericAnswer
+  id="f6-static-margin"
+  title="Fixed or adjusted?"
+  prompt="A DDR link runs at 800 Mb/s per pin. Around each change, data is not steady for 0.40 ns in total. With a sampling window of 0.61 ns, how much is left for skew, in ns?"
+  answer={0.24}
+  tolerance={0.005}
+  unit="ns"
+  traps={[
+    {value: 1.49, why: "You used 2.5 ns, the period of the 400 MHz clock. One bit lasts half of that."},
+    {value: 0.85, why: "That is the steady part of the bit. The sampling window still has to fit into it."},
+    {value: 0.64, why: "You forgot the 0.40 ns during which the data is changing."},
+  ]}
+  explain="1.25 − 0.40 − 0.61 = 0.24 ns, for package, board and clock tree together. That is thin. At this speed, plan for a calibrated input from the start."
+/>
+
+## Slower words: the SERDES
+
+At 1 Gb/s the fabric cannot keep up with single bits. So each pin has a small shift register, <Term>ISERDES</Term> for inputs and OSERDES for outputs. `ISERDESE3` collects 4 or 8 bits and hands them over as one word, with a clock that is 2 or 4 times slower than the bit clock in DDR.
+
+| You want | Data on | `DATA_WIDTH` | Use outputs |
+| --- | --- | --- | --- |
+| 1 to 8 | both edges | 8 | Q0 to Q7 |
+| 1 to 4 | both edges | 4 | Q0 to Q3 |
+| 1 to 4 | one edge | 8 | Q0, Q2, Q4, Q6 |
+| 1 to 2 | one edge | 4 | Q0, Q2 |
+
+The lower half of the table catches people. With a single data rate, the primitive still looks at both edges, so each bit arrives twice. You take every second output. Q0 is the bit that arrived first.
+
+Fast clock and slow clock must come from the same MMCM output or the same buffer input, one through a `BUFGCE` and one through a `BUFGCE_DIV`, so that they keep their places. And all of this must wake up in a fixed order:
+
+<Parsons
+  id="f6-serdes-reset"
+  title="Wake the pins up"
+  prompt="Put the release of reset for component-mode I/O with IDELAYs in order. One line does not belong."
+  lines={["release the reset of the MMCM", "wait until LOCKED is high", "release the resets of ISERDES, OSERDES and IDELAY", "release the reset of IDELAYCTRL", "wait until RDY is high", "wait at least 64 clocks, then start the logic"]}
+  distractors={[
+    {text: "release everything at the same time as the configuration ends", why: "The SERDES would start on a clock that is still moving. The fast and the slow clock can then end up in a different relation at each power-on, and a link that worked yesterday has its words shifted today."},
+  ]}
+/>
+
+What speeds are possible? In HP banks, LVDS in DDR mode: up to 1250 Mb/s with these components, and up to 1600 Mb/s in the so-called native mode, where AMD's High-Speed SelectIO wizard builds the whole receiver. In HD banks: 250 Mb/s for DDR inputs. Beyond that, use a transceiver.
+
+## Find the middle
+
+Calibration is simple to say. The sender repeats a pattern that you know. You move the clock or the data in small steps across one bit, with an `IDELAYE3` (steps of a few picoseconds) or with the phase shift of an MMCM. At each step, count errors. Then go back to the middle of the clean part.
+
+```bash
+make eye
+```
+
+```text
+clock edge 50 to 1950 ps after the data changes, 100 ps steps:  XX................XX
+```
+
+That is the lab's 500 Mb/s link, seen by the simulated receiver. It has a hard edge, 170 ps wide. A real link has jitter, and its edges are soft:
+
+<Plot data={eyeFig} alt="Wrong bits in percent against the position of the clock edge within a 2000 picosecond bit. The error rate falls from 25 percent at the edges to zero between 250 and 1750 picoseconds." caption="Simulated: 20,000 bits at each position, 60 ps RMS of jitter between clock and data." />
+
+The clean part is 1,500 ps wide here, three quarters of the bit, and the best place for the clock edge is 1,000 ps. Nobody was told that number. It came out of a measurement.
+
+<Limits id="f6-eye-width" />
+
+<GutCheck
+  id="f6-gut-zero-errors-at-the-edge"
+  title="Not one error"
+  ask="The link runs with the clock edge 300 ps after the data changes. You send 20,000 bits and get no error. Done?"
+  call="check"
+  callWhy={{
+    believe: "You know that it works for 20,000 bits, 40 µs. You do not know how close the cliff is, and the scan shows it: 100 ps to the left there are errors already.",
+    wrong: "Nothing has failed. What is missing is the distance to the edge.",
+  }}
+  reasons={[
+    "The setting is near the edge of the clean part, and 20,000 bits are far too few to see rare errors",
+    {text: "20,000 bits at 500 Mb/s take too long to be a fair test", why: "They take 40 µs. The test is too short, not too long."},
+    {text: "No link is free of errors, so the counter must be broken", why: "A good link runs for days without one. Check the counter by all means: inject an error and see it count."},
+  ]}
+  reason={0}
+  tell="Zero errors tells you where you stand. It does not tell you how far you are from the edge. Always scan, and go to the middle. Here the jitter is 60 ps, so 300 ps is five sigma away from the change. That sounds like a lot. It gives about 70 wrong bits per second."
+>
+
+| Clock edge after the change | Wrong bits in 20,000 |
+| --- | --- |
+| 150 ps | 82 |
+| 200 ps | 3 |
+| 250 ps | 0 |
+| **300 ps (the setting in use)** | **0** |
+| 350 ps | 0 |
+
+From the simulation behind the figure above.
+
+</GutCheck>
+
+How many bits do you have to send? If you see no error in $N$ bits, you can only say that the error rate is probably below $3/N$. For 20,000 bits, that is one in 6,700. It sounds good until you multiply it with 500 million bits per second.
+
+<NumericAnswer
+  id="f6-five-sigma"
+  title="Five sigma"
+  prompt="At 300 ps the jitter must exceed five sigma to do harm. The probability for that is 2.87 × 10⁻⁷ per bit, and in half of the cases the neighbouring bit has the same value, so no error shows. How many wrong bits per second do you expect at 500 Mb/s?"
+  answer={72}
+  tolerance={2}
+  unit="per second"
+  traps={[
+    {value: 143, why: "You left out the half: if the neighbour is the same, catching it does no harm."},
+    {value: 0.0029, why: "You multiplied with the 20,000 bits of the test and not with the bits in a second."},
+  ]}
+  explain="2.87 × 10⁻⁷ × 0.5 × 5 × 10⁸ = 72 per second. At 500 ps, which is 8.3 sigma, the same sum gives about one wrong bit in three years. Position in the eye is worth more than any other setting."
+/>
+
+## Where does a byte start?
+
+Now each bit is right, and the words may still be wrong. The deserializer cuts the stream into pieces of eight and begins wherever it happened to wake up. Seven of eight times that is the middle of a byte.
+
+<GutCheck
+  id="f6-gut-doubled-bytes"
+  title="Everything is doubled"
+  ask="A new link between two chips. You send a counter and read twice each value. A colleague sees wrong data and wants to lower the clock. You say: the wires and the sampling are fine. Are you right?"
+  call="believe"
+  callWhy={{
+    wrong: "Timing errors hit single bits at random. Here every value is wrong in exactly the same way.",
+    check: "You can check it in a minute with the training byte, and the answer is already in the second row: 2C has become 58 every time, which is 2C moved by one bit.",
+  }}
+  reasonPrompt="What does the pattern say?"
+  reasons={[
+    {text: "The data lines are swapped", why: "This is one serial line. And swapped bits would not double a number."},
+    {text: "The clock is at twice the rate", why: "Then you would lose every second bit, or see each of them twice. Doubling the value is something else."},
+    "Each word starts one bit early, which moves every bit up by one place",
+  ]}
+  reason={2}
+  tell="Wrong in the same way every time is good news. Random errors are about voltage and timing. A constant error is about counting: bit order, byte order, or where the word starts. Here it is a bit slip of one. Lowering the clock would change nothing."
+>
+
+| | |
+| --- | --- |
+| Training byte sent | `2C 2C 2C 2C 2C` |
+| Training byte read | `58 58 58 58 58` |
+| Data sent | `10 11 12 13 14 15` |
+| Data read | `20 22 24 26 28 2A` |
+
+From a simulation of `ddr_rx` with the lab's unfinished starter, hexadecimal.
+
+</GutCheck>
+
+The cure is called <Term>bit slip</Term>. During training, compare each word with the known byte. If it does not match, move the word boundary by one bit and look again. After eight tries at most, it fits. Choose a training byte that differs from all seven of its own rotations. `2C` does. `55` does not: moved by two bits, it looks the same.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/source-sync/rtl/bit_align.vhd">{alignVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/source-sync/rtl/bit_align.sv">{alignSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+<Quiz
+  id="f6-align-order"
+  title="Order of work"
+  questions={[
+    {
+      prompt: "On a link with eight data lines, what do you calibrate first?",
+      choices: [
+        {text: "The word boundary, because without it you cannot recognize the pattern", why: "While the clock sits near a bit's edge, the pattern changes at random, and the slip logic runs in circles."},
+        "The clock position in each bit, then the word boundary, then the lines against each other",
+        {text: "All three at once, to save time", why: "They hide each other. A wrong boundary and a bad sampling point both look like 'the pattern is not there'."},
+      ],
+      answer: 1,
+      explain: "First make each bit certain. For that you do not need to know where a word starts: count changes of the captured word instead. Then find the boundary. Last, line up the eight lanes, because one may be a whole word behind another.",
+    },
+    {
+      prompt: "A training byte of 0xAA would be a poor choice. Why?",
+      choices: [
+        {text: "It has too many edges", why: "Edges are good for finding the eye."},
+        {text: "It has as many ones as zeros", why: "That is an advantage on most links."},
+        "Moved by two bits, it reads the same, so the slip can stop at a wrong place",
+      ],
+      answer: 2,
+      explain: "0xAA has only two different rotations. The logic would declare success at four of eight positions. Use it to find the eye, and a byte like 0x2C to find the boundary.",
+    },
+  ]}
+/>
+
+## Lab: budget, eye and alignment
+
+1. Work out the four delays of the examples above by hand, then with `io_budget.py`. Give it a Tco of 6.5 ns at a period of 8 ns and read its warning.
+2. Run `make eye`, in both languages. In `test_eye`, change 170 to 400 in both places, and predict the row before you look.
+3. Finish `bit_align`. One line is missing. `make test` starts the stream at each of the eight bit positions, trains, and then expects 40 bytes without an error.
+
+On a board, you would add one thing: a counter of errors that software can read and clear, and a known pattern that the sender can switch on. Without them you cannot tell in a year's time whether a link still has its margin.
+
+## Check your work
+
+- [ ] `make test` passes, and `make eye` gives 16 dots between two X on each side.
+- [ ] You can derive −max and −min for a chip from its data sheet without looking at the formulas.
+- [ ] You can say why a negative −min is normal for an output, and what it would mean for the input of a system-synchronous chip. (That new data can reach the pin before the FPGA's clock edge does: a chip with almost no clock-to-out, and a longer clock trace to the FPGA than to the chip.)
+- [ ] You can name the two measurements that turn "it works" into "it works with margin": a scan, and enough bits.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `not aligned after 30 training bytes, stream started at bit 0` | The window never moves | Add one to `slip` when the word is not the training byte |
+| `CHECK: the chip would answer before it is asked` | The input delay has the wrong sign | Count from the clock edge to the data: later is positive |
+| `CHECK: only 0.80 ns left inside the FPGA` | Period too short for this chip with a shared clock | Slower clock, a faster chip, or a source-synchronous interface |
+| In Vivado, setup slack of an input is larger than the period | Sign of the input delay | The same |
+| In Vivado, an input path fails with a requirement of half a period | That is right for DDR. For SDR, the chip sends on the falling edge | Check which edge the data sheet means |
+| On a board, a few wrong bits that come and go with temperature | Sampling near the edge of the eye | Scan, and go to the middle |
+| On a board, every word is wrong in the same way | Bit slip, bit order or byte order | Send a counter and compare the pattern |
+| On a board, the link works after some power-ons and not after others | SERDES released before the MMCM was locked, or no alignment after start | The reset order above, then train again after every reset |
+
+<Ask id="f6-ask-source-sync" />
+
+## What to remember
+
+- An input delay is time already used outside: how long after the clock edge the data arrives. For a system-synchronous chip it is positive.
+- Setup slack above the clock period on an input means that the sign is backwards.
+- With a shared clock the delays add up, which ends near 130 MHz. With a clock that travels beside the data, only the difference counts.
+- Fixed timing must suit every chip and every temperature at once. When the steady part of a bit comes near 0.6 ns, calibrate.
+- Find the edges, then sit in the middle. Zero errors at one setting says nothing about margin.
+- Random errors point to timing. Errors that repeat exactly point to counting.
+
+<Sources
+  from={{}}
+  note={<>AMD UG949 (input and output delay formulas), UG903 (constraint commands), UG906 (phase shift modes), UG571 (DDR registers, SERDES, delay lines and the component-mode reset sequence), UG974 (IDDRE1 and ODDRE1 templates) and DS926 (pin setup and hold, sampling window, LVDS rates). Simulated results are from <code>labs/source-sync</code>. The code with IDDRE1 and ODDRE1 follows AMD's templates and has not been built.</>}
+/>

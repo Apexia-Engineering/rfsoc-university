@@ -5,10 +5,14 @@ sidebar_position: 12
 description: for and while loops, next and exit, and the generate statements that copy hardware. Why a loop in VHDL describes many circuits side by side, not one circuit used many times.
 tools: [ghdl]
 image: /img/social/f2.png
+weight: useful
+matters: "Loops let one file serve every width. Written the way you would write them in software, they build something else than you meant."
+engineer_review: pending
 ---
 
 import CodeBlock from '@theme/CodeBlock';
 import delayVhd from '!!raw-loader!./labs/loops/rtl/delay_line.vhd';
+import evDelay from '!!raw-loader!./labs/gut-checks/expected/var-delay.txt';
 
 In a program, a loop runs the same code again and again, one pass after another. In synthesizable VHDL it never does. A loop is a way of writing many copies of a piece of hardware at once, and all the copies exist side by side. Keep that difference in mind and loops become one of the most useful tools in the language.
 
@@ -34,9 +38,43 @@ end process;
 
 `bits'range` is an **attribute**: the index range of `bits`, here `15 downto 0`, so the loop always matches the vector, whatever its width. The loop variable `i` is declared by the loop itself and is a constant inside each pass.
 
-Synthesis **unrolls** the loop: it writes out the body sixteen times, with `i` replaced by 15, 14, and so on down to 0, and builds the hardware for all sixteen copies. Each `total := total + 1` becomes an adder fed by the previous one, so this loop describes a chain of sixteen small adders that synthesis then simplifies into an adder tree. All of it works within one clock cycle, or none at all if the process is combinational; the loop takes no time.
+Synthesis **<Term>unrolls</Term>** the loop: it writes out the body sixteen times, with `i` replaced by 15, 14, and so on down to 0, and builds the hardware for all sixteen copies. Each `total := total + 1` becomes an adder fed by the previous one, so this loop describes a chain of sixteen small adders. All of it works within one clock cycle, or none at all if the process is combinational; the loop takes no time.
 
-That is why the bounds of a synthesizable loop must be **constants**: synthesis has to know how many copies to build.
+It does take space and delay, and how well a tool tidies up the chain depends on the tool. Yosys builds this loop with 57 LUTs. Count the same bits in pairs, then add the pairs, and so on up to one total, and it needs 19. It is also much faster, because a bit passes through four small additions on its way out and not through sixteen. <FieldNote>That is the usual price of a loop in which each pass uses the result of the one before. For sixteen bits at a modest clock nobody cares. For 64 inputs, or a fast clock, write the tree yourself. `labs/gut-checks/rtl/popcount_tree.vhd` is this one, and `make counts` there compares the two. Vivado's numbers will be different.</FieldNote>
+
+That is why the bounds of a synthesizable loop must be **constants**: synthesis has to know how many copies to build. <FieldNote>Take the bounds from the vector, with `'range` or `'length`, and not from your memory. `for i in 0 to 14` on a 16-bit word compiles, simulates, and never looks at the top bit.</FieldNote>
+
+<GutCheck
+  id="f2-gut-variable-delay"
+  title="A delay of four"
+  ask="This should delay `din` by four clocks. Cycle k starts at rising edge k, as in the timing puzzles. Does it work?"
+  call="wrong"
+  callWhy={{
+    believe: "Count the cycles from the pulse on `din` to the pulse on `dout`.",
+    check: "You can read the delay off the waveform. Count the cycles from `din` to `dout`.",
+  }}
+  reasons={[
+    "`tap` is a variable, so each pass reads what the pass before it has just written, and `din` runs through all four in one clock",
+    {text: "The loop should run from 0 to 3", why: "The bounds are right, and four copies are made. Look at the order in which they read and write."},
+    {text: "A loop takes one clock per pass, so the output is still on its way", why: "A loop takes no time. Everything in it happens at one clock edge."},
+  ]}
+  reason={0}
+  tell="Count before you read the code: the pulse goes in during cycle 2 and comes out in cycle 3, so there is one register here and not four. With `:=` in a loop that counts up, the first pass writes `tap(1)` and the second one reads it straight away. All four taps hold `din` at the end of every clock, and only `dout` is a real register. Run the loop as `for i in 4 downto 1`, and each tap copies the old value of its neighbour: the pulse then comes out in cycle 6. Better still, do not build a delay line from a variable. The one further down this page uses signals."
+>
+
+```vhdl
+if rising_edge(clk) then
+  tap(0) := din;                 -- tap is a variable
+  for i in 1 to 4 loop
+    tap(i) := tap(i - 1);
+  end loop;
+  dout <= tap(4);
+end if;
+```
+
+<CodeBlock language="text">{evDelay}</CodeBlock>
+
+</GutCheck>
 
 ## while, next and exit
 
@@ -56,6 +94,31 @@ A loop lives inside a process. When you want copies of **concurrent** statements
 <CodeBlock language="vhdl" title="labs/loops/rtl/delay_line.vhd">{delayVhd}</CodeBlock>
 
 `for i in 1 to STAGES generate` makes one copy of the process per stage, each with its own flip-flop. The generic `STAGES` decides how many: the same entity is a 1-stage or a 100-stage delay line depending on how it is instantiated. A generate statement must have a label, here `stage`.
+
+<GutCheck
+  id="f2-gut-no-flip-flops"
+  title="Eight registers, no flip-flops"
+  ask="`delay_line` with `STAGES => 8` passes its test. Then Yosys builds it for UltraScale+ and counts the parts. Do you accept this report?"
+  call="believe"
+  callWhy={{
+    check: "The answer is in the last column.",
+    wrong: "If the design had been thrown away, every column would show 0. One does not.",
+  }}
+  reasons={[
+    {text: "`dout` is never used, so the design was removed", why: "`dout` is an output of the design, so it counts as used. And a removed design leaves nothing behind."},
+    {text: "Eight flip-flops are too few to show up", why: "A report counts every one."},
+    "The one SRL is the delay line: a LUT used as a shift register",
+  ]}
+  reason={2}
+  tell="Before you say that something was optimized away, look for where the bits went. A chain of registers without a reset, where only the last one is read, fits into a single LUT used as a shift register of up to 32 stages. It behaves the same and saves eight flip-flops. Vivado does this too, from three stages on by default. It is usually what you want. It is not what you want in a synchronizer, which needs real flip-flops. And a reset on every stage rules it out, because an SRL has no reset."
+>
+
+```text
+design                           LUTs  flip-flops  latches  LUT RAM  SRL
+delay_line, 8 stages                0           0        0        0    1
+```
+
+</GutCheck>
 
 **`if ... generate`** includes hardware only when a condition on constants holds, typically a generic, and VHDL-2008 adds `elsif` and `else` branches and **`case ... generate`**:
 
@@ -100,12 +163,16 @@ With `for ... generate`, module 10's ripple-carry adder becomes five lines for a
 
 `delay_line` above is given; its test runs it with 1, 3 and 8 stages and checks that `dout` repeats `din` exactly `STAGES` clocks later.
 
-Your exercise is **`popcount16`**: count the bits of a 16-bit word that are `'1'`. Population count turns up in error-correcting codes, in comparing two words bit by bit (popcount of their `xor` is the number of bits that differ), and in neural network accelerators. The starter sets `total` to zero; write the loop beneath it.
+Your exercise is **`popcount16`**: count the bits of a 16-bit word that are `'1'`. <Term>Population count</Term> turns up in error-correcting codes, in comparing two words bit by bit (popcount of their `xor` is the number of bits that differ), and in neural network accelerators. The starter sets `total` to zero; write the loop beneath it.
 
 ```bash
 cd ~/rfsoc-university/courses/f2-vhdl/labs/loops
 make test      # popcount on all 65,536 words, delay_line at three depths
 ```
+
+<Limits id="f2-popcount-mean" />
+
+<Ask id="f2-ask-for-loop" />
 
 ## What to remember
 
@@ -114,4 +181,4 @@ make test      # popcount on all 65,536 words, delay_line at three depths
 - Use `while` loops in testbenches. `next` and `exit` are fine in hardware.
 - `for ... generate` copies concurrent statements and instances; `if ... generate` includes them by a generic.
 
-<Sources from={{'free-range-vhdl': 'chapter 11'}} />
+<Sources from={{'free-range-vhdl': 'chapter 11'}} note={<>AMD <a href="https://docs.amd.com/r/en-US/ug901-vivado-synthesis/Using-Synthesis-Settings">UG901</a> (when Vivado turns registers into a shift-register LUT) and <a href="https://docs.amd.com/r/en-US/ug574-ultrascale-clb">UG574</a> (LUTs as shift registers).</>} />

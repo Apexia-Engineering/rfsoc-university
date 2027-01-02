@@ -1,0 +1,310 @@
+---
+title: "SmartConnect, interconnect and address maps"
+sidebar_label: "9. Interconnect"
+sidebar_position: 9
+description: How one address finds one register, what SmartConnect does on the way, how to read and check an address map, and why a hole answers while a dead slave hangs.
+tools: [python, ghdl, iverilog, cocotb, pytest]
+weight: useful
+matters: When the first register read fails, the kind of failure tells you which half of the system to open. That alone can save a day.
+tool_check: pending
+engineer_review: pending
+image: /img/social/f7.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import decodeSv from '!!raw-loader!./labs/address-map/rtl/axil_decode.sv';
+import decodeVhd from '!!raw-loader!./labs/address-map/rtl/axil_decode.vhd';
+import mapPy from '!!raw-loader!./labs/address-map/address_map.py';
+
+By the end of this lesson you can read the address map of a block design, find the mistakes in a broken one, follow an address from a line of Python to a register in your logic, and tell a wrong address from a dead block by the way the read fails.
+
+**You need:** [module 8](./08-axi4-stream.mdx) and the virtual environment. The Vivado parts are described, not required.
+
+## One master, many slaves
+
+[Module 8](./08-axi4-stream.mdx) connected one master to one slave. A real design has a processor and a few DMA engines on one side, and a dozen register blocks and memories on the other. The block in the middle is the <Term>interconnect</Term>, and it has one central job: **look at the address and choose the slave**.
+
+```mermaid
+flowchart LR
+  PS[Processor<br/>M_AXI_HPM1_FPD] --> X{Interconnect<br/>which range holds<br/>this address?}
+  X -->|0xB0000000| A[axi_dma<br/>registers]
+  X -->|0xB0020000| B[packet_generator<br/>registers]
+  X -->|0xB00C0000| C[RF data converter<br/>registers]
+  X -->|anything else| D[DECERR<br/>made by the interconnect]
+```
+
+AMD offers two IP blocks for this. **AXI Interconnect** is the older one, and you will meet it in most existing designs, including the PYNQ base overlays. **AXI SmartConnect** is the newer one, and the one to choose for a new design. Both take AXI3, AXI4 and AXI4-Lite on either side. SmartConnect handles up to 16 masters and 16 slaves, or one master and up to 64 AXI4-Lite slaves.
+
+On the way through, the interconnect also converts:
+
+- **Width.** A 128-bit master can talk to a 32-bit slave. One beat becomes four, so the path runs at the speed of its narrowest part.
+- **Clock.** Master and slave may sit on different clocks. The interconnect puts a FIFO between them, which costs latency.
+- **Protocol.** An AXI4 burst to an AXI4-Lite slave is cut into single words, and one to an AXI3 port into bursts of at most 16 beats.
+
+None of this shows in the block diagram, and all of it shows in your bandwidth.<FieldNote>When a design is slower than the sums say, click through the path and write down width and clock at every block. The product at the narrowest point is your real peak. It is quite often a 32-bit default somebody never changed.</FieldNote>
+
+<NumericAnswer
+  id="f7-narrow-point"
+  title="The narrowest part"
+  prompt="A DMA with a 128-bit port at 300 MHz writes through an interconnect into a memory block that is 64 bits wide and runs at 250 MHz. What is the highest rate this path can reach, in MB/s?"
+  answer={2000}
+  tolerance={1}
+  unit="MB/s"
+  traps={[
+    {value: 4800, why: "That is the DMA's own port. Everything also has to pass through the memory's port."},
+    {value: 2400, why: "You took the memory's width but the DMA's clock. Each port has its own product of width and clock."},
+    {value: 4000, why: "You took the DMA's width but the memory's clock."},
+  ]}
+  explain="The DMA port can carry 16 x 300 = 4800 MB/s and the memory port 8 x 250 = 2000 MB/s. The path is as fast as its slowest port: 2000 MB/s."
+/>
+
+## The address map
+
+Somebody has to decide which addresses belong to which slave. In Vivado that is the **Address Editor**, and the result is the <Term>address map</Term>: a list of segments, each with a base address and a size. Three rules keep the decoding simple:
+
+1. **The size is a power of two, and at least 4 KB.**
+2. **The base is a multiple of the size.** A 64 KB segment starts at a multiple of 64 KB.
+3. **No two segments overlap.**
+
+With the first two rules, the interconnect needs only the upper address bits. For a 64 KB segment the lower 16 bits are the offset inside the slave, and everything above selects the slave. No subtraction, just a comparison of a few bits.
+
+<NumericAnswer
+  id="f7-decode-bits"
+  title="Which bits choose the slave?"
+  prompt="A slave has a 256 KB segment in a 40-bit address space. How many address bits does the interconnect have to compare to select it?"
+  answer={22}
+  tolerance={0.1}
+  unit="bits"
+  traps={[
+    {value: 18, why: "18 bits is the offset inside the segment. Those are the bits the interconnect does not look at."},
+    {value: 40, why: "Comparing all 40 bits would select a single byte, not a range."},
+    {value: 24, why: "That is for a 64 KB segment: 40 - 16."},
+  ]}
+  explain="256 KB = 2^18 bytes, so the low 18 bits are the offset. The other 40 - 18 = 22 bits select the slave."
+/>
+
+A fourth rule comes from the chip: **the processor only sends certain addresses to the PL.** The Zynq UltraScale+ has three ports for that, and each has fixed windows:
+
+| Port | Window below 4 GB | Larger windows above 4 GB |
+| --- | --- | --- |
+| `M_AXI_HPM0_LPD` | `0x8000_0000`, 512 MB | none |
+| `M_AXI_HPM0_FPD` | `0xA000_0000`, 256 MB | `0x4_0000_0000`, 4 GB and `0x10_0000_0000`, 224 GB |
+| `M_AXI_HPM1_FPD` | `0xB000_0000`, 256 MB | `0x5_0000_0000`, 4 GB and `0x48_0000_0000`, 224 GB |
+
+(On parts with a video codec, 64 MB of the HPM0 window belong to it. RFSoCs have none.) An address outside these windows goes to DDR or to a peripheral inside the processor system, and your logic never sees it.
+
+### Read a real one
+
+The lab contains the map of the RFSoC 4x2 base overlay, taken from the script that builds it:
+
+```bash
+cd ~/rfsoc-university/courses/f7-building-blocks/labs/address-map
+python3 address_map.py maps/rfsoc4x2_base.csv
+```
+
+```text
+...
+0x00B0000000 to 0x00B000FFFF   64 KB  M_AXI_HPM1_FPD  radio/receiver/channel_00/axi_dma_imag
+0x00B0010000 to 0x00B001FFFF   64 KB  M_AXI_HPM1_FPD  radio/receiver/channel_00/axi_dma_real
+0x00B0020000 to 0x00B002FFFF   64 KB  M_AXI_HPM1_FPD  radio/receiver/channel_00/packet_generator
+...
+0x00B00C0000 to 0x00B00FFFFF  256 KB  M_AXI_HPM1_FPD  radio/rfdc
+...
+0x1000000000 to 0x11FFFFFFFF    8 GB  M_AXI_HPM0_FPD  ddr4_0
+28 segments, no overlaps, all aligned
+```
+
+You can read the design from this list: each receiver channel has two DMA engines and a packet generator, the converters have a large segment of their own, and the PL's DDR sits high up behind HPM0. Ask who answers at an address:
+
+```bash
+python3 address_map.py maps/rfsoc4x2_base.csv --decode 0xB0030034
+python3 address_map.py maps/rfsoc4x2_base.csv --decode 0xB0130000
+```
+
+```text
+0xB0030034 is radio/receiver/channel_01/axi_dma_imag, offset 0x34, through M_AXI_HPM1_FPD
+0xB0130000 is a hole: it goes out through M_AXI_HPM1_FPD and no slave owns it, so the answer is DECERR
+```
+
+Offset `0x34` is a status register you will meet in [module 10](./10-dma.mdx). The same script reads a block design that Vivado wrote out with `write_bd_tcl`, so you can use it on your own designs.
+
+Now a broken one. `maps/broken.csv` has five segments and three mistakes. Find them by eye before you run the script on it:
+
+```text
+gpio       0xA0000000   64 KB
+dma        0xA0010000   64 KB
+bram       0xA0018000   64 KB
+filter     0xA0040000   64 KB
+registers  0xC0000000    4 KB
+```
+
+<Quiz
+  id="f7-broken-map"
+  title="Three mistakes"
+  questions={[
+    {
+      prompt: "Which statements about this map are true? Choose all that apply.",
+      choices: [
+        "`dma` and `bram` overlap",
+        "`bram` has a base that is not a multiple of its size",
+        "`registers` lies outside every PS-to-PL window",
+        {text: "The gap between `bram` and `filter` is an error", why: "Gaps are normal. An address in one simply gets DECERR."},
+        {text: "`filter` has a base that is not a multiple of its size", why: "0xA0040000 is a multiple of 0x10000, so it is fine."},
+      ],
+      answer: [0, 1, 2],
+      explain: "`bram` starts at 0xA0018000, in the middle of the `dma` segment, which ends at 0xA001FFFF. That base is also not a multiple of 64 KB. And 0xC0000000 belongs to the processor system's flash interface, not to the PL.",
+    },
+  ]}
+/>
+
+## From a line of Python to a register
+
+Here is the whole path of one access. On a PYNQ board, `dma.register_map.S2MM_DMASR` becomes a read of physical address `0xB0030034`. The memory management unit turns the program's virtual address into that one, the processor's interconnect sees that it lies in the HPM1 window, and the transaction leaves through `M_AXI_HPM1_FPD`. Your interconnect compares the upper bits and passes it to the DMA. The DMA looks only at the lower bits, finds offset `0x34`, and answers.
+
+Two details of that last step surprise people:
+
+- **Most slaves ignore the address bits they do not need.** A block with 64 registers in a 64 KB segment usually looks at 8 address bits, so its registers appear again every 256 bytes.
+- **Software must use the base address of the current build.** If you add a block and Vivado moves the others, yesterday's constants point at the wrong registers. PYNQ avoids this by reading the map from the `.hwh` file next to the bitstream.
+
+<GutCheck
+  id="f7-gut-register-ghosts"
+  title="The same register in three places"
+  call="believe"
+  callWhy={{
+    wrong: "Who decides which address bits matter: the interconnect, or the slave?",
+    check: "Look at which address bits differ between the first three lines, and ask who decodes those bits.",
+  }}
+  reasons={[
+    "The slave decodes only its low 8 address bits, so everything repeats every 256 bytes inside its segment",
+    {text: "The interconnect sends the reads to three copies of the block", why: "There is one block. The interconnect sees three addresses in one segment and sends them all to it."},
+    {text: "The processor's cache returned the first value three times", why: "PL registers are mapped as device memory, which is not cached. And this comes from a simulation with no cache in it."},
+  ]}
+  reason={0}
+  tell="Aliases inside a segment are normal and harmless as long as software keeps to the documented offsets. They turn into a puzzle when a wrong offset seems to work. The last line shows the other end: outside every segment, the interconnect says DECERR."
+>
+
+Simulated, in the system of module 16. The DMA's registers start at `0x1000`, in a 4 KB segment:
+
+```text
+read  0x1034 -> 0x00000001 OKAY
+read  0x1134 -> 0x00000001 OKAY
+read  0x1F34 -> 0x00000001 OKAY
+read  0x2000 -> 0x00000000 DECERR
+```
+
+</GutCheck>
+
+## A hole answers, a dead slave does not
+
+Now the part worth remembering for years. Three things can go wrong with a first read, and they look different:
+
+| What happens | What it means | Where to look |
+| --- | --- | --- |
+| <Term>DECERR</Term> | The interconnect found no slave for this address | Address map, base address in software, wrong bitstream loaded |
+| <Term>SLVERR</Term> | The slave was reached and refused | The offset, or a write to a read-only register |
+| **No answer at all** | The address matched, the transaction was passed on, and the slave stays silent | The slave's clock and reset, then its AXI logic |
+
+An interconnect never hangs on a hole, because it answers holes itself. **So a hang means the decoding worked.** On the board, an error response usually reaches software as a bus error that kills the program. A hang freezes the processor core in the middle of a load instruction, often the whole board with it.
+
+The usual causes of a hang are dull: a block whose clock has not started (the RF converter's stream clock, for example, runs only after the clock chips are set up), a block held in reset, or an overlay that was replaced while software still used the old one.<FieldNote>Touching a PL register before the bitstream is loaded is the classic way to freeze a Zynq board. If a board locks up at the same line of a script every time, read the address in that line before you read anything else.</FieldNote> The processor system does have a timeout block that can turn a hang into an error, but it must be switched on first, and UG1085 advises treating a timeout as a reason to restart.
+
+<GutCheck
+  id="f7-gut-hang-not-hole"
+  title="The new block does not answer"
+  ask="A colleague concludes: the block at 0x1000 is missing from the address map, and the one at 0x0000 is broken too. Would you trust that?"
+  call="wrong"
+  callWhy={{
+    believe: "What does this interconnect do with an address that is not in its map? The second line shows it.",
+    check: "The evidence already decides it. Compare the second line with the third.",
+  }}
+  reasons={[
+    "An address nobody owns comes back with DECERR, as the second line shows. Silence means a slave was selected and never answered, and the interconnect is still waiting for it",
+    {text: "A missing block would read as zero with OKAY", why: "The data of a DECERR response may be zero, but the response itself says error."},
+    {text: "Two blocks that fail in a row are always two faults", why: "Look at the last line: after a reset the first block is fine. One stuck transaction blocked everything behind it."},
+  ]}
+  reason={0}
+  tell="Error or silence is the first question. The hole at 0x2000 proves that the interconnect is alive and answers for itself, so 0x1010 is in the map and its block went quiet: check its clock, then its reset. The fourth line is the trap. After one unanswered read, good blocks look dead as well, so only the first failure after a reset tells you anything."
+>
+
+Simulated with the decoder of this lesson's lab and one slave that never answers:
+
+```text
+read  0x0010 -> 0x00001111 OKAY
+read  0x2000 -> 0x00000000 DECERR
+read  0x1010 -> no answer in 200 clocks
+read  0x0010 -> no answer in 200 clocks
+(reset)
+read  0x0010 -> 0x00001111 OKAY
+```
+
+</GutCheck>
+
+## Lab: write the part that answers holes
+
+`axil_decode` is the smallest useful interconnect: one AXI4-Lite master, two slaves. The starter routes correctly, and hangs on every hole. Add the DECERR answer, for writes and for reads:
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="SystemVerilog" default>
+<CodeBlock language="verilog" title="labs/address-map/rtl/axil_decode.sv (the starter)">{decodeSv}</CodeBlock>
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+<CodeBlock language="vhdl" title="labs/address-map/rtl/axil_decode.vhd (the starter)">{decodeVhd}</CodeBlock>
+</TabItem>
+</Tabs>
+
+```bash
+make test
+```
+
+Before your change, two of the five simulation tests fail in the way a real system would, except that here somebody set a limit:
+
+```text
+AxiTimeout: read of 0x2000: rvalid never came in 200 clocks
+```
+
+## Reset the whole neighbourhood
+
+One more property of interconnects causes trouble: they remember transactions in progress. If you reset one slave while the interconnect waits for its answer, the answer never comes. AMD's rule for SmartConnect is that it has no independent reset domains: when one connected device is reset, all of them must be, together, and the reset should last at least 16 clocks of the slowest clock.
+
+<Limits id="f7-reset-clocks" />
+
+<Ask id="f7-ask-decerr-or-hang" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/address-map`.
+- [ ] You found all three mistakes in `maps/broken.csv`, and you can say which rule each one breaks.
+- [ ] You can say, without looking it up, what a hang tells you about the address map.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `read of 0x2000: rvalid never came in 200 clocks` | The decoder passes a hole on to nobody | Raise `s_axil_rvalid` with DECERR when neither slave is selected |
+| The next access after a hole fails | The decoder answered the hole but never went back to idle | Let the normal end of the transaction clear `ar_full` and `r_sent`, as it does for a slave |
+| On a board: bus error at the first register read | The software's base address is not in the loaded design's map | Compare it with the map of the bitstream that is loaded now, not the one you built last |
+| On a board: the processor freezes at a register read | The slave's clock or reset is not running | Check the clock source first. Converter clocks start only after the clock chips are programmed |
+
+<details>
+<summary>The map checker: <code>labs/address-map/address_map.py</code></summary>
+
+<CodeBlock language="python" title="labs/address-map/address_map.py">{mapPy}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- The interconnect chooses a slave by comparing the upper address bits. Segments are powers of two, aligned to their size, and never overlap.
+- The processor reaches the PL only through fixed windows. An address outside them never leaves the processor system.
+- DECERR: nobody owns the address. SLVERR: the slave refused. Silence: the slave was selected and is dead.
+- A path is as fast as its narrowest port, width times clock.
+- Reset everything around an interconnect together, for at least 16 of the slowest clocks.
+
+Next: [module 10](./10-dma.mdx), the engine that moves the data.
+
+<Sources
+  from={{}}
+  note={<>AMD PG247 (SmartConnect: address decoding, DECERR, limits, resets), PG059 (AXI Interconnect). AMD UG1085, <i>Zynq UltraScale+ Device Technical Reference Manual</i> (top-level system address map, AXI timeout block). The base overlay's address map is read from <code>boards/RFSoC4x2/base/base.tcl</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>.</>}
+/>

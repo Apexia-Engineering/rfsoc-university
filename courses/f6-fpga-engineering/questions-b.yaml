@@ -1,0 +1,57 @@
+# Interview questions for F6 modules 9 to 16.
+- id: f6-ask-cdc
+  level: engineer
+  question: You have to pass an 8-bit value from a 100 MHz clock to an unrelated 300 MHz clock. How do you do it?
+  answer: "First I ask what the value is. If it is a count that moves by one, I Gray code it, register it, and synchronize each bit. If it can change in any way and only now and then, I use a handshake: hold the word in a register, send one request bit through a synchronizer, load the word on the far side when the bit arrives, and send an acknowledge back. If it is a stream, I use an asynchronous FIFO. What I do not do is put a synchronizer on each bit of an ordinary bus, because the bits can be captured in different cycles and give a value that never existed. In Vivado I use the XPM macros and check report_cdc."
+  weak: "It says 'two flip-flops per bit'. That handles metastability and not coherence, which is the whole point of the question."
+  follow: "Your colleague used two flip-flops per bit and it has passed every simulation. How do you show that it is broken?"
+  lesson: f6-fpga-engineering/multiple-clocks
+- id: f6-ask-debounce
+  level: new-grad
+  question: A push button goes to an FPGA pin and should count one per press. Describe the logic between the pin and the counter.
+  answer: "Two flip-flops first, because the button has no clock and could make a flip-flop metastable. Then a filter against contact bounce: I look at the synchronized level about once a millisecond and accept a change only after it has been the same for about eight looks. Then an edge detector, so that the counter sees one pulse one clock wide, however long the button is held. Everything runs on the fabric clock, and the millisecond is a clock enable, not a second clock. In the constraints the input gets a false path, because no clock edge relates to it."
+  weak: "It debounces and forgets the synchronizer, or it uses the button as a clock: rising_edge(button). The second one is the classic sign of someone who has only simulated."
+  follow: "The counter now sometimes jumps by two in the lab, but never in simulation. Where do you look?"
+  lesson: f6-fpga-engineering/basic-io
+- id: f6-ask-hold
+  level: new-grad
+  question: Your design fails hold by 50 ps after routing. Your manager suggests halving the clock frequency. What do you say?
+  answer: "It will not help. Setup compares the data with the next clock edge, so a longer period gives it more time. Hold compares the data with the same clock edge at the second register, so the period is not in the sum. The data arrives too early, or the capture clock too late. I would look at the clock paths of both registers first: a clock through a LUT, two buffers, a large skew. Then at the constraints, because a wrong input delay or a multicycle path without its hold line also makes hold failures. The cure is less skew or more data delay, and until it is clean I do not load the build."
+  weak: "Yes, a slower clock fixes timing. Or the definitions of setup and hold recited correctly, without the consequence that one depends on the period and the other does not."
+  follow: "After placement your hold slack was -0.3 ns on 2,000 paths, and you did nothing. Why was that all right, and where is the line?"
+  lesson: f6-fpga-engineering/timing-in-depth
+- id: f6-ask-source-sync
+  level: engineer
+  question: You connect an external converter with eight LVDS data pairs and a clock pair, 1 Gb/s per lane, double data rate. How do you capture it, and how do you know that it works?
+  answer: "The clock comes with the data, so it is source synchronous, with a 500 MHz clock and bits of 1 ns. I put clock and data in one HP bank, the clock on a clock-capable pin. A static setting has to cover about 0.6 ns of sampling window over all chips and temperatures, and 1 ns bits do not leave that, so I calibrate. The converter sends a test pattern, I step a delay across the bit, count errors, and sit in the middle. Then I align the words with a pattern that differs from all its rotations, and then the lanes against each other. I prove it with a scan, its width in picoseconds, and an error counter that runs for hours, hot and cold."
+  weak: "I write set_input_delay and check that timing is met. Or: I read the test pattern once and it was right. Neither says how far the sampling point is from the edge."
+  follow: "After every tenth power-on, one lane is shifted by one bit. What is your first suspect?"
+  lesson: f6-fpga-engineering/advanced-io
+- id: f6-ask-multicycle
+  level: engineer
+  question: A colleague fixes a failing path with set_multicycle_path 2 -setup. What do you ask before you approve it?
+  answer: "First: what makes it true? I want to see the clock enable that both registers use, and that it is never high in two clocks in a row. How rarely the value changes is not an answer. Second: where is the hold line? Without -hold 1 the hold check moves to one period, and the router adds wire to the path. Third: what does the pattern match? I run the get_cells part and read the names, because one wildcard too many relaxes registers that change every clock. Then I ask for the path with report_timing for setup and hold: two periods and zero. If there is no enable, the cure is a pipeline register, not a constraint."
+  weak: "Fine, the slack is positive now. Or only the hold line is mentioned, which is a good start but does not ask whether the constraint is true."
+  follow: "Another engineer has put set_clock_groups between two clocks that an asynchronous FIFO connects. Timing is clean. What is wrong with that?"
+  lesson: f6-fpga-engineering/timing-exceptions
+- id: f6-ask-dead-board
+  level: new-grad
+  question: A new Zynq UltraScale+ board has just been switched on. The serial port is silent and the DONE light is off. How do you find the fault?
+  answer: "In the order in which the chip starts. First power: each supply at its value, in the right order, and the power-on reset pin released. Then the reference clock for the processor. Then the boot mode pins, because a wrong switch gives exactly this picture. I would set them to JTAG and see whether Vivado finds the chip, since that proves power, clock, reset and the JTAG chain at once. If it does, I load a small FSBL or a hello world over JTAG, so the boot medium is out of the question. Only then I look at the card and the boot image. DONE is low simply because nobody has loaded the logic yet: that is the FSBL's job."
+  weak: "I would rebuild the bitstream. On this chip the bitstream comes after the boot ROM and the FSBL, and neither has shown a sign of life."
+  follow: "JTAG works, and the FSBL prints its banner and stops. What is next on your list, and why?"
+  lesson: f6-fpga-engineering/bitstreams-and-boot
+- id: f6-ask-reset
+  level: new-grad
+  question: Should an FPGA design use synchronous or asynchronous resets? And which registers need one at all?
+  answer: "For AMD parts I use synchronous resets inside the design, because DSP and block RAM registers have nothing else, and because the reset is then an ordinary timing path. The reset that comes from outside is asynchronous, so each clock domain gets a reset synchronizer: it goes in at once and comes out on an edge of that clock. Otherwise some registers leave reset one clock before others, and a one-hot state machine can lose its state. Not every register needs a reset. I reset state machines, counters, valid bits, FIFO pointers and accumulators. Pipeline data flushes itself, and the FPGA sets starting values at configuration anyway."
+  weak: "I reset everything, to be safe. It works, and it costs routing and speed and keeps registers out of the DSP blocks. Or: asynchronous, because it is faster, with no word about the release."
+  follow: "Your board starts correctly 97 times out of 100. Where do you look, and how do you prove that you have fixed it?"
+  lesson: f6-fpga-engineering/reset-strategy
+- id: f6-ask-signoff
+  level: senior
+  question: A build has finished, and the log says that timing is met. Before you let anyone load it on the customer's board, what do you look at, and in which order?
+  answer: "I start with what could make the good news worthless. Is it the right part and speed grade, and is it the routed design? Does every register have a clock, and is each clock at the frequency that the board really gives? Then the exceptions: I want a reason for each false path and multicycle path, and none that is ignored. Only now do the slacks mean something: setup, hold and pulse width, all zero or more. After that the crossings report and the methodology report, no critical entries, and bus skew for the asynchronous FIFOs. Last, the pins without input or output delay, each with a reason. I keep the reports and the list of reasons with the bitstream, so that someone else can check me."
+  weak: "WNS is positive and hold is met, so it is fine. That answers two questions out of ten, and not the first ones."
+  follow: "You find 300 registers without a clock in a block from another team, and the demonstration is in two hours. What do you do?"
+  lesson: f6-fpga-engineering/ultrafast-checklist

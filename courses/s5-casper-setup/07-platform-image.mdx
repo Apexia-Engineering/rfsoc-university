@@ -1,0 +1,191 @@
+---
+title: "The RFSoC 4x2 platform image: from an SD card to the first connection"
+sidebar_label: "7. The platform image"
+sidebar_position: 7
+description: Put CASPER's Linux image on a second microSD card, find the board on your network, and make the first casperfpga connection.
+tools: [casper]
+board_check: pending
+weight: reference
+matters: Finding a new board on a network, and telling a network problem from a software problem, is a skill you will use on every embedded system.
+engineer_review: pending
+image: /img/social/s5.png
+---
+
+By the end of this module your RFSoC 4x2 runs CASPER's image, you know its address, and `is_connected()` says `True`.
+
+**You need:** an RFSoC 4x2 that has been through [S4 module 1](../s4-pynq-bringup/01-kit-power-rf-safety.mdx), a second microSD card of 16 GB or more, an Ethernet cable, a network that gives out addresses, and `casperfpga` from [module 6](./06-casperfpga.mdx). No licenses.
+
+## A board that does one thing
+
+CASPER does not use the PYNQ image. It has its own, and the two have different ideas about what a board is:
+
+| | PYNQ image (S4) | CASPER image |
+| --- | --- | --- |
+| The board is | A computer you log in to | An instrument you talk to over the network |
+| You work | In a browser, with Python on the board | On your laptop, with `casperfpga` |
+| What listens | JupyterLab on port 9090 | A <Term>KATCP</Term> server on port 7147 |
+| Account | `xilinx` / `xilinx` | `casper` / `casper` |
+
+The image is on the card, not in the board. So keep two cards, **label them**, and change cards to change worlds. Nothing else on the board has to change.
+
+## 1. Write the card
+
+The CASPER tutorial links to the images at [casper.groups.et.byu.net](https://casper.groups.et.byu.net). Take the one for the **RFSoC 4x2**. It comes as a compressed archive whose name ends in `.img.tar.gz`. Unpack it first:
+
+```bash
+tar -xzf YOUR_IMAGE.img.tar.gz
+ls -lh *.img
+```
+
+Then write the `.img` to the card, exactly as in [S4 module 2](../s4-pynq-bringup/02-flash-the-image.mdx). That page also shows how to be sure which disk is the card. Get that wrong and you erase your computer.
+
+<NumericAnswer
+  id="s5-card-write-time"
+  title="Time for a coffee?"
+  prompt="You write a 16 GB image to a card that takes 20 MB/s. How long does it take, in minutes?"
+  answer={13.3}
+  tolerance={0.3}
+  unit="min"
+  traps={[
+    {value: 106.7, why: "20 MB/s is megabytes already. You converted to bits as if it were a network speed."},
+    {value: 800, why: "That is the time in seconds."},
+  ]}
+  explain="16,000 MB / 20 MB/s = 800 s = 13.3 minutes. If the tool says it is done after ten seconds, it has only filled the computer's memory. Wait for its own verification, or for sync to return."
+/>
+
+## 2. Connect and boot
+
+1. Put the card in the slot and slide the **BOOT** switch to **SD**.
+2. Connect the board's Ethernet port to your network. The image asks the network for an address, as a phone does on Wi-Fi.
+3. Connect a USB cable for the serial console, which [S4 module 3](../s4-pynq-bringup/03-network-and-jupyter.mdx) sets up: 115200 baud, 8 data bits, no parity, 1 stop bit.
+4. Power on, and watch the console. Linux boot messages scroll by and end at a login.
+
+Keep the board on a network that you trust, or on a cable of its own. The KATCP protocol asks for no password. Anyone who can reach port 7147 can load a design into your FPGA.<FieldNote>Observatories put instruments on a separate network, with one computer that has a foot in both. That is not only about attackers. It also keeps a student's script, pointed at the wrong address, away from the telescope.</FieldNote>
+
+## 3. Find it
+
+You need the board's address. In order of how well it works:
+
+1. **Ask the board.** Log in on the serial console as `casper` and type `ip addr`. Look for `inet` under the Ethernet device.
+2. **Ask the router.** Its web page lists the devices it has given addresses to.
+3. **Ask the network.** `ip neigh` on your laptop lists neighbours it has talked to lately.
+
+For example, `inet 192.168.2.140/24`. The `/24` says that the first three numbers name the network and the last one names the board. Your laptop can reach it directly if its first three numbers are the same.
+
+If the address changes every day, give the board a fixed one: either in the router, tied to the board's MAC address, or on the board with its network manager, as the CASPER tutorial suggests.
+
+<Quiz
+  id="s5-two-networks"
+  title="Two networks"
+  questions={[
+    {
+      prompt: "The board says inet 192.168.2.140/24. Your laptop has 192.168.3.17/24. You joined them with one cable. Will ping work?",
+      choices: [
+        {text: "Yes. They share a cable", why: "The laptop decides by address, not by cable. It sees another network and looks for a router."},
+        "No. Give the laptop an address such as 192.168.2.10 on that port",
+        {text: "Yes, once casperfpga is installed", why: "Ping comes before any library. It tests only the network."},
+      ],
+      answer: 1,
+      explain: "With /24, 192.168.2 and 192.168.3 are two networks. Two devices on one cable must be on the same one, or have a router between them.",
+    },
+  ]}
+/>
+
+## 4. Three questions, from the bottom up
+
+Do not start with Python. Ask the simplest question first, and each answer tells you which layer to blame:
+
+```bash
+ping -c 5 192.168.2.140            # 1. is there a machine?
+nc -zv 192.168.2.140 7147          # 2. does it listen on CASPER's port?
+```
+
+```python
+import casperfpga                  # 3. does it speak the language?
+fpga = casperfpga.CasperFpga('192.168.2.140')
+fpga.is_connected()                # True
+fpga.is_running()                  # False until you program it
+```
+
+`is_connected()` says that the network, the board's Linux, the KATCP server and your library all work. `is_running()` is a different question: has anybody loaded a design? After power-on, nobody has. So `True` and `False` is the right pair.
+
+While you are at it, read the times that `ping` prints:
+
+<Limits id="s5-ping-time" />
+
+<GutCheck
+  id="s5-gut-refused"
+  title="Connection refused"
+  ask="Is the network all right?"
+  call="believe"
+  callWhy={{
+    check: "Look at who said no. A refusal is an answer, so something carried the question there and back.",
+    wrong: "A broken network cannot refuse anything. It stays silent.",
+  }}
+  reasons={[
+    "The machine answered both times. It just has no CASPER server running",
+    {text: "A firewall is blocking the port", why: "Most firewalls drop the question without a word. Then nc waits and reports a timeout, not a refusal."},
+    {text: "The cable is bad", why: "Ping lost nothing in five tries."},
+  ]}
+  reason={0}
+  tell="Refused and timed out are two different stories. Refused means that the machine is there and nobody listens at that door. Timed out means that nobody came to the door at all. So leave the cables alone and ask what this machine is running. Most often, the PYNQ card is still in the slot."
+>
+
+An example of what you can see, with the times of a cable on a desk:
+
+```text
+$ ping -c 5 192.168.2.140
+5 packets transmitted, 5 received, 0% packet loss, time 4093ms
+rtt min/avg/max/mdev = 0.241/0.312/0.402/0.056 ms
+$ nc -zv 192.168.2.140 7147
+nc: connect to 192.168.2.140 port 7147 (tcp) failed: Connection refused
+```
+
+</GutCheck>
+
+<Parsons
+  id="s5-find-the-layer"
+  title="From the bottom up"
+  prompt="CasperFpga() fails. Put the checks in the order that finds the broken layer fastest. One is a waste of time at this point."
+  lines={[
+    "Is the board powered, and does the console reach a login?",
+    "Does ping get answers?",
+    "Does nc reach port 7147?",
+    "Does CasperFpga() connect?",
+    "Does is_running() say True after programming?",
+  ]}
+  distractors={[{text: "Reinstall casperfpga", why: "It worked against the simulated board in module 6. Suspect what has changed since then."}]}
+/>
+
+<Ask id="s5-ask-ping-no-connect" />
+
+## Check your work
+
+- [ ] Two labelled cards: PYNQ and CASPER.
+- [ ] You know the board's address and how you would find it again tomorrow.
+- [ ] `ping` answers in less than a millisecond on a cable.
+- [ ] `is_connected()` is `True` and `is_running()` is `False` after power-on.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| No boot messages on the console | The BOOT switch is on JTAG, or the card was written badly | Check the switch. Write the card again with a tool that verifies |
+| Boots, but `ip addr` shows no `inet` line for Ethernet | No DHCP server answered | Plug into a router, or set a fixed address on both ends |
+| `Destination Host Unreachable` | Different network, or the wrong address | Compare the first three numbers on both sides |
+| `nc` says `Connection refused` | The wrong card, or the server has not started yet | Look at the label on the card. Wait a minute after boot |
+| `UnknownTransportError` after about 20 seconds | Nothing speaks KATCP at that address | Go back to `ping` and `nc` |
+| The address is different today | The router gave out a new one | Reserve one for the board's MAC address |
+
+## What to remember
+
+- The CASPER image turns the board into a network instrument. You work on your laptop.
+- Two cards, two labels.
+- Ping, then port, then protocol. The first failure names the layer.
+- *Refused* means somebody is there. *Timed out* means nobody answered.
+- Connected and running are different questions.
+
+<Sources
+  from={{}}
+  note={<>CASPER, <a href="https://casper-toolflow.readthedocs.io/projects/tutorials/en/latest/tutorials/rfsoc/tut_getting_started.html">Getting started with RFSoC</a> (images, accounts, console settings, addresses). Real Digital, RFSoC 4x2 Reference Manual (BOOT switch). The source of <a href="https://github.com/casper-astro/casperfpga">casperfpga</a> (port 7147, connection messages). The image itself was not downloaded, and no step on this page has been run on a board for this course yet. Check the image's file name on the download page.</>}
+/>

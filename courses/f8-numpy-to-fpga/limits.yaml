@@ -1,0 +1,169 @@
+- id: f8-cpu-load
+  quantity: Filter work as a share of the processor clock
+  context: 16-bit FIR on a small DSP microcontroller (Cortex-M4 class), counted at one multiply per clock
+  unit: "% of one multiply per clock"
+  zones:
+    - {upto: 30, verdict: normal, says: "Fits with room for everything else the processor does. Write it in C and stop here."}
+    - {upto: 100, verdict: check, says: "Only hand-tuned code gets here: two multiplies per instruction, and above about 67 % also every load shared between several outputs, as Arm's own library does. Time a real loop before you promise it."}
+    - {verdict: wrong, says: "It cannot keep up. Even the best known loop makes about one multiply per clock on this class of processor. Use fewer taps, decimate first, or move to an FPGA."}
+  basis: arithmetic
+  why: "One SMLAD does two 16-bit multiply-accumulates in one clock, but its samples and taps have to be loaded. One output at a time needs 3 clocks for 2 taps, or 0.67 per clock. Arm's library computes four outputs together and uses each load several times: 15 instructions for 16 multiply-accumulates, so 1.07 per clock before loop overhead. The 30 % line is a margin for that overhead, interrupts and the rest of the program."
+  lesson: f8-numpy-to-fpga/what-changes
+
+- id: f8-vectors-saturated
+  quantity: Outputs that saturate in a set of test vectors
+  context: Vectors meant to sign off a filter that clamps its output
+  unit: "% of outputs"
+  zones:
+    - {upto: 0.05, verdict: wrong, says: "The clamp is hardly ever used, or never. An RTL version without one would pass. Add the sign-matched worst case, in both directions."}
+    - {upto: 10, verdict: normal, says: "The clamp is proved, and nearly all outputs still test the arithmetic behind it."}
+    - {upto: 50, verdict: check, says: "A clamped output is 32767 whatever the sum was, so these outputs hide errors instead of showing them. Turn some of the input down."}
+    - {verdict: wrong, says: "Most of the test compares one constant with another. It would pass with badly wrong taps."}
+  basis: rule-of-thumb
+  why: "Too little and the clamp is untested. Too much and the clamp masks everything in front of it. The exact lines are a judgement; the two ends are not. This lab's vectors have 38 in 1954, or 1.9 %."
+  lesson: f8-numpy-to-fpga/golden-model
+
+- id: f8-db-per-bit
+  quantity: SNR gained from one more bit of output width
+  context: Fixed-point filter, output rounded to nearest, no clipping, same input before and after
+  unit: dB per bit
+  zones:
+    - {upto: 0.5, verdict: check, says: "This width is no longer what limits you. Something else makes more noise: the taps, an earlier rounding, or the input itself. Stop adding bits here and find it."}
+    - {upto: 5.5, verdict: check, says: "You are near the knee. Two noise sources are about equal, so each bit pays only in part."}
+    - {upto: 6.5, verdict: normal, says: "The output width sets the noise. One more bit halves the step, and 20 log10(2) is 6.02 dB."}
+    - {verdict: wrong, says: "Width alone cannot give more than 6.02 dB. Something else changed too: an overflow went away, the rounding mode is different, or the two runs had different inputs."}
+  basis: arithmetic
+  why: "Halving the step halves the rms rounding error, which is 6.02 dB. It can be less if another noise source is larger. It can never be more. This is about the output. Rounded taps are a few fixed errors and not an average, so one more bit there can bring 13 dB or nothing at all."
+  lesson: f8-numpy-to-fpga/fixed-point
+
+- id: f8-error-rms-lsb
+  quantity: RMS error of a fixed-point output against floating point
+  context: One rounding at the output, compared with the same filter in double precision, samples aligned, no clipping
+  unit: LSB of the output
+  zones:
+    - {upto: 0.25, verdict: wrong, says: "Smaller than one rounding can leave. You are comparing integers with integers, or most of the output is zero."}
+    - {upto: 0.35, verdict: normal, says: "One rounding to nearest: 0.289, and a little from the taps."}
+    - {upto: 0.65, verdict: check, says: "0.58 with a mean of -0.5 is truncation: the half was never added. With a mean of 0 it is several roundings in a row."}
+    - {upto: 20, verdict: check, says: "Too few bits somewhere. Divide by 0.289 and take log2: 4.6 rms is a factor of 16, so four bits are missing."}
+    - {verdict: wrong, says: "Not a rounding problem. Look at the largest errors: an exact power of two is overflow. If the error is shaped like the signal, the two are a sample apart."}
+  basis: arithmetic
+  why: "A rounding error is uniform over one step, so its rms is 1/sqrt(12) = 0.289 of a step. Truncation shifts it by half a step, which makes sqrt(1/12 + 1/4) = 0.577."
+  lesson: f8-numpy-to-fpga/fixed-point
+
+- id: f8-wrong-after-gap
+  quantity: Wrong outputs after one gap in the input
+  context: 3-tap filter, one clock with valid low in the middle of a stream, compared with the same samples sent without a gap
+  unit: outputs
+  zones:
+    - {upto: 0.5, verdict: normal, says: "The filter ignores empty clocks. Make sure the bus carried junk in the gap, or this proves nothing."}
+    - {upto: 2.5, verdict: wrong, says: "Junk got into the delay line, and left again after two samples. The delay line moves without looking at valid."}
+    - {verdict: wrong, says: "More wrong outputs than the filter has memory. A sample was lost or taken twice at the gap, and everything after it is out of step. Look at the handshake, not at the delay line."}
+  basis: arithmetic
+  why: "A filter with N taps remembers N - 1 old samples. A false sample can damage only the outputs that still see it, so N - 1 at most: 2 here, 30 for a 31-tap filter. Damage that lasts longer is a change of position, not of value."
+  lesson: f8-numpy-to-fpga/two-bugs
+
+- id: f8-outputs-compared
+  quantity: Outputs compared, as a share of samples sent
+  context: A filter that gives one output per input, tested to the end of its pipeline
+  unit: "%"
+  zones:
+    - {upto: 0.5, verdict: wrong, says: "Nothing was compared. The pass is empty. Valid never came, or the lists were zipped and one was empty."}
+    - {upto: 99.9, verdict: check, says: "Some outputs are missing. If they are the last few, the test stopped before the pipeline drained. If not, the design drops samples."}
+    - {upto: 100.1, verdict: normal, says: "One output for every input. Now the word passed means something."}
+    - {verdict: wrong, says: "More outputs than inputs. Valid stays high through a gap or a stall, and some outputs were counted twice."}
+  basis: arithmetic
+  why: "One output per input is part of the specification, so the count is a check like any other. For a filter that keeps one in R, the right number is 100 / R."
+  lesson: f8-numpy-to-fpga/verify-with-cocotb
+
+- id: f8-share-wrong
+  quantity: Outputs that differ from the golden model
+  context: 31-tap filter on vectors that include loud, quiet and built corner cases
+  unit: "% of outputs"
+  zones:
+    - {upto: 0.0001, verdict: normal, says: "Bit-true. Check that the number compared is the number you sent."}
+    - {upto: 15, verdict: wrong, says: "A corner. Look at which outputs they are. All loud: the sum or the clamp. All by exactly one and far apart: halves that round the other way."}
+    - {upto: 60, verdict: wrong, says: "About half, each by one, is missing rounding: the dropped fraction is a half or more every second time."}
+    - {verdict: wrong, says: "Nearly all. That is seldom the arithmetic. Compare at other shifts first, then look for junk from the gaps, then for a missing tap."}
+  basis: simulated
+  why: "The share follows from what each bug touches. This lab's planted bugs give 1 % (one clamp), 7 % (a narrow sum), 49 % (no rounding), and 82 to 99 % (a missing tap, a shift of one, junk in the delay line)."
+  lesson: f8-numpy-to-fpga/verify-with-cocotb
+
+- id: f8-multiplier-use
+  quantity: Useful products per multiplier per clock
+  context: "FIR filter: taps times samples per clock, divided by the multipliers built"
+  unit: products per multiplier per clock
+  zones:
+    - {upto: 0.5, verdict: check, says: "More than half of the multipliers are idle on any clock. If the samples are slow, fold the filter and use fewer."}
+    - {upto: 1.0, verdict: normal, says: "Every multiplier is busy on nearly every clock."}
+    - {upto: 2.0, verdict: normal, says: "Only possible with symmetric taps and an adder in front of the multiplier. If the taps are not symmetric, something was optimized away: find out what."}
+    - {verdict: wrong, says: "More than two products from one multiplier. Small word lengths can share a DSP slice, but a plain 16-bit filter cannot. Check the sample rate and the count."}
+  basis: arithmetic
+  why: "One multiplier makes one product per clock. Symmetry lets one product serve two taps, which doubles the limit. Anything above that means that the count of multipliers, taps or samples is wrong."
+  lesson: f8-numpy-to-fpga/parallelize
+
+- id: f8-assumed-clock
+  quantity: Fabric clock assumed in a throughput estimate
+  context: Pipelined DSP logic in a Gen 3 RFSoC of speed grade -2, the grade in the RFSoC 4x2's board files
+  unit: MHz
+  zones:
+    - {upto: 100, verdict: check, says: "Easy to meet, and it may cost you several times the multipliers. See whether a faster clock would let you fold."}
+    - {upto: 400, verdict: normal, says: "A usual range for DSP with a register after every step. Still a guess until a timing report says so."}
+    - {upto: 775, verdict: check, says: "Only for small blocks placed with care, every DSP register in use. Ask to see the timing report. A chip marked -1 stops at 645 MHz."}
+    - {verdict: wrong, says: "Above what the data sheet allows for a DSP slice in this speed grade, before any wires are counted."}
+  basis: datasheet
+  why: "DS926 gives the DSP slice 775 MHz in speed grade -2 with all its registers used, and 645 MHz in -1. The line at 400 MHz is a rule of thumb: routing between slices takes its share of the clock."
+  source: "AMD DS926, DSP48 Slice Switching Characteristics"
+  lesson: f8-numpy-to-fpga/parallelize
+
+- id: f8-macs-per-clock
+  quantity: Multiply-accumulates per processor clock implied by a benchmark
+  context: "FIR with 16-bit samples on one core of a desktop or server processor: rate times taps, divided by the clock"
+  unit: multiply-accumulates per clock
+  zones:
+    - {upto: 0.05, verdict: check, says: "Interpreted code, or blocks so short that you timed the function call. Fine to report, and no baseline to compare hardware with."}
+    - {upto: 1, verdict: normal, says: "Compiled code working on one value at a time. NumPy and plain C land here."}
+    - {upto: 16, verdict: normal, says: "The vector unit is in use. This is the software an FPGA has to beat."}
+    - {upto: 64, verdict: check, says: "Possible only with hand-tuned code for the widest vector units. Check the data type and the number of cores."}
+    - {verdict: wrong, says: "More than any core can issue. The compiler removed the work, the timer was read wrongly, or several cores were counted as one."}
+  basis: arithmetic
+  why: "A 512-bit vector holds 32 values of 16 bits, and a large core can start two such multiply-adds per clock, so 64 is the ceiling. The versions in this lab reach 0.006 (Python), 0.6 (NumPy and C at -O2), 1.5 (C with the compiler's vector flags) and 3.7 (the same flags and a sum cut into 32-bit parts)."
+  lesson: f8-numpy-to-fpga/benchmark
+
+- id: f8-speed-up
+  quantity: Claimed speed-up of an FPGA filter
+  context: A FIR of a few dozen taps with one to eight samples per clock, against optimized C on one core
+  unit: times faster
+  zones:
+    - {upto: 1, verdict: check, says: "A draw, or the processor wins on rate. Go ahead only if you need the latency, or if the samples are on the chip already."}
+    - {upto: 30, verdict: normal, says: "What the arithmetic gives for a design of this size against one well-used core."}
+    - {upto: 200, verdict: check, says: "Possible with many lanes or several filters side by side. Otherwise ask which compiler flags the software used."}
+    - {verdict: wrong, says: "The baseline is not optimized C. Expect an interpreted loop, a debug build, or a software time that includes reading a file."}
+  basis: rule-of-thumb
+  why: "One server core measured 310 MSPS on 31 taps with C that somebody had thought about, and 126 MSPS when only the compiler flags were good. At 300 MHz one lane draws with the first, four lanes are 4 times faster and eight lanes 8 times. Against the second it is 2.4, 10 and 19. A small processor is slower, which is why the range goes to 30. Much larger ratios come from a slower baseline, not from faster hardware."
+  lesson: f8-numpy-to-fpga/benchmark
+
+- id: f8-hls-interval
+  quantity: Initiation interval reported for a one-sample-per-pass loop
+  context: HLS loop with PIPELINE II=1 that reads one sample and writes one result per pass
+  unit: clocks
+  zones:
+    - {upto: 0.5, verdict: wrong, says: "Less than one clock per pass is not possible for one sample per pass. You are reading the unrolled loop, or the latency divided by something."}
+    - {upto: 1.5, verdict: normal, says: "A new sample on every clock while the loop runs. If the loop is short and called again and again, look at the interval of the function too: the clocks between two calls count as well."}
+    - {upto: 8.5, verdict: check, says: "The rate is the clock divided by this number. Something makes each pass wait: a value carried around the loop, or a memory with too few ports. The warning in the log names it."}
+    - {verdict: wrong, says: "The loop runs like software, one pass after another. The pragma did not take effect, or an inner loop was not unrolled."}
+  basis: arithmetic
+  why: "Rate = clock / interval. At 300 MHz an interval of 1 is 300 MSPS and an interval of 3 is 100 MSPS. It is a whole number of clocks, so the lines lie between the integers."
+  lesson: f8-numpy-to-fpga/pick-a-route
+
+- id: f8-fm-audio-snr
+  quantity: Tones against everything else in the receiver's audio
+  context: This lab's 40 ms scene with its two tones, measured by make golden or make full
+  unit: dB
+  zones:
+    - {upto: 40, verdict: wrong, says: "Something is broken. Look at the discriminator first: spikes of one turn, or a neighbour that the channel filter lets through."}
+    - {upto: 61, verdict: check, says: "It works, with noise of its own. Too few guard bits in the CORDIC, taps with wasted bits, or a pilot that leaks through."}
+    - {upto: 62.8, verdict: normal, says: "Limited by the noise in the radio signal, as it should be. The integers give 62.5 dB and floating point gives 62.7 dB."}
+    - {verdict: wrong, says: "Better than the same receiver in floating point, on the same noisy input. You changed the scene, or you are measuring the tones and leaving out the noise."}
+  basis: simulated
+  why: "The noise in the input sets a floor that no receiver with these filters can beat. The floating-point version shows where it is, and the integer version may come close to it and not pass it."
+  lesson: f8-numpy-to-fpga/capstone-fm-receiver

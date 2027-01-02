@@ -1,0 +1,315 @@
+---
+title: "The golden model: freeze your NumPy"
+sidebar_label: "2. The golden model"
+sidebar_position: 2
+description: Rewrite a floating-point filter as an integer model that says exactly which bits the hardware must produce, then freeze its inputs and outputs as test vectors that every later step has to match.
+tools: [python, pytest]
+weight: core
+matters: Hardware is signed off against a model. If the model is vague about rounding or overflow, every argument about a mismatch ends in a guess.
+engineer_review: pending
+image: /img/social/f8.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import wrapOrClamp from './figures/wrap-or-clamp.json';
+import goldenSrc from '!!raw-loader!./labs/golden-model/solution/golden.py';
+
+By the end of this module you have a Python model of a 31-tap filter that gives exactly the integers the hardware will give, and a folder of frozen input and output files that prove it. From here on, "it works" means one thing: zero differences from those files.
+
+**You need:** [module 1](./01-what-changes.mdx) and NumPy. The filter is a low-pass, 1 dB down at 0.09 of the sample rate and more than 50 dB down from 0.18 up. Designing one is [F4](../f4-dsp-for-fpgas/index.md)'s job; here it is given.
+
+## Your float script is not the golden model
+
+The NumPy script you start from answers the question "what should this filter do?" It cannot answer "which 16 bits should come out?", because it works in 64-bit floats and the hardware does not. So there are two comparisons to make, and they have different rules:
+
+```mermaid
+flowchart LR
+  f["float NumPy<br/>what you want"] -->|"close enough?<br/>measured in dB"| g["integer model<br/>the golden model"]
+  g -->|"identical?<br/>zero differences"| r["RTL, HLS, C<br/>what you build"]
+```
+
+- **Float against integers** is a design decision. The integers are never exactly right, and you choose how wrong they may be. Module 3 does that.
+- **Integers against hardware** is a pass or a fail. Every bit matches, or something is broken.
+
+The integer version in the middle is the <Term>golden model</Term>. Keeping it separate is what makes the second comparison sharp. Compare hardware directly with the float script and every difference starts a discussion: is one step of error a bug or a rounding choice? With a <Term>bit-true</Term> model in between, there is nothing to discuss.
+
+<Quiz
+  id="f8-two-comparisons"
+  title="Which comparison is it?"
+  questions={[
+    {
+      prompt: "The RTL differs from the golden model in 3 of 100,000 outputs, each by 1. The float script agrees with the RTL to 80 dB. What do you do?",
+      choices: [
+        {text: "Accept it: 80 dB meets the specification", why: "80 dB is the answer to a different question. Three differences mean the RTL does something the model does not say, and you do not know what it does on other inputs."},
+        "Find out why, because RTL against the golden model is a pass or a fail",
+        {text: "Loosen the test to allow a difference of 1", why: "That also allows a bug whose error is usually 1 and sometimes 30,000. You would never see it coming."},
+      ],
+      answer: 1,
+      explain: "Three in 100,000 is what rare rounding ties or a rare overflow look like. Either the model or the RTL is wrong about that corner, and it takes a minute to find out which, because you know the exact samples.",
+    },
+  ]}
+/>
+
+## Three habits of NumPy that hardware does not share
+
+The filter's formats are fixed in `formats.py`. The input is 16 bits with 15 after the binary point, the taps are 16 bits with 17 after the point, and the output is like the input. Module 3 shows where those come from. In integers, one output is
+
+$$
+y[n] = \text{clamp}\left( \left\lfloor \frac{\sum_k h[k]\, x[n-k] + 2^{16}}{2^{17}} \right\rfloor \right)
+$$
+
+Three lines of NumPy. Each of the obvious three is wrong.
+
+### 1. Sums keep the type they came in
+
+```python
+x = np.array([20000], dtype=np.int16)
+h = np.array([16000], dtype=np.int16)
+np.convolve(x, h)        # array([-12288], dtype=int16)
+```
+
+The answer is 320,000,000. NumPy kept the sum in `int16`, dropped the high bits and said nothing. That is exactly what hardware does when you give a sum too few bits, and it is not what you want from a model. **Convert to `np.int64` before you multiply.**
+
+<GutCheck
+  id="f8-gut-numpy-version"
+  title="The laptop and the board disagree"
+  ask="The same script prints the gain of one sample on two machines. Your laptop has NumPy 2, and the board image has NumPy 1.26. Which call would you make?"
+  call="wrong"
+  callWhy={{
+    believe: "The two outputs cannot both be right, and the script is the same. One of these numbers is going into your golden vectors.",
+    check: "Multiply it out by hand: 20000 × 3. You already know which line is wrong.",
+  }}
+  reasons={[
+    "One of them wrapped: a Python integer no longer widens an `int16` scalar in NumPy 2",
+    {text: "The board's ARM processor does integer arithmetic differently", why: "Integer multiplication gives the same bits on both. The choice of type is NumPy's, not the processor's."},
+    {text: "Floating-point rounding differs between the machines", why: "There is no floating point in this line."},
+  ]}
+  reason={0}
+  tell="20000 × 3 is 60000, which does not fit 16 bits, and −5536 is 60000 − 65536. An answer that is off by exactly 65536 has lost its top bits. NumPy 2 changed the rule for mixing a NumPy scalar with a Python number: it now keeps the small type. Arrays always did, without even a warning. Never let NumPy pick the width of a model: write `.astype(np.int64)` at the top, and the version stops mattering."
+>
+
+```text
+>>> x = np.array([20000], dtype=np.int16)
+
+NumPy 1.26:   >>> x[0] * 3
+              60000
+NumPy 2:      >>> x[0] * 3
+              RuntimeWarning: overflow encountered in scalar multiply
+              -5536
+```
+
+</GutCheck>
+
+### 2. `np.round` rounds halves to even
+
+Dividing by $2^{17}$ leaves a fraction, and something has to happen to it. The cheapest thing in hardware is to drop the low 17 bits, which always rounds **down**. One adder buys rounding to nearest: add half, then drop the bits.
+
+| Value | `np.round` | add half, shift right | shift right only |
+| --- | --- | --- | --- |
+| 0.5 | 0 | 1 | 0 |
+| 1.5 | 2 | 2 | 1 |
+| 2.5 | **2** | 3 | 2 |
+| −0.5 | 0 | 0 | −1 |
+| −1.5 | **−2** | −1 | −2 |
+
+`np.round` sends an exact half to the nearest even number. That is good statistics, and hardware can do it too, with a few more gates. But it is not what `(acc + half) >> shift` does, and **your model has to say which one you are building.**
+
+<NumericAnswer
+  id="f8-round-half-up"
+  title="Round like the hardware"
+  prompt="The sum is −327680 and the shift is 17. What does `(acc + 2**16) >> 17` give in Python?"
+  answer={-2}
+  tolerance={0.1}
+  traps={[
+    {value: -3, why: "That is the shift without the added half: −2.5 rounded down. Add 65536 first."},
+    {value: -2.5, why: "That is the exact quotient. The shift leaves an integer."},
+    {value: 2, why: "Python's >> keeps the sign: it rounds toward minus infinity."},
+  ]}
+  explain="−327680 / 131072 = −2.5, an exact half. Adding 65536 gives −262144, and −262144 / 131072 = −2 exactly. Halves go up, toward plus infinity, for negative numbers too."
+/>
+
+How often does it matter? A sum is an exact half only when its low 17 bits are one particular pattern, so for random data once in $2^{17}$ = 131,072 outputs. That is often enough to fail a long test, and rare enough to be invisible in a short one.
+
+### 3. `astype` wraps
+
+A filter with a gain of 1 can still give an output above full scale. The taps of this one add up, in size, to 1.39, so the right input pushes it to 139 % of full scale. Converting that to 16 bits with `astype` does not limit it. It wraps:
+
+<Plot data={wrapOrClamp} alt="A sine at 1.15 of full scale converted to 16 bits two ways. Clipped first, its top is flat at 32767. With astype alone, the top jumps to large negative values." caption="Computed with NumPy. The jump is 65536 high: the value kept its low 16 bits and lost the rest." />
+
+Clip first. In hardware this is a <Term>saturation</Term> stage, two comparators and a multiplexer, and the model needs it at exactly the same place.
+
+<Parsons
+  id="f8-golden-order"
+  title="Build the model"
+  prompt="Put the lines of the golden model in order. Two lines do not belong."
+  lines={[
+    "x = np.asarray(x, dtype=np.int64)",
+    "acc = np.convolve(x, h)[:len(x)]",
+    "acc = acc + (1 << (shift - 1))",
+    "y = acc >> shift",
+    "y = np.clip(y, -32768, 32767)",
+  ]}
+  distractors={[
+    {text: "y = np.round(acc / 2**shift)", why: "That rounds halves to even and hands you floats. The hardware adds half and shifts."},
+    {text: "y = y.astype(np.int16)", why: "Before the clip it wraps. After the clip it is harmless, but the model does not need it."},
+  ]}
+/>
+
+## Both wrong the same way
+
+A model is only worth something if it is a second opinion. Here is a port from Python to C, checked the way ports usually are.
+
+<GutCheck
+  id="f8-gut-same-mistake"
+  title="Zero differences"
+  ask="The C port and the Python model agree on all 1954 outputs, full-scale input included. Would you freeze this model?"
+  call="wrong"
+  callWhy={{
+    believe: "Zero differences says the two agree. It does not say they are right. Look for a choice that both of them made.",
+    check: "A longer test will not help: these two agree on every input there is. Read the two sums again.",
+  }}
+  reasons={[
+    "Both keep the sum in 32 bits, and the worst case for these taps needs 34, so they wrap together",
+    {text: "1954 samples are too few", why: "More samples of the same two programs will still agree. The missing thing is an independent answer."},
+    {text: "The C code adds in a different order", why: "Integer addition gives the same bits in any order, even when it wraps."},
+  ]}
+  reason={0}
+  tell="Agreement between two things that share an assumption proves the assumption was shared. Someone ported the model from the C, or the C from the model, and `int32` came along. The quick check costs one line: compute a few sums in plain Python integers, which never wrap. Do that here and 133 of these 1954 outputs are wrong, by as much as 32768."
+>
+
+```python
+# model.py                                     // fir.c
+acc = np.convolve(x.astype(np.int32),          int32_t acc = 0;
+                  h.astype(np.int32))          for (...) acc += h[k] * x[i - k];
+```
+
+```text
+C against the model: 0 of 1954 outputs differ
+```
+
+</GutCheck>
+
+In C there is a second trap in the same line. Overflowing a signed integer is undefined behavior, so the compiler may assume that it never happens. gcc wrapped here; nothing says that it must, at every optimization level. The lab's 32-bit version adds as unsigned numbers, where the wrap is guaranteed.
+
+That is why the tests in this lab never call NumPy for the right answer. They add up the products in a Python loop with Python integers, and round with exact fractions. It is slow, and it cannot make NumPy's mistakes. <FieldNote>The same trap has a worse form: making the expected outputs by running the RTL once and saving what comes out. The test then passes forever, and all it proves is that nothing has changed. That is a useful regression test and no evidence at all that the design was ever right.</FieldNote>
+
+## Freeze it
+
+Once the model passes, run it once, write the numbers to files, and stop changing it.
+
+```bash
+make freeze
+```
+
+```text
+wrote 1954 samples
+  acc_min           -5954379030
+  acc_max           5954247960
+  saturated_high    19
+  saturated_low     19
+  ties_positive     17
+  ties_negative     34
+  negative_outputs  981
+  nonzero_outputs   1920
+```
+
+`vectors/` now holds `x.hex`, `h.hex` and `y.hex`, one number per line in a form that Verilog, VHDL, C and Python can all read, and `manifest.json`, which says what they are: the formats, the rounding rule, the random seed and a checksum of each file. These are your <Term>frozen vectors</Term>. Commit them. `make verify` regenerates everything in memory and fails if a single digit moved, so nobody can change the model by accident. When you change it on purpose, the version number in the manifest goes up, and every port has to pass again.
+
+The input is not random noise. Each part is there to expose one kind of mistake:
+
+| Part | What it exposes |
+| --- | --- |
+| Impulse, both signs | Taps that are wrong, missing or out of order |
+| Full-scale steps | Wrong gain, and sign errors at −32768 |
+| Sign-matched worst case | A sum that is too narrow, no clamp |
+| Two quiet tones | Nearly nothing. This is the case that always passes |
+| Built ties | Rounding that treats halves differently |
+| Full-scale noise | Whatever you did not think of |
+
+The ties have to be built, because random data hardly ever makes one. The script fills 30 samples at random and solves for the last one. <FieldNote>A single sample of −32768 makes ties for free. It equals −2¹⁵, so its product with a tap is an exact half of 2¹⁷ whenever the tap leaves a remainder of 2 when divided by 4. Full-scale negative input is a good corner for this reason as well as the obvious one. It is also the one value whose negative does not fit 16 bits.</FieldNote>
+
+Now read the counts again, because they are the part people skip. They tell you the corners were **reached**. A test set with a clamp test in it that never clamps is a comment, not a test.
+
+<Limits id="f8-vectors-saturated" />
+
+<GutCheck
+  id="f8-gut-clipped-vectors"
+  title="A test file that clips"
+  ask="A reviewer wants these vectors thrown out: the sum needs more than 32 bits and 38 outputs are clipped, so 'the test signal is too loud'. Are the vectors good?"
+  call="believe"
+  callWhy={{
+    wrong: "In a recording, clipping is damage. In a test vector, it is the point. Ask what would happen to an RTL bug in the clamp if nothing ever clipped.",
+    check: "There is nothing to look up. Work out how much of the file is clipped, and who put it there.",
+  }}
+  reasons={[
+    "The loud part was put there on purpose, it is 2 % of the file, and without it a missing clamp would pass",
+    {text: "19 high and 19 low is symmetrical, so it must be right", why: "It is a good sign that both clamps are tested. It is not what makes the vectors worth keeping."},
+    {text: "Clipping does not matter at 16 bits", why: "It matters at any width. Here it is being tested."},
+  ]}
+  reason={0}
+  tell="Judge a test signal by what it makes the design do, not by how it would sound. The worst-case sum is 5,954,404,352 in theory, and this file reaches more than 99.99 % of it, in both directions, so a sum that is one bit short will show. 38 clipped outputs in 1954 is enough to prove the clamp, and few enough that the other 98 % still test everything else."
+>
+
+```text
+  acc_min           -5954379030
+  acc_max           5954247960
+  saturated_high    19
+  saturated_low     19
+```
+
+</GutCheck>
+
+## Lab: write the model
+
+`work/golden.py` has the three functions, each with its NumPy habit in place. Fix them and run:
+
+```bash
+cd ~/rfsoc-university/courses/f8-numpy-to-fpga/labs/golden-model
+make test
+```
+
+The first run says what you would expect from this page:
+
+```text
+AssertionError: accumulate with int16 inputs: 1920 of 1954 values differ. First at index 0: got 212, expected -6946604 (off by 6946816)
+AssertionError: saturate to 16 bits: 5 of 8 values differ. First at index 2: got -32768, expected 32767 (off by -65535)
+```
+
+Try this before you move on: fix only the sum and the clamp, and leave `np.round` in, converted to `int64`. The filter test then fails in 32 of 1954 outputs, every one of them by −1, and none of them in the quiet tones. If you had tested with a sine wave, you would have shipped it.
+
+<Ask id="f8-ask-golden-model" />
+
+<details>
+<summary>The reference answer: <code>solution/golden.py</code></summary>
+
+<CodeBlock language="python" title="labs/golden-model/solution/golden.py">{goldenSrc}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` ends with `5 passed`.
+- [ ] `make verify` prints `frozen: 1954 samples` and two checksums.
+- [ ] You can say, for each part of the vectors, which bug would get through if you deleted it.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `accumulate ... got 212, expected -6946604` | The sum is still in `int16` | Convert both inputs to `np.int64` first |
+| `round_shift returned float64, not an integer type` | A division or `np.round` is still there | Use `+`, `<<` and `>>` only |
+| Values differ by 1, only at a few indexes | Halves go the wrong way | Add `1 << (shift - 1)` before the shift |
+| `frozen vectors do not match the model` | `formats.py` or the reference model changed | `git diff` shows what. If the change was meant, raise the version and run `make freeze` |
+
+## What to remember
+
+- The float script says what you want. The integer model says which bits. Hardware is compared with the second, and the only pass is zero differences.
+- Convert to `int64` first, add half and shift, then clip. In that order.
+- NumPy wraps silently, rounds halves to even, and changed its rules for scalars in version 2.
+- Two programs that share a mistake agree perfectly. Get one answer from somewhere else.
+- A corner counts only if the vectors reached it. Count, and write the count down.
+
+<Sources
+  from={{}}
+  note={<>NumPy, <a href="https://numpy.org/neps/nep-0050-scalar-promotion.html">NEP 50, Promotion rules for Python scalars</a>, and the reference for <a href="https://numpy.org/doc/stable/reference/generated/numpy.round.html"><code>numpy.round</code></a> (halves go to the nearest even value). Both behaviours in the gut check were run on NumPy 1.26.4 and on the workspace's NumPy 2. The filter, the vectors and every count come from <code>labs/golden-model</code>; the 32-bit comparison was run with <code>fir.c</code> from <code>labs/benchmark</code>.</>}
+/>

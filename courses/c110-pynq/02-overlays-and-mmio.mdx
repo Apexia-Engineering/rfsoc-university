@@ -1,0 +1,421 @@
+---
+title: "Overlays, MMIO and registers"
+sidebar_label: "2. Overlays and MMIO"
+sidebar_position: 2
+description: Load an overlay and say what PYNQ did, find any block's address, change one field of a register safely, judge what a read-back proves, and work out why Python cannot stream samples through registers.
+tools: [pynq, pytest]
+weight: core
+matters: Every control path on every SoC is registers at addresses. Knowing what a read-back does and does not prove is the most used debugging skill in the job.
+board_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [13]
+  notebooks: [A4]
+  note: Notebook A4 loads overlays and talks to their IP from Python.
+image: /img/social/c110.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import regsStarter from '!!raw-loader!./labs/mmio/starter/regs.py';
+import mmioRate from './figures/mmio-rate.json';
+
+By the end of this module you can load an overlay and say what PYNQ did to the chip, find the address of any block in it, change one field of a register without disturbing its neighbours, and look at a value you read back and say what it proves. You will also have measured how fast Python reaches a register, which decides what registers are good for.
+
+**You need:** [module 1](./01-setup.mdx)'s laptop setup. For the board parts, a root notebook on a board with the base overlay.
+
+## What `Overlay()` does
+
+```python
+from pynq import Overlay
+ol = Overlay('base.bit')
+```
+
+One line, and a good deal happens. In order, from PYNQ's source:
+
+1. **Find the file.** A `base.bit` in the current folder wins. If there is none, PYNQ looks in the overlays installed as packages. If it finds both, it warns and uses the first. If it finds neither: `OSError: Bitstream file base.bit does not exist.`
+2. **Read `base.hwh`**, the description that lies next to it. [Module 5](./05-bit-and-hwh.mdx) opens that file.
+3. **Choose a driver for every block**, by the block's type.
+4. **Set the PL clocks** that the processor supplies, to the frequencies in the `.hwh`.
+5. **Write the bitstream** to the fabric through Linux's FPGA manager, and set the width of the AXI ports between processor and fabric.
+
+The drivers are not made yet. `ol.leds_gpio` creates its driver the first time you touch it, which is why a broken block gives its error there and not at load time.
+
+To use an overlay that is already in the fabric, without loading it again, add `download=False`. On the RFSoC 4x2 the image loads the base overlay at every boot, so this attaches to it at once and disturbs nothing:
+
+```python
+ol = Overlay('base.bit', download=False)
+```
+
+<GutCheck
+  id="c110-gut-is-loaded"
+  title="Is it loaded?"
+  call="check"
+  callWhy={{
+    believe: "`is_loaded()` compares two Python variables. It does not ask the chip anything, so this True says less than it seems to.",
+    wrong: "The fabric may well hold this design. This output simply cannot tell you.",
+  }}
+  reasons={[
+    "Nothing was downloaded, and is_loaded() only compares names that Python itself just set",
+    {text: "A timestamp is missing from the output", why: "There is one inside the object, but with download=False it is empty, and PYNQ then compares file names instead."},
+    {text: "download=False is only allowed for partial bitstreams", why: "It is an ordinary argument, and attaching to a loaded overlay is its purpose."},
+  ]}
+  reason={0}
+  tell="A function called is_loaded sounds like a question to the hardware. Read its source once: it compares this object's file name with the name this process last set, and the constructor set it a moment ago. So it is always True after download=False. To know what is in the fabric, read something only your design has, such as an ID register. Put one in every design you make."
+>
+
+A notebook attaches to an overlay without loading it, and asks whether it is there:
+
+```text
+In [1]: ol = Overlay('capture_demo.bit', download=False)
+In [2]: ol.is_loaded()
+Out[2]: True
+```
+
+</GutCheck>
+
+Two more facts about loading save real trouble:
+
+- **Loading an overlay invalidates the older objects in the same kernel.** Use one of them and you get `RuntimeError: Overlay not currently loaded`, which is good: it stops you.
+- **Another kernel gets no such warning.** Its objects still think their design is there, and their addresses now point into yours. Shut down other kernels before you load.
+
+## Addresses
+
+The processor sees a block in the fabric as a range of memory addresses, its place in the <Term>address map</Term>. These are some of the base overlay's on the RFSoC 4x2:
+
+| Block | Name in PYNQ | Base address |
+| --- | --- | --- |
+| LEDs, an AXI GPIO | `leds_gpio` | `0x8004_0000` |
+| Push buttons, an AXI GPIO | `btns_gpio` | `0x8003_0000` |
+| Interrupt controller | `axi_intc_0` | `0x8002_0000` |
+| Amplitude controller for DAC_A | `radio/transmitter/channel_20/amplitude_controller` | `0xB011_0000` |
+| Packet generator for ADC_A | `radio/receiver/channel_21/packet_generator` | `0xB00B_0000` |
+| RF Data Converter | `radio/rfdc` | `0xB00C_0000` |
+
+`ip_dict` has all of them, with the size of each range and the block's <Term>VLNV</Term>:
+
+```python
+ip = ol.ip_dict['leds_gpio']
+hex(ip['phys_addr']), hex(ip['addr_range']), ip['type']
+```
+
+A register's address is the block's base plus the register's **offset**, and the offsets are in the block's product guide: that list is its <Term>register map</Term>. Offsets count bytes, and registers are 32 bits, so neighbours are 4 apart.
+
+<NumericAnswer
+  id="c110-reg-address"
+  title="From base and index to offset"
+  prompt="A block's register map lists 32-bit registers 0, 1, 2, 3 ... one after the other. At what byte offset is register 10? Answer in decimal."
+  answer={40}
+  tolerance={0.1}
+  traps={[
+    {value: 10, why: "That is the register's number. Offsets count bytes, and each register takes four."},
+    {value: 16, why: "That reads 10 as hexadecimal. Register ten is 10 × 4 bytes from the start."},
+    {value: 36, why: "Counting starts at 0, so register 10 has ten registers in front of it, not nine."},
+  ]}
+  explain="10 × 4 = 40, which a register map would print as 0x28. A hex offset that does not end in 0, 4, 8 or C is never the start of a 32-bit register."
+/>
+
+## MMIO
+
+`pynq.MMIO` gives you a range of addresses to read and write. Every driver in PYNQ sits on one.
+
+```python
+from pynq import MMIO
+
+leds = MMIO(0x8004_0000, 0x1000)     # base address, length in bytes
+leds.write(0x0, 0b0101)              # offset, value
+leds.read(0x4)                       # the direction register
+```
+
+If you already have the overlay, its driver has the same two calls with the address filled in: `ol.leds_gpio.write(0x0, 0b0101)`.
+
+The rules come from the class itself, and each one has an error message you will meet:
+
+- The offset must be a multiple of 4: `MemoryError: Unaligned read: offset must be multiple of 4.`
+- The value must be a Python `int` or `bytes`. A NumPy integer is refused: `ValueError: Data type must be int or bytes.` Write `int(x)`.<FieldNote>PYNQ.remote refuses it too, with another message: `'numpy.int64' object has no attribute 'to_bytes'`. There is one exception. A negative 64-bit NumPy integer goes out as eight bytes, and the upper four, all ones, land in the next register. `int()` around every value you write makes the board and the network behave alike.</FieldNote>
+- A value wider than 32 bits is cut without a word. `write(0, 2**32 + 5)` writes 5. Over PYNQ.remote the same line raises `OverflowError`.
+- An offset beyond the length you gave raises `IndexError`. This one protects you: outside the range is somebody else's block.
+
+`mmio.array` is the same range as a NumPy array of 32-bit words. `mmio.array[0:16]` reads sixteen registers in one Python call.
+
+## Change one field
+
+A register often holds several **fields**. To change one you read the word, change those bits, and write it back: a <Term>read-modify-write</Term>.
+
+$$
+\text{new} = (\text{old} \;\&\; {\sim}\text{mask}) \;|\; (\text{value} \ll \text{low}), \qquad \text{mask} = (2^{\text{width}} - 1) \ll \text{low}
+$$
+
+Take the DMA control register from [module 4](./04-buffers-and-dma.mdx), which reads `0x00010002` after reset. To set bit 12, interrupt on complete, and bit 0, run:
+
+```text
+old                        0x00010002
+set bit 12 (0x1000)        0x00011002
+set bit 0  (0x0001)        0x00011003
+```
+
+Write `0x00001001` instead and you would also have cleared bit 16, part of another field.
+
+PYNQ does this for you where the `.hwh` describes the registers. For a DMA called `axi_dma`:
+
+```python
+ol.axi_dma.register_map.S2MM_DMACR.IOC_IrqEn = 1
+```
+
+Printed, a `register_map` decodes a whole block at once. This is what PYNQ's class prints for a DMA that has just finished (the class is PYNQ's, and the values come from this course's fake DMA):
+
+```text
+RegisterMap {
+  S2MM_DMACR = Register(RS=1, Reset=0, IOC_IrqEn=1, Err_IrqEn=0),
+  S2MM_DMASR = Register(Halted=0, Idle=1, DMAIntErr=0, DMASlvErr=0, DMADecErr=0, IOC_Irq=1, Err_Irq=0),
+  S2MM_DA = Register(value=268435456),
+  ...
+}
+```
+
+It is the best way to look at a block you do not know. It is also many reads and a lot of Python, so keep it out of loops. A block whose packager described no registers has none to show, and PYNQ then says `AttributeError: register_map only available if the .hwh is provided`, although the `.hwh` is there.
+
+<NumericAnswer
+  id="c110-gain-code"
+  title="Pack two fields"
+  prompt="The base overlay's amplitude controller takes a gain from 0 to 1 as int(gain × 0x7FFF), and wants the same 16-bit number in bits 15 to 0 (I) and bits 31 to 16 (Q). For gain 0.25 the number is 8191. What 32-bit value do you write, in decimal?"
+  answer={536813567}
+  tolerance={0.5}
+  traps={[
+    {value: 8191, why: "That sets I and leaves Q at 0. The DAC then sends half the power you expect."},
+    {value: 16382, why: "That adds the two copies. The second one belongs 16 bits higher: shift, then OR."},
+    {value: 1073692671, why: "That is 0x3FFF in each half, which is gain 0.5."},
+  ]}
+  explain="8191 << 16 | 8191 = 0x1FFF1FFF = 536813567. In hexadecimal you can see both fields, which is why register values are written that way."
+/>
+
+One case breaks read-modify-write: a **write-1-to-clear** status register. Reading it gives the flags that are set, and writing that word back clears every one of them, including flags you never looked at. For such a register, write only the bit you mean.
+
+## What a read-back proves
+
+You write 5, you read 5. It feels like proof. It proves that the address answers, and that something at that address stores bits. Whether the logic uses them is another question. Here is how to read each answer:
+
+| You read | It usually means | The ten-second check |
+| --- | --- | --- |
+| What you wrote | The bus works and the register stores | Look at something the logic drives: a counter, a status bit, a pin, the data |
+| All zeros | A register that cannot be read back, an unused offset, or a block held in reset | Read a register in the same block that is never zero |
+| All ones, `0xFFFFFFFF` | A special "none" value, a signed −1, or inputs pulled high with nothing connected | Read its neighbours. If everything is ones, suspect the bus |
+| The same number every time, from a counter | The clock or the enable is missing, or it is the wrong offset | Read it twice, a second apart, with the source running |
+| The value of another register | The block decodes only its low address bits, so its registers repeat | Write a marker at offset 0 and look for it at 4, 8, 16, 32 |
+| Your value cut short, such as `0x34` for `0x1234` | The register has fewer bits than you wrote | Write `0xFFFFFFFF` and see which bits stay |
+
+Three examples from hardware in this course:
+
+- **Zero, and right.** AMD's product guide says that output bits of an AXI GPIO data register always read as zero. The LED is on, and the register reads 0.
+- **All ones, and right.** An AXI interrupt controller's vector register reads all ones when no interrupt is active.
+- **The right value from the wrong place.** PYNQ's `AxiGPIO` keeps a copy of what you wrote to an output. `leds[0:4].read()` returns that copy without touching the bus. It would say the same with the board's fabric empty.
+
+<GutCheck
+  id="c110-gut-led-zero"
+  title="The LEDs that read zero"
+  call="believe"
+  callWhy={{
+    check: "A careful instinct, and the two facts agree once you know the block. Nothing here needs fixing.",
+    wrong: "The LEDs are on, so the write arrived. The read is exactly what the product guide promises.",
+  }}
+  reasons={[
+    "The LEDs prove that the write worked, and an AXI GPIO returns 0 for output bits by design",
+    {text: "The read came back before the write had finished", why: "Both go through the same port in order. Reading again later still gives 0."},
+    {text: "The write went to the wrong register", why: "Then the LEDs would not have changed."},
+  ]}
+  reason={0}
+  tell="The pin is the truth, and the register is a report about it. AMD's guide for this block says that output bits always read as zero, so a driver has to remember what it wrote. Before you call a zero a fault, look up what that register returns when it is healthy."
+>
+
+All four user LEDs are off. You write, they light up, and you read back:
+
+```text
+In [1]: leds = MMIO(0x80040000, 0x1000)
+In [2]: leds.write(0x0, 0xF)        # all four LEDs come on
+In [3]: leds.read(0x0)
+Out[3]: 0
+```
+
+</GutCheck>
+
+<GutCheck
+  id="c110-gut-spare-register"
+  title="The threshold that reads back perfectly"
+  call="wrong"
+  callWhy={{
+    believe: "The read-back shows storage. The packets show no effect at all across a range of 200 to 1.",
+    check: "There is enough here to decide. Three very different settings gave one behaviour, so the setting does not reach the logic.",
+  }}
+  reasons={[
+    "The read-back follows the setting and the behaviour does not, so nothing is connected to this register",
+    {text: "A threshold of 20000 is out of range", why: "Perhaps, but then 100 and 500 would differ from each other."},
+    {text: "The bus is dropping writes", why: "The value reads back correctly each time, so the writes arrive."},
+  ]}
+  reason={0}
+  tell="Change a setting by a factor of a hundred and watch the thing it is supposed to change. If nothing moves, the register is decoration. This one is real: the base overlay's packet generator has four registers and its logic uses two. Offsets 0x08 and 0x0C store whatever you write. Perfect read-back, no effect."
+>
+
+Somebody's notes say that the packet generator has a trigger threshold at offset `0x08`. You test it at three settings, and ask for a 64-beat packet each time:
+
+```text
+written   read back   beats in the packet
+    100         100                    64
+    500         500                    64
+  20000       20000                    64
+```
+
+</GutCheck>
+
+<Ask id="c110-ask-readback" />
+
+A register can also be real, connected and still not in effect yet. The base overlay's ADC mixers take a new frequency only when an update event arrives, so `MixerSettings['Freq']` reads back your number while the mixer still runs at the old one ([101 module 6](../c101-first-light/06-first-capture.mdx)). And its packet generator starts on a rising edge, so writing 1 to a bit that is already 1 does nothing.
+
+### When the read does not come back
+
+An AXI read is a question and an answer, and the block needs a running clock to give one. In the base overlay, the register port of each packet generator runs on the clock that comes out of an RF-ADC tile. If the board's RF clocks were never set up, that clock does not run, and nothing answers.
+
+That is different from reading zeros. The processor core that asked has to wait. Depending on how the interconnect is set up, you get a bus error that kills the Python process, or a board that stops responding until you power it off.<FieldNote>If one particular read freezes the board, every time, write down which block it was and find out which clock drives that block's AXI port. It is nearly always a clock that software was supposed to start first. The 4x2 image starts the RF clocks at boot, so you will meet this with your own overlay, or on a board whose startup script did not finish.</FieldNote>
+
+So when you bring up an unknown design: clocks first, then one read of a register whose value you know, and only then the rest.
+
+## How fast is a register?
+
+A converter channel in the base overlay makes 2457.6 million complex samples a second, 4 bytes each. Could a loop over registers keep up?
+
+Each call does one access, and the next cannot start until it returns. At a time $t$ for each 4-byte access, the rate is $4/t$. Measure $t$ on your laptop first, where the "registers" are plain memory, so that only Python is in the number:
+
+```bash
+cd courses/c110-pynq/labs/mmio
+python3 rate.py
+```
+
+On the machine that built this page, with PYNQ's own `MMIO` class:
+
+```text
+pynq.MMIO on plain memory
+method                   per word         rate    4096 I/Q samples take
+mmio.read()              453.7 ns     8.82 MB/s              1.858 ms
+mmio.write()             470.2 ns     8.51 MB/s              1.926 ms
+mmio.array[0:1024]         0.5 ns  7849.00 MB/s              0.002 ms
+one RF-ADC channel                  9830.4 MB/s             0.0017 ms
+```
+
+A fast processor, no bus at all, and Python alone costs 0.45 µs for each word. The board's Cortex-A53 cores are several times slower than that, and then a real bus access is added. PYNQ users have reported about 20 µs for one `read()` on a 650 MHz Zynq-7000, and about 0.1 µs for the same read from C.
+
+<Plot data={mmioRate} alt="Data rate of 32-bit register accesses against the time each one takes, on log axes. At 1 to 40 microseconds the rate is 4 down to 0.1 MB/s. One 2457.6 MSPS channel needs 9830 MB/s." caption="What register accesses can carry, computed as 4 bytes divided by the access time. The shaded range, 1 to 40 µs, is where a Python loop on a PYNQ board should fall. Users have reported 20 to 36 µs on a Zynq-7000. Three streams are drawn for comparison." />
+
+<NumericAnswer
+  id="c110-mmio-capture-time"
+  title="A capture through registers"
+  prompt="Your board takes 10 µs for each MMIO.read(). You read 4096 complex samples, one 32-bit word each, from a memory in the fabric. How long does it take, in ms?"
+  answer={40.96}
+  tolerance={0.1}
+  unit="ms"
+  traps={[
+    {value: 81.92, why: "That reads I and Q separately. 16-bit I and 16-bit Q fit in one 32-bit word."},
+    {value: 0.041, why: "4096 × 10 µs is 40,960 µs. Divide by 1000 for ms."},
+    {value: 1.667, why: "That is how long the signal lasts in µs, not how long it takes to read it."},
+  ]}
+  explain="4096 × 10 µs = 40.96 ms, for a signal that lasted 4096 / 2457.6 MHz = 1.67 µs. Reading it takes about 25,000 times longer than capturing it."
+/>
+
+A ratio of 25,000 is not a tuning problem. Faster Python, or C, buys one or two of those four and a half orders of magnitude. The answer is a different mechanism, one that moves data without the processor in the loop, and that is [module 4](./04-buffers-and-dma.mdx).
+
+Slices of `mmio.array` help in between. One Python call then covers many words, and what is left is the bus: each word is still a separate device read. Use slices to fetch a few thousand words from a block RAM, and a DMA for anything that streams.
+
+Now measure your board. This times the LED block's direction register and puts back the value it read:
+
+```bash
+python3 rate.py --board              # as root, base overlay loaded
+```
+
+<Limits id="c110-mmio-read-time" />
+
+<Limits id="c110-mmio-stream" />
+
+<Quiz
+  id="c110-register-or-not"
+  title="Registers or something else?"
+  questions={[
+    {
+      prompt: "Which of these jobs are fine through MMIO from Python? Choose all that apply.",
+      choices: [
+        "Set an NCO frequency when the user moves a slider",
+        "Read a temperature once a second",
+        {text: "Watch for a 2 µs pulse on a status bit", why: "One read takes longer than the pulse. Let the hardware latch it, so that the bit stays set until you have read it."},
+        {text: "Stream 48 kHz stereo audio, one word per sample", why: "48,000 words a second leaves 21 µs for each, every time, with no pause. At some 10 µs a call it may seem to work, until Linux runs something else for a millisecond."},
+      ],
+      answer: [0, 1],
+      explain: "Registers are for settings and status, at human speed. For anything that must not be missed, let hardware catch it: a latched bit, a counter, a FIFO or a DMA.",
+    },
+  ]}
+/>
+
+## Lab: fields, probes and mirrors
+
+`labs/mmio/starter/regs.py` has five functions to write. The first three are the arithmetic above. The last two are probes for a block you do not trust: which bits of a register really store something, and after how many bytes the block's registers repeat.
+
+```bash
+cd courses/c110-pynq/labs/mmio
+make test
+```
+
+The tests run on a fake register block with the faults in the table: stuck bits, missing bits, repeats. One test uses a model of the base overlay's packet generator, written from its VHDL. With the reference solution:
+
+```python
+>>> hex(regs.writable_bits(pg, 0x8))     # a spare register
+'0xffffffff'
+>>> regs.repeats_every(pg, 0x0, 0x10000)
+16
+```
+
+Its 64 KB range holds four registers, repeated 4096 times. A wrong offset there does not fail. It quietly lands on a register that exists.
+
+<details>
+<summary>The starter: <code>labs/mmio/starter/regs.py</code></summary>
+
+<CodeBlock language="python" title="labs/mmio/starter/regs.py">{regsStarter}</CodeBlock>
+
+</details>
+
+On the board, try `writable_bits` on the packet generator for ADC_A, with nothing else using the overlay. Offset `0x8` is safe, because nothing is connected to it:
+
+```python
+import sys
+sys.path.insert(0, '/home/xilinx/jupyter_notebooks/rfsoc-university/courses/c110-pynq/labs/mmio/solution')
+import regs
+from pynq import MMIO
+pg = MMIO(0xB00B_0000, 0x1_0000)
+hex(regs.writable_bits(pg, 0x8)), regs.repeats_every(pg, 0x8, 0x1_0000)
+```
+
+Never probe a register whose job you do not know. Writing patterns to a converter's or a clock chip's registers changes real settings.
+
+## Check your work
+
+- [ ] `make test` passes in `labs/mmio` with your own code.
+- [ ] On the board, `leds.write(0x0, 0b0101)` lights two LEDs, and `leds.read(0x0)` returns 0. You can say why.
+- [ ] You have a number for one `MMIO.read()` on your board, and it falls in the normal zone above.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `OSError: Bitstream file x.bit does not exist.` | Not in the current folder and not an installed overlay | Give the full path |
+| `UserWarning: The provided name ... resulted in multiple possible matches` | A file of that name exists in your folder and in an installed package | Give the full path, so that you know which one runs |
+| `RuntimeError: Overlay not currently loaded` | This object is from before the last load | Make a new `Overlay` object |
+| `AttributeError: Could not find IP or hierarchy x in overlay` | A typing mistake, or the block is inside a hierarchy | Look in `ol.ip_dict`. `radio/rfdc` is `ol.radio.rfdc` |
+| `ValueError: Data type must be int or bytes.` | A NumPy integer | `int(value)` |
+| `Bus error`, or the board stops responding on one particular read | Nothing answers at that address, or the block's clock is not running | Start the clocks first. Check the address in `ip_dict` |
+
+## What to remember
+
+- An address is the block's base plus a byte offset. 32-bit registers are 4 apart.
+- Change one field with a read-modify-write, except in write-1-to-clear registers.
+- A read-back proves storage. For proof of effect, look at something the logic drives.
+- Zero can be the right answer, and so can all ones. Look up the healthy value before you call it a fault.
+- A Python loop over registers moves a few megabytes a second at best. A converter makes thousands.
+
+<Sources
+  from={{}}
+  note={<>PYNQ 4.1.0 source: <code>overlay.py</code>, <code>bitstream.py</code>, <code>mmio.py</code>, <code>registers.py</code>, <code>pl_server/embedded_device.py</code>; every message on this page was read there or produced by running it. The base overlay's block design and packet generator VHDL in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (addresses, clocks, register use). AMD PG144 (AXI GPIO data register), DS747 (AXI INTC vector register), PG021 (DMA control register). Register timings on other boards: <a href="https://devcommunity.amd.com/t/axi-mmio-speed/5345">AXI MMIO speed</a> and <a href="https://devcommunity.amd.com/t/mmio-write-is-too-slow/1999">MMIO write is too slow</a> in AMD's community forum.</>}
+/>

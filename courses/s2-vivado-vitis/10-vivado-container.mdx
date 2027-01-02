@@ -1,0 +1,259 @@
+---
+title: "Vivado in a container for CI"
+sidebar_label: "10. Vivado container"
+sidebar_position: 10
+description: Put your own Vivado into a container without leaking a license or an installer, pass a license server through, and make a build server that goes red when it should.
+tools: [vivado]
+weight: reference
+matters: Teams want every build to come from one known machine image, and a licensed 100 GB tool breaks the usual container habits in three places.
+engineer_review: pending
+tool_check: pending
+image: /img/social/s2.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import dockerfile from '!!raw-loader!./labs/vivado-container/Dockerfile';
+
+By the end of this module you can build a container with your own Vivado in it, run your builds there with a license from a server, and connect it to a build server that reports failures honestly.
+
+**You need:** Docker on an x86-64 Linux machine, the **single-file download** or an offline image from [module 3](./03-unified-installer.mdx), and a lot of disk. Skip this page until you need it: a single person with one machine rarely does.
+
+## Why, and when not to
+
+A container holds a small operating system and the tools, frozen. Everyone who uses it builds with the same Ubuntu, the same libraries and the same Vivado. It also lets an old Vivado run on the old Ubuntu it was made for ([module 9](./09-versions-side-by-side.mdx)) while your machine stays new.
+
+It is not for daily clicking. The graphical interface inside a container is slow and awkward, and so is a USB cable. Build in the container, and look at results with a normal Vivado.
+
+**One rule comes before everything else: never publish the image.** It contains AMD's software, and the license agreement you accepted does not allow you to hand that to others. This is why the course gives you a recipe and not an image. Push it only to a registry inside your own organization, and only as your agreement allows.
+
+## The recipe
+
+Put the unpacked installer in one folder, and the `install_config.txt` from module 3 next to the Dockerfile. In that file, `Destination` must be `/tools/Xilinx`.
+
+```bash
+cd ~/rfsoc-university/courses/s2-vivado-vitis/labs/vivado-container
+cp ~/.Xilinx/install_config.txt .
+make check
+docker build --build-context installer=$HOME/amd/unpacked -t vivado:2026.1 .
+```
+
+<CodeBlock language="docker" title="labs/vivado-container/Dockerfile">{dockerfile}</CodeBlock>
+
+Four decisions in it are worth your attention:
+
+1. **Ubuntu 22.04.** It is on AMD's list, and it still has the real `libtinfo5` package. No workaround needed.
+2. **The installer is mounted, not copied.** See the next section.
+3. **No license.** It comes in when you start the container.
+4. **An entry point that sources the settings**, so every command finds Vivado.
+
+### Layers never get smaller
+
+Each instruction in a Dockerfile adds an <Term>image layer</Term>, and a layer never changes afterwards. Look at this pattern, which you will find in many public recipes:
+
+```docker
+COPY installer.tar /tmp/installer.tar
+RUN  mkdir /tmp/i && tar -xf /tmp/installer.tar -C /tmp/i --strip-components=1 \
+  && /tmp/i/xsetup ... && rm -rf /tmp/i /tmp/installer.tar
+```
+
+It looks tidy. But `COPY` has already stored the archive in its own layer. The `rm` in the next layer hides the file, and the bytes stay in the image forever. The lab's recipe uses a <Term>bind mount</Term> instead: the installer is visible during one step and is never part of a layer.
+
+<NumericAnswer
+  id="s2-layer-cost"
+  title="The price of one COPY"
+  prompt="The base system and libraries are 0.5 GB, the installer archive is 98 GB, and the installation is 120 GB. How big is the image made with the COPY pattern above, in GB?"
+  answer={218.5}
+  tolerance={1}
+  unit="GB"
+  traps={[
+    {value: 120.5, why: "That is the image with the mount. Here the archive sits in the COPY layer, and the later rm cannot remove it."},
+    {value: 316.5, why: "You also counted the unpacked copy. It was made and deleted inside one RUN, so it never reached a layer."},
+  ]}
+  explain="0.5 + 98 + 120 = 218.5 GB. Files that are made and removed inside one RUN cost nothing. Files that arrive with COPY cost their full size, whatever you do later."
+/>
+
+<Limits id="s2-image-ratio" />
+
+The mount is not free of charge on the build machine. Docker first copies the installer into its build cache, so the disk needs that space too. `docker builder prune` gives it back.
+
+<Quiz
+  id="s2-secret-layer"
+  title="The same rule, with a secret"
+  questions={[
+    {
+      prompt: "Somebody writes `COPY Xilinx.lic /root/.Xilinx/`, and two lines later `RUN rm /root/.Xilinx/Xilinx.lic`. He pushes the image to the company's registry. What is true?",
+      choices: [
+        {text: "The license is gone, because the container does not show it", why: "A running container does not show it. The image still has the layer, and docker save hands it to anyone."},
+        "Everyone who can pull the image can read the license file",
+        {text: "Nothing happens, because license files are signed", why: "The signature stops changes, not copies."},
+      ],
+      answer: 1,
+      explain: "A secret that touched a layer has leaked. Deleting it later does not help, and neither does a new image if the old one is still in the registry. Keep `*.lic` in `.dockerignore`, so the mistake cannot happen.",
+    },
+  ]}
+/>
+
+`make check` looks for these mistakes: a license in an `ENV` or a `COPY`, an installer in a layer, and a base image without a version. It only reads the text. The size of the image tells you the truth.
+
+## Pass the license in
+
+**With a license server.** This is the clean way. The container only needs the address:
+
+```bash
+docker run --rm -it \
+  -e XILINXD_LICENSE_FILE=2100@lic-server.example.org \
+  -v "$PWD":/work -w /work \
+  vivado:2026.1 vivado -version
+```
+
+Use the server's full name. A container does not always know your network's short names.
+
+The server listens on **two** ports. The first one is in the address, 2100 by default. It only answers "ask xilinxd over there", and the second port belongs to that program. Unless you fix it, the second can be a different number after every restart. If there is a firewall, nail it down in the license file on the server, open both, and restart the server:
+
+```text
+SERVER lic-server 3cecefaabbcc 2100
+VENDOR xilinxd port=2101
+```
+
+**With a <Term>node-locked license</Term>.** It is tied to the network card of one machine, and a container gets its own made-up address. Mount the file, and let the container see the real network card:
+
+```bash
+docker run --rm -it --network host \
+  -v ~/.Xilinx/Xilinx.lic:/opt/license/Xilinx.lic:ro \
+  -e XILINXD_LICENSE_FILE=/opt/license/Xilinx.lic \
+  -v "$PWD":/work -w /work \
+  vivado:2026.1 vivado -version
+```
+
+If host networking is not allowed, `--mac-address` with the machine's real address is the other way. Either way it is one seat on one machine. Do not start a second copy on another.
+
+Files that a container writes into `/work` belong to root. Add `--user "$(id -u):$(id -g)" -e HOME=/tmp` if that bothers you. Vivado needs a home folder it can write to.
+
+## A build server that tells the truth
+
+This is a job for a self-hosted runner that has the image. The license address is a secret of the repository, and it never appears in the file:
+
+```yaml
+name: vivado
+on:
+  push:
+    branches: [main]
+jobs:
+  blinky:
+    runs-on: [self-hosted, vivado]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: bash
+        env:
+          XILINXD_LICENSE_FILE: ${{ secrets.XILINXD_LICENSE_FILE }}
+        run: |
+          docker run --rm -e XILINXD_LICENSE_FILE -v "$PWD":/work -w /work vivado:2026.1 \
+            make -C courses/s2-vivado-vitis/labs/blinky-vivado test | tee build.log
+```
+
+`-e XILINXD_LICENSE_FILE` without a value passes the variable through without printing it. And note what is missing: there is no `pull_request` trigger. On a public repository that could let a stranger run code on your licensed machine.
+
+The line `shell: bash` looks like decoration. It is the most important line in the file.
+
+<GutCheck
+  id="s2-gut-green-pipe"
+  title="Red text, green job"
+  ask="Without that line, the step runs its commands in a shell that gives this result, and the job turns green. Did the build pass?"
+  call="wrong"
+  callWhy={{believe: "The colour comes from the last line. Read the two lines above it.", check: "You have the log and the exit code side by side, and they disagree. One of them is lying."}}
+  reasons={[
+    "The exit code is the one of tee, the last command in the pipe, and tee succeeded in copying a failure",
+    {text: "make returns 0 when a script fails", why: "make returned 2. Nobody looked at it."},
+    {text: "The blinky script forgot to exit with an error", why: "It ended with 1, and make reported it. The pipe threw that away."},
+  ]}
+  reason={0}
+  tell="A pipe returns the exit code of its last command. Every '| tee build.log' hides a failure unless the shell runs with pipefail. In GitHub Actions, writing shell: bash turns pipefail on, and leaving it out does not. Break your build on purpose once and see that the job goes red. If you have never seen it red, you do not know that it can be."
+>
+
+```text
+$ make test | tee build.log
+blinky: blinky_4x2 on xczu48dr-ffvg1517-2-e, 29 registers after synthesis
+blinky: FAIL, no clock is defined, so timing was never checked. Did create_clock apply?
+make: *** [Makefile:25: test] Error 1
+$ echo $?
+0
+```
+
+This was made with the course's pretend Vivado, which the lab uses to test its scripts, and shortened. The pipe and the exit codes are real.
+
+</GutCheck>
+
+<GutCheck
+  id="s2-gut-image-too-big"
+  title="A very full image"
+  ask="`docker history` shows the sizes of an image's layers, here as an example with the sizes from this page. The author says: 'Vivado is just big.' Is this image all right?"
+  call="wrong"
+  callWhy={{believe: "Vivado is big, and it is the 120 GB line. What is the other large one?", check: "The list already shows what each layer holds. One of them has no business being there."}}
+  reasons={[
+    "The COPY layer holds the installer archive, which nobody needs after the installation",
+    {text: "The apt-get layer should have been merged with the base", why: "It is half a gigabyte at most. Look where the weight is."},
+    {text: "The installation should have been compressed", why: "Images are compressed for transfer anyway. The waste is a whole file that should not be there."},
+  ]}
+  reason={0}
+  tell="Compare the image with the installation inside it. They should be nearly equal. When the image is almost twice as big, look for a COPY of something that was deleted later."
+>
+
+| Layer | Size |
+| --- | --- |
+| `RUN .../xsetup --batch Install ... && rm -rf /tmp/installer` | 120 GB |
+| `COPY installer.tar /tmp/installer.tar` | 98 GB |
+| `RUN apt-get update && apt-get install ...` | 0.4 GB |
+| `FROM ubuntu:22.04` | 0.1 GB |
+
+</GutCheck>
+
+Write the image's **digest** into the build record next to the git commit, not only its tag.<FieldNote>A tag like vivado:2026.1 can point to another image tomorrow. The digest cannot, so two years from now it still tells you exactly which libraries and which Vivado made a bitstream.</FieldNote>
+
+<Parsons
+  id="s2-container-order"
+  title="Trust it step by step"
+  prompt="You want a new image that you can rely on. Put the steps in an order where each one depends only on those before it."
+  lines={[
+    "make check",
+    "docker build --build-context installer=$HOME/amd/unpacked -t vivado:2026.1 .",
+    "docker run --rm vivado:2026.1 ls /tools/Xilinx/2026.1",
+    "docker run --rm -e XILINXD_LICENSE_FILE vivado:2026.1 vivado -version",
+    "build the blinky in the container",
+    "break the blinky's constraints and see the job turn red",
+  ]}
+  distractors={[{text: "docker push docker.io/me/vivado:2026.1", why: "That publishes AMD's software. Never to a public registry."}]}
+  explain="Text, image, files, license, build, failure. The last one is the test most teams leave out."
+/>
+
+<Ask id="s2-ask-container-size" />
+
+## Check your work
+
+- [ ] `make check` and `make test` pass in `labs/vivado-container`.
+- [ ] The image is about as big as the installation in it: `docker image ls`, and `docker run --rm vivado:2026.1 du -sh /tools/Xilinx`.
+- [ ] `docker history --no-trunc vivado:2026.1` shows no license address and no license file.
+- [ ] You have seen your build job fail on purpose.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| The build stops at `RUN --mount` | The classic builder without BuildKit, or an old Docker | Update Docker, or `DOCKER_BUILDKIT=1 docker build ...` |
+| `xsetup` ends with an error about the configuration | The file is from another release, or names an unknown option | Make a new one with `./xsetup -b ConfigGen` |
+| `no space left on device` while building | The disk needs the build cache, the installation and the image at once | `docker builder prune`, or move Docker's data folder to a larger disk |
+| The license is found on the host and not in the container | The short host name is unknown there, or the license is node-locked to the host's address | Full server name, or `--network host` |
+| It connects, then times out | The second port of the license server is blocked | Fix it with `port=` and open it |
+| The job is green and the log says FAIL | The exit code got lost in a pipe | `shell: bash`, or `set -o pipefail` |
+
+## What to remember
+
+- The image holds AMD's software. It stays inside your organization.
+- Files that arrive with `COPY` stay in the image forever, and so do secrets. Mount them instead.
+- The license comes in at run time. A floating license suits containers, and a node-locked one needs the real network card.
+- A pipe hides the exit code. Use `pipefail`, and see your build fail once before you trust its green.
+
+<Sources
+  from={{}}
+  note={<>Docker, <a href="https://docs.docker.com/reference/dockerfile/">Dockerfile reference</a> (bind mounts in <code>RUN</code>, and that written data is discarded) and <a href="https://docs.docker.com/build/concepts/context/">Build context</a> (named contexts). GitHub, <a href="https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax">Workflow syntax</a> (the default shell and <code>pipefail</code>). AMD UG973, <a href="https://docs.amd.com/r/2026.1-English/ug973-vivado-release-notes-install-license/Batch-Mode-Installation-Flow">Batch Mode Installation Flow</a> and <a href="https://docs.amd.com/r/2026.1-English/ug973-vivado-release-notes-install-license/Serve-Client-Machines-Pointing-to-a-Floating-License">floating license clients</a> (port 2100). Node-locked licenses and MAC addresses in containers: <a href="https://github.com/Xilinx/finn/discussions/571">FINN discussion 571</a>. A public recipe for 2026.2 to compare with: <a href="https://github.com/esnet/xilinx-tools-docker">ESnet xilinx-tools-docker</a>. The Dockerfile here has been checked as text and has not been built with AMD's installer yet.</>}
+/>

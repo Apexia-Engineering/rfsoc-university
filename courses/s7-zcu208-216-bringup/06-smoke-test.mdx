@@ -1,0 +1,341 @@
+---
+title: "Smoke test: capture on every ADC channel and compare levels"
+sidebar_label: "6. Smoke test: every channel"
+sidebar_position: 6
+description: Send one tone into every ADC channel of a ZCU208 or ZCU216, compare the levels, tell a normal spread from a loose lead, a silent channel or a script that reads one ADC many times, and find out whose fault a low level is.
+tools: [pynq]
+weight: useful
+matters: Comparing channels is the first thing anyone does with a multichannel board, and a wrong channel you did not notice will spoil every result after it.
+board_check: pending
+engineer_review: pending
+image: /img/social/s7.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import lab from '!!raw-loader!./labs/all-channels/all_channels.py';
+import channelLevels from './figures/channel-levels.json';
+import noiseOnly from './figures/noise-only.json';
+
+By the end of this module you have sent the same tone into every ADC channel you can reach, compared the levels, and recorded them as your board's baseline. More important, you can look at a list of levels and say what is wrong with it: a loose lead, a channel with no signal, the wrong balun, or a script that reads one ADC sixteen times and calls it sixteen channels.
+
+**You need:** a board that has passed [module 4](./04-pynq-zcu208.mdx) (ZCU208 with PYNQ) or runs the evaluation tool from [module 3](./03-evaluation-tool.mdx) (either board). With no board, the lab's pretend captures teach the same lesson.
+
+## Same source, same path, one difference
+
+The levels of two channels can only be compared if everything else is equal. That is harder than it sounds, because a level depends on four things:
+
+$$
+\text{level} = \text{source} + \text{path} + \text{ADC channel} + \text{frequency response}
+$$
+
+To learn about the ADC channel, hold the other three still: one frequency, one source, one kind of path. Change only the ADC. If two channels go through different <Term>balun</Term> circuits, or get their tone from different DACs, a difference between them could be either.
+
+What is left is small. A typical balun and a worst-case one of the same kind differ by 0.2 to 0.3 dB in the middle of their band. Connectors repeat to about a tenth of a decibel. AMD says the ADC's full scale varies from part to part and channel to channel, and gives no figure. So expect **a spread of a few tenths, and up to about 1.5 dB before you worry**.
+
+<Limits id="s7-channel-spread" />
+
+## Learn the signatures first
+
+Run the lab on a pretend board. It needs NumPy, and it uses the S4 smoke test's spectrum code, so both labs read a tone in the same way:
+
+```bash
+cd courses/s7-zcu208-216-bringup/labs/all-channels
+python3 all_channels.py --simulate
+```
+
+```text
+SIMULATED (nothing wrong): no board was used.
+  ADC 224 ch 0             -10.87 dBFS  SNR  88.5 dB   normal
+  ADC 225 ch 0             -10.42 dBFS  SNR  88.8 dB   normal
+  ADC 226 ch 0             -11.25 dBFS  SNR  88.2 dB   normal
+  ADC 227 ch 0             -10.75 dBFS  SNR  88.4 dB   normal
+  spread of the channels that hear the tone: 0.83 dB
+PASS: every channel hears the tone at a sensible level
+```
+
+That is what good looks like: all different, all close. Now break it. `--simulate one-leg`, `open`, `zeros`, `wrong-band`, `overload`, `one-channel`, `stale` and `hot` each give the pretend board one fault:
+
+<Plot data={channelLevels} alt="Levels of eight channels in four cases: healthy channels scatter within one decibel; with one lead open channel 5 is 6 dB low; with the wrong balun it is 12 dB low; one ADC read eight times gives eight identical levels" caption="Simulated levels of eight channels: a healthy board, two faults on channel 5, and a script that reads one ADC eight times." />
+
+| What you see | What it is | Why |
+| --- | --- | --- |
+| A spread of tenths of a decibel | Healthy | Real parts differ |
+| One channel about **6 dB** low | One lead of its pair is open | Half the voltage is −6.02 dB |
+| One channel about **15 dB** low, and it stays low when you reseat everything | The ADC was overloaded and is protecting itself | It sets 15 dB of attenuation by itself and keeps it until the alarm is cleared. Find what overloaded it, then reload the overlay |
+| One channel many decibels low, but not one of the sizes above | Wrong balun band, or a damaged cable | Loss rises outside a balun's band, and nothing fixes how much |
+| One channel with **noise only** | The signal does not reach a working ADC | The ADC makes its own noise |
+| One channel of exact **zeros** | The tile is not running, or has a DC level on its input | Zeros come from logic ([module 2](./02-power-fans-levels.mdx)) |
+| **All channels equal** to a hundredth of a decibel | You are reading one channel many times | Real parts are never that equal |
+
+<NumericAnswer
+  id="s7-half-voltage"
+  title="The size of one missing lead"
+  prompt="A differential input gets its signal on P only, because the N lead is open. The difference P − N is half of what it was. By how many dB does the level change?"
+  answer={-6.02}
+  tolerance={0.05}
+  unit="dB"
+  traps={[
+    {value: -3.01, why: "That is half the power. Half the voltage is a quarter of the power: 20 log10(0.5)."},
+    {value: 6.02, why: "The size is right. The level goes down, so the sign is minus."},
+  ]}
+  explain="20 log10(0.5) = −6.02 dB. This takes the open pin as standing still while the other one moves. On a real board it is seldom exactly 6, because the open pin follows a little and the match is upset. Anything from about 4.5 to 7.5 dB should send you to the connectors first."
+/>
+
+### Too equal is also wrong
+
+The last row of the table deserves its own section, because it is the fault that hides. A loop that always passes index 0, a multiplexer that was never switched, or a buffer that was never refilled all give you a page of beautiful, matching results.
+
+How equal could one channel be with itself? Noise moves the measured level a little from capture to capture. Only the part of the noise that lines up with the tone matters, which is half its power, so for a tone that stands $S$ dB above the average noise in its bin the scatter is
+
+$$
+\sigma = \frac{20}{\ln 10} \cdot \frac{1}{\sqrt{2}} \cdot 10^{-S/20} \approx 6.14 \times 10^{-S/20} \text{ dB}
+$$
+
+The tone at −10.9 dBFS stands 87 dB above an average of −97.7 dBFS in each bin ([module 4](./04-pynq-zcu208.mdx)), so the scatter is about 0.0003 dB. One ADC read four times agrees with itself to better than a thousandth of a decibel, while four real ADCs differ by hundreds of times more. Nothing in between is likely, which makes this an easy call.
+
+<GutCheck
+  id="s7-gut-too-equal"
+  title="A beautifully matched board"
+  call="wrong"
+  callWhy={{
+    believe: "No four converters, cables and connectors match to a thousandth of a decibel. Something is being measured four times.",
+    check: "The spread is the check. At 0.0004 dB there is no version of this board where these are four different channels.",
+  }}
+  reasons={[
+    "The levels agree as closely as repeated captures of a single channel would",
+    {text: "The SNR values are all different, so the data must be bad", why: "They differ because each capture has its own noise. That only shows there were four captures, not four channels."},
+    {text: "−10.87 dBFS is too high for a loopback", why: "It is what the budget in module 2 predicts. The level is fine. The matching is not."},
+  ]}
+  reason={0}
+  tell="Perfect matching is the most suspicious result in multichannel work. Ten-second test: unplug one channel. If all four lines change, or none do, you are not reading what you think."
+>
+
+```text
+  ADC 224 ch 0             -10.87 dBFS  SNR  88.5 dB
+  ADC 225 ch 0             -10.87 dBFS  SNR  88.4 dB
+  ADC 226 ch 0             -10.87 dBFS  SNR  88.6 dB
+  ADC 227 ch 0             -10.87 dBFS  SNR  88.2 dB
+  spread of the channels that hear the tone: 0.0004 dB
+```
+
+From the lab's pretend board, with the verdicts removed. The note beside it says: "Channel matching is excellent, no calibration needed."
+
+</GutCheck>
+
+## On the ZCU208 with PYNQ
+
+The base overlay has four ADCs, one in each tile, and you reach them two at a time. Start in configuration one, as in module 4: DAC tiles 230 and 231 on JHC3, ADC tiles 224 and 225 on JHC5, with a <Term>DC block</Term> in every lead. Then, as root:
+
+```bash
+cd /home/xilinx/jupyter_notebooks/rfsoc-university/courses/s7-zcu208-216-bringup/labs/all-channels
+python3 all_channels.py --board --tiles 224 225 --save a.json
+```
+
+The script turns on one DAC at a time, always at 1000 MHz and gain 0.5, captures every ADC, and judges the tiles you name. Two channels give two levels, with one catch: each came from a **different DAC**. If they differ by 1.4 dB, whose fault is it?
+
+### Swap, and see what the fault follows
+
+This is the most useful habit in the whole module. Power off, exchange the two ADC pairs, all four leads, so that DAC 230 now feeds ADC 225, and run again with `--save b.json`. Then move the ADC cable from JHC5 to JHC7 for the other two tiles:
+
+| Run | DAC 230 feeds | DAC 231 feeds |
+| --- | --- | --- |
+| a | ADC 224 | ADC 225 |
+| b | ADC 225 | ADC 224 |
+| c (JHC7) | ADC 226 | ADC 227 |
+| d (JHC7) | ADC 227 | ADC 226 |
+
+Look at the ADCs through one DAC, and the DAC cancels. Look at the DACs through one ADC, and the ADC cancels.
+
+<NumericAnswer
+  id="s7-swap-test"
+  title="Whose 1.4 dB is it?"
+  prompt="Run a: DAC 230 to ADC 224 reads −10.60, DAC 231 to ADC 225 reads −11.47. Run b: DAC 230 to ADC 225 reads −10.08, DAC 231 to ADC 224 reads −12.03. On average, how many dB higher is DAC 231 than DAC 230? Use a minus sign if it is lower."
+  answer={-1.41}
+  tolerance={0.03}
+  unit="dB"
+  traps={[
+    {value: -0.87, why: "That compares the two results of run a, where the DAC and the ADC both changed. Compare the two DACs into the same ADC."},
+    {value: 0.54, why: "That is the difference between the two ADCs, 225 against 224. The question is about the DACs."},
+    {value: 1.41, why: "The size is right. DAC 231 reads lower into both ADCs, so the sign is minus."},
+  ]}
+  explain="Into ADC 224: −12.03 − (−10.60) = −1.43. Into ADC 225: −11.47 − (−10.08) = −1.39. The average is −1.41 dB, and the two agree, so the difference belongs to DAC 231 and its leads, not to either ADC. Run a alone would have told you 0.87 dB and blamed nobody."
+/>
+
+The lab does this for any number of runs, by least squares:
+
+```bash
+python3 all_channels.py --links a.json b.json c.json d.json
+```
+
+```text
+gain of each ADC, relative to their average
+  ADC 224 ch 0 -0.08 dB
+  ADC 225 ch 0 +0.46 dB
+  ADC 226 ch 0 -0.45 dB
+  ADC 227 ch 0 +0.06 dB
+level from each DAC
+  DAC 230      -10.53 dBFS
+  DAC 231      -11.95 dBFS
+the model fits the 8 measurements to 0.02 dB rms
+```
+
+Those numbers come from made-up runs, to show the format. Read the last line first. It says how well one gain for each DAC and one for each ADC explains everything you measured. If it is more than a tenth or two, something moved between runs, usually a connector, and the gains above it cannot be trusted. Give it only run a and it refuses to answer, because one cabling can never separate a DAC from an ADC.<FieldNote>The swap test works on anything with two of something: cables, attenuators, power supplies, people. Exchange one pair, and ask whether the problem moved with it. It costs two minutes and it has no opinions.</FieldNote>
+
+<GutCheck
+  id="s7-gut-middle-low"
+  title="A little low"
+  call="check"
+  callWhy={{
+    believe: "2.6 dB is more than parts of one kind should differ. It is not proof of a fault, but you should not build on it yet.",
+    wrong: "It is not one of the clear signatures. It is too small for an open lead and too large for normal spread. Find out before you decide.",
+  }}
+  reasons={[
+    "2.6 dB is outside the normal spread, and a loose connector or a different path would explain it",
+    {text: "One lead of the pair is open", why: "That gives about 6 dB. 2.6 dB needs a different explanation."},
+    {text: "ADC 226 needs a gain correction of 2.6 dB", why: "You would be calibrating a fault into your data. Find the cause first. Corrections are for what is left."},
+  ]}
+  reason={0}
+  tell="In between is where the work is. Reseat the two leads and repeat. If the number changes, it was the connector. If it does not, swap with a good channel and see what it follows. Only then write it down."
+>
+
+```text
+  ADC 224 ch 0   -10.9 dBFS
+  ADC 225 ch 0   -10.5 dBFS
+  ADC 226 ch 0   -13.5 dBFS
+  ADC 227 ch 0   -10.8 dBFS
+```
+
+An example, not a measurement. Same DAC, same frequency, leads moved from tile to tile.
+
+</GutCheck>
+
+## All eight, or all sixteen
+
+PYNQ's base overlay cannot reach the other converters: it has four of the ZCU208's eight ADCs, and four of the ZCU216's sixteen. On a ZCU216 it also runs at other rates, so `--board` stops there with a message. To cover every channel of either board, use the evaluation tool and let the lab judge the levels:
+
+1. Boot the tool. Choose the **XM650** at 4700 MHz (module 3, no cables to move) or the **XM655** with one balun circuit that you move from channel to channel.
+2. For each ADC, acquire once and read **FundA** and **SNR**.
+3. Type them into `levels-zcu208.csv` or `levels-zcu216.csv` in the lab's folder. Put the same word in the `path` column for channels that used the same kind of path, such as `low` or `xm650`. The lab compares levels only inside one path.
+4. Run the judge, on any computer:
+
+```bash
+python3 all_channels.py --table levels-zcu216.csv
+```
+
+```text
+levels from levels-zcu216.csv: 16 channels
+  ...
+  ADC 226 ch 0   low        -1.51 dBFS  SNR  51.8 dB   normal
+  ADC 226 ch 1   low        -7.97 dBFS  SNR  52.4 dB   wrong  -6.1 dB: about half the voltage, so one lead of the pair is probably open
+  ADC 226 ch 2   low        -1.85 dBFS  SNR  52.6 dB   normal
+  ...
+  spread of the channels that hear the tone: 6.72 dB
+FAIL: look at ADC 226 ch 1
+```
+
+Three lines of a run on sixteen made-up levels. Look at the SNR of the bad channel: it is as good as the rest. The tool's SNR is counted against full scale, so it describes the ADC's noise and says nothing about your cable. A level can be wrong while every quality figure looks right.
+
+With the XM650 each ADC also has its own DAC, so a low level could come from the DAC, the ADC or the path between them, and there are no cables to swap. Treat it as a question, and answer it on the XM655, where you can swap.
+
+## A channel that hears nothing
+
+<GutCheck
+  id="s7-gut-noise-only"
+  title="Dead, or deaf?"
+  call="wrong"
+  callWhy={{
+    believe: "A dead converter would not make a perfectly normal noise floor. This one is working and has nothing to listen to.",
+    check: "The plot already separates the two cases. The floors are the same, so the converter, its clock and its data path are all running.",
+  }}
+  reasons={[
+    "Its noise floor matches the healthy channel's, so the ADC is running and only the signal is missing",
+    {text: "Its floor is lower because it has no signal", why: "The floors are the same to a fraction of a decibel. Look again away from the tone."},
+    {text: "The FFT length is wrong for that channel", why: "Both channels use the same code and the same length, and the healthy one is fine."},
+  ]}
+  reason={0}
+  tell="Compare the floors, not the peaks. Same floor: the chip is fine, so follow the cable. Much lower floor or exact zeros: the chip or its logic is not running, so look at the tile."
+>
+
+<Plot data={noiseOnly} alt="Two spectra on one plot: one with a strong line at 1000 MHz, one without it, both with the same noise floor near minus 95 dBFS" caption="Simulated: a cabled channel and one that hears nothing. Each point is the largest of eight bins." />
+
+The note says: "ADC 226 is dead. It sees no tone, while ADC 225 next to it is fine."
+
+</GutCheck>
+
+A silent channel on a real board often shows a faint line at exactly the right frequency. That is the neighbour's signal leaking across, and DS926 puts it about 75 dB down. With a tone at −11 dBFS next door, a leak at −86 dBFS stands about 13 dB above the median bin, which looks like a real, weak tone. It is not your signal arriving weakly, which is why the lab asks for 30 dB and not for "a peak".<FieldNote>Leakage has its own fingerprint: right frequency, 70 to 80 dB low, and it disappears when you turn off the neighbour. A connector that is barely touching can look similar, so turn the neighbour off before you decide which one you have.</FieldNote>
+
+<Quiz
+  id="s7-read-the-list"
+  title="Name that fault"
+  questions={[
+    {
+      prompt: "Channels read −10.8, −10.5, −16.9 and −10.9 dBFS. You swap the cables of the second and third channels. Now they read −10.8, −16.7, −10.6 and −10.9. Where is the fault?",
+      choices: [
+        "In the third channel's original cable or what is upstream of it",
+        {text: "In the third ADC channel", why: "With a different cable the third ADC reads −10.6, which is healthy. The low level moved away from it."},
+        {text: "In the second ADC channel", why: "It read −10.5 before the swap. It is low now because it has the bad cable."},
+      ],
+      answer: 0,
+      explain: "The 6 dB followed the cable. An open P or N lead in that cable explains the size as well.",
+    },
+    {
+      prompt: "All sixteen levels are between −1.4 and −2.5 dBFS, and every one is different. What do you do?",
+      choices: [
+        "Save them with the date, the cables used and the temperature, and carry on",
+        {text: "Adjust each channel's gain so that they are all equal", why: "You would calibrate this morning's connectors into your data. Gain correction belongs in the course on coherence, after the cabling is fixed in place."},
+        {text: "Repeat until they agree to 0.1 dB", why: "They will not. A spread of about 1 dB is normal for this hardware."},
+      ],
+      answer: 0,
+      explain: "A 1.1 dB spread is healthy. Its value is as a baseline: in six months, a channel that has moved by 2 dB will be obvious because you wrote this down.",
+    },
+  ]}
+/>
+
+## Make it fail on purpose
+
+Power off, unscrew the **N lead** of one channel, cap both ends, and run the test again. You should see that channel drop by something near 6 dB, and the lab should name it. Then put it back, and see the level return to within about a tenth of a decibel. Now you have seen what one loose lead does on your own board, and you know how well your connectors repeat.
+
+<Ask id="s7-ask-low-channel" />
+
+## Check your work
+
+- [ ] You have a level for every ADC you can reach, and the spread is under 1.5 dB or you can explain it.
+- [ ] You have swapped one pair of cables and seen what moved.
+- [ ] You have disconnected one lead and seen about 6 dB.
+- [ ] The levels are saved with the date, the cables, the frequency and the board's temperature.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `noise only: the ADC works, but the tone does not reach it` | No cable on that channel, or you did not limit the test to the tiles you cabled | Use `--tiles` with the ones you connected |
+| `channels agree to 0.00… dB: you are probably reading one channel several times` | The loop or the table repeats one channel | Unplug one channel, and see which lines change |
+| `error: no shared DAC connects ...` | The runs never put one DAC into both ADCs | Do the swap, run b in the table |
+| The fit is worse than 0.2 dB | A connector moved between runs | Tighten, and repeat all the runs in one sitting |
+| A level above −4 dBFS | The ADC may be clipping, which these checks do not test for | Run the [S4 smoke test](../s4-pynq-bringup/08-smoke-test.mdx), whose half-gain step does |
+
+## What to remember
+
+- Same source, same path, same frequency. Change one thing at a time.
+- Different by tenths is healthy. Near 6 dB is one open lead. Near 15 dB is an ADC still protecting itself from an overload. Identical is a bug in your script.
+- Noise only means follow the cable. Zeros mean look at the tile.
+- Swap two things, and ask whether the fault moved.
+- Write the levels down. A baseline is the difference between "it looks low" and "it has dropped 2 dB".
+
+You have finished the bring-up. [201 Multi-tile sync](../c201-multi-tile-sync/index.md) is where the channels you just compared in level learn to agree in time.
+
+<details>
+<summary>The lab: <code>labs/all-channels/all_channels.py</code></summary>
+
+<CodeBlock language="python" title="labs/all-channels/all_channels.py">{lab}</CodeBlock>
+
+</details>
+
+:::note[First board runs]
+The analysis is tested in CI, but the board steps have not yet been run on hardware by the course team. If you run them on a real ZCU208 or ZCU216, please [open an issue](https://github.com/Apexia-Engineering/rfsoc-university/issues/new) with your board, the image, the cabling and the full report, whether it passed or not.
+:::
+
+<Sources
+  from={{}}
+  note={<>The ZCU208 base overlay, its notebooks (configurations one and two) and its <code>rfsystem</code> driver in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>. AMD <a href="https://docs.amd.com/v/u/en-US/ug1410-zcu208-eval-bd">UG1410 v1.0</a> and <a href="https://docs.amd.com/r/en-US/ug1390-zcu216-eval-bd">UG1390</a> (pads, balun loss). AMD <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a> (noise, crosstalk, the 15 dB of automatic attenuation, and the note that full scale varies). AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269</a> (that the attenuation stays until the alarm is cleared). AMD <a href="https://docs.amd.com/r/en-US/ug1309-rf-data-converter-interface">UG1309</a> (FundA and SNR definitions). The level scatter is derived on this page and checked by the lab's tests.</>}
+/>

@@ -1,0 +1,404 @@
+---
+title: "Front ends: protect, select, amplify"
+sidebar_label: "1. Front ends"
+sidebar_position: 1
+description: Read the S-parameters of a real part, put a limiter, an amplifier, a filter and an attenuator in the right order, and design a chain whose RF-ADC survives a +30 dBm accident.
+weight: core
+matters: The parts in front of the converter decide how weak a signal you can hear and whether the board survives the lab. A converter input has no spare, and the chip it sits in costs more than the rest of the bench.
+engineer_review: pending
+rfsoc_book:
+  chapters: [10]
+  note: Example receiver architectures built around the RF data converters. This page adds the analog parts in front and what each does in an overload.
+image: /img/social/c250.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import checks from '!!raw-loader!./labs/s-params/work/checks.py';
+import chainSrc from '!!raw-loader!./labs/front-end/work/chain.py';
+import bandpass from './figures/bandpass.json';
+import overload from './figures/overload.json';
+
+By the end of this module you can judge a passive part from its S-parameters, explain why a front end has its parts in the order it has, and design one whose RF-ADC and amplifiers both survive someone connecting a 1 W transmitter to the antenna port. The last one is harder than it sounds. In the obvious design the amplifier that you carefully protected is what destroys the converter.
+
+**You need:** noise figure and gain staging from [F5](../f5-rf-sampling/index.md), Python 3 with NumPy, and the labs in `labs/s-params` and `labs/front-end`. No board and no RF parts.
+
+## What the converter asks for
+
+Two numbers from DS926, AMD's data sheet, frame every front end for a Gen 3 RF-ADC:
+
+- **+1 dBm** fills it, with its built-in attenuator, the <Term>DSA</Term>, at 0 dB. That is 1 V peak to peak between the two pins, in 100 Ω.
+- **+14.6 dBm** is the most it may ever see, and only with 15 dB or more in the DSA.
+
+The second number is worth taking apart, because it tells you what actually breaks. The same data sheet says each input pin must stay between −0.5 and +2.1 V. The pins rest at 0.7 V. So a pin may swing down by 1.2 V and no further. Two pins moving in opposite directions by 1.2 V make 4.8 V peak to peak between them, and in 100 Ω that is
+
+$$
+\frac{(2.4\ \text{V})^2}{2 \times 100\ \Omega} = 28.8\ \text{mW} = +14.6\ \text{dBm}
+$$
+
+So the limit is a voltage on a pin. The data sheet makes no exception for short overloads, and no setting raises it.
+
+<NumericAnswer
+  id="c250-pin-swing"
+  title="What +20 dBm does to a pin"
+  prompt="A +20 dBm sine reaches the RF-ADC's 100 Ω differential input. By how many volts does each pin swing above and below its resting voltage?"
+  answer={2.236}
+  tolerance={0.02}
+  unit="V"
+  traps={[
+    {value: 4.47, why: "That is the peak between the two pins. Each pin carries half of it."},
+    {value: 1.581, why: "That uses 50 Ω, or the RMS value. Use V² / (2 × 100) for the peak between the pins, then take half."},
+  ]}
+  explain="0.1 W = V² / 200, so V = 4.47 V peak between the pins and 2.24 V on each. Resting at 0.7 V, a pin would go down to −1.5 V. The limit is −0.5 V."
+/>
+
+Three more facts from AMD's documents shape the design:
+
+- **The chip helps, a little.** When the signal is too large for the converter core, a detector sets 15 dB of attenuation by itself and raises a flag that stays up until you clear it. With those 15 dB in place, the condition for +14.6 dBm is met even if you had set the DSA to 0 dB. But it attenuates behind the pins, so it cannot save the pins.
+- **Supplies first.** The limits hold only while both ADC supplies are on. With the board off, no input level is allowed at all. [Module 4](./04-custom-carrier.mdx) turns this into a power-up order.
+- **The converter is deaf.** Its own noise, −154 dBFS/Hz, is −153 dBm/Hz at the input. Thermal noise is −174 dBm/Hz. The RF-ADC is an input stage with a <Term>noise figure</Term> of 21 dB.
+
+So the job has two sides that pull against each other. Weak signals need gain in front. Strong ones make every decibel of that gain a danger.
+
+## Judge a part: S-parameters
+
+You choose RF parts by their <Term>S-parameters</Term>. Send a wave into port 1 of a two-port part and compare what comes out of each port with what you sent:
+
+- **S21** is what goes through. Its size in decibels is the gain. For a passive part we turn the sign around and call it <Term>insertion loss</Term>.
+- **S11** is what comes back. Turned around in the same way it is <Term>return loss</Term>: 20 dB means the echo is 20 dB below what you sent. **Bigger is better.** The same reflection is often given as <Term>VSWR</Term>.
+
+With $|\Gamma|$ for the size of S11:
+
+$$
+\text{return loss} = -20 \log_{10} |\Gamma| \qquad \text{VSWR} = \frac{1 + |\Gamma|}{1 - |\Gamma|}
+$$
+
+| Return loss | VSWR | Power that comes back | Loss from the mismatch alone |
+| --- | --- | --- | --- |
+| 6 dB | 3.0:1 | 25% | 1.26 dB |
+| 10 dB | 1.9:1 | 10% | 0.46 dB |
+| 14 dB | 1.5:1 | 4% | 0.18 dB |
+| 20 dB | 1.22:1 | 1% | 0.04 dB |
+| 30 dB | 1.07:1 | 0.1% | 0.004 dB |
+
+Learn two rows, 10 dB and 20 dB, and you can place the others.
+
+<Limits id="c250-return-loss" />
+
+<GutCheck
+  id="c250-gut-vswr-row"
+  title="Two columns that should agree"
+  ask="A summary sheet (an example) compares three frequencies for one filter. Do you copy it into your design review?"
+  call="wrong"
+  callWhy={{believe: "Return loss and VSWR are one measurement with two names. Turn each row's return loss into a VSWR.", check: "You can check it here and now with the table above. No instrument is needed."}}
+  reasons={[
+    "In the last row the two columns describe different reflections: 12 dB is 1.67:1, and 1.25:1 is 19 dB",
+    {text: "Return loss should be negative", why: "Some people write it that way. The sign is a habit and does not make the numbers wrong."},
+    {text: "A filter cannot be this well matched at 1 GHz", why: "21 dB is ordinary for a good filter in its passband."},
+  ]}
+  reason={0}
+  tell="The return loss gets worse down the table and the VSWR suddenly gets better. They cannot part ways. Any time two columns carry the same information, test one row against the other: it takes ten seconds and it catches typing errors, mixed-up files and unit mistakes."
+>
+
+| Frequency | Return loss | VSWR |
+| --- | --- | --- |
+| 1 GHz | 21 dB | 1.20:1 |
+| 3 GHz | 16 dB | 1.38:1 |
+| 5 GHz | 12 dB | 1.25:1 |
+
+</GutCheck>
+
+### Two echoes make a ripple
+
+One 10 dB return loss costs half a decibel and nobody minds. Two of them, facing each other along a cable, do something worse. Part of the wave bounces between them and arrives late. At some frequencies it adds to the direct wave and at others it takes away, so the response ripples:
+
+$$
+\text{ripple, peak to peak} = 20 \log_{10} \frac{1 + |\Gamma_1 \Gamma_2|}{1 - |\Gamma_1 \Gamma_2|}
+$$
+
+<NumericAnswer
+  id="c250-ripple"
+  title="A filter in front of an RF-ADC"
+  prompt="DS926 gives the RF-ADC a return loss of 12 dB up to 4 GHz. The balun in front of it shows 9 dB. How much peak-to-peak ripple can the cable between them cause, in dB?"
+  answer={1.55}
+  tolerance={0.03}
+  unit="dB"
+  traps={[
+    {value: 0.78, why: "That is the swing to one side of the average. Peak to peak is twice that."},
+    {value: 0.14, why: "That multiplies powers. Reflections are voltages: 10^(−21/20) = 0.089."},
+  ]}
+  hint="The return losses add in dB: 21 dB together. Turn that into a voltage ratio with 20, not 10."
+  explain="|Γ₁Γ₂| = 10^(−21/20) = 0.0891. 20 log10(1.0891 / 0.9109) = 1.55 dB. A 3 dB pad between them weakens the echo by 6 dB, because the echo crosses it twice, and the ripple halves to 0.78 dB."
+/>
+
+That is the quiet reason why RF engineers put small attenuators between parts that both look fine on their own.<FieldNote>Ripple also tells you where the echo is. The peaks repeat every c / (2 × length × √ε). Peaks 300 MHz apart on a coax cable with ε of 2 mean about 35 cm between the two mismatches. Measure the spacing before you start swapping parts, and you know which cable to look at.</FieldNote>
+
+### The file, and what cannot be true
+
+Manufacturers publish S-parameters as <Term>Touchstone</Term> files, such as `filter.s2p`. It is plain text: an option line with the units, then one line per frequency. `labs/touchstone.py` reads them in under 100 lines. Two traps are worth knowing even if you never write a reader: a two-port file lists S11, **S21**, S12, S22 in that order, and a file may hold real and imaginary parts, magnitude and angle, or decibels and angle.
+
+In `labs/s-params/work/checks.py` you write five questions to ask any file. The fifth is the one most people never ask: **could this part exist?** A passive part cannot give out more power than it takes in, whichever ports you drive. In matrix terms, the largest singular value of S cannot exceed 1.
+
+```bash
+cd courses/c250-rf-hardware/labs/s-params
+make test
+python3 work/checks.py data/bandpass.s2p 3750
+```
+
+```text
+bandpass.s2p at 3750 MHz, 201 points from 1000 to 6000 MHz
+  insertion loss     0.73 dB   (the other way 0.73 dB)
+  return loss        27.1 dB   VSWR 1.09:1
+  most power out for 1 W in, anywhere in the file: 0.990 W
+```
+
+The files are synthetic. They come from circuit equations, not from an instrument, and each has something in it for you to find. This is the filter:
+
+<Plot data={bandpass} alt="Transmission and reflection of a band-pass filter: 0.7 dB of loss from 3300 to 4200 MHz and steep skirts to minus 60 dB; the reflection is below minus 17 dB in the passband and close to 0 dB everywhere else" caption="Synthetic data from labs/s-params. Where the filter does not pass a signal, it sends it back." />
+
+<GutCheck
+  id="c250-gut-stopband"
+  title="A filter with a VSWR of 164"
+  ask="You check the same filter at 2500 MHz. Is the file good?"
+  call="believe"
+  callWhy={{wrong: "Ask where the 2500 MHz power should go. It does not come out of port 2, and the filter does not get hot.", check: "One look at the plot answers it. The reflection is near 0 dB wherever the filter does not pass."}}
+  reasons={[
+    "A filter made of inductors and capacitors rejects by reflecting, so outside its band almost everything comes back",
+    {text: "The analyzer was not calibrated at 2500 MHz", why: "Then the passband next to it would look odd too. It does not."},
+    {text: "The loss differs by 2 dB between the two directions, so the file is noisy everywhere", why: "At 60 dB down, a little noise moves the number by a few decibels. In the passband the two directions agree to 0.01 dB."},
+  ]}
+  reason={0}
+  tell="Return loss is only a promise inside the passband. Outside it, a reactive filter is meant to look like a short or an open. The consequence is what matters: whatever stands in front of the filter, such as an LNA, sees a terrible load at those frequencies, and some amplifiers oscillate into it. A small pad or an absorptive filter cures that."
+>
+
+```text
+bandpass.s2p at 2500 MHz, 201 points from 1000 to 6000 MHz
+  insertion loss    60.33 dB   (the other way 58.09 dB)
+  return loss         0.1 dB   VSWR 164.41:1
+  most power out for 1 W in, anywhere in the file: 0.990 W
+```
+
+</GutCheck>
+
+<GutCheck
+  id="c250-gut-negative-loss"
+  title="An adapter with very low loss"
+  ask="Someone measures a 20 mm SMA adapter and is pleased with it. Do you order a box of them?"
+  call="wrong"
+  callWhy={{believe: "Read the sign. What does a loss of −0.16 dB do to a signal?", check: "There is something to check, and it is not the adapter. The number itself is already impossible for a piece of metal."}}
+  reasons={[
+    "A negative insertion loss is gain, and an adapter has no power supply. The analyzer drifted after it was calibrated",
+    {text: "0.16 dB is too small to measure", why: "A good analyzer resolves hundredths of a decibel. Small is not the problem. The sign is."},
+    {text: "The return loss is too good for an adapter", why: "31 dB at 3 GHz is good and quite possible."},
+  ]}
+  reason={0}
+  tell="Passive parts lose. When a loss comes out below zero, the error bar is at least as big as the number, and every other reading from that session has the same error in it. Connect the calibration's own through standard again: it should read 0.00 dB. If it reads +0.25, calibrate again and repeat the whole set, not only the one you dislike."
+>
+
+```text
+adapter.s2p at 3000 MHz, 201 points from 1000 to 6000 MHz
+  insertion loss    -0.16 dB   (the other way -0.16 dB)
+  return loss        30.9 dB   VSWR 1.06:1
+  most power out for 1 W in, anywhere in the file: 1.048 W   NOT PASSIVE
+```
+
+</GutCheck>
+
+<Limits id="c250-passive-loss" />
+
+## The order, and the reason for it
+
+Every receive chain is an arrangement of five things: a **limiter**, an <Term>LNA</Term>, a **filter**, an **attenuator** and the **balun** that feeds the converter. Here is a good order for a receiver that must survive other people:
+
+```mermaid
+flowchart LR
+  A["Antenna port"] --> L1["Limiter: caps the level"]
+  L1 --> N["LNA: gain, early"]
+  N --> F["Band filter: the anti-alias filter"]
+  F --> L2["Limiter or pad: caps the LNA"]
+  L2 --> B["Balun"]
+  B --> C["RF-ADC"]
+```
+
+- **The LNA goes early** because noise adds up at the front. A loss $L$ before the first amplifier raises the noise figure of everything behind it by exactly $L$. The same loss behind enough gain costs almost nothing. How much gain is enough depends on what follows, and a converter with a noise figure of 21 dB asks for a lot.
+- **The limiter goes before the LNA** because the LNA's input is the most delicate thing after the converter. It costs 0.4 dB of noise figure, and that is the price of insurance.
+- **The filter** keeps other Nyquist zones and strong out-of-band signals away from the converter. Put it in front of the LNA if a strong neighbour would overload the LNA. Put it behind if you need the noise figure. Many receivers do both, with a loose filter first and a sharp one second.
+- **Something must stand between the last amplifier and the converter.** This is the part that gets forgotten, and the rest of this module is about it.
+
+<GutCheck
+  id="c250-gut-nf-below-pad"
+  title="Quieter than its own attenuator"
+  ask="A test note for an input stage (an example, not a real measurement): a fixed 6 dB attenuator, then an LNA with 15 dB of gain and 1.7 dB of noise figure. Do you accept it?"
+  call="wrong"
+  callWhy={{believe: "Put the 6 dB in front of the LNA into the noise figure. What is the least it can be?", check: "No second measurement is needed. The noise figure cannot be lower than the loss in front of the first amplifier."}}
+  reasons={[
+    "Nothing behind a 6 dB loss can have a noise figure below 6 dB, and the gain should be 9 dB, not 15. The attenuator is not in the path",
+    {text: "The attenuator lowers the noise, so this is a good result", why: "It lowers the signal by 6 dB, and the noise of its own resistors takes the place of the noise it removed. The ratio gets worse by 6 dB."},
+    {text: "1.8 dB is too high for a 1.7 dB amplifier", why: "0.1 dB is well inside what noise figure measurements repeat to."},
+  ]}
+  reason={0}
+  tell="Two numbers point the same way. The gain is 6 dB too high and the noise figure is at least 6 dB too low, so the analyzer saw the bare LNA. Expect 9 dB of gain and 7.7 dB of noise figure. Always read gain and noise figure together: a wrong setup nearly always shows in the gain first."
+>
+
+```text
+input stage, 3500 MHz
+  gain           15.1 dB
+  noise figure    1.8 dB
+```
+
+</GutCheck>
+
+<Quiz
+  id="c250-order"
+  title="Move one part"
+  questions={[
+    {
+      prompt: "A monitoring receiver sits 200 m from an FM broadcast transmitter and listens at 3.5 GHz. Its LNA amplifies from 10 MHz to 10 GHz and compresses whenever the station is on the air. What do you change first?",
+      choices: [
+        {text: "Add a 10 dB attenuator at the antenna", why: "It helps the LNA by 10 dB and costs 10 dB of noise figure at 3.5 GHz. The problem is at 100 MHz, so solve it there."},
+        "Put a high-pass or band filter in front of the LNA, and accept its loss",
+        {text: "Put a better filter between the LNA and the converter", why: "By then the LNA has already compressed. A filter behind it cannot repair that."},
+        {text: "Set the DSA to 10 dB", why: "The DSA is behind everything. It changes nothing for the LNA."},
+      ],
+      answer: 1,
+      explain: "A filter protects only what comes after it. The strong signal is far from the wanted one, so a simple filter with a few tenths of a decibel of loss removes it.",
+    },
+  ]}
+/>
+
+## What a limiter really does
+
+A <Term>limiter</Term> is one or two diodes across the line. Small signals do not turn them on. Large ones do, and the diodes turn into a near short circuit that reflects most of the power.
+
+Skyworks' SKY16603-632LF is a typical one for 0.6 to 6 GHz. Its data sheet says: 0.3 dB of loss, 1 dB compression at +8 dBm, up to +35 dBm of input, and "flat leakage power 9 dBm". It is easy to read that last entry as a promise. Read the condition beside it: **with +10 dBm going in.**
+
+<GutCheck
+  id="c250-gut-flat-leakage"
+  title="The limiter holds it to 9 dBm"
+  ask="A design review slide (an example) for an antenna port that may see +30 dBm. Do you sign it?"
+  call="wrong"
+  callWhy={{believe: "Look for the condition next to the 9 dBm in the data sheet. What level was going in?", check: "The right instinct. The plot of loss against input power on the next page of the data sheet settles it: about 13 dB at +30 dBm."}}
+  reasons={[
+    "The 9 dBm was specified at +10 dBm in. At +30 dBm the same part has about 13 dB of loss, so +17 dBm comes out",
+    {text: "A limiter cannot take +30 dBm", why: "This one is rated for 3.1 W, +34.9 dBm, without interruption."},
+    {text: "The LNA's limit should be compared with its output, not its input", why: "Absolute maximum RF input is the right number to compare with. It is the level arriving there that is wrong."},
+  ]}
+  reason={0}
+  tell="A limiter is not a ceiling. Its output keeps creeping up as the input grows. The one-line entry in the table is the output at one input level, and it is hardly ever yours. Find the curve, read it at your worst case, and keep 3 dB in hand because the curve shows a typical part."
+>
+
+```text
+Worst case at the antenna port        +30 dBm
+Limiter SKY16603, flat leakage         +9 dBm
+LNA HMC8411, maximum RF input         +20 dBm
+Margin                                 11 dB     OK
+```
+
+</GutCheck>
+
+The real margin at the LNA is 3 dB, not 11. This is what the curve looks like, with the LNA's output on top:
+
+<Plot data={overload} alt="Output level against input level up to plus 35 dBm. After the limiter the output bends at plus 8 dBm and creeps up to plus 17 dBm at plus 30. After the LNA the level sits flat at plus 21 dBm for any input above about plus 8 dBm, above the RF-ADC's maximum of plus 14.6 dBm" caption="Limiter loss read from Skyworks' figure 5 by eye, good to about half a decibel. The LNA is modelled from its +20 dBm compression point and +21 dBm saturated output." />
+
+Look at the upper curve. From about **+8 dBm** at the antenna port, the LNA puts out more than +20 dBm. Take off 2 dB for a filter and a balun, and the RF-ADC still gets about 4 dB more than it may ever see. The LNA does not need a 1 W accident to become dangerous. A few milliwatts will do.<FieldNote>Two more lines on a limiter's data sheet deserve a look. Diodes need nanoseconds to turn on, and until then the full pulse goes through: that is spike leakage. And the same diodes make intermodulation in normal use. A limiter with a low threshold protects better and distorts sooner. Choose the highest threshold that still saves the part behind it.</FieldNote>
+
+## The budget: six designs
+
+`labs/front-end/work/chain.py` leaves four functions to you: the noise figure of a chain, the level at every input, the margin to every part's maximum, and the antenna level that fills the converter. The parts and their limits are in `parts.py`, each with its data sheet. Then it compares six designs at +30 dBm:
+
+```bash
+cd courses/c250-rf-hardware/labs/front-end
+make test
+python3 work/chain.py
+```
+
+```text
+design                         NF  full scale  LNA sees  ADC sees  worst margin
+A, no protection            8.9 dB   -12.0 dBm  +30.0     +19.0      -10.0 dB  DAMAGE: LNA
+B, limiter in front         9.3 dB   -11.6 dBm  +16.9     +19.0       -4.4 dB  DAMAGE: RF-ADC
+C, limiter and a pad       14.6 dB    -5.6 dBm  +16.9     +13.0       +1.6 dB  thin
+D, limiter at both ends     9.6 dB   -11.2 dBm  +16.9     +11.1       +3.1 dB  ok
+E, two LNAs                 2.8 dB   -26.2 dBm  +20.2     +11.7       -0.2 dB  DAMAGE: LNA
+F, two LNAs, 3 dB between   3.4 dB   -23.2 dBm  +17.2     +11.7       +2.8 dB  thin
+```
+
+Each row teaches something:
+
+- **B is the trap.** The limiter saves the LNA, and the LNA destroys the converter.
+- **C fixes it with a 6 dB pad** behind the LNA and pays more than 5 dB of noise figure, because the RF-ADC's own 21 dB now sits behind even less gain.
+- **D fixes it with a second limiter.** In normal use it is 0.4 dB of loss. In an accident it takes off 8 dB. It costs 0.3 dB of noise figure.
+- **E has a good noise figure and a new victim.** The first LNA, saturated, drives the second one 0.2 dB past its maximum. Nobody looks for that, because in normal use the level there is tiny.
+- **F puts a 3 dB pad between them.** It is the one you would build for a weak-signal receiver, after a look at how to find another decibel of margin.
+
+No design wins. D takes signals up to −11 dBm and hears noise 9.6 dB above thermal. F hears 6 dB better and is full 12 dB sooner. You cannot have both with fixed gain, which is why real receivers switch an LNA or an attenuator in and out.
+
+<NumericAnswer
+  id="c250-filter-first"
+  title="Filter first?"
+  prompt="In design D you move the 0.8 dB filter from behind the LNA to just in front of it. The noise figure was 9.63 dB. What is it now, in dB?"
+  answer={9.77}
+  tolerance={0.04}
+  unit="dB"
+  traps={[
+    {value: 10.43, why: "That adds 0.8 dB to the total. But those 0.8 dB were already in the chain, in front of the converter. Only the LNA's own noise has moved behind them."},
+    {value: 9.63, why: "Close, but the LNA's noise now counts 0.8 dB more. Run it through Friis."},
+  ]}
+  hint="Change the order of the list in parts.py and run it, or write Friis out for five stages."
+  explain="9.77 dB, a cost of 0.15 dB. The converter's noise dominates this chain and it still has the same total gain in front of it. With a second LNA behind it (design F) the same move costs 0.6 dB. But Friis leaves one thing out. The LNA amplifies noise at every frequency, and with no filter behind it that noise folds in from the other Nyquist zones. In this chain it costs about 1 dB more. So filter loosely in front to protect, and keep a filter behind the LNA."
+/>
+
+<NumericAnswer
+  id="c250-pad-for-margin"
+  title="Size the pad"
+  prompt="In design C you want the RF-ADC to stay 3 dB below its +14.6 dBm maximum whatever arrives. The LNA saturates at +21 dBm, the filter loses 0.8 dB and the balun 1.2 dB. How big must the pad be, in dB?"
+  answer={7.4}
+  tolerance={0.1}
+  unit="dB"
+  traps={[
+    {value: 4.4, why: "That puts the converter exactly at its maximum. The question asks for 3 dB less."},
+    {value: 9.4, why: "The filter and the balun already lose 2 dB between the LNA and the converter. Count them."},
+    {value: 6.4, why: "The LNA's compression point is +20 dBm, but driven hard it gives its saturated power, +21 dBm."},
+  ]}
+  explain="21 − 0.8 − 1.2 − pad = 14.6 − 3, so the pad is 7.4 dB. Use 8 dB. The input level did not enter: once the LNA saturates, the accident's size no longer matters to the converter."
+/>
+
+<Limits id="c250-overload-margin" />
+
+<Ask id="c250-ask-protect" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/s-params` and `labs/front-end`.
+- [ ] You can turn 10, 14 and 20 dB of return loss into a VSWR without a calculator.
+- [ ] You found the file in `labs/s-params/data` that makes power and is right to do so.
+- [ ] For a chain you know, you can name the level at the converter when the last amplifier saturates.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `max_gain` of a lossless line is slightly above 1 | Rounding in the file, or in the last digit of the calculation | Allow a small tolerance, such as 0.001, before you call a part active |
+| S21 and S12 look swapped for an amplifier | A two-port file lists S21 before S12 | Use `labs/touchstone.py`, which puts them in the right place |
+| The LNA's output in your table grows past +21 dBm | You added gains instead of calling `s.out(level)` | In an overload nothing is linear. Walk the level through stage by stage |
+| Noise figure comes out near 20 dB for every design | Gains were added in decibels inside Friis' formula | Turn each noise figure and gain into a ratio first |
+
+<details>
+<summary>The starters: <code>labs/s-params/work/checks.py</code> and <code>labs/front-end/work/chain.py</code></summary>
+
+<CodeBlock language="python" title="labs/s-params/work/checks.py">{checks}</CodeBlock>
+
+<CodeBlock language="python" title="labs/front-end/work/chain.py">{chainSrc}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- The RF-ADC's +14.6 dBm limit is 1.2 V of swing on a pin. No setting raises it, and the data sheet makes no exception for short pulses.
+- Return loss 10 dB is a VSWR of 1.9, and 20 dB is 1.22. If two columns disagree, one is wrong.
+- A passive part with gain is a calibration problem. A noise figure below the loss in front is a setup problem.
+- A limiter's output creeps up with its input. Read the curve at your worst case, not the one-line entry.
+- The last amplifier's saturated output, less the losses behind it, must be safe for the converter. Check every amplifier's input in the same way.
+
+<Sources
+  from={{}}
+  note={<>AMD DS926 (<a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">RF-ADC electrical characteristics and absolute maximum ratings for ZU4xDR</a>). AMD PG269 (<a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">over-voltage protection, Gen 3</a>). Skyworks <a href="https://www.skyworksinc.com/-/media/SkyWorks/Documents/Products/2901-3000/SKY16603-632LF_205442I.pdf">SKY16603-632LF data sheet, 205442I</a> (tables 2 and 3, figure 5). Analog Devices HMC8411LP2FE data sheet, Rev. D, in ADI's <a href="https://www.analog.com/media/en/knowledge-bundles/hmc8411lp2fe.md">text version</a>. MACOM <a href="https://cdn.macom.com/datasheets/MABA-011118.pdf">MABA-011118, Rev. V5</a>. The parts are examples with published data, not recommendations. The reflection, ripple and pin-voltage relations are derived on the page.</>}
+/>

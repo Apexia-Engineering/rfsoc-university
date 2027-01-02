@@ -1,0 +1,438 @@
+---
+title: "Combinational logic: operators, choices, and the latch you did not ask for"
+sidebar_label: "3. Combinational logic"
+sidebar_position: 3
+description: Write logic with assign and always_comb, estimate its LUTs before synthesis does, understand what a latch warning is telling you, and spot logic that simulates differently from the hardware.
+tools: [iverilog, verilator, cocotb, yosys]
+weight: core
+matters: A latch warning is the most common serious message in HDL work, and knowing what logic costs is what separates a design that fits from one that does not.
+engineer_review: pending
+image: /img/social/f1.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import barStarter from '!!raw-loader!./labs/comb-logic/rtl/level_bar.sv';
+import leadStarter from '!!raw-loader!./labs/comb-logic/rtl/lead_one8.sv';
+import surprises from '!!raw-loader!./labs/comb-logic/tb/tb_surprises.sv';
+import zoo from '!!raw-loader!./labs/guess-the-cost/rtl/zoo.sv';
+import latchPuzzle from './exercises/latch-vs-ff.wave.json';
+
+By the end of this module you can write any piece of logic that has no memory, say roughly how many LUTs it costs before you synthesize it, explain a latch warning and remove its cause, and recognize logic that behaves one way in a simulator and another way in a chip.
+
+**You need:** [modules 1 and 2](./index.md), and the virtual environment active.
+
+## Operators are hardware
+
+Every operator you write becomes a circuit. These are the ones you will use daily:
+
+| You write | You get | Watch out |
+| --- | --- | --- |
+| `a & b`, `a \| b`, `a ^ b`, `~a` | One gate per bit | On buses they work bit by bit |
+| `a && b`, `a \|\| b`, `!a` | One bit: true or false | A bus counts as true when any bit is 1 |
+| `&a`, `\|a`, `^a` | One bit from the whole bus: all ones, any one, odd number of ones | One operand, not two |
+| `a == b`, `a > b` | One bit | See module 5 before you compare signed numbers |
+| `a + b`, `a - b` | An adder | The result needs one more bit (module 2) |
+| `sel ? a : b` | A <Term>multiplexer</Term> | Both sides are always computed, and `sel` only picks |
+| `a << 3` | Nothing but wires | A shift by a *variable* amount is a pile of multiplexers |
+| `{a, b}`, `{8{s}}` | Nothing but wires: join, and repeat | The result is unsigned |
+
+The first two rows are mixed up more than anything else in the language. With `a = 2'b01` and `b = 2'b10`, `a & b` is `2'b00`, which counts as false. `a && b` asks "is `a` not zero, and is `b` not zero?", and that is true.
+
+The line about `?:` is worth a second look, because it differs from software. In Python, `a - b if sub else a + b` computes one of the two. In hardware there is a subtractor *and* an adder, both working all the time, and a multiplexer behind them that throws one result away.
+
+<Quiz
+  id="f1-bitwise-logical"
+  title="One ampersand or two?"
+  questions={[
+    {
+      prompt: "`flags` is 4 bits wide and holds `4'b0100`. You want to act when no flag is set. Which condition is right?",
+      choices: [
+        "if (!flags)",
+        {text: "if (~flags)", why: "`~` flips each bit, so this is 4'b1011. That is not zero, so it counts as true, although a flag is set."},
+        {text: "if (flags != 4'b1111)", why: "That asks whether at least one flag is clear."},
+        {text: "if (&flags)", why: "`&flags` is true only when all four flags are set, the opposite end of the question."},
+      ],
+      answer: 0,
+      explain: "`!` asks whether the whole value is zero. On a one-bit signal `!` and `~` agree, and that is how the wrong habit forms. It breaks on the day the signal becomes a bus.",
+    },
+  ]}
+/>
+
+## How many LUTs?
+
+A <Term>LUT</Term> in UltraScale+ is a memory of 64 bits with six address lines. It holds the truth table of any function of six inputs, and it does not care how complicated the function looks. Six inputs and one output: one LUT, whether it is an AND or a riddle.
+
+For more than six inputs, LUTs are chained. Each LUT takes in six signals and gives back one, so it reduces the number of loose signals by five. To get from $n$ signals down to one you need at least
+
+$$
+\text{LUTs} \ge \left\lceil \frac{n-1}{5} \right\rceil
+$$
+
+per output bit.
+
+<NumericAnswer
+  id="f1-lut-min"
+  title="Is the bus zero?"
+  prompt="You want one output that is high when a 64-bit bus is all zeros, built from 6-input LUTs and nothing else. What is the smallest number of LUTs that can do it?"
+  answer={13}
+  tolerance={0.01}
+  unit="LUTs"
+  traps={[
+    {value: 11, why: "11 LUTs cover the 64 inputs, and then you have 11 outputs. They still have to be combined into one. (A carry chain could do that part, but here you have only LUTs.)"},
+    {value: 64, why: "One LUT per bit is the rule for adders. Here each LUT swallows six bits at once."},
+    {value: 12, why: "63 / 5 = 12.6. Round up: 12 LUTs leave a few signals over."},
+  ]}
+  explain="(64 - 1) / 5 = 12.6, so 13. They also form a tree at least three LUTs deep, because 6 × 6 = 36 is less than 64. Depth costs time and count costs area."
+/>
+
+That is a floor and not a forecast. Tools also care about speed, and they do not always find the smallest answer: for this very circuit Yosys uses 21 LUTs. So a report below the floor is impossible, and one somewhat above it is normal.
+
+Adders are a special case. Beside the LUTs runs a dedicated **carry chain**, which passes the carry from bit to bit quickly. An adder uses one LUT per bit plus the chain, however wide it is. That gives you a short list of rules that covers most of what you write:
+
+| What | LUTs per bit of result | Why |
+| --- | --- | --- |
+| A choice between 2 or 4 things | 1 | A 4-to-1 multiplexer has 4 data and 2 select inputs: exactly six |
+| Add, subtract, count | 1 | One LUT and one carry bit |
+| Compare two numbers for larger or smaller | About 1/2 to 3/4, for one answer in all | It is an adder that keeps only the carry |
+| Shift by a constant, join, pick bits | 0 | Wires |
+| Shift by a variable amount | A multiplexer per stage, one stage per bit of the amount | Often 2 to 3 per bit |
+| Divide, or take a remainder | Roughly one adder *per bit of the result* | It is long division, unrolled |
+
+<FieldNote>Two small functions that share inputs can sit in one LUT, because each LUT has a second output when five inputs are enough for both. So a placed design can need fewer LUTs than this table says. As a rule of thumb: within a factor of two of your guess is good, and a factor of ten means that the code says something you did not intend.</FieldNote>
+
+Here are twelve small circuits, weighed with Yosys for UltraScale+. Cover the right-hand column and guess first.
+
+| Circuit | LUTs |
+| --- | --- |
+| `sel ? a : b`, 8 bits | 8 |
+| 4-to-1 multiplexer, 8 bits | 8 |
+| `a + b`, 8 bits | 8 |
+| `a + b`, 32 bits | 32 |
+| `a == 868`, 32 bits | 9 |
+| `a > b`, 16 bits | 12 |
+| Multiply by 8 | 0 |
+| `a << n`, 16 bits, any `n` | 41 |
+| `sub ? a - b : a + b`, 8 bits | 18 |
+| The same with one adder | 8 |
+| `a % 10`, 8 bits | 29 |
+| `a / b`, 8 bits | 78 |
+
+Look at the pair near the bottom. Both versions add or subtract. The first asks for two adders and a choice. The second uses the fact that $a - b = a + \overline{b} + 1$: flip `b` when subtracting, feed a 1 into the lowest bit, and one adder does both jobs. Some tools find this by themselves and some do not. When a count is twice your estimate, a second adder that you did not mean to ask for is the first thing to look for.
+
+And look at the last one. A division of two small numbers costs ten times an addition, and its LUTs form one long chain, so it is slow as well. In FPGA work, `/` and `%` by anything other than a power of two are words you say on purpose.
+
+<Limits id="f1-lut-per-bit" />
+
+<GutCheck
+  id="f1-gut-free-multiply"
+  title="A free multiplier"
+  ask="A module multiplies a 16-bit sample by 8. Synthesis says this. In module 2, a count of zero meant that the logic had been thrown away. Is something wrong?"
+  call="believe"
+  callWhy={{
+    check: "Write 5 × 8 in binary: 101 becomes 101000. Which gate did you need for that?",
+    wrong: "Zero is alarming when something has to be computed. Ask what there is to compute here.",
+  }}
+  reasonPrompt="Why does it cost nothing?"
+  reasons={[
+    "Multiplying by 8 moves every bit up three places, and moving bits is only wiring",
+    {text: "The multiplier went into a DSP slice", why: "Then the report would show a DSP slice. It lists everything that was used."},
+    {text: "The output is not connected", why: "A fair suspicion, and it is how module 2's zero came about. Here the output is a port of the module that was synthesized, so it stays."},
+  ]}
+  reason={0}
+  tell="Zero LUTs is right when the operation only moves bits: shifts by a constant, joining, slicing, sign extension, multiplying or dividing an unsigned number by a power of two. That is why hardware people love powers of two, and why gains, averages and FIFO depths so often are. Before you worry about a zero, ask whether a wire could do the job."
+>
+
+```systemverilog
+assign y = {a, 3'b000};     // a * 8
+```
+
+```text
+times_8           0 LUTs, 0 flip-flops
+```
+
+</GutCheck>
+
+## assign and always_comb
+
+For one line, use `assign`. When a choice has several branches, use an `always_comb` block:
+
+```systemverilog
+always_comb begin
+  case (sel)
+    2'd0:    y = a;
+    2'd1:    y = b;
+    2'd2:    y = c;
+    default: y = d;
+  endcase
+end
+```
+
+Inside the block the assignments use `=`, and here the order of the lines *does* matter. Each line may override the ones above it, and the block's final answer is what comes out. This is still one piece of hardware, not a sequence in time. Think of the lines as an explanation that the tool reads from top to bottom before it builds anything.
+
+That gives you a pattern to use every time: **start with a default, then override it.**
+
+```systemverilog
+always_comb begin
+  pos = 3'd0;                      // the default
+  for (int i = 0; i < 8; i++) begin
+    if (x[i]) pos = i[2:0];        // a later line overrides an earlier one
+  end
+end
+```
+
+A `for` loop in hardware is not repeated work. The tool unrolls it into eight copies of its body, all of which exist at once. Here the last copy that applies wins, so `pos` is the position of the *highest* bit that is set.
+
+### Who wins?
+
+An `if / else if` chain has a built-in order: the first true condition wins. That is a **priority** structure, and each step adds logic to the path of the ones below it. A `case` with constant labels compares them all at once, and no label has to wait for another. So use `if / else if` when the order carries meaning, such as "reset beats everything". Use `case` when you select by a code.
+
+For patterns with "don't care" positions there is `casez`, where `?` matches anything:
+
+```systemverilog
+casez (request)
+  4'b1???: grant = 2'd3;      // the top request wins, whatever the others do
+  4'b01??: grant = 2'd2;
+  4'b001?: grant = 2'd1;
+  default: grant = 2'd0;
+endcase
+```
+
+There is also `casex`. Do not use it. It treats an *unknown* bit of the selector as "matches anything" too, so a broken input quietly picks a branch. With `request` at `4'bx100`, `casex` grants 3 as if all were well. `casez` has a smaller version of the same hole: it does this for Z, so a `request` that nobody connected (`4'bzzzz`) also gets grant 3. With `casez`, a missing wire can look like the top request, which is one more reason to lint for unconnected inputs.
+
+## The latch
+
+In module 1, a clocked block that said nothing about `peak` kept the old value, and that was good. Now leave something unsaid in a block that has no clock:
+
+```systemverilog
+always_comb begin
+  if (on) begin
+    bar = {over, lit};
+  end
+end
+```
+
+What is `bar` when `on` is low? The code does not say. The language has a rule for that: a variable that is not assigned keeps its value. To keep a value the hardware needs a memory, and there is no clock to tell it when. What comes out is a <Term>latch</Term>: a memory that is open the whole time `on` is high and closed the rest of the time.
+
+Hardly anybody ever wants one. **A latch warning says: there is at least one combination of inputs for which you never said what the output should be.** It is a question about your specification. It is not a complaint about style.
+
+Each tool asks the question in its own words:
+
+| Tool | What it says about the block above |
+| --- | --- |
+| Icarus, even with `-Wall` | Nothing at all |
+| Verilator | `%Warning-LATCH: ... Latch inferred for signal 'bar' (not all control paths of combinational always assign a value)` |
+| Yosys | `ERROR: Latch inferred for signal ... from always_comb process` |
+| Vivado | Synthesis lists the latches it recognized in its log. Its linter has rule INFER-1, inferred latch |
+
+With the older `always @*`, Yosys builds the latch and only warns. Because `always_comb` states your intention, the tool is allowed to object. That alone is a good reason to use it.
+
+A `case` that forgets a value causes the same latch, and Verilator words it differently: `CASEINCOMPLETE: Case values incompletely covered`. Learn to read that one as a latch warning too. <FieldNote>It is a false alarm only when a default assignment stands above the `case`. Then every input has an answer, and some people write it that way on purpose. Most teams add a `default:` branch anyway, so that the next reader does not have to check.</FieldNote>
+
+Why does it matter so much? Compare the two kinds of memory:
+
+<WaveDraw puzzle={latchPuzzle} />
+
+The latch and the flip-flop end up with the same values, so a latch often looks fine in a waveform. The difference is what happens *inside* a cycle. Logic signals flicker while they settle. A flip-flop ignores that, because it looks only at the edge. A latch is listening the whole time, so a flicker on `on` can store a wrong value. And the tools that check timing are built around clock edges. A latch whose enable comes out of ordinary logic is hard for them to check.
+
+<GutCheck
+  id="f1-gut-latch-pass"
+  title="Sixteen out of sixteen"
+  ask="A level meter drives seven LEDs from a 4-bit level. A test tried all 16 levels, in order, and all were right. Verilator has this to say about the case statement. The author says: 'every input is tested, so the warning does not matter.' What is your call?"
+  call="check"
+  callWhy={{
+    believe: "Every input was tried, but only in one order. Logic without memory does not care about order. Is this logic without memory?",
+    wrong: "Probably, but this evidence does not prove it. A default assignment above the case would make the warning harmless. Look, or try another order.",
+  }}
+  reasonPrompt="What do you check?"
+  reasons={[
+    "Run the same 16 levels in another order, because a block with a latch depends on what came before",
+    {text: "Run the same test again with a longer wait between levels", why: "A latch holds for ever. Waiting longer changes nothing."},
+    {text: "Ask for more bits in the level", why: "The problem is not how many levels there are. It is that some of them have no answer in the code."},
+  ]}
+  reason={0}
+  tell="'Every input was tested' proves a block correct only if the block has no memory, and the warning says that it may have one. In this code levels 8 to 15 are missing from the case. In rising order they come right after level 7, and the latch still holds level 7's answer, which happens to be the right one. In random order the same test fails within a few steps. Trust the warning over the test, and fix it with a default."
+>
+
+```text
+** test_comb_logic.level_by_level   PASS
+%Warning-CASEINCOMPLETE: rtl/level_bar.sv:20:5: Case values incompletely covered (example pattern 0x8)
+```
+
+</GutCheck>
+
+That is the lab's starter, and you will run exactly this. Verilator prints a second warning for the same file, `LATCH` on `bar`, for the other block: the one at the top of this section.
+
+<Limits id="f1-latch-count" />
+
+<Parsons
+  id="f1-default-first"
+  title="No latch, whatever happens"
+  prompt="Write a block that gives `y` the value of `a` when `sel` is 0, `b` when `sel` is 1, and 0 otherwise, with the default at the top. `sel` is 2 bits wide. Two lines do not belong."
+  lines={[
+    "always_comb begin",
+    "  y = 8'd0;",
+    "  case (sel)",
+    "    2'd0: y = a;",
+    "    2'd1: y = b;",
+    "    default: ;",
+    "  endcase",
+    "end",
+  ]}
+  distractors={[
+    {text: "always @(sel) begin", why: "That runs only when `sel` changes. In simulation, `y` would then ignore changes of `a` and `b`. The next section shows what that looks like."},
+    {text: "    2'd1: y <= b;", why: "`<=` is for registers, in clocked blocks. Module 4 explains why. In `always_comb`, use `=`."},
+  ]}
+  swappable={[[3, 4]]}
+  explain="The default at the top covers every case at once. The empty `default: ;` only tells the reader, and the linter, that the other codes were not forgotten."
+/>
+
+## When simulation and hardware disagree
+
+Synthesis reads what your block *means*. A simulator does what your block *says*. Usually that is the same thing. This testbench holds four small blocks where it is not:
+
+<details>
+<summary>The code: <code>tb/tb_surprises.sv</code></summary>
+
+<CodeBlock language="systemverilog" title="labs/comb-logic/tb/tb_surprises.sv">{surprises}</CodeBlock>
+
+</details>
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/comb-logic
+make surprises
+```
+
+Three of them make the same choice, `a` when `sel` is 1 and `b` when it is 0. The first, `y_list`, is written in the old style:
+
+```verilog
+always @(a or b) y_list = sel ? a : b;
+```
+
+<GutCheck
+  id="f1-gut-sensitivity"
+  title="Three ways to write one multiplexer"
+  ask="You are about to debug the hardware behind `y_list`. Would you trust this simulation of it?"
+  call="wrong"
+  callWhy={{
+    believe: "Follow one column. `sel` goes to 1 at 10 ns. Which of the three outputs noticed?",
+    check: "The table is enough. Compare `y_list` with `y_comb` at 10 ns and at 30 ns, then look at the list in the code.",
+  }}
+  reasons={[
+    "`y_list` ignores a change of `sel` until `a` or `b` changes too, and no multiplexer can do that",
+    {text: "`y_comb` becomes XX at 40 ns", why: "That is honest. `sel` is unknown at that moment, so the output is unknown."},
+    {text: "`y_if` is b0 at 40 ns although `sel` is unknown", why: "That is a real oddity, and the next section is about it. But it concerns `y_if`, not the hardware behind `y_list`."},
+  ]}
+  reason={0}
+  tell="The list in `always @(a or b)` tells the *simulator* when to run the block again. Synthesis ignores it and builds the multiplexer you meant. So the chip follows `sel` at once and the simulation does not: the hardware is right and the simulation is wrong. Whenever an output seems to wait for an unrelated signal to change, look at the sensitivity list. The cure is never to write one: use `always_comb`, or `always @*` in old code."
+>
+
+```text
+time  sel   a   b   y_list  y_comb  y_if
+  0 ns   0  0a  b0       b0      b0    b0
+ 10 ns   1  0a  b0       b0      0a    0a
+ 20 ns   1  0c  b0       0c      0c    0c
+ 30 ns   0  0c  b0       0c      b0    b0
+ 40 ns   x  0c  b0       0c      XX    b0
+```
+
+</GutCheck>
+
+### An X can hide
+
+Now the last row. `sel` is unknown, and so is the output: it could be `0c` or `b0`. `y_comb`, written with `?:`, says `XX`. `y_if`, written with `if`, says `b0` and looks perfectly healthy.
+
+Both follow the standard. An `if` with an unknown condition takes the `else` branch. A `?:` with an unknown condition compares its two sides, and gives X in every bit where they differ. Engineers call the first one **X-optimism**. The simulator makes a guess and does not tell you.
+
+So a clean output does not prove clean inputs. If an enable or a select is X after reset, somebody may be making decisions with it, and the results may look fine all the way to the board. When you review a waveform, look at the *control* signals first: enables, selects, valid bits and states. They must never be X after reset.
+
+<FieldNote>Data may be X for a while, and that is fine as long as its valid bit is low. Control may not. That one sentence lets you look at a screen full of red and know which part of it matters.</FieldNote>
+
+The last line that the testbench prints is a small trap in `always @*`:
+
+```text
+constant: always @* gives xx, always_comb gives 5a
+```
+
+`always @*` waits for something on its right-hand side to change. If everything there is constant, nothing ever does, and the block never runs. `always_comb` also runs once at time zero. In older code this shows up as a constant table that is X for ever in simulation, and correct on the chip. Icarus warns about it when it compiles: `@* found no sensitivities so it will never trigger`.
+
+There is a second difference. If the block calls a function, and the function reads a signal that is not one of its arguments, `always_comb` notices when that signal changes. `always @*` looks only at the block's own text and does not. Icarus keeps the old value in that case. Verilator updates it, so here two simulators can disagree again.
+
+## The older Verilog you will meet
+
+| Older style | Meaning | Write instead |
+| --- | --- | --- |
+| `always @(a or b or sel)` | Combinational, if the list is complete | `always_comb` |
+| `always @*`, `always @(*)` | Combinational, and the tool makes the list | `always_comb` |
+| `output reg y` with `always @*` | A wire, in spite of the `reg` | `output logic y` |
+| `// synopsys full_case parallel_case` | A comment that gives orders to synthesis and not to the simulator | Delete it, and write a `default` |
+
+If you meet the last one, be careful. It tells synthesis that the missing cases never happen, while the simulator still sees them. The chip and the simulation can then differ, and that is the kind of bug this section is about.
+
+## Lab 1: guess the cost
+
+`guess-the-cost` holds the twelve circuits from the table. Open `guesses.txt`, write a number after each name, and have yourself scored:
+
+<details>
+<summary>The circuits: <code>rtl/zoo.sv</code></summary>
+
+<CodeBlock language="systemverilog" title="labs/guess-the-cost/rtl/zoo.sv">{zoo}</CodeBlock>
+
+</details>
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/guess-the-cost
+make score
+```
+
+You have seen the answers now, so do it for real: change a width in `zoo.sv`, or add a circuit of your own, and predict it before you run `make score`. Ten of these teach more than any table.
+
+## Lab 2: a leading one and a level meter
+
+**`lead_one8`** finds the highest bit that is set in a byte. A receiver's gain control uses this to see how much of a word its signal fills. The starter handles bit 0 only:
+
+<CodeBlock language="systemverilog" title="labs/comb-logic/rtl/lead_one8.sv">{leadStarter}</CodeBlock>
+
+**`level_bar`** drives a row of LEDs. It works for everything its author tried, and it has two latches:
+
+<CodeBlock language="systemverilog" title="labs/comb-logic/rtl/level_bar.sv">{barStarter}</CodeBlock>
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/comb-logic
+make lint
+make cost
+make test
+```
+
+Before you repair `level_bar`, look closely at what `make test` prints. `level_by_level` passes, and `no_memory` fails at its first step. Same module, same inputs, different order. Then repair it, and watch the lint messages go away one at a time.
+
+<Ask id="f1-ask-latch" />
+
+## Check your work
+
+- [ ] `make test` passes in `comb-logic`, and `make lint` says `clean` for both files.
+- [ ] You can look at `y = sub ? a - b : a + b` and say why it may cost twice as much as it has to.
+- [ ] You can explain to somebody why a block with a latch can pass a test of every possible input.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `x=00000010: found=0` | The starter looks only at bit 0 | Cover all eight bits, with a loop or a chain |
+| `pos` is right when one bit is set and wrong for two or more | The lowest bit wins instead of the highest | Loop upwards so that the last override is the highest bit, or test bit 7 first in a chain |
+| `coming from nothing: bar=01111111, expected 00000000` | `bar` is not assigned when `on` is low, so it keeps what it had | Default at the top: `bar = 8'd0;` |
+| `Yosys could not synthesize level_bar: ERROR: Latch inferred` | The same latch. Yosys will not build one from `always_comb` | Fix the code, and the count appears |
+| `sorry: constant selects in always_* processes are not currently supported` from Icarus | A limit of Icarus. It watches the whole bus instead of one bit, and the result is still right | Ignore this one |
+
+## What to remember
+
+- One LUT is any function of six inputs. Adders cost one LUT per bit. Constant shifts are free. Division is not.
+- Both sides of a `?:` exist all the time. Two adders and a choice cost more than one adder with a choice in front of it.
+- In `always_comb`, start with a default and then override it. Then there cannot be a latch.
+- A latch warning means that for some input you never said what the output is. Answer the question. Do not silence it.
+- Testing every input proves nothing about a block that remembers.
+- After reset, no control signal may be X.
+
+<Sources
+  from={{}}
+  note={<>IEEE Std 1800, <i>SystemVerilog</i> (<code>always_comb</code>, <code>case</code> and <code>casez</code>, the conditional operator with unknown conditions). AMD <a href="https://docs.amd.com/r/en-US/ug574-ultrascale-clb/CLB-Overview">UG574</a> (the six-input LUT, its two outputs, the carry logic). AMD <a href="https://docs.amd.com/r/en-US/ug901-vivado-synthesis/Latches">UG901</a> (inferred latches, and the list of linter rules). M. Turpin, "The dangers of living with an X", SNUG Boston, 2003. C. Cummings, "full_case parallel_case, the evil twins of Verilog synthesis", SNUG Boston, 1999. LUT counts come from Yosys, targeting UltraScale+. Vivado's will differ a little.</>}
+/>

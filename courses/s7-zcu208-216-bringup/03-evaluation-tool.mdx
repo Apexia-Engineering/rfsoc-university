@@ -1,0 +1,288 @@
+---
+title: "The RF Data Converter Evaluation Tool"
+sidebar_label: "3. The evaluation tool"
+sidebar_position: 3
+description: Boot AMD's evaluation tool on a ZCU208 or ZCU216, loop a tone and judge every number on its results page, test all channels at once at 4700 MHz, and read the tile states from Python.
+tools: [pynq]
+weight: useful
+matters: It is the fastest way to prove a new board works, and on a ZCU216, where PYNQ reaches only 4 of the 16 ADCs, it is how you test them all.
+board_check: pending
+tool_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [12]
+  notebooks: [F1]
+  note: The figures of merit on the tool's results page, and frequency planning, in more depth.
+image: /img/social/s7.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import client from '!!raw-loader!./labs/rftool-client/rftool_client.py';
+import alias4700 from './figures/alias-4700.json';
+import noWindow from './figures/no-window.json';
+
+By the end of this module you can boot AMD's evaluation tool, send a tone through the board, and say of each number on the results page whether it is good, suspicious or impossible. You can also test every channel of the board in a few minutes without moving a cable. On a ZCU216 this is your main tool, because PYNQ's base overlay reaches only 4 of its 16 ADCs.
+
+**You need:** the assembled board from [module 2](./02-power-fans-levels.mdx), a Windows PC with an Ethernet port, an AMD account for the download, and Python 3 for the lab.
+
+## What it is made of
+
+The tool has two halves. On the board, an SD card boots Linux with a bitstream that connects every converter to memory, and a program called `rftool` that waits for commands. On your PC, a Windows program sends those commands over Ethernet and draws the results. AMD's user guide for the pair is **UG1433**, and the one for the Windows program is **UG1309**.
+
+It is not a design to build on. It is an instrument: a signal generator and a spectrum analyzer made of your own board. Use it to learn what good looks like, and again whenever you need to know whether a fault is in the board or in your design.<FieldNote>Keep a second SD card with this tool on it for the life of the board. Six months from now, when your own design shows a strange spur, booting a known-good image answers "is it me or the hardware?" in two minutes.</FieldNote>
+
+## Set it up
+
+1. **Download** the package for your board from AMD's [ZCU208](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu208.html) or [ZCU216](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu216.html) page, under **Tools and IP**. AMD asks you to sign in.
+2. **Install** it by running `Setup_RF_DC_Evaluation_UI.exe`. It may ask for the LabVIEW run-time engine; UG1309 links to the one it needs.
+3. **Prepare a microSD card.** Format it as FAT and copy onto it the contents of the package's `image\208` or `image\216` folder. You copy files here. You do not write a disk image as you did for PYNQ.
+4. **Insert the card**, check that SW2 is set to SD, connect the board's Ethernet socket straight to the PC, and switch on.
+5. **Wait about a minute** after the DONE and INIT LEDs turn green, then start the program.
+
+The board gives itself the address `169.254.10.2`. A Windows PC with nothing else on that cable picks an address that starts the same way, which is called <Term>APIPA</Term>, so the two find each other without any setup. If they do not, give the PC's Ethernet port a fixed address such as `169.254.10.1` with mask `255.255.0.0`.
+
+When they connect, the program reads the board's settings and draws its overview page, with one box for each tile. Every converter and PLL in the picture should be green.
+
+## First tone
+
+AMD's quick start uses DAC tile 0, channel 0 into ADC tile 0, channel 0, at 200 MHz. Tile 0 is the tool's name for tile 228 on the DAC side and tile 224 on the ADC side. At 200 MHz you need the 10 MHz to 1 GHz balun circuits:
+
+1. Power off. Carlisle cables on **JHC1** (DACs) and **JHC5** (ADCs).
+2. The first pair of leads from JHC1, `0_228`, to the P and N SMAs of a 10 MHz to 1 GHz circuit on the **DAC** side.
+3. The first pair from JHC5, `0_224`, to a 10 MHz to 1 GHz circuit on the **ADC** side.
+4. A kit SMA cable between the two single-ended SMAs. AMD's steps use the circuits that end in **J13** and **J17**. The other low-band circuit on each side is the same.
+5. Power on. Double-click DAC tile 0, then DAC 0, and press **Generate**. Double-click ADC tile 0, then the first ADC, and press **Acquire**.
+
+No DC blocks are needed here, because the balun circuits contain them. A kit low-pass filter in the cable removes the DAC's image above 2500 MHz and gives a cleaner picture.
+
+## Judge the results page
+
+AMD's quick start pages show what this setup gave them. These are the readings in their two screenshots, with 8192 samples and a Hann window (the tool spells it Hanning):
+
+| Reading | ZCU208 at 4423.68 MSPS | ZCU216 at 2211.84 MSPS | What it is |
+| --- | --- | --- | --- |
+| FundA | −1.54 dBFS | −1.80 dBFS | The tone's level |
+| SFDR | 65.7 dBc | 62.8 dBc | Tone to the largest other line |
+| THD | −64.8 dBc | −62.5 dBc | The harmonics together |
+| SNR | 55.0 dBFS | 52.4 dBFS | Full scale to all the noise |
+| NSD | −150.0 dBFS/Hz | −144.6 dBFS/Hz | The noise in each hertz |
+
+Learn these by heart, roughly. A fresh Gen 3 board in a plain loopback gives you **an SNR in the fifties and an SFDR in the sixties**. They are not records. They are what a healthy board gives without trying.
+
+FundA is also the first real measurement you can hold against the budget from [module 2](./02-power-fans-levels.mdx). Ask the planner for the same path, with the DAC at full scale:
+
+```bash
+cd courses/s7-zcu208-216-bringup/labs/xm655-planner
+python3 xm655.py --freq 200 --budget --gain 0.7071 --path low low
+```
+
+It predicts −2.75 dBFS at the ADC with typical baluns. AMD read −1.54 and −1.80, about 1 dB better. That is how good a budget made from data sheets is: trust it to a decibel or two, never to a tenth. (The planner's last line, for complex captures, does not apply here. This tool shows real samples.)
+
+<GutCheck
+  id="s7-gut-eval-numbers"
+  title="Only 55 dB from a 14-bit converter?"
+  call="believe"
+  callWhy={{
+    check: "You could compare it with the data sheet, and it would agree. These are normal numbers for a wideband converter.",
+    wrong: "Fourteen ideal bits would give 86 dB, but no converter at this speed has fourteen ideal bits. Its own noise sets the limit, and DS926's noise figure for this tile comes to about 61 dB over 2.2 GHz for the ADC alone.",
+  }}
+  reasons={[
+    "A converter this fast is limited by its own noise, and the tool counts that noise over the whole 2.2 GHz band",
+    {text: "The DAC only has 9 bits", why: "The DAC also has 14. Neither the DAC nor the ADC gets near its word size in noise."},
+    {text: "The Hann window throws away 31 dB", why: "A Hann window costs 1.8 dB of noise bandwidth, not 31."},
+  ]}
+  reason={0}
+  tell="Turn SNR into noise in each hertz before you judge it: 55 dB over 2212 MHz is −55 − 93.4 = −148.4 dBFS/Hz, or about −150 with the window's 1.8 dB taken off. For a strong tone near this frequency DS926 gives −154 as typical and −150.4 as its limit, with a clean source. This source is a DAC with no filter behind it, so some of its noise folds in from higher zones. Four decibels worse than typical is believable. Fourteen would not be."
+>
+
+```text
+Board ZCU208   ADC Tile 0 - ADC 01   Fs 4423.68 MHz   Samples 8192
+FundA   -1.54 dBFS
+SFDR    65.70 dBc
+THD    -64.78 dBc
+SNR     55.00 dBFS
+```
+
+Readings from the acquisition screenshot in AMD's ZCU208 quick start.
+
+</GutCheck>
+
+<NumericAnswer
+  id="s7-snr-to-nsd"
+  title="From SNR to noise density"
+  prompt="The ZCU216 shows an SNR of 52.4 dBFS, counted over half of 2211.84 MSPS. What noise density is that, in dBFS/Hz?"
+  answer={-142.84}
+  tolerance={0.1}
+  unit="dBFS/Hz"
+  traps={[
+    {value: -145.85, why: "That spreads the noise over the full sample rate. A real-valued capture holds only half of it, 1105.92 MHz."},
+    {value: -112.84, why: "That divides by kilohertz. 1105.92 MHz is 1.10592 × 10⁹ Hz."},
+  ]}
+  explain="10 log10(1105.92 × 10⁶) = 90.44 dB, and −52.4 − 90.44 = −142.8 dBFS/Hz. The tool prints −144.6. The two differ by about the 1.8 dB of a Hann window's noise bandwidth, so it is likely that the tool corrects one figure for the window and not the other. Knowing that such a gap exists keeps you from comparing numbers made by different rules."
+/>
+
+<Limits id="s7-eval-level" />
+
+### The window setting changes everything
+
+UG1309 has one line you must not miss: the metrics are only valid for a coherent tone with no window. Coherent here means that a whole number of cycles fits in the capture. The tool helps by moving your 200 MHz to a frequency that fits: in both of AMD's screenshots the tone sits at 202.5 MHz, which is exactly bin 375 on the ZCU208. If the tone comes from a generator of your own, nothing moves it, and then you need a window.
+
+<GutCheck
+  id="s7-gut-no-window"
+  title="Three bits"
+  call="wrong"
+  callWhy={{
+    believe: "The converter did not lose seven bits since the last capture. Look at the shape: a smooth skirt that falls away from the tone is not noise.",
+    check: "Checking is right in general, but the skirt already names the cause. Turn the window on and read it again.",
+  }}
+  reasons={[
+    "With no window, a tone that does not fit the record smears over every bin, and the tool counts the smear as noise",
+    {text: "The sample clock has jitter", why: "Jitter raises noise close to the tone too, but it does not vanish when you change the window. Here the same samples give 56.9 dB."},
+    {text: "The ADC is clipping", why: "Clipping gives separate harmonic lines. The level here is under full scale and there are no lines, only a skirt."},
+  ]}
+  reason={0}
+  tell="Same samples, two windows, 38 dB apart. The signal did not change, so the measurement did. Any SNR that moves by more than a decibel or two when you change the window is telling you about the window."
+>
+
+<Plot data={noWindow} alt="Spectrum of a 200 MHz tone: with no window a wide skirt covers the whole band, with a Hann window the same samples show a narrow line on a flat floor" caption="One simulated capture of a generator's 200 MHz tone, read two ways." />
+
+```text
+no window    tone -3.55 dBFS   SNR 18.6 dB   2.8 bits
+Hann window  tone -2.28 dBFS   SNR 56.9 dB   9.2 bits
+```
+
+The learner's note says: "SNR is 18.6 dB. The ADC has less than three good bits. Board faulty?"
+
+</GutCheck>
+
+## The clocks it uses
+
+The tool's default setup takes its reference straight from the CLK104 through the board connector, so it needs none of the short clock cables. Press **Clock Settings** to see it: **245.76 MHz** to one ADC tile and one DAC tile. Press **Clock Distribution** to see where it goes next. The source tiles pass it along inside the chip, and each tile's own PLL multiplies it up to 7864.32 MHz for the DACs, and to 4423.68 MHz (ZCU208) or 2211.84 MHz (ZCU216) for the ADCs.
+
+<NumericAnswer
+  id="s7-eval-multiplier"
+  title="Does the plan hold together?"
+  prompt="On the ZCU208 the ADC tiles make 4423.68 MHz from a 245.76 MHz reference. What is the ratio?"
+  answer={18}
+  tolerance={0}
+  traps={[
+    {value: 32, why: "32 is the DAC's ratio: 7864.32 / 245.76."},
+    {value: 9, why: "9 is the ratio on the ZCU216, whose ADCs run at 2211.84 MHz."},
+  ]}
+  explain="4423.68 / 245.76 = 18, a whole number, so the PLL has an exact setting and no fractional spurs. The DACs' ratio is 32 and the ZCU216's ADCs' is 9. Every rate in this tool is a multiple of 245.76 MHz."
+/>
+
+## Every channel at once, at 4700 MHz
+
+The XM655 makes you move leads from channel to channel. The XM650 does not. Its baluns and filters join every DAC to an ADC in the 4.4 to 5.0 GHz band, which makes it the quickest all-channel test there is. Fit it with the power off, and then:
+
+1. For every DAC, set the Nyquist zone to **2** and generate a single tone at **4700 MHz**. The DACs run at 7864.32 MSPS, so half the sample rate is 3932.16 MHz and your tone is above it. Zone 2 selects <Term>mix mode</Term>, which puts the strongest copy there.
+2. Open **Window, MultiView**, choose the ADC spectrum page, and acquire all of them.
+
+The tone does not appear at 4700 MHz. The ADCs sample far too slowly for that, so it <Term>aliases</Term> down. Work out where before you look.
+
+<NumericAnswer
+  id="s7-alias-4700"
+  title="Where will it land?"
+  prompt="A ZCU216 ADC samples at 2211.84 MSPS and receives 4700 MHz. At what frequency does the tone appear in the spectrum, in MHz?"
+  answer={276.32}
+  tolerance={0.1}
+  unit="MHz"
+  traps={[
+    {value: 2488.16, why: "That takes away one sample rate. Keep going until the result is under half the sample rate, 1105.92 MHz."},
+    {value: 829.6, why: "That is the distance from half the sample rate. Measure from the nearest multiple of the whole sample rate instead."},
+  ]}
+  explain="The nearest multiple is 2 × 2211.84 = 4423.68 MHz, and 4700 − 4423.68 = 276.32 MHz. It is in the fifth Nyquist zone, an odd one, so the spectrum is not mirrored. On a ZCU208 at 4423.68 MSPS the answer is the same, because its sample rate is exactly twice as high."
+/>
+
+<Plot data={alias4700} alt="Spectrum from 0 to 1106 MHz with a single line at 276.3 MHz and a flat noise floor" caption="Simulated: 4700 MHz into a ZCU216 ADC. One line, at 276.3 MHz." />
+
+You should see the same picture in every window: one line at 276.3 MHz, all at about the same level. [Module 6](./06-smoke-test.mdx) says how equal "about the same" should be. The filters are what make this trustworthy. Without them, signals in every other zone would land on top of this one and you could not tell them apart.
+
+To keep a record, type each channel's **FundA** and **SNR** into the CSV file that module 6 uses, or choose **File, Export ADC Data**, which writes the samples and the metrics to files.
+
+<Ask id="s7-ask-undersampling" />
+
+## Ask the board from Python
+
+The Windows program is not magic. It sends lines of text to TCP port 8081, and the board answers each with a line of text. UG1433 lists every command, so you can send them yourself, from any computer on the same cable. The lab's client is small enough to read in one sitting:
+
+```bash
+cd courses/s7-zcu208-216-bringup/labs/rftool-client
+python3 rftool_client.py --fake zcu216
+```
+
+```text
+PRETEND BOARD: nothing below came from hardware.
+design    pretend-board
+LMK04828  245.760000
+DAC 228   state 15  running;  PLL locked
+DAC 229   state 15  running;  PLL locked
+...
+ADC 227   state 15  running;  PLL locked
+all tiles running
+```
+
+`--fake` starts a pretend board on your own computer, so you can try it now. With a real one, close the Windows program first and run `python3 rftool_client.py --board zcu216`. Try `--send "GetPLLLockStatus 0 2"` too, on either board: type 0 is ADC, 1 is DAC, and the second number is the tile, 0 to 3. The last number of the answer is 2 for locked and 1 for not.
+
+**Send only commands that begin with `Get`** until you know the hardware well. They read. The `Set` commands and `RfclkWriteReg` change real settings, the DAC's output current among them, and nothing asks whether you are sure.
+
+The **state** column is the most useful number on the board when something is wrong. Each tile starts up through a fixed list of steps, numbered 0 to 15, and stops at the first one it cannot finish. The number says what it is waiting for.
+
+<Limits id="s7-tile-state" />
+
+<Quiz
+  id="s7-tile-state-quiz"
+  title="Read the state"
+  questions={[
+    {
+      prompt: "All four DAC tiles are in state 15. All four ADC tiles are in state 6 and their PLLs are not locked. What is the likeliest cause?",
+      choices: [
+        "The ADC tiles' reference clock is missing",
+        {text: "The ADC inputs have a DC level on them", why: "That stops a tile later, in states 11 to 13, when it tries to calibrate. State 6 comes before the PLL."},
+        {text: "The whole chip failed to configure", why: "Then the DAC tiles would not be running either."},
+        {text: "Four ADC tiles have failed", why: "Four parts failing in the same way at once means one shared cause. Look for what they share: the clock."},
+      ],
+      answer: 0,
+      explain: "State 6 is clock detection. All four ADC tiles get their clock through one source tile, so one missing reference stops all four, while the DACs have a reference of their own.",
+    },
+  ]}
+/>
+
+## Check your work
+
+- [ ] The overview page shows every tile green.
+- [ ] Your 200 MHz loopback reads between −0.5 and −5 dBFS, with an SNR in the fifties.
+- [ ] You have seen the tone at 276.3 MHz from a 4700 MHz signal, and you can explain it.
+- [ ] `rftool_client.py --fake` runs on your laptop, and you know what state 6 means.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| The program never connects | The PC's port has an address on another network, or the board is still booting | Wait a full minute, then give the port `169.254.10.1`. `ping 169.254.10.2` should answer |
+| DONE does not light | SW2 is not on SD, or the files are in a folder on the card instead of at its top | Check the switch. `BOOT.BIN` must be at the top of a FAT card |
+| No tone in the ADC window | Patched to the wrong pad, or P and N went to different circuits | Trace one pair from pad to circuit, and check the DAC side and ADC side |
+| The tone is there but 6 dB low | One lead of a pair is loose | Reseat both leads of that pair |
+| `error: cannot talk to 169.254.10.2:8081` | The Windows program holds the connection, or there is no route | Close the program, then ping the board |
+
+## What to remember
+
+- The evaluation tool is an instrument, not a starting point for a design. Keep its card.
+- A healthy loopback gives an SNR in the fifties and an SFDR in the sixties. That is the noise of a fast converter, not a fault.
+- If a number changes when you change the window, it was never about the converter.
+- The XM650 at 4700 MHz tests every channel without touching a cable. Look for it at 276.3 MHz.
+- A tile's state number names what it is waiting for.
+- Commands that begin with `Get` are safe. The others change the hardware.
+
+<details>
+<summary>The client: <code>labs/rftool-client/rftool_client.py</code></summary>
+
+<CodeBlock language="python" title="labs/rftool-client/rftool_client.py">{client}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>AMD, <a href="https://docs.amd.com/r/en-US/ug1433-zcu216-rfsoc-eval-tool">UG1433</a> (protocol, ports, commands) and <a href="https://docs.amd.com/r/en-US/ug1309-rf-data-converter-interface">UG1309</a> (menus, metric definitions, the note on coherent tones). AMD's quick starts for the <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/569017820">ZCU208</a> and the <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/246153525">ZCU216</a> (setup steps and the screenshots quoted here), <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/769229009">network details</a>, and its <a href="https://xilinx-wiki.atlassian.net/wiki/spaces/A/pages/799015000">multi-tile example</a> with the XM650 at 4700 MHz. AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269</a> (power-on states) and <a href="https://docs.amd.com/r/en-US/ds926-zynq-ultrascale-plus-rfsoc">DS926</a> (noise spectral density, typical and limit).</>}
+/>

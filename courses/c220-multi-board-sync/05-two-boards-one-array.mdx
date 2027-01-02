@@ -1,0 +1,310 @@
+---
+title: "Lab: two boards as one array"
+sidebar_label: "5. Two boards, one array"
+sidebar_position: 5
+description: Run two simulated boards with five ways of sharing clocks, measure delay, phase and array gain on each, catch a fault that a test tone cannot see, and then follow the same steps on two real boards.
+tools: [python, pynq]
+weight: useful
+matters: Adding two boards must buy you 3 dB. This lab is how you find out whether it did, and what to blame when it did not.
+board_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [18]
+  note: What a coherent array is for, MIMO and beamforming, in more depth.
+image: /img/social/c220.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import twoBoards from '!!raw-loader!./labs/two-boards/two_boards.py';
+import boardPhase from '!!raw-loader!./labs/two-boards/board_phase.py';
+import gainPlot from './figures/array-gain.json';
+import slip from './figures/slip-correlation.json';
+
+By the end of this module you have measured the delay, the phase and the array gain between two boards, for five different ways of sharing clocks, and you can tell from those three numbers what is wrong. You then repeat the phase test on two real boards, with software that exists today and no bitstream of your own.
+
+**You need:** modules [1](./01-reference-and-sysref.mdx) to [3](./03-pps-gps-timestamps.mdx), and Python 3 with NumPy. For the last part: two boards of the same type (ZCU208, ZCU216 or RFSoC 4x2), a 10 MHz source with two outputs, and two equal cables.
+
+## What an array buys you
+
+Point two receivers at the same signal. Each hears the signal plus noise of its own. Add them. The signals are the same, so their *voltages* add: twice the amplitude, four times the power, **+6 dB**. The noises are unrelated, so their *powers* add: twice the power, **+3 dB**. The signal-to-noise ratio improves by the difference, 3 dB. For $N$ equal boards it is $10 \log_{10} N$.
+
+That works only if the boards are <Term>phase coherent</Term>, so that the signals really are the same when they are added. If one is late by a phase $\varphi$, two equal boards give
+
+$$
+\text{gain} = 10 \log_{10}(1 + \cos\varphi)
+$$
+
+<Plot data={gainPlot} alt="Gain against phase error: 3 dB at zero, 2.3 dB at 45 degrees, 0 dB at 90 degrees, and falling steeply towards 180 degrees" caption="Computed from the formula above." />
+
+The top of that curve is flat and its sides are cliffs. 20 degrees of error costs 0.13 dB. 90 degrees costs everything you built the second board for. Past 90, the array is *worse* than one board.
+
+<NumericAnswer
+  id="c220-gain-phase"
+  title="How good must the phase be?"
+  prompt="You can accept a loss of 0.5 dB from the full 3.01 dB, with two equal boards. What is the largest phase error, in degrees?"
+  answer={38.5}
+  tolerance={0.7}
+  unit="degrees"
+  traps={[
+    {value: 19.2, why: "You may have put half the angle in. The two-board formula uses the full phase error between the boards."},
+    {value: 27, why: "That is what you get from cos φ = 10^(−0.05). Only half of the power depends on the phase: 1 + cos φ, compared with 2."},
+  ]}
+  explain="10^((3.01 − 0.5)/10) = 1.782, so cos φ = 0.782 and φ = 38.5 degrees. Arrays are forgiving about phase as long as it does not move: you need a tenth of a cycle, not a thousandth."
+/>
+
+<GutCheck
+  id="c220-gut-six-and-three"
+  title="The noise went up"
+  call="believe"
+  callWhy={{
+    check: "The two changes are the check. 6 dB for the signal and 3 dB for the noise is what the theory says, to a tenth of a decibel.",
+    wrong: "The floor must rise. Two noise sources carry twice the power of one. What counts is that the tone rose by more.",
+  }}
+  reasons={[
+    "Voltages that agree add to +6 dB, unrelated noises add to +3 dB, so the SNR improved by 3 dB",
+    {text: "Two boards use twice the supply current, so they make more noise", why: "Supply current does not enter. The noise power doubles because two independent noises were added."},
+    {text: "The FFT was not normalized for the sum", why: "A scaling mistake would move the tone and the floor by the same amount. Here they moved by different amounts."},
+  ]}
+  reason={0}
+  tell="Always look at both lines. Tone +6 and floor +3 is a working array. Tone +6 and floor +6 means you added a board to itself. Tone +3 and floor +3 means the phases are about 90 degrees apart and you gained nothing."
+>
+
+Spectra of one tone, 65,536 samples, simulated. The sum is kept in wider numbers than the ADC's, so it may pass 0 dBFS:
+
+```text
+                 tone        floor per bin
+board A        -0.9 dBFS     -65.0 dBFS
+board B        -0.9 dBFS     -65.0 dBFS
+A + B          +5.1 dBFS     -62.0 dBFS
+```
+
+</GutCheck>
+
+## Run five pairs of boards
+
+The simulation gives both boards the same signal: 200 MHz of noise around 1000 MHz, no stronger than each board's own noise. It takes 40 captures, 15 seconds apart. On the first capture it measures the delay and phase between the boards, and then it holds that correction for the rest of the run, as a real array does between calibrations.
+
+```bash
+cd courses/c220-multi-board-sync/labs/two-boards
+python3 two_boards.py --all
+```
+
+```text
+free    gain  -4.6 dB   lag no match: the captures are of different moments phase none
+ref     gain  -4.6 dB   lag different in every capture                   phase locked
+gpsdo   gain  -3.1 dB   lag slides, -7.0 ps/s on average                 phase drift
+sysref  gain   3.0 dB   lag steady at 0.22 ns                            phase locked
+slip    gain  -0.9 dB   lag steps by +99.9 ns at 300 s                   phase locked
+```
+
+Only one of the five is an array. Take them one at a time, with `--clocks free` and so on, and match each to what you learned:
+
+- **free**: each board on its own TCXO. At 60 seconds the captures are already tens of microseconds apart, and a capture is only 13 µs long. There is nothing in common to compare.
+- **ref**: a shared 10 MHz, and a software trigger. The phase is perfect, within 2 degrees for ten minutes. But every capture starts at a different moment, so the correction from the first capture is useless for the second. This is the state of most first attempts.
+- **gpsdo**: a good GPSDO at each board, started on PPS. The lag is only 12 ns, and it slides by a few picoseconds each second. In ten minutes that is four turns of phase.
+- **sysref**: a shared reference, SYSREF and a trigger. Lag and phase both hold. The gain is 3.0 dB, all that two boards can give.
+- **slip**: the same, until board B jumps by one cycle of the 10 MHz. Look at this one closely.
+
+A gain of −4.6 dB deserves a word too. Adding a board that has nothing to do with the signal adds its noise *and* its unrelated copy of the signal band. Here each of those equals the first board's noise, so the noise power triples: −4.8 dB. **An array with one broken member is worse than no array.**
+
+<Limits id="c220-array-gain" />
+
+### The fault that a tone cannot see
+
+```bash
+python3 two_boards.py --clocks slip
+```
+
+```text
+slip: board B against board A at 1000 MHz
+ t (s)   lag (ns)  phase (deg)  coherence  gain (dB)
+     0       0.22        -81.2       0.50        2.9
+    60       0.26        -81.8       0.49        3.0
+   120       0.19        -80.2       0.50        2.9
+   180       0.23        -79.4       0.50        3.1
+   240       0.17        -77.0       0.50        2.9
+   300     100.16        -75.8       0.48       -5.1
+   360     100.31        -79.5       0.48       -4.8
+   420     100.19        -80.3       0.49       -4.9
+   480     100.25        -82.0       0.48       -5.0
+   540     100.26        -80.2       0.48       -4.7
+  lag    steps by +99.9 ns at 300 s
+  phase  locked: constant at -79.7 deg, 1.76 deg RMS
+  gain   -0.9 dB on average; two equal boards can give 3.0
+```
+
+The phase does not move. The judge calls it locked. And the gain has fallen by 8 dB.
+
+Board B is now 100 ns late. At 1000 MHz that is exactly 100 cycles, so the carrier looks the same as before. The signal *on* the carrier does not: 200 MHz of noise changes completely in 5 ns. Only the correlation sees it:
+
+<Plot data={slip} alt="Correlation against delay: a narrow peak at 0 ns before the slip, and the same peak at 100 ns after it" caption="Simulated: the same two boards before and after the slip." />
+
+<GutCheck
+  id="c220-gut-steady-phase"
+  title="Rock-steady phase"
+  call="wrong"
+  callWhy={{
+    believe: "The tone test is passed, and the array has stopped working. Believe the gain: it measures what you built the array for.",
+    check: "You could look for a broken cable or a saturated ADC. But both boards still see the signal at full strength, and the phase is untouched, so the fault is in time and not in level.",
+  }}
+  reasons={[
+    "The delay between the boards jumped by a whole number of carrier cycles, which a single tone cannot show",
+    {text: "Board B's gain dropped", why: "A weak board B would lower the sum towards 0 dB. It would not push it to −5 dB."},
+    {text: "The phase correction was applied with the wrong sign", why: "Then it would have been wrong from the first minute. It worked for five minutes."},
+  ]}
+  reason={0}
+  tell="A tone measures time modulo one cycle. It is blind to any whole number of cycles, and test frequencies and reference frequencies are both round numbers, so a slip of one reference cycle is usually a whole number of test cycles. Always test with something wide, or with two tones that are not simple multiples of each other."
+>
+
+A bench log, taken from the run above. The tone is checked every minute, and the array's SNR gain is logged beside it:
+
+```text
+minute           0     1     2     3     4     5     6     7     8     9
+phase (deg)    -81   -82   -80   -79   -77   -76   -80   -80   -82   -80
+gain (dB)      2.9   3.0   2.9   3.1   2.9  -5.1  -4.8  -4.9  -5.0  -4.7
+```
+
+The note beside it says: "Phase holds to 2 degrees RMS for ten minutes. Synchronization passed. Gain problem is probably in the combiner code."
+
+</GutCheck>
+
+<NumericAnswer
+  id="c220-unmask-slip"
+  title="Choose a better test tone"
+  prompt="To make a 100 ns slip visible, you move the test tone from 1000 MHz to 1003 MHz. By how many degrees does the phase jump when the slip happens? Give the size, between 0 and 180."
+  answer={108}
+  tolerance={0.5}
+  unit="degrees"
+  traps={[
+    {value: 0, why: "0.1 µs × 1003 MHz = 100.3 cycles. The 0.3 is what you see."},
+    {value: 1.08, why: "0.3 of a cycle is 0.3 × 360 degrees."},
+  ]}
+  explain="100 ns × 1003 MHz = 100.3 cycles, and 0.3 × 360 = 108 degrees. A second tone costs nothing and turns an invisible fault into an obvious one."
+/>
+
+## How the measurement works
+
+`measure(a, b)` is short, and it works on real captures as well as on these. It has three steps, from coarse to fine:
+
+1. **Whole samples.** Take the <Term>cross-correlation</Term> of the two captures. The peak gives the delay to the nearest sample. Ask whether the peak is real: with 4096 samples, unrelated captures still give a best match of about $3/\sqrt{4096} = 5\%$. The code wants to see more than 8%.
+2. **A fraction of a sample.** A delay of $\tau$ turns the phase of each frequency by $-360 f \tau$ degrees. Take the whole samples out, plot the phase across the band, and the slope gives the rest. Here it finds 0.22 ns with a scatter of about 50 ps.
+3. **The carrier's phase.** Take the slope out too. What is left at the centre of the band is the phase at 1000 MHz. Its scatter is about 1 degree, which is 3 ps.
+
+Look at how they fit together. Step 1 is good to one sample, 3.3 ns. Step 2 is good to 50 ps, which is much less than one carrier cycle, so it says *which* cycle. Step 3 is good to 3 ps within that cycle. If you skip step 2, you do not know which cycle you are on, and that is the slip all over again.
+
+<Quiz
+  id="c220-calibrate-what"
+  title="What do you correct, and how often?"
+  questions={[
+    {
+      prompt: "Two boards share a reference, SYSREF and trigger. Lag is 0.22 ns and phase −80 degrees at 1000 MHz. Room temperature changes by 3 °C during the day. What is the right plan?",
+      choices: [
+        {text: "Correct the phase once, at installation", why: "The cables and synthesizers move by several degrees for each °C. By the afternoon part of your gain could be gone at high RF."},
+        "Correct delay and phase at start-up, then repeat the phase measurement when it has moved by a few degrees",
+        {text: "Measure and correct on every capture, so that nothing can drift", why: "You would put the noise of each measurement into the array, and when the signal is weak the correction is mostly noise. Correct slowly changing things slowly."},
+      ],
+      answer: 1,
+      explain: "Delay hardly changes unless something slips, so a change in delay is an alarm. Phase moves slowly with temperature, so follow it slowly.",
+    },
+  ]}
+/>
+
+## On two real boards
+
+:::note[Board run pending]
+Nobody has run this section on hardware yet. It is written from the sources of the software it uses and from the board guides. If you run it, [tell us what you saw](https://github.com/Apexia-Engineering/rfsoc-university/issues/new).
+:::
+
+### Level 1: prove that the boards stay in phase
+
+This needs no bitstream of your own. The University of Strathclyde maintains an open multi-tile sync overlay for the RFSoC 4x2, the ZCU208 and the ZCU216. It plays a waveform from memory to every DAC and captures every ADC at the same moment. AMD's older example now points to it.
+
+The idea is simple. Board A plays a 500 MHz tone into its own ADC. Board B plays the same tone into a *second* ADC on board A. Both channels are captured at once, so the phase between them is the phase between the boards, whatever moment the capture began.
+
+```mermaid
+flowchart LR
+  R["10 MHz source, two outputs"] -- "equal cables" --> CA["Board A, reference input"]
+  R -- "equal cables" --> CB["Board B, reference input"]
+  DA["Board A DAC"] -- "P and N, DC blocks" --> A0["Board A ADC, channel 0"]
+  DB["Board B DAC"] -- "P and N, DC blocks" --> A1["Board A ADC, channel 1"]
+```
+
+1. **Install the overlay** on both boards, as its README says: `pynq install git+https://github.com/strath-sdr/rfsoc_mts`. Run its own notebook `01_rfsoc_mts_bypass` on each board by itself, and do not go on until that works.
+2. **Cable it** as in the diagram. On a ZCU208 or ZCU216 use the differential leads, with a DC block in **every** lead, as in [S7 module 2](../s7-zcu208-216-bringup/02-power-fans-levels.mdx). On an RFSoC 4x2 the connectors are single-ended and have baluns, so two plain SMA cables are enough. Power both boards from the same outlet strip, so that the cable between them does not carry ground current.
+3. **Connect the 10 MHz** to J11 on each CLK104, or to CLK IN on each RFSoC 4x2, with two cables of the same type and length. Stay within the level limits of [S7 module 5](../s7-zcu208-216-bringup/05-clock-module.mdx).
+4. **First see it fail.** Stay on each board's own oscillator:
+
+   ```bash
+   sudo -i
+   cd /home/xilinx/jupyter_notebooks/rfsoc-university/courses/c220-multi-board-sync/labs/two-boards
+   python3 board_phase.py --play --internal                        # on board B
+   python3 board_phase.py --measure --internal --minutes 2         # on board A
+   ```
+
+   The phases should look random. That is what "not locked" looks like, and now you have seen it on your own bench.
+5. **Now share the reference.** Run both commands again without `--internal`, and with `--minutes 30`. The script sets the clock chip's input by hand in both cases, because the overlay's clock file lets the chip choose by itself. With the 10 MHz already on the connector, that could turn step 4 into step 5.
+6. **Judge it.** `python3 ../clocks/clocks.py --judge phase.csv --rf 500` names the shape.
+7. **Power cycle both boards ten times,** and note the phase each time. At 500 MHz one cycle of the LMX2594's 8 GHz oscillator is 22.5 degrees. Module 1 predicts that you will see more than one value. If you do, you have found your loose divider.
+
+<Limits id="c220-board-phase" />
+
+Why 500 MHz? It is the overlay's fabric clock. The player on board B starts at some clock edge that software happens to hit, and each edge earlier or later shifts a 500 MHz tone by exactly one turn. So the player's start does not matter, and only the clocks do. You are using the blindness of a tone on purpose. The choice has a price: 500 MHz is an eighth of the 4 GSPS sample rate (a quarter of the ZCU216's 2 GSPS), where the ADC's background calibration cannot use the signal ([course 210](../c210-coherence/02-background-calibration.mdx)). So the script freezes that calibration on board A before it measures. It also means that this test **cannot** prove that the boards start on the same sample. That is level 2.
+
+### Level 2: prove that they start on the same sample
+
+This one needs your own design. Start from the design of [course 201](../c201-multi-tile-sync/index.md), add the `sysref_trigger` of [module 2](./02-cables-and-triggers.mdx) and the `pps_timestamp` of [module 3](./03-pps-gps-timestamps.mdx), and let `start` open the capture.
+
+1. Choose a reference that divides SYSREF, or accept the extra start-up states and measure them.
+2. Run MTS on each board with the **same** target latency.
+3. Split one noise source to an ADC on each board. Filter it to the first Nyquist zone.
+4. Set the time on both boards, arm both for the same second and tick, and capture. Save `x`, `fs`, `sec`, `tick` and `tick_hz` in a `.npz` file on each board.
+5. Compare: `python3 two_boards.py --load a.npz b.npz`. It prints what the labels say and what the samples say, and tells you if a label is a whole second out.
+6. Do it at least 300 times, across several power cycles. If you see no failure in 300 tries, the true failure rate is below 1% with 95% confidence. Ten good captures prove very little.
+
+Accept the pair when all of these hold: every lag is the same to within 0.1 ns, `waited` is never near 0 or a full period, the phase returns to the same value after a power cycle, and the two boards together give at least 2.8 dB more SNR than the better one alone.
+
+<Ask id="c220-ask-prove" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/two-boards`.
+- [ ] You can explain each of the five lines of `--all` without looking at the text.
+- [ ] You can say why the phase did not move in the slip, and name a test that would have caught it.
+- [ ] On hardware: the phase is random with `--internal`, and steady with a shared reference.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `AssertionError: this clock file does not look like the one the lab was written for` | The overlay's clock file has changed | Print register `0x147` and decode it with S7's `clk104_plan.py --lmk` |
+| Phase random with the shared reference too | One board still runs on its own oscillator, or its PLL is not locked | Pull the 10 MHz cable from one board at a time and watch its lock light |
+| `other` amplitude near zero | The cable from board B is on another channel | The script prints the channel names. Try `--other 2` |
+| Phase steady, but different after each run of `--play` | MTS did not run, or the tone is not 500 MHz | Check that the overlay was loaded with `sync_on_init=True` |
+| Gain below 2.5 dB with a steady phase | The boards do not have equal SNR, or the lag is not corrected | Measure each board alone first, and look at the lag |
+
+## What to remember
+
+- Signal +6, noise +3, gain 3. Look at both lines of the spectrum.
+- Measure delay with something wide and phase with the carrier. You need both.
+- A tone is blind to a whole number of cycles.
+- One broken board makes the array worse than no array.
+- No failure in 300 tries means less than 1%. No failure in ten means nothing.
+
+<details>
+<summary>The simulation: <code>labs/two-boards/two_boards.py</code></summary>
+
+<CodeBlock language="python" title="labs/two-boards/two_boards.py">{twoBoards}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The board script: <code>labs/two-boards/board_phase.py</code></summary>
+
+<CodeBlock language="python" title="labs/two-boards/board_phase.py">{boardPhase}</CodeBlock>
+
+</details>
+
+<Sources
+  from={{}}
+  note={<>The <a href="https://github.com/strath-sdr/rfsoc_mts">rfsoc_mts</a> overlay of the University of Strathclyde, BSD 3-Clause (its overlay class, drivers, notebooks and clock files, read in December 2026), and AMD's archived <a href="https://github.com/Xilinx/RFSoC-MTS">RFSoC-MTS</a>. The <code>xrfclk</code> driver in <a href="https://github.com/Xilinx/PYNQ">PYNQ</a>. TI, <a href="https://www.ti.com/lit/ds/symlink/lmk04828.pdf">LMK04828 data sheet</a> (input selection). Real Digital, RFSoC 4x2 Reference Manual (CLK IN). AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter">PG269</a> (MTS on several devices).</>}
+/>

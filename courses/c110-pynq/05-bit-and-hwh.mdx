@@ -1,0 +1,323 @@
+---
+title: "Inside the .bit and .hwh files"
+sidebar_label: "5. The .bit and .hwh files"
+sidebar_position: 5
+description: Open the two files that make an overlay, see what PYNQ takes from each, write a parser that finds the same addresses and interrupts, and catch a pair that does not belong together.
+tools: [pynq, pytest]
+weight: reference
+matters: When software and hardware disagree about an address, these two files hold the answer, and nothing in the tools compares them for you.
+board_check: pending
+engineer_review: pending
+image: /img/social/c110.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import hwhStarter from '!!raw-loader!./labs/hwh/starter/hwh.py';
+import bitinfoSrc from '!!raw-loader!./labs/hwh/bitinfo.py';
+import exampleHwh from '!!raw-loader!./labs/hwh/example.hwh';
+
+By the end of this module you can open both files of an overlay and say what PYNQ gets from each. You will have written a parser that finds every block's address and interrupt as PYNQ's own does, and you can tell in ten seconds whether a `.bit` and a `.hwh` come from the same build.
+
+**You need:** [module 2](./02-overlays-and-mmio.mdx) for addresses and [module 3](./03-gpio-and-interrupts.mdx) for interrupts. Everything here runs on your laptop.
+
+## Two files, two halves
+
+| | `my_overlay.bit` | `my_overlay.hwh` |
+| --- | --- | --- |
+| What it is | configuration data for the chip | an XML description of the block design |
+| Written | at the very end of the build | when Vivado generates the block design |
+| Size for this course's chips | 34.4 MB, always | hundreds of KB, or more |
+| Says what the blocks are called | no | yes |
+| Says where a register is | no | yes |
+| Goes into the fabric | yes | never |
+
+The bitstream is a picture of every switch in the chip. It works without the other file. But it has no names in it: nothing in those 34 MB says that there is a DMA at `0xA000_0000`. Software has to get that from somewhere, and for PYNQ the somewhere is the <Term>.hwh file</Term>.
+
+PYNQ finds it by name alone. It takes the path of the `.bit`, replaces the ending, and expects the file to be there. If it is missing or has another name, you get `RuntimeError: Unable to find metadata for bitstream`. If it is there and belongs to a *different* design, you get nothing at all. **PYNQ never compares the two.**
+
+Vivado puts the file here, and you copy it next to the bitstream under the same name:
+
+```text
+<project>.gen/sources_1/bd/<design>/hw_handoff/<design>.hwh
+```
+
+## The .bit header
+
+A `.bit` file starts with a few short text fields: the design's name, the part, the date and the time. Then comes the configuration data. `labs/hwh/bitinfo.py` reads the header and compares it with the `.hwh` next to it. This is its report on an overlay for the RFSoC 4x2 that its authors publish in their repository:
+
+```text
+.bit  xczu48dr-ffvg1517-2-e  2022-02-26 21:02:11  block_design_wrapper, Version=2020.2, 34.4 MB
+.hwh  xczu48dr  2022-02-26 20:05:14  block_design
+  they look like one build
+```
+
+Two things are worth looking at every time.
+
+**The part** has to be your chip: device, package and, after the next dash, the <Term>speed grade</Term>. A bitstream for another device does not load. One built for another speed grade does load, because the device is the same. Its timing was checked for different silicon, though, so nobody has shown that it works on yours.<FieldNote>This question comes up with the RFSoC 4x2. AMD's product page, the board files and the base overlay all say speed grade -2. The board maker's 2021 schematic and parts list say -1. Build for -2, and read the marking on the package when you need to be sure. If it says -1, a design with time to spare will not care. One that only just met timing is a different matter, and its failures come and go with temperature.</FieldNote>
+
+**The size** is fixed by the chip and not by your design, because every switch is in it, used or not.
+
+<Limits id="c110-bit-size" />
+
+**The times** show the build. The `.hwh` is written when the block design is generated, and the `.bit` after synthesis, placement and routing. Here that took 57 minutes.
+
+<GutCheck
+  id="c110-gut-time-gap"
+  title="47 minutes apart"
+  call="believe"
+  callWhy={{
+    check: "Same part, same day, and the .hwh is the older one. That is how every healthy pair looks.",
+    wrong: "Equal timestamps would be the strange result. A build takes time, and the two files are written at its two ends.",
+  }}
+  reasons={[
+    "The .hwh is written at the start of a build and the .bit at the end, so a gap of 47 minutes is the build",
+    {text: "The two clocks were set differently", why: "Both files were written by the same Vivado on the same computer."},
+    {text: "The times do not matter as long as the names match", why: "Names are exactly what people get right when they copy the wrong file."},
+  ]}
+  reason={0}
+  tell="Know which file is born first. .hwh before .bit, by minutes to a few hours, is one build. .hwh after .bit means that somebody regenerated the block design and has not built the bitstream again."
+>
+
+Before you load an overlay from the web, you compare its two files:
+
+```text
+.bit  xczu49dr-ffvf1760-2-e  2025-12-15 20:22:24  d_1_wrapper, Version=2023.1, 34.4 MB
+.hwh  xczu49dr  2025-12-15 19:35:40  d_1
+```
+
+</GutCheck>
+
+<GutCheck
+  id="c110-gut-newer-hwh"
+  title="The newer file must be the better one"
+  call="check"
+  callWhy={{
+    believe: "The .hwh describes a block design from the day after the bitstream was built. It may describe things that are not in the chip.",
+    wrong: "Perhaps the change was only a comment or a port name, and the addresses are still right. You cannot know yet.",
+  }}
+  reasons={[
+    "The .hwh is a day newer than the .bit, so it describes a design that this bitstream was not built from",
+    {text: "A build cannot take 30 hours", why: "It is not a build time. The order is reversed: the description is newer than the thing it describes."},
+    {text: "The speed grade is missing from the .hwh line", why: "The tool prints only the device there. The comparison it makes uses all three."},
+  ]}
+  reason={0}
+  tell="Newer is not better here. Somebody opened the block design after the build, regenerated it, and copied the .hwh but not a new bitstream. If an address moved, every driver will read and write the wrong place, politely. Build again, or find the .hwh from the same run."
+>
+
+A colleague sends you an overlay, with the message "I updated the .hwh for you". The pair was made up for this exercise, and the report is the tool's own:
+
+```text
+.bit  xczu48dr-ffvg1517-2-e  2026-01-05 09:58:03  capture_demo_wrapper, Version=2025.2, 34.4 MB
+.hwh  xczu48dr  2026-01-06 16:20:11  capture_demo
+  - the .hwh is newer than the .bit by 1 day, 6:22:08: the block design changed after this bitstream was built
+```
+
+</GutCheck>
+
+<Limits id="c110-hwh-gap" />
+
+## The .hwh file
+
+It is plain XML. A real one runs to tens of thousands of lines, because it lists every port and every parameter of every block. `labs/hwh/example.hwh` is a small one in the same form, **made for this course and not written by Vivado**. It describes a little capture design: a packet generator, a DMA, LEDs, buttons and an interrupt controller.
+
+```mermaid
+flowchart TD
+  R["EDKSYSTEM<br/>TIMESTAMP, VIVADOVERSION"] --> S["SYSTEMINFO<br/>device, package, speed grade"]
+  R --> MS["MODULES"]
+  MS --> M["MODULE, one for each block<br/>INSTANCE, FULLNAME, VLNV, MODTYPE"]
+  M --> A["ADDRESSBLOCKS<br/>registers and their fields"]
+  M --> P["PARAMETERS"]
+  M --> O["PORTS<br/>SIGNAME, CONNECTIONS"]
+  M --> B["BUSINTERFACES"]
+  M --> Y["MEMORYMAP<br/>only in blocks that can address others"]
+```
+
+<details>
+<summary>The whole file: <code>labs/hwh/example.hwh</code>, 400 lines</summary>
+
+<CodeBlock language="xml" title="labs/hwh/example.hwh">{exampleHwh}</CodeBlock>
+
+</details>
+
+PYNQ asks it four questions.
+
+### Where is everything?
+
+The address of a block is not a property of the block. It depends on who is asking: a DMA and a processor can see different maps. What counts for your software is the processor's view, so look in the processing system's own `MEMORYMAP`:
+
+```xml
+<MEMRANGE ... BASEVALUE="0xA0000000" HIGHVALUE="0xA000FFFF" INSTANCE="capture_axi_dma"
+          MEMTYPE="REGISTER" SLAVEBUSINTERFACE="S_AXI_LITE"/>
+```
+
+`INSTANCE` leads you to the block. There is a small trap: each `MODULE` has two names. `INSTANCE="capture_axi_dma"` is what the rest of the file uses to refer to it, and `FULLNAME="/capture/axi_dma"` is the path in the block design. PYNQ's `ip_dict` uses the path, without the first slash.
+
+<NumericAnswer
+  id="c110-addr-range"
+  title="How large is the range?"
+  prompt="A MEMRANGE says BASEVALUE 0xA0030000 and HIGHVALUE 0xA003FFFF. How many bytes is that? Answer in decimal."
+  answer={65536}
+  tolerance={0.5}
+  unit="bytes"
+  traps={[
+    {value: 65535, why: "HIGHVALUE is the last byte of the range, not the first one after it. Add 1."},
+    {value: 16384, why: "That is the number of 32-bit registers that would fit, 65,536 / 4."},
+  ]}
+  explain="0xFFFF − 0x0000 + 1 = 65,536 bytes, or 64 KB. Off-by-one is the usual bug in a parser for this file."
+/>
+
+### What is it?
+
+`VLNV="xilinx.com:ip:axi_dma:7.1"` names the vendor, the library, the block and its version. PYNQ picks the driver by this string, which is [module 6](./06-drivers.mdx).
+
+The `PARAMETERS` say how this copy was built, and drivers rely on them. PYNQ's DMA driver takes the longest transfer from `c_sg_length_width` and the alignment rule from `c_m_axi_s2mm_data_width`. So a wrong `.hwh` can do more than send you to the wrong address. It can tell the driver that a transfer is fine when the hardware cannot do it.
+
+### Which registers does it have?
+
+`ADDRESSBLOCKS` lists registers, offsets and fields, if whoever packaged the block described them. This is where `register_map` comes from. AMD's blocks mostly have it. The base overlay's packet generator does not.
+
+### How are the interrupts wired?
+
+This one takes a walk. Start at the interrupt controller's `intr` port and follow the signal name back to whoever drives it. Usually that is an `xlconcat`, a block that puts several wires side by side to make one wider signal. Its inputs fill the controller's inputs from 0 upwards, each taking as many as it is wide. An input can itself come from another concat.
+
+<NumericAnswer
+  id="c110-concat-index"
+  title="Count the wires"
+  prompt="In the base overlay's block design, the concat in front of the interrupt controller has these inputs: In0 to In4 are one bit each. In5 is the radio, 8 bits. In6 is the Ethernet DMA, 2 bits. Inside the radio's 8 bits, each of four channels has two: first the DMA for I, then the DMA for Q. The channels come in the order channel_00, channel_20, channel_01, channel_21. Which controller input is the I DMA of channel_21, which is ADC_A?"
+  answer={11}
+  tolerance={0.1}
+  traps={[
+    {value: 8, why: "That counts In5 as one input and takes the channel's number in the list. Each channel has two wires."},
+    {value: 12, why: "That is the Q DMA. I comes first."},
+    {value: 6, why: "That is the position inside the radio's own 8 bits. Five single inputs come before them."},
+    {value: 9, why: "That puts channel_21 third. The order in the concat is 00, 20, 01, 21, not the order of the names."},
+  ]}
+  explain="In0 to In4 take inputs 0 to 4, so the radio starts at 5. Three channels of two wires each come first: 5 + 6 = 11, and I is the first of its pair. Nobody should count this by hand twice, which is why PYNQ does it from the .hwh: `ol.ip_dict['radio/receiver/channel_21/axi_dma_real']['interrupts']`."
+/>
+
+Wire one more interrupt in the middle of that concat and every index behind it moves. With the matching `.hwh`, no software changes. With numbers typed into a driver, all of it breaks. That is the case for reading the file and never copying numbers out of it.
+
+<Quiz
+  id="c110-hwh-facts"
+  title="Which file?"
+  questions={[
+    {
+      prompt: "You move a block from `0xA001_0000` to `0xA005_0000` in Vivado, build, and copy only the new `.bit` to the board. What happens when you load the overlay?",
+      choices: [
+        {text: "PYNQ reports that the files do not match", why: "It does not compare them. It only checks that a file with the right name exists."},
+        "It loads without a complaint, and every access to that block goes to its old address",
+        {text: "PYNQ finds the new address in the bitstream", why: "The bitstream has no names and no address list in it."},
+      ],
+      answer: 1,
+      explain: "At the old address there may be nothing, or another block. Copy both files, always, and from the same run. A build script that copies the pair removes the chance to forget.",
+    },
+    {
+      prompt: "A block shows up in Vivado's block design but not in `ol.ip_dict`. What is the most likely reason?",
+      choices: [
+        "It has no register interface that the processor can reach, so it is not in the memory map",
+        {text: "PYNQ has no driver for it", why: "Blocks without a driver still appear, and get DefaultIP."},
+        {text: "Its name contains a slash", why: "Blocks in hierarchies have slashes in their names, and are listed."},
+      ],
+      answer: 0,
+      explain: "ip_dict comes from the processor's memory map. A FIFO or a concat has no address, so software cannot see it. If the block should have an address, look at Vivado's Address Editor for an unassigned segment.",
+    },
+  ]}
+/>
+
+<Ask id="c110-ask-hwh" />
+
+## The copy PYNQ keeps
+
+Reading a megabyte of XML takes time on the board, so PYNQ saves the result next to its own source, with a hash of the **bitstream**. When you load the same `.bit` again, it takes the saved copy and does not open the `.hwh` at all.
+
+That is fine until the `.hwh` was the thing you fixed. You copy the right file over, load the overlay, and the old address is still there. We checked this with PYNQ's own code: after changing one address in the file,
+
+```text
+the .hwh on disk says 0xA0090000, PYNQ hands back 0xA0040000
+```
+
+The cure is to throw the saved state away before you load:
+
+```python
+from pynq import PL, Overlay
+PL.reset()
+ol = Overlay('my_overlay.bit')
+```
+
+Loading any other overlay in between, or a power cycle, has the same effect. A new bitstream has a new hash, so after a full build you never see this.
+
+It is a good example of a wider rule. When a correct fix has no effect, ask who keeps a copy. In module 1 it was Python's imports, in module 4 the processor's cache, and here a file on the SD card.
+
+## Lab: read a .hwh as PYNQ does
+
+`labs/hwh/starter/hwh.py` has the helpers. You write `ip_dict`, which needs the processor's memory map, and `interrupt_pins`, which needs the walk.
+
+```bash
+cd courses/c110-pynq/labs/hwh
+make test
+python3 starter/hwh.py example.hwh
+```
+
+When it works:
+
+```text
+capture_demo: xczu48dr-ffvg1517-2, Mon Jan  5 09:12:40 2026
+  0x00A0000000     64 KB  capture/axi_dma             xilinx.com:ip:axi_dma:7.1  5 registers
+  0x00A0010000     64 KB  capture/packet_generator    xilinx.com:ip:packet_generator:1.0  0 registers
+  0x00A0020000     64 KB  axi_intc_0                  xilinx.com:ip:axi_intc:4.1  0 registers
+  0x00A0030000     64 KB  btns_gpio                   xilinx.com:ip:axi_gpio:2.0  2 registers
+  0x00A0040000     64 KB  leds_gpio                   xilinx.com:ip:axi_gpio:2.0  2 registers
+  axi_intc_0[0] <- capture/axi_dma/s2mm_introut
+  axi_intc_0[1] <- btns_gpio/ip2intc_irpt
+```
+
+Then run it on a real file. The image's own overlay is on the board, next to its `.bit`:
+
+```bash
+python3 -c "import pynq.overlays.base as b; print(b.__path__[0])"
+```
+
+Copy `base.hwh` from that folder to your laptop, and find input 11 of the interrupt controller. The reference solution was compared with PYNQ's own parser on this example and on three published overlays for RFSoC boards: the same blocks, addresses, registers and interrupt inputs in all four.
+
+<details>
+<summary>The starter: <code>labs/hwh/starter/hwh.py</code></summary>
+
+<CodeBlock language="python" title="labs/hwh/starter/hwh.py">{hwhStarter}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The comparison tool: <code>labs/hwh/bitinfo.py</code></summary>
+
+<CodeBlock language="python" title="labs/hwh/bitinfo.py">{bitinfoSrc}</CodeBlock>
+
+</details>
+
+## Check your work
+
+- [ ] `make test` passes in `labs/hwh` with your own parser.
+- [ ] `python3 bitinfo.py base.bit`, run in the base overlay's folder on the board, prints a part and two times. You can say whether they look like one build.
+- [ ] You can explain why `ol.ip_dict` holds the DMA but not the concat.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `RuntimeError: Unable to find metadata for bitstream` | No `.hwh` next to the `.bit`, or another name | Copy it, with the same name |
+| The overlay loads, and every register of one block reads 0 or nonsense | The `.hwh` is from another build | `bitinfo.py`, then copy both files from one run |
+| You replaced the `.hwh` and nothing changed | PYNQ used its saved copy | `PL.reset()`, then load again |
+| A new block is missing from `ip_dict` | It has no address | Vivado's Address Editor, then build again |
+| `.bit` is 130 bytes long | You cloned a repository without Git LFS | `git lfs pull` |
+
+## What to remember
+
+- The `.bit` configures the chip and has no names. The `.hwh` has the names and never reaches the chip.
+- PYNQ finds the `.hwh` by file name and does not check that it fits.
+- Addresses come from the processor's memory map. Interrupt numbers come from a walk through the wiring.
+- `.hwh` first, `.bit` later, minutes to hours apart: one build.
+- When a fix has no effect, look for the copy.
+
+<Sources
+  from={{}}
+  note={<>PYNQ 4.1.0 source: <code>pl_server/embedded_device.py</code> (bitstream header, metadata lookup, saved metadata), <code>lib/dma.py</code>, and the <code>pynqmetadata</code> 0.3.0 package (<code>frontends/hwh_frontend.py</code> and its views). PYNQ documentation, <a href="https://pynq.readthedocs.io/en/latest/overlay_design_methodology/overlay_design.html">Overlay design</a> (where Vivado writes the .hwh). The base overlay's <code>base.tcl</code> in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (part, interrupt wiring). Speed grade of the RFSoC 4x2: AMD's product page (XCZU48DR-2FFVG1517E), and Real Digital's schematic and parts list of 2021 (-1). Published overlays used as examples: <a href="https://github.com/strath-sdr/rfsoc_sam">rfsoc_sam</a> and <a href="https://github.com/openquantumhardware/qick">QICK</a>.</>}
+/>

@@ -1,0 +1,330 @@
+---
+title: "Top level and constraints basics"
+sidebar_label: "2. Top level and constraints"
+sidebar_position: 2
+description: Write a top level whose ports are real pins, write the constraints file that goes with it, and catch the mistakes that Vivado drops without stopping.
+tools: [vivado, ghdl, pytest]
+weight: core
+matters: A missing or misspelled constraint produces a clean report and a design that fails on the board, and it is the most common way new engineers lose a week.
+engineer_review: pending
+tool_check: pending
+image: /img/social/f6.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import topVhd from '!!raw-loader!./labs/top-xdc/rtl/heartbeat_top.vhd';
+import topSv from '!!raw-loader!./labs/top-xdc/rtl/heartbeat_top.sv';
+import starterXdc from '!!raw-loader!./labs/top-xdc/constraints/heartbeat_top.xdc';
+import solutionXdc from '!!raw-loader!./labs/top-xdc/solution/heartbeat_top.xdc';
+
+By the end of this module you can write the top level of a design, write the constraints file that ties it to a board, and check that file before you spend an hour on a build. You will also know the most dangerous report in FPGA work: the perfectly clean one that checked nothing.
+
+**You need:** [module 1](./01-tool-flow.mdx) and the lab folder `labs/top-xdc`. No Vivado needed.
+
+## The top level is where code meets copper
+
+Every other module in a design connects to modules. The **top level** connects to the outside: each of its ports is a metal ball under the chip, soldered to a trace on the board. Three things follow.
+
+- **Names become pins.** A port called `led[0]` means nothing to the board until something says "that is ball AR11".
+- **Every signal passes through a buffer.** Input and output buffers sit between the ball and the logic. Synthesis adds the simple ones for you.
+- **Clocks come in here.** A board clock usually arrives as a pair of wires carrying opposite signals, because a pair rejects noise that hits both wires. You join the pair with a differential buffer and put the result on the <Term>clock network</Term>.
+
+Here is a complete top level for the RFSoC 4x2. One LED beats, and three LEDs count button presses:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/top-xdc/rtl/heartbeat_top.vhd">{topVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/top-xdc/rtl/heartbeat_top.sv">{topSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+`IBUFDS` joins the clock pair, and `BUFG` is the <Term>global clock buffer</Term>. Both are cells in the chip that you place by name instead of describing by behaviour; that is called instantiating a **primitive**. The button goes through three registers before the logic looks at it, because it has no clock of its own. Module 9 explains why two of them are needed; here, just notice that they exist.
+
+Keep the top level boring: buffers, clocks, resets, and instances of other modules. AMD's methodology guide gives the same advice, for two reasons. Clocks made at the top can be shared by everything below. And a top level without logic can be swapped when the board changes, while the rest of the design stays as it is.
+
+<NumericAnswer
+  id="f6-heartbeat-rate"
+  title="How fast does it beat?"
+  prompt="The LED shows bit 26 of a counter that counts up by one on every edge of the 200 MHz clock. How many times per second does the LED go on?"
+  answer={1.49}
+  tolerance={0.01}
+  unit="Hz"
+  traps={[
+    {value: 2.98, why: "That is how often the bit changes. It has to go up and come down again for one beat: 2^27 counts, not 2^26."},
+    {value: 7.45, why: "You used 1 GHz. The clock is 200 MHz, so 200,000,000 counts per second."},
+    {value: 0.745, why: "Bit 26 completes one cycle every 2^27 counts, not 2^28. Bit 0 cycles every 2 counts, so bit n cycles every 2^(n+1)."},
+  ]}
+  explain="Bit n repeats every 2^(n+1) counts. 200,000,000 / 2^27 = 200,000,000 / 134,217,728 = 1.49 per second. Keep this number: if the LED beats at another rate, the clock is not what you think it is."
+/>
+
+That last sentence is a real test. A heartbeat LED is the cheapest clock meter there is. Count beats for ten seconds: about 15 means the clock is right, and about 9 means that somebody gave you 122.88 MHz.
+
+## What a constraints file says
+
+A <Term>constraints file</Term>, in AMD's format an XDC file, tells Vivado the things the HDL cannot know. For a first design there are only four kinds of line.
+
+| Question | Constraint | If you leave it out |
+| --- | --- | --- |
+| Which ball? | `set_property PACKAGE_PIN AR11 [get_ports {led[0]}]` | No bitstream: check UCIO-1 |
+| Which voltage and signal type? | `set_property IOSTANDARD LVCMOS18 [get_ports {led[0]}]` | No bitstream: check NSTD-1 |
+| How fast is the clock? | `create_clock -name sysclk -period 5.000 [get_ports clk200_p]` | **Nothing stops you** |
+| When do inputs arrive, and when must outputs leave? | `set_input_delay`, `set_output_delay`, or `set_false_path` | **Nothing stops you** |
+
+Look at the last column again. Forget a pin and Vivado refuses to make a bitstream. Forget the clock and it makes one, without a murmur. So the two lines that matter most are the two that nobody reminds you about.
+
+**Where the values come from.** Pins and standards come from the board maker, never from a guess: a wrong <Term>I/O standard</Term> can drive a pin at a voltage that the part on the other end does not expect. The lab's values come from Real Digital's constraint files for the RFSoC 4x2, where the LEDs are `LVCMOS18`, meaning ordinary logic levels at 1.8 V. All the pins in one bank share one supply, so they must all use standards that want the same voltage.
+
+### The clock line
+
+`create_clock` takes a period in **nanoseconds**, not a frequency:
+
+$$
+T_\text{ns} = \frac{1000}{f_\text{MHz}}
+$$
+
+So 200 MHz is 5.000 ns, and the 307.2 MHz fabric clock of course 101 is 3.255 ns. Put the clock on the input port, because that is where time zero should be: delays before the point you choose are left out of the analysis. For a differential pair, constrain the positive half only. A clock on each half makes two clocks out of one and invents paths between them.
+
+When the period does not come out even, **round it down**. A slightly short period asks for slightly more speed than you need, which is safe. A slightly long one leaves part of the real requirement unchecked.
+
+<NumericAnswer
+  id="f6-clock-period"
+  title="Write the constraint"
+  prompt="A DAC design runs its fabric at 614.4 MHz. What period do you give create_clock, in ns, to three decimals?"
+  answer={1.627}
+  tolerance={0.0004}
+  unit="ns"
+  traps={[
+    {value: 1.628, why: "1000 / 614.4 is 1.6276. Rounding up to 1.628 asks for 614.25 MHz, a little slower than the real clock. Round down."},
+    {value: 614.4, why: "That is the frequency. Vivado would read it as 614.4 ns, a clock of 1.6 MHz, and every path would pass."},
+    {value: 1.6276, why: "Right arithmetic. To three decimals, rounded to the safe side, it is 1.627."},
+  ]}
+  explain="1000 / 614.4 = 1.62760 ns, rounded down to 1.627 ns, which is 614.6 MHz: 0.04 % more than needed. Many designs simply write 1.628 and the error is tiny; the habit of rounding to the safe side is what matters."
+/>
+
+<Limits id="f6-clock-ratio" />
+
+<GutCheck
+  id="f6-gut-307-22"
+  title="Not quite 307.2"
+  ask="Your design runs at 307.2 MHz. The report says something else. Is the constraint wrong?"
+  call="believe"
+  callWhy={{
+    wrong: "Work out the error before you change anything: 307.220 / 307.2 is 1.00007. That is rounding, and it is on the safe side.",
+    check: "The ten-second check is the division, and it settles the matter: 0.007 % fast.",
+  }}
+  reasons={[
+    "3.255 ns is 1000 / 307.2 cut to three decimals, so the design is checked at a speed 0.007 % above the real one",
+    {text: "The clock generator on the board is off by that much", why: "The report knows nothing about the board. It prints 1000 divided by the period you typed."},
+    {text: "Jitter explains the difference", why: "Jitter is a separate term in the analysis. It never changes the frequency in this table."},
+  ]}
+  reason={0}
+  tell="This column is your own constraint read back to you. Compare it with the board's manual every time. Off in the fourth digit is rounding. Off by a factor is a typing mistake."
+>
+
+```text
+  Clock            Period(ns)  Freq(MHz)   WNS(ns)  Fmax(MHz)
+  clk                   3.255    307.220     1.430      547.9
+```
+
+From the module 1 lab.
+
+</GutCheck>
+
+### Inputs, outputs, and things with no clock
+
+Timing analysis needs to know what happens outside the chip: when an input changes compared with the clock, and how early an output must be ready. `set_input_delay` and `set_output_delay` say so, and module 10 works through them.
+
+Some signals have no such relation. A push button changes whenever a finger does. An LED is watched by an eye. For these, say so explicitly:
+
+```tcl
+set_false_path -from [get_ports pb]
+set_false_path -to   [get_ports {led[*]}]
+```
+
+`set_false_path` means "do not check this path, on purpose". It is a statement that you have thought about it. Use it for signals that truly have no timing, such as these, and for nothing else yet. Module 13 covers the ways it goes wrong.
+
+## Four habits of XDC that surprise people
+
+An XDC file looks like a settings file, but it is a script: a small part of <Term>Tcl</Term>, run from top to bottom.
+
+1. **Order matters.** A line can only use a clock that an earlier line created. If the clock comes later, Vivado reports an error for that line, ignores it, and carries on. Put clocks first, then input and output delays, then exceptions.
+2. **The last word wins.** Give a port two pins and the second one counts. This is useful for overriding a board file, and confusing when you forgot that you did.
+3. **Names are exact.** `get_ports PB` does not find `pb`. VHDL does not care about case; constraints do.
+4. **Wildcards match less than you think.** In `{led[?]}` the `?` is exactly one character. It matches `led[3]` and misses `led[12]`. Use `{led[*]}`. Write names with square brackets inside braces, because otherwise Tcl tries to run what is in the brackets as a command.
+
+And one rule that UG903 states plainly: XDC files accept only `set`, `list` and `expr` from ordinary Tcl. A `for` loop or an `if` belongs in a `.tcl` constraints script, not in an `.xdc` file.
+
+<Parsons
+  id="f6-xdc-order"
+  title="In the right order"
+  prompt="Put this constraints file in the recommended order: clocks, then input and output delays, then exceptions. Two lines do not belong."
+  lines={[
+    "create_clock -name adc_clk -period 3.255 [get_ports adc_clk_p]",
+    "set_input_delay -clock adc_clk -max 1.2 [get_ports {din[*]}]",
+    "set_input_delay -clock adc_clk -min 0.4 [get_ports {din[*]}]",
+    "set_false_path -from [get_ports rst_button]",
+  ]}
+  distractors={[
+    {text: "create_clock -name adc_clk_n -period 3.255 [get_ports adc_clk_n]", why: "A differential pair is one clock. Constraining both halves creates a second clock and paths between the two that do not exist."},
+    {text: "create_clock -name adc_clk -period 307.2 [get_ports adc_clk_p]", why: "The period is in nanoseconds. This is a 3.26 MHz clock."},
+  ]}
+  swappable={[[1, 2]]}
+/>
+
+## The cleanest report you will ever see
+
+Now the lesson this module exists for. Take the heartbeat design, which is fine, and time it with a constraints file that has no `create_clock`. This is the output of the course's own timing tool; Vivado's report is longer and says the same things:
+
+<GutCheck
+  id="f6-gut-no-clock"
+  title="No failures at all"
+  ask="Zero failing paths, zero total negative slack. Is the design ready for the board?"
+  call="wrong"
+  callWhy={{
+    believe: "Count the endpoints that were checked. There are none. A test that checks nothing cannot fail.",
+    check: "You do not need to look further. WNS has no value and every register is listed as having no clock, so this report contains no information about speed.",
+  }}
+  reasons={[
+    "WNS has no value, 0 endpoints were checked, and 33 registers have no clock",
+    {text: "TNS should never be exactly zero", why: "TNS is exactly zero in every design that meets timing. It is the sum of the failures only."},
+    {text: "Four outputs have no output delay", why: "True, and worth fixing, but LEDs do not care. The 33 registers are the disaster."},
+  ]}
+  reason={0}
+  tell="Read a timing report from the bottom. First: how many registers have no clock? It must be 0. Second: how many endpoints were checked? It should be about the number of register inputs you expect. Only then look at the slack."
+>
+
+```text
+  WNS(ns)  TNS(ns)  Failing  Endpoints   WHS(ns)  THS(ns)
+       NA    0.000        0          0        NA    0.000
+
+  Clock            Period(ns)  Freq(MHz)   WNS(ns)  Fmax(MHz)
+  (no clocks are defined)
+
+  Checks
+    registers with no clock                33
+    endpoints with no requirement          36
+    inputs with no input delay              1
+    outputs with no output delay            4
+```
+
+</GutCheck>
+
+A design with no clock constraint is worse than one that fails timing. A failure tells you where to work. Silence tells you nothing, and it has a second cost: without a requirement, the placer and router have no reason to keep fast paths short, so the result is slower than it had to be.<FieldNote>"It works on the bench but fails when it warms up" is the classic symptom of a path that was never checked. Silicon at room temperature is faster than the worst case the report covers, so an unchecked path can pass for months.</FieldNote>
+
+In Vivado, three commands answer the question directly. Run them on every new design, right after synthesis:
+
+```tcl
+check_timing              ;# look for no_clock and unconstrained_internal_endpoints: both must be 0
+report_clocks             ;# every clock, with its period and where it came from
+report_clock_networks     ;# clock sources, including any you forgot to constrain
+```
+
+The next mistake is the same disease with a different face:
+
+<GutCheck
+  id="f6-gut-huge-wns"
+  title="199 nanoseconds to spare"
+  ask="The board clock is 200 MHz. The design meets timing with a very comfortable margin. Happy?"
+  call="wrong"
+  callWhy={{
+    believe: "Slack can never be larger than the period. With a 5 ns period, 199 ns of slack is impossible.",
+    check: "You have already seen enough: the clock table says 5 MHz and the board says 200 MHz. The constraint is wrong, so the result is too.",
+  }}
+  reasons={[
+    {text: "The design is small, so a large margin is expected", why: "A small design has short paths, but slack is the period minus the path. It can never pass the period."},
+    "The slack is 40 times the real clock period, and the clock table shows 5 MHz where the board has 200",
+    {text: "WHS is much smaller than WNS, which is not normal", why: "It is normal. Hold slack does not depend on the period and is small in every design."},
+  ]}
+  reason={1}
+  tell="Someone typed the frequency where the period belongs: -period 200. Slack close to the whole period is the sign. In a real design WNS is a small part of the period, and if it is more than half of it, read the clock table before you celebrate."
+>
+
+```text
+  WNS(ns)  TNS(ns)  Failing  Endpoints   WHS(ns)  THS(ns)
+  199.005    0.000        0         35     0.026    0.000
+
+  Clock            Period(ns)  Freq(MHz)   WNS(ns)  Fmax(MHz)
+  sysclk              200.000      5.000   199.005     1005.0
+```
+
+The heartbeat design, timed by the course's tool with a wrong constraints file.
+
+</GutCheck>
+
+## Lab: repair a constraints file
+
+`labs/top-xdc/constraints/heartbeat_top.xdc` belongs to the top level above. It was typed in a hurry and has **six mistakes**. None of them would stop synthesis.
+
+```bash
+cd ~/rfsoc-university/courses/f6-fpga-engineering/labs/top-xdc
+make lint
+```
+
+```text
+heartbeat_top.vhd: 7 port bits
+  line 11: clock 'sysclk' is used here but it is created later, on line 14, so this constraint is dropped
+  line 21: no port matches 'PB', so this property is dropped. Did you mean 'pb'? Names are case sensitive.
+  line 15: clk200_n and clk200_p both have a clock. Put it on the positive half only
+  port pb has no PACKAGE_PIN (Vivado's check UCIO-1 stops the bitstream)
+  port led[0] has no output delay and no exception, so its timing is unknown
+  ...
+heartbeat_top.xdc: 11 problem(s)
+```
+
+Eleven symptoms, six causes. Fix the file until `make test` passes. Work from causes, not symptoms: moving one line makes five of the complaints disappear. Two hints. The pins you need are in the top of Real Digital's file `4x2_LED_PB__SW.xdc`: LED 0 to 3 are AR11, AW10, AT11 and AU10, and push button 0 is AV12. And a `-dict` option lets one line set pin and standard together, so that neither can be forgotten.
+
+The checker is a short Python script and works on your own designs too: give it a top level and an XDC file. It finds in a second what a build tells you after an hour, or never.
+
+<Ask id="f6-ask-constraints" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/top-xdc`, and you can say what each of the six mistakes would have done in a real build.
+- [ ] You can turn any frequency into a period, and you know which way to round it.
+- [ ] You know the two numbers to read in a timing report before you read the slack.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `quote is never closed` or `'{' is never closed` from the lab | A missing `}` or `]` | Count the brackets on that line. Names with `[ ]` go inside `{ }` |
+| Vivado: a critical warning that no ports matched | A port name in the XDC that the top level does not have | Compare letter by letter with the top level's port list; mind upper and lower case |
+| `WARNING: [Vivado 12-1008] No clocks found for command 'get_clocks ...'` | A constraint uses a clock that does not exist yet, or never will | Move `create_clock` above it, or fix the name. This one is only a warning, so look for it |
+| Vivado stops at `write_bitstream` and names UCIO-1 or NSTD-1 | A port without a pin or without an I/O standard | Add the missing property. Do not turn the check off |
+| The LED beats at the wrong speed | The clock on that pin is not the frequency you assumed | Measure: beats per second times 2^27 is the real clock frequency |
+
+<details>
+<summary>The starter constraints file</summary>
+
+<CodeBlock language="tcl" title="labs/top-xdc/constraints/heartbeat_top.xdc">{starterXdc}</CodeBlock>
+
+</details>
+
+<details>
+<summary>One good answer (try it yourself first)</summary>
+
+<CodeBlock language="tcl" title="labs/top-xdc/solution/heartbeat_top.xdc">{solutionXdc}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- The top level holds buffers, clocks and instances. Its ports are pins on a real board.
+- Every port needs a pin and an I/O standard. Every clock needs `create_clock`, in nanoseconds, rounded down.
+- Vivado stops for a missing pin. It does not stop for a missing clock.
+- A constraint that names something wrong is dropped with a critical warning, and the build goes on.
+- Before the slack, read two numbers: registers with no clock, which must be 0, and endpoints checked.
+- On a path that takes one clock, slack larger than the period is impossible. Slack close to the period means a wrong clock constraint.
+
+<Sources
+  from={{}}
+  note={<>AMD UG903, <i>Using Constraints</i> (XDC as a Tcl subset, order and precedence, primary clocks, differential clocks); UG949, <i>UltraFast Design Methodology Guide</i> (top-level structure, check_timing, unconstrained endpoints); UG906, <i>Design Analysis and Closure Techniques</i> (the check timing section). Pins and I/O standards: Real Digital's constraint files in <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a>, <code>hw/constraints</code>.</>}
+/>

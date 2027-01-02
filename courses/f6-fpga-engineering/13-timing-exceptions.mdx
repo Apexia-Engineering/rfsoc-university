@@ -1,0 +1,470 @@
+---
+title: "Timing exceptions: false paths, multicycle paths and the damage they do"
+sidebar_label: "13. Timing exceptions"
+sidebar_position: 13
+description: Choose the right exception for each kind of path, write the hold line that goes with a multicycle path, and catch a design that passes timing only because nobody is looking.
+tools: [vivado, python, iverilog, pytest, yosys]
+weight: core
+matters: An exception is the only constraint that can turn a red report green without changing the circuit. Code reviewers read these lines first, and interviewers like to ask what is missing from a multicycle path.
+engineer_review: pending
+tool_check: pending
+image: /img/social/f6.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import peakSv from '!!raw-loader!./labs/exceptions/rtl/peak_n.sv';
+import rightXdc from '!!raw-loader!./labs/exceptions/constraints/1-right.xdc';
+import falseXdc from '!!raw-loader!./labs/exceptions/constraints/2-false-path.xdc';
+import everyPuzzle from './exercises/every-fourth.wave.json';
+
+By the end of this module you can tell the timing analysis which paths follow other rules than "one clock period", with a line that is true, and you can find the lines in somebody else's constraints that are not.
+
+**You need:** [module 11](./11-timing-in-depth.mdx) for the two pairs of edges, [module 9](./09-multiple-clocks.mdx) for the crossing circuits, and the lab `labs/exceptions`. It needs Python and Yosys.
+
+Vivado assumes that every path between two registers must make it from one clock edge to the next. That is right for nearly all paths. A <Term>timing exception</Term> is how you say "not this one".
+
+The danger is easy to state. An exception changes **what is checked**. It does not change **what the circuit does**. If your line says something untrue, no tool will notice. The report turns green and the board is wrong.
+
+## One design, four kinds of path
+
+The lab's design finds the largest of eight levels once every four clocks, and compares it with a limit that software sets from another clock. Four kinds of path live in it:
+
+| Path | What is special | The right constraint |
+| --- | --- | --- |
+| `total` to `total` | Nothing | None. The clock covers it. |
+| `level` to `peak` | Both registers load only every fourth clock | Multicycle path of 4 |
+| `limit_held` to `limit` | Crosses clocks as a word that stands still | `set_max_delay -datapath_only` |
+| `go_ctl` to `go_sync` | Crosses clocks into a synchronizer | `set_max_delay -datapath_only`, or a false path |
+
+<CodeBlock language="systemverilog" title="labs/exceptions/rtl/peak_n.sv">{peakSv}</CodeBlock>
+
+With only the clocks constrained, timing fails badly. Seven comparisons in a row need 7.93 ns, and one clock period has 3.255. Here is what five different constraint files make of the same netlist:
+
+```bash
+cd courses/f6-fpga-engineering/labs/exceptions
+make compare
+```
+
+```text
+peak of 8 levels
+  constraints       WNS(ns)  failing  ignored   level to peak(ns)   registers given extra clocks
+  0-clocks-only      -4.790       24        0              -4.790   none
+  1-right             1.810        0        0               4.975   peak
+  2-false-path        1.810        0       12         not checked   none
+  3-overridden        1.810        0       13               4.975   peak
+  4-typo              1.810        0        0               4.975   peak, phase
+```
+
+Look at the first two columns. **Four of the five files give the same perfect summary**, and three of those four are wrong. The rest of this module is about the other columns.
+
+(The numbers come from the course's teaching timer, with round delays. In Vivado the values differ and the logic is the same.)
+
+## False path: do not look
+
+`set_false_path` takes a path out of the analysis. It is right in three cases:
+
+- **Into the first flip-flop of a synchronizer.** There is no edge relation to check.
+- **From an input that has no clock**, such as a button.
+- **From a register that is written once and then never changes** while anything depends on it, such as a configuration that is set before the data starts.
+
+It is wrong everywhere else. Most of all it is wrong as an answer to "this path fails".
+
+Here is file 2. Its author saw a failing path from `level`, remembered that the result only matters every fourth clock, and reached for the wrong tool:
+
+<CodeBlock language="tcl" title="labs/exceptions/constraints/2-false-path.xdc">{falseXdc}</CodeBlock>
+
+The board works. With 8 levels the logic takes 7.93 ns and has 13.02. The author was lucky, and nobody will know until the design grows.
+
+<GutCheck
+  id="f6-gut-unchanged-wns"
+  title="Twice the work, same slack"
+  ask="The peak detector was extended from 8 inputs to 16. The chain of comparisons is now twice as long. After the build, timing is met, with exactly the same worst slack. Good news?"
+  call="wrong"
+  callWhy={{
+    believe: "The logic has doubled and the worst slack has not moved by a picosecond. Whatever sets the worst slack now, it is not the logic that grew.",
+    check: "Right instinct, and here the check is already in front of you: 12 paths are ignored, and the new chain is among them.",
+  }}
+  reasonPrompt="What is going on?"
+  reasons={[
+    {text: "The tools optimized the longer chain to the same delay", why: "They would have to find eight comparisons for free. Without the false path, the same netlist goes from −4.79 to −13.09 ns."},
+    "The path that grew is a false path, so nobody measures it any more",
+    {text: "16 levels need one more bit, which the FPGA has to spare", why: "The levels are still 12 bits wide. The time is the question, not the bits."},
+  ]}
+  reason={1}
+  tell="A number that does not react to a change you made is not measuring that change. I like to see the worst slack move when I add logic. When it does not, I ask for the slack of that one path. If the answer is 'no path found', I search the constraints for the word false."
+>
+
+| | 8 levels | 16 levels |
+| --- | --- | --- |
+| WNS | 1.810 ns | 1.810 ns |
+| Failing endpoints | 0 | 0 |
+| Paths ignored by exceptions | 12 | 12 |
+| In the constraints | `set_false_path -from [get_cells level*]` | the same |
+
+From `make compare`, file 2.
+
+</GutCheck>
+
+What does the board do? With 16 levels, the chain needs 16.23 ns and has 13.02. The lab's simulation gives every answer that full delay, and **99.6 % of the answers are wrong**. A real chain is kinder and nastier at once. Only the data that ripples through all 15 comparisons needs the whole 16.23 ns, so most answers arrive in time and the board is wrong now and then, with certain data. File 1, with an honest multicycle path, reports −3.325 ns for the same design. It fails in the report, where it costs an afternoon, and not on the board.
+
+<Limits id="f6-paths-ignored" />
+
+## Multicycle path: look later
+
+`level` and `peak` both load only when `tick` is high. Draw it once by hand, because every multicycle constraint rests on a picture like this one:
+
+<WaveDraw puzzle={everyPuzzle} />
+
+A value that leaves the first register has four clock periods until anyone looks at it. So say exactly that:
+
+<CodeBlock language="tcl" title="labs/exceptions/constraints/1-right.xdc">{rightXdc}</CodeBlock>
+
+Two lines, not one. The second is the one that people forget.
+
+### Why hold needs its own line
+
+Remember from module 11 that hold is tied to setup. For each setup check, the hold check sits **one capture edge earlier**. With one clock period that is the launch edge itself, at 0.
+
+Now move the setup check to the fourth edge. The hold check moves with it, to the **third** edge:
+
+```text
+edge:       0      1      2      3      4
+launch      A
+setup, before:     S                            hold at edge 0
+setup, 4 clocks:                        S       hold at edge 3    <- 9.765 ns!
+with -hold 3:                           S       hold at edge 0
+```
+
+A hold requirement of 9.765 ns says: the new data must not arrive within the first 9.765 ns. No sane circuit needs that, since `peak` only loads at edge 4. So move the hold check back by three edges:
+
+```bash
+cd ../setup-hold
+python slack.py --edges 3.255 3.255 --mcp 4
+python slack.py --edges 3.255 3.255 --mcp 4 --mcp-hold 3
+```
+
+```text
+setup requirement  13.020 ns
+hold requirement    9.765 ns
+
+setup requirement  13.020 ns
+hold requirement    0.000 ns
+```
+
+Rule for one clock: **setup N, hold N − 1**. Always as a pair.
+
+<NumericAnswer
+  id="f6-mcp-hold-gap"
+  title="Without the second line"
+  prompt="A path at 250 MHz gets `set_multicycle_path 3 -setup` and no hold line. What is the hold requirement now, in ns?"
+  answer={8}
+  tolerance={0.01}
+  unit="ns"
+  traps={[
+    {value: 12, why: "That is the setup requirement: 3 × 4 ns. Hold sits one edge before it."},
+    {value: 0, why: "That is what you want. It needs the second line, with -hold 2."},
+    {value: 4, why: "The hold check moves as far as the setup check did, by two periods."},
+  ]}
+  explain="Setup moved from edge 1 to edge 3, so hold moved from edge 0 to edge 2, which is 8 ns. The router would now try to make every one of these paths at least 8 ns long, by adding wire."
+/>
+
+<GutCheck
+  id="f6-gut-hold-9ns"
+  title="Nine nanoseconds early"
+  ask="A colleague adds a multicycle path and setup passes. But after placement hold fails by more than nine nanoseconds, on the same 12 endpoints. She wants to put delay elements into the path. Is the data really nine nanoseconds too early?"
+  call="wrong"
+  callWhy={{
+    believe: "A direct path in this chip is a few tenths of a nanosecond long, and hold times are below 0.1 ns. Nine nanoseconds of hold failure cannot come from silicon.",
+    check: "One line of the path report is enough: the hold requirement. It reads 9.765 ns, and for one clock it should read 0.",
+  }}
+  reasons={[
+    "The hold line of the multicycle path is missing, so hold is checked three clocks later than it should be",
+    {text: "The clock skew is nine nanoseconds", why: "That would be three clock periods of skew. Skew on a global clock is a few tenths of a nanosecond."},
+    {text: "The router has not run yet and will fix it", why: "It will try, with nine nanoseconds of detour on 12 nets. It gives up on failures beyond about 4 ns, and if it succeeded, the setup slack would be gone."},
+  ]}
+  reason={0}
+  tell="The size of a hold failure tells you its kind. Hundredths: normal before routing. Tenths: clock skew. Whole nanoseconds, and close to a multiple of the clock period: a constraint. Count the periods, here three, and you know what the missing hold number is."
+>
+
+| From `level` to `peak` | Setup | Hold |
+| --- | --- | --- |
+| Constraint | `set_multicycle_path 4 -setup` | none |
+| Requirement | 13.020 ns | 9.765 ns |
+| Slack | +4.975 ns | −9.205 ns |
+
+Requirements from `slack.py`. The setup slack is from `make compare`. The hold slack assumes that the quickest path takes 0.6 ns and that the hold time is 0.04 ns.
+
+</GutCheck>
+
+<Limits id="f6-hold-requirement" />
+
+### With two clocks, say whose periods you count
+
+Setup multipliers count periods of the **capture** clock, and hold multipliers periods of the **launch** clock. That is the default, and with one clock it makes no difference. With a fast and a slow clock from the same MMCM, it does:
+
+| From, to | Wanted | The pair |
+| --- | --- | --- |
+| Same clock, every N clocks | N periods | `N -setup` and `N-1 -hold` |
+| Slow to fast, N fast periods in a slow one | One slow period | `N -setup` and `N-1 -hold -end` |
+| Fast to slow, N fast periods in a slow one | One slow period | `N -setup -start` and `N-1 -hold` |
+
+In words: **count both in periods of the fast clock**. Try the lab's `slack.py` with 3.255 and 13.02 ns. The right pairs give 13.020 and 0. Leave out `-end` in the second row and hold becomes −29.295 ns, which means that hold is not checked at all. Leave out `-start` in the third row and setup becomes 42.3 ns instead of 13.0: the three extra periods were counted on the slow clock.
+
+One case needs no hold line. If you shift a clock's phase a little, and the next edge suddenly comes 0.3 ns after the launch, a multicycle path of 2 moves setup to the edge after that, which is 4.3 ns after the launch with a 4 ns clock. Hold then lands at 0.3 ns, which is right: the data must not arrive before the shifted edge.
+
+<NumericAnswer
+  id="f6-mcp-how-many"
+  title="How far can it grow?"
+  prompt="From 8 to 16 levels the chain grew from 7.93 to 16.23 ns, so each further comparison costs 1.0375 ns. The multicycle path gives 13.02 ns, of which skew, uncertainty and setup take 0.115 ns. How many levels can the detector handle at most?"
+  answer={12}
+  tolerance={0.1}
+  unit="levels"
+  traps={[
+    {value: 13, why: "The division gives 4.8 more comparisons. You cannot have 0.8 of one, so round down."},
+    {value: 4, why: "That is how many you can add. There are 8 already."},
+  ]}
+  explain="(13.02 − 0.115 − 7.93) / 1.0375 = 4.8, so four more: 12 levels. For 16, load every sixth clock, or cut the chain with a register. Five clocks give 16.275 ns and miss by 0.07 ns."
+/>
+
+### The circuit has to keep the promise
+
+Nothing in the constraint file makes `peak` wait. The enable does. So a multicycle path is only as good as the circuit behind it:
+
+- **Both** registers must use the same enable. If only the second one waits, its input can change one clock before it loads.
+- If somebody later changes the counter from 4 to 2, the constraint stays and lies. In the lab's simulation, logic that always takes 7.93 ns gives 99.6 % wrong answers with a load every second clock, and the report stays perfect.
+- Write the reason next to the line. `# level and peak load only when tick is high, once every four clocks` lets the next reader check it in a minute.<FieldNote>Put the number into the HDL too. A parameter EVERY in the code, and a comment there that names the constraint, will stop the person who wants to change it. You can go further: an assertion in the testbench that two ticks are never closer than four clocks.</FieldNote>
+
+<GutCheck
+  id="f6-gut-slack-above-period"
+  title="Slack larger than the period"
+  ask="In module 8 you learned that slack above the clock period is impossible. Here is a path with 4.975 ns of slack at a 3.255 ns clock. Is the report broken?"
+  call="believe"
+  callWhy={{
+    wrong: "The rule is: slack cannot be larger than the requirement. For a path of one period the two are the same. Here the requirement is four periods.",
+    check: "What you could check is the enable, and the source does show it: level and peak both load on tick. The sum itself is right.",
+  }}
+  reasons={[
+    {text: "The logic is very fast", why: "It takes 7.93 ns, more than two clock periods."},
+    "The requirement is 13.020 ns, and 13.020 − 7.930 − 0.115 is 4.975",
+    {text: "Slack is not limited by anything", why: "It is: by the requirement. Nothing arrives before it is sent."},
+  ]}
+  reason={1}
+  tell="Compare the slack with the requirement, never with the clock. And when the requirement is not one period, look up why. Here the answer is a line in the constraints and an enable in the code, and the two agree. That is how it should be."
+>
+
+| | |
+| --- | --- |
+| Source, destination | `level_reg`, `peak_reg`, both on `clk` (3.255 ns) |
+| Requirement | 13.020 ns (multicycle path, setup 4) |
+| Data path | 7.930 ns |
+| Skew, uncertainty, setup | 0.115 ns together |
+| Slack | +4.975 ns |
+
+From `make compare`, file 1.
+
+</GutCheck>
+
+## Maximum delay: look at the wire only
+
+For a path between unrelated clocks, no requirement in clock edges makes sense. But "do not look" is too generous. The word in `limit_held` stands still while `go` travels through two synchronizer stages. It has that long and no longer.
+
+```tcl
+set_max_delay -datapath_only 6.500 -from [get_cells limit_held_reg*] -to [get_cells limit_reg*]
+```
+
+`-datapath_only` does three things. It measures the data path alone, without the delays of two clocks that have nothing in common. It leaves out the jitter. And it turns the hold check off, because between unrelated clocks there is no hold. Without it, the skew between the two clock trees enters the sum, which can be several nanoseconds of nonsense. The option needs a `-from`.
+
+Where does 6.5 come from? `go` and the data leave together. In the worst case `go` is caught at once, then needs one more clock for the second stage, and the word is taken one clock after that. So the data has at least **as many destination periods as there are synchronizer stages**: 2 × 3.255 = 6.51 ns.
+
+<NumericAnswer
+  id="f6-handshake-max-delay"
+  title="A safer synchronizer"
+  prompt="You change the synchronizer for `go` to three stages, and the destination clock is now 250 MHz. What is the largest sensible value for the maximum delay of the data, in ns?"
+  answer={12}
+  tolerance={0.01}
+  unit="ns"
+  traps={[
+    {value: 16, why: "Count the periods that are certain. The first stage may catch `go` right after it was sent, so the first period is not."},
+    {value: 30, why: "Count periods of the destination clock. The source clock does not decide when the word is taken."},
+    {value: 4, why: "One period would be safe and far too strict. The word stands still for longer."},
+  ]}
+  explain="Three stages give three certain periods: 3 × 4 = 12 ns. In a real design take less, for example 8 ns. It costs nothing, and the next person may shorten the synchronizer."
+/>
+
+For a Gray-coded pointer there is a second limit, because its bits must not arrive more than one source clock apart. Module 9 showed it: `set_bus_skew`. It is checked in its own report, `report_bus_skew`, and it is not an exception. It adds a check and removes none.
+
+## Clock groups: these two never met
+
+With many unrelated paths between two clocks, one line covers them all:
+
+```tcl
+set_clock_groups -asynchronous -group [get_clocks clk] -group [get_clocks ctl_clk]
+```
+
+That is a false path between the two clocks, in both directions, and more: **nothing can bring a check back**. Vivado ranks the exceptions, and the highest one wins:
+
+1. Clock groups
+2. False path
+3. Maximum and minimum delay
+4. Multicycle path
+
+Within one rank, the more specific line wins: a pin beats a clock.
+
+File 3 in the lab has this line **and** the two maximum delays. Both limits look fine in the file. Neither does anything, and the report shows 13 ignored paths. This combination is common, because the clock groups line is often added last, by someone who wants the red entries gone. So decide once for each pair of clocks. Either every crossing between them is a plain synchronizer, and clock groups is right. Or at least one crossing is a FIFO or a handshake with limits, and clock groups is forbidden. The XPM macros carry such limits with them.
+
+<Quiz
+  id="f6-which-exception"
+  title="Which line?"
+  questions={[
+    {
+      prompt: "A design has an `xpm_fifo_async` between clocks A and B. A colleague adds set_clock_groups for A and B, \"since they are asynchronous anyway\". What happens?",
+      choices: [
+        {text: "Nothing, both say the same thing", why: "The FIFO's own constraints limit the delay and the skew of its pointers. Clock groups say: do not check anything."},
+        "The FIFO's limits are cancelled, and the FIFO can fail on a build where the pointer bits are routed far apart",
+        {text: "Vivado reports an error, because two constraints contradict each other", why: "There is no contradiction for the tool: the higher rank wins, in silence. You find it with report_exceptions or report_methodology."},
+      ],
+      answer: 1,
+      explain: "Clock groups have the highest rank. It will work in most builds, because the wires happen to be short, and one day it will not.",
+    },
+    {
+      prompt: "A register `gain` is written by software at any time and multiplies running data in the same clock. The path fails by 0.3 ns. Which exception is right?",
+      choices: [
+        {text: "A false path: software writes it only now and then", why: "Each write changes all its bits in the middle of running data. For one clock the product would be made of old and new bits."},
+        {text: "A multicycle path of 2, because nobody writes it twice in a row", why: "The multiplier looks at it in every clock. Nothing waits for it."},
+        "None. Put a register behind it and let it arrive one clock later",
+      ],
+      answer: 2,
+      explain: "How seldom a register changes does not matter. What counts is when somebody looks at it. An extra register costs one clock of delay in a gain setting, and no one will notice that.",
+    },
+    {
+      prompt: "You have a multicycle path of 4 and a false path that both cover the same register. What is checked?",
+      choices: [
+        "Nothing: a false path outranks a multicycle path",
+        {text: "Four clocks, because it is written later in the file", why: "Order only decides between lines of the same kind and the same rank."},
+        {text: "One clock, because contradicting lines cancel", why: "They are ranked, not cancelled."},
+      ],
+      answer: 0,
+      explain: "So an old false path can silently switch off the careful multicycle path that you have just written. report_exceptions -ignored shows such lines.",
+    },
+  ]}
+/>
+
+## When the line hits more than you meant
+
+File 4 was written with `p*` instead of `peak*`. The summary is perfect. But `p*` also matches `phase`, the counter that makes the tick, and `phase` changes in every clock.
+
+<GutCheck
+  id="f6-gut-same-summary"
+  title="Two files, one summary"
+  ask="Somebody has shortened the constraints to save typing. The summary before and after is the same to the last digit. Merge it?"
+  call="check"
+  callWhy={{
+    believe: "The summary shows the worst path and how many fail. A path that has been given too much time and happens to be short appears in neither.",
+    wrong: "Nothing fails, and this build will even work. It is the next build that may not.",
+  }}
+  reasonPrompt="What do you look for?"
+  reasons={[
+    {text: "Whether the clocks are still the same", why: "They are. Both files define the same two clocks."},
+    "Which registers the new pattern matches, and whether all of them wait",
+    {text: "Whether synthesis ran again", why: "It is the same netlist. That is why the numbers are equal."},
+  ]}
+  reason={1}
+  tell="I never review an exception by the slack it gives. I review it by the list of things it hits. In Vivado: run the get_cells part alone and read the names, then report_exceptions -coverage. Here the counter itself was given four clocks, and the day it lands far away, the tick comes at the wrong time."
+>
+
+| | Before | After |
+| --- | --- | --- |
+| Constraint | `-from [get_cells level*] -to [get_cells peak*]` | `-to [get_cells p*]` |
+| WNS | 1.810 ns | 1.810 ns |
+| Failing endpoints | 0 | 0 |
+| Ignored paths | 0 | 0 |
+
+From `make compare`, files 1 and 4.
+
+</GutCheck>
+
+The opposite also happens. A name changes in the code, the pattern matches **nothing**, and the constraint does nothing. Vivado says so in a warning that is easy to miss among hundreds ([module 2](./02-top-level-and-constraints.mdx) has an example). So after each change, ask for the path itself, as shown below.
+
+What each mistake costs:
+
+| The line | Right for | When it is wrong |
+| --- | --- | --- |
+| `set_false_path` | Synchronizer inputs, pins without a clock, settings that stand still | A slow path ships. The report stays green. |
+| `set_multicycle_path -setup N` | Registers with a common enable every N clocks | Logic that needs the time does not get it |
+| ... without its `-hold` line | Almost never | The router adds wire on purpose: congestion, lost setup slack, a build that takes hours |
+| `set_max_delay -datapath_only` | Words that stand still, Gray code, synchronizer inputs | Too large: torn words. Too small: needless effort. |
+| `set_max_delay` without the option, between clocks | Almost never | Clock delays that have nothing to do with each other enter the sum |
+| `set_clock_groups` | Clock pairs where every crossing is a plain synchronizer | All limits between the two clocks vanish |
+
+## Order, and five reports
+
+Constraints are read from top to bottom, and each line can only name what exists by then.
+
+<Parsons
+  id="f6-exception-order"
+  title="Put the file in order"
+  prompt="Put the sections of a timing constraints file in the order that AMD recommends. One does not belong. (AMD's two guides disagree about whether clock groups come before or after the input and output delays. Both are accepted.)"
+  lines={["primary clocks", "generated clocks", "input and output delays", "clock groups", "false paths", "maximum delays", "multicycle paths"]}
+  swappable={[[2, 3]]}
+  distractors={[
+    {text: "false paths for whatever still fails", why: "An exception describes a fact about the circuit that was true before the build. It is not a broom."},
+  ]}
+/>
+
+After every change to an exception, ask Vivado what it understood:
+
+```tcl
+report_exceptions -ignored  -file exceptions_ignored.rpt    ;# lines that do nothing, and why
+report_exceptions -coverage -file exceptions_coverage.rpt   ;# how much each line hits
+report_methodology          -file methodology.rpt
+report_timing -from [get_cells level_reg*] -to [get_cells peak_reg*] -delay_type min_max
+report_bus_skew             -file bus_skew.rpt
+```
+
+In the methodology report, four checks concern this module. `TIMING-24` is a maximum delay that another exception overrides. `TIMING-29` is a setup and hold pair that does not fit together. `TIMING-47` is a false path or clock groups between clocks that **do** have a relation. `XDCH-1` is a multicycle path without its hold option.
+
+The fourth command is the most useful habit of all. Ask for the path you have just described. Requirement 13.020 for setup and 0.000 for hold: both lines work.
+
+## Lab: five files, one netlist
+
+1. Run `make compare`. Cover the last three columns and try to tell the good file from the bad ones. Then uncover them.
+2. Write your own file in `constraints/`, without looking at file 1. Start from `0-clocks-only.xdc` and add one line at a time. The table picks your file up by itself.
+3. Let the detector grow: `python compare.py --report constraints/1-right.xdc --levels 16`. Read the path report. Then change `tick` so that the registers load every sixth clock, and find all the places that have to change with it. (The counter, its width, both multicycle lines, and the comment.)
+
+The teaching timer does not move the hold check for multicycle paths. Use `slack.py` from `labs/setup-hold` for that part.
+
+## Check your work
+
+- [ ] `make test` in `labs/exceptions` passes.
+- [ ] For every exception in your own file you can name the line of HDL that makes it true.
+- [ ] You can write the setup and hold pair for a path from a 250 MHz clock to a 62.5 MHz clock. (`4 -setup -start` and `3 -hold`.)
+- [ ] You can rank the four exceptions, and say which reports show a line that has no effect.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Hold fails by nearly a whole number of clock periods | Multicycle path without its hold line | Add `-hold` with N − 1 |
+| The exception has no effect on the slack | The pattern matches nothing, or a higher-ranked line covers the path | Run the `get_cells` alone; `report_exceptions -ignored` |
+| The requirement of a fast to slow path is far too long | `-start` is missing | Count both multipliers in periods of the fast clock |
+| `set_max_delay -datapath_only` gives an error | It needs `-from` | Name the sending registers |
+| Timing passes, the board gives wrong answers | An exception that is not true | List the exceptions, and check each against the code |
+| A build takes much longer after a constraint change | The router is adding wire for hold | Look at the hold requirement of the paths you changed |
+| `peak of 16 levels` fails with the right constraints | The chain needs 16.23 ns and has 13.02 | This is a real failure. Change the circuit. |
+
+<Ask id="f6-ask-multicycle" />
+
+## What to remember
+
+- An exception changes what is checked, never what the circuit does.
+- A multicycle path is a pair: setup N, hold N − 1, counted in periods of the faster clock. The enable in the HDL makes it true.
+- Clock groups beat false paths, which beat maximum delays, which beat multicycle paths. A higher line silences a lower one without a word.
+- Review an exception by what it hits, not by the slack it gives.
+- If you add logic and the worst slack does not move, somebody has told the tool not to look.
+
+<Sources
+  from={{}}
+  note={<>AMD UG903 (exceptions, their precedence, multicycle tables, maximum delay and bus skew), UG949 (constraint order, when to use each exception, effects on routing) and UG906 (<code>report_exceptions</code> and the methodology checks). Slack values come from the course's teaching timer and from <code>labs/setup-hold/slack.py</code>. No Vivado run stands behind this page yet.</>}
+/>

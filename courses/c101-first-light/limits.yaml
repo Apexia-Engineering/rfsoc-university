@@ -1,0 +1,254 @@
+# Left and right limits for 101. Each boundary comes from a data sheet, from a lab's own model or from
+# arithmetic in the entry's `why`. Where a real board decides the answer, the entry says so, and the
+# measured range will be added after the first board run.
+
+# ---------------------------------------------------------------- module 1
+- id: c101-adc-rail
+  quantity: VADC_AVCC, the RF-ADCs' analog core supply
+  context: RFSoC 4x2, read with `pynq.get_rails()`
+  unit: V
+  zones:
+    - {upto: 0.832, verdict: wrong, says: "The self-test fails here too. The supply is missing or in trouble. Put no signal into an ADC."}
+    - {upto: 0.896, verdict: check, says: "The self-test passes, and the data sheet does not. Read it again in a minute, then ask why it is low."}
+    - {upto: 0.953, verdict: normal, says: "Inside AMD's range. AMD's own notebook shows 0.952 V on one of these boards, so near the top is not unusual."}
+    - {upto: 1, verdict: check, says: "Above the recommended range. The converters will work, but the data sheet's figures no longer hold. Note it, and read it again when the board is warm."}
+    - {verdict: wrong, says: "Above AMD's absolute maximum of 1.000 V, even though the self-test accepts up to 1.017 V. Switch the board off."}
+  basis: datasheet
+  source: "AMD DS926, ZU4xDR: VADC_AVCC 0.897 to 0.953 V recommended, 1.000 V absolute maximum; TI INA220 data sheet; the PYNQ 4.1.0 self-test limits"
+  why: "0.925 V give or take 3%. The monitor chip counts in steps of 4 mV and is good to about 0.5%, or 5 mV, so a reading right on a boundary proves nothing either way."
+  lesson: c101-first-light/board-tour
+- id: c101-dac-avtt
+  quantity: VDAC_AVTT, the RF-DACs' output termination supply
+  context: RFSoC 4x2, read with `pynq.get_rails()`
+  unit: V
+  zones:
+    - {upto: 2.424, verdict: check, says: "Low. Below 2.25 V the self-test fails as well. A DAC with too little voltage distorts before it gets to full scale."}
+    - {upto: 2.575, verdict: normal, says: "The 2.5 V supply of the 20 mA mode, which is what this board is built for."}
+    - {upto: 2.909, verdict: wrong, says: "Between the two modes, and right for neither."}
+    - {upto: 3.09, verdict: wrong, says: "The 3.0 V supply that belongs with 32 mA. The 4x2 is built for 2.5 V and the base overlay runs the DACs at 20 mA, and AMD warns that 3.0 V with 20 mA can exceed the chip's maximum ratings. Switch off and find out why."}
+    - {verdict: wrong, says: "Above the recommended range for any mode. The absolute maximum is 3.2 V. Switch off."}
+  basis: datasheet
+  source: "AMD DS926: VDAC_AVTT 2.425 to 2.575 V for 20 mA, 2.910 to 3.090 V for 32 mA and VOP, 3.200 V absolute maximum; AMD PG269, RF-DAC output current mode (caution on 3.0 V with 20 mA); Real Digital RFSoC 4x2 Reference Manual Rev A6 (2.5 V regulator)"
+  why: "The output current runs through 50 Ω on each side to this supply, so a larger current needs a higher voltage to leave room for the signal, and a small current with a high voltage leaves the output pins too high. 32 mA against 20 mA is 20 log10(1.6) = 4.1 dB."
+  lesson: c101-first-light/board-tour
+
+# ---------------------------------------------------------------- module 2
+- id: c101-dsa-step
+  quantity: How far the tone falls when the DSA goes from 0 to 10 dB
+  context: Loopback tone, same gain, one capture thrown away after the change
+  unit: dB
+  zones:
+    - {upto: 1, verdict: wrong, says: "The setting never reached the converter. Print `rx.adc_block.DSA` to see what it holds, and keep the throwaway capture."}
+    - {upto: 9, verdict: check, says: "Short. Most often the ADC was clipping at 0 dB, so the first reading was too low. Sweep in smaller steps and see where they turn even."}
+    - {upto: 11, verdict: normal, says: "The attenuator does what you asked. The measured spread will be added here after our first board run."}
+    - {verdict: wrong, says: "More than you asked for. Something else moved as well: a cable, the DAC's gain, or the converter's own protection, which sets 15 dB by itself after an overload."}
+  basis: datasheet
+  source: "AMD DS926, RF-ADC electrical characteristics for ZU4xDR: 1 dB steps, 0 to 27 dB, 15 dB set automatically on over-voltage"
+  why: "An attenuator in front of a linear converter moves the level one for one. DS926 gives the step size, 1 dB, and no accuracy. The 1 dB either side is our margin."
+  lesson: c101-first-light/rf-safety
+- id: c101-dsa-floor
+  quantity: How far the noise floor moves when the DSA goes from 0 to 10 dB
+  context: DAC to ADC through a cable, no amplifier, same number of samples
+  unit: dB
+  zones:
+    - {upto: -6, verdict: wrong, says: "It falls with the tone. In a cable loopback that cannot be real noise. Somebody divided the samples by the attenuation, or the level is being read relative to something that moved."}
+    - {upto: -1, verdict: check, says: "Part of the floor is coming in with the signal, or the tone was strong enough to raise it. Turn the DAC off and compare again."}
+    - {upto: 1, verdict: normal, says: "The noise is made behind the attenuator, inside the ADC. Your signal-to-noise ratio just fell by 10 dB."}
+    - {verdict: check, says: "Attenuation does not add noise. Something else changed between the two captures. Repeat both."}
+  basis: datasheet
+  source: "AMD DS926, ZU4xDR dual RF-ADC tile: −154 dBFS/Hz with a small input, at 0 dB and at 10 dB of attenuation"
+  why: "The data sheet lists the same noise density with and without 10 dB of attenuation. The noise that the DAC sends down the cable is about 10 dB below the ADC's own, so losing it changes little."
+  lesson: c101-first-light/rf-safety
+
+# ---------------------------------------------------------------- module 3
+- id: c101-tile-vco
+  quantity: VCO frequency of an RF-ADC tile's PLL
+  context: Worked out from PLLConfig as `RefClkFreq` / `RefClkDivider` x `FeedbackDivider`
+  unit: GHz
+  zones:
+    - {upto: 8.5, verdict: wrong, says: "Below the oscillator's range, so this PLL cannot lock. Use a larger output divider M, which needs a larger N."}
+    - {upto: 13.2, verdict: normal, says: "Inside the range. The base overlay's settings give 9.83 GHz."}
+    - {verdict: wrong, says: "Above the range. Use a smaller M, or check that you did not multiply by N twice."}
+  basis: datasheet
+  source: "AMD PG269, RF-ADC tile PLL parameters"
+  why: "The oscillator can only be tuned over a limited range. The output divider M exists so that low sample rates can still use it."
+  lesson: c101-first-light/gen3-converters
+- id: c101-dac-current
+  quantity: OutputCurr, the RF-DAC's full-scale current
+  context: RFSoC 4x2 with VDAC_AVTT at 2.5 V. The base overlay leaves the converter block at its default, 20 mA
+  unit: µA
+  zones:
+    - {upto: 19900, verdict: check, says: "Less than 20 mA. Every halving of the current costs 6 dB of output, so your levels will be lower than the ones this course predicts."}
+    - {upto: 20100, verdict: normal, says: "20 mA, the mode that goes with a 2.5 V supply. The driver counts in steps of 43.75 µA, so it may say 19,993."}
+    - {verdict: wrong, says: "More than 20 mA does not belong with a 2.5 V supply: AMD pairs 32 mA with 3.0 V. It would also explain a loopback that reads high, by 4 dB at 32 mA and 6 dB at 40. Read VDAC_AVTT again before you go on."}
+  basis: datasheet
+  source: "AMD PG269, RF-DAC output current modes and VOP; AMD's RF-DC driver, `XRFdc_GetOutputCurr`; Real Digital RFSoC 4x2 Reference Manual Rev A6"
+  why: "The current flows through the termination resistors and drops voltage across them. Too much current for the supply and the output transistors run out of room, which shows up as distortion."
+  lesson: c101-first-light/gen3-converters
+
+# ---------------------------------------------------------------- module 4
+- id: c101-capture-axis
+  quantity: RF frequency of a line in a capture
+  context: Base overlay, ADC NCO at 1228.8 MHz
+  unit: MHz
+  zones:
+    - {upto: -0.001, verdict: wrong, says: "The axis starts at 0. A negative number is an offset from the centre: add 1228.8."}
+    - {upto: 245.76, verdict: check, says: "Outside the filter's passband. The level reads low, and the line can be the mirror of something near the other edge: try 2457.6 minus this frequency."}
+    - {upto: 2211.84, verdict: normal, says: "Inside the passband. The frequency is right, though you still have to say which Nyquist zone it came from."}
+    - {upto: 2457.6, verdict: check, says: "Outside the passband again. At 2400 MHz the filter has taken 2.3 dB, and it leaves a mirror line at 57.6 MHz."}
+    - {verdict: wrong, says: "Nothing can appear above fs/2. The axis was built with the wrong sample rate or the wrong NCO."}
+  basis: datasheet
+  source: "AMD PG269: decimation filter with a passband of 80% of the output's Nyquist band, and the coefficients of filter FIR 1a"
+  why: "The capture is 2457.6 MHz wide, centred on 1228.8 MHz. The filter is flat over the middle 80%, which is 983.04 MHz either side."
+  lesson: c101-first-light/nyquist-and-calibration
+
+# ---------------------------------------------------------------- module 5
+- id: c101-pll-lock
+  quantity: PLLLockStatus of a tile
+  context: Base overlay, after `base.init_rf_clks()`, with ClockSource reading 1
+  zones:
+    - {upto: 0, verdict: wrong, says: "The driver never returns 0. The read failed, or this tile is not enabled in the overlay."}
+    - {upto: 1, verdict: wrong, says: "Not locked. Every sample from this tile is meaningless. Run `base.init_rf_clks()` and read it again."}
+    - {upto: 2, verdict: normal, says: "Locked to its reference. That says nothing about whether the reference itself is the frequency you meant."}
+    - {verdict: wrong, says: "Not a value the driver uses. You are reading another property."}
+  basis: datasheet
+  source: "AMD's RF-DC driver, `xrfdc.h` and `XRFdc_GetPLLLockStatus`"
+  why: "1 and 2 are codes, not levels. The driver also answers 2, without looking, for a tile that runs from an outside clock and has no PLL to lock. That is why ClockSource has to be 1 for this to mean anything."
+  lesson: c101-first-light/clock-tree
+
+# ---------------------------------------------------------------- module 6
+- id: c101-floor-4096
+  quantity: Noise floor that `first_capture.py` prints for 4096 samples
+  context: Real board, base overlay, one tone at gain 0.5 or none
+  unit: dBFS per bin
+  zones:
+    - {upto: -120, verdict: wrong, says: "Below the thermal noise of the 100 Ω input itself. The samples are zeros, or the scaling is wrong."}
+    - {upto: -103, verdict: check, says: "Quieter than the data sheet's best figure allows. How many samples did you really take, and were any of them padding?"}
+    - {upto: -90, verdict: normal, says: "The data sheet's typical noise gives about −99. The lab's simulated −93 is there because its model adds a little more noise."}
+    - {upto: -75, verdict: check, says: "Raised. An amplifier in front of the ADC does this on purpose. If there is none, look for a second strong line, which drags the average up."}
+    - {verdict: wrong, says: "Not a floor. Either a strong line is inside the average, or this is the noise of the whole capture, which is about 33 dB higher than the noise in one bin."}
+  basis: datasheet
+  source: "AMD DS926, ZU4xDR dual RF-ADC tile: −154 dBFS/Hz typical, −155 at best; AMD PG269, mixer equations"
+  why: "One bin is 1.2 MHz wide after the window, 60.8 dB above 1 Hz. −154 + 60.8 = −93.2, and making complex samples takes off another 6.0. The measured range will be added after the first board run."
+  lesson: c101-first-light/first-capture
+- id: c101-floor-32768
+  quantity: Noise floor that `first_capture.py` prints for 32768 samples
+  context: Real board, base overlay, one tone at gain 0.5 or none
+  unit: dBFS per bin
+  zones:
+    - {upto: -129, verdict: wrong, says: "Below thermal noise. Zeros, or wrong scaling."}
+    - {upto: -112, verdict: check, says: "Quieter than the data sheet's best figure."}
+    - {upto: -99, verdict: normal, says: "About −108 is typical, 9 dB below your own 4096-sample floor. That difference is the part to check: it must be 9.0."}
+    - {upto: -84, verdict: check, says: "Is it the same as your 4096-sample floor, or higher? Then samples are missing from the middle, the extra ones are zeros, or you are looking at lines and not at noise."}
+    - {verdict: wrong, says: "Not a floor. A strong line is inside the average."}
+  basis: datasheet
+  source: "AMD DS926, ZU4xDR dual RF-ADC tile: −154 dBFS/Hz typical; AMD PG269, mixer equations"
+  why: "Every boundary is the 4096-sample one less 10 log10(8) = 9.03 dB, because the bins are eight times narrower. Lines do not move when you do this. Noise does."
+  lesson: c101-first-light/first-capture
+- id: c101-capture-steady
+  quantity: How far the tone leaves its own track inside one capture
+  context: Loopback, tone at 1000 MHz, printed by `first_capture.py --board`
+  unit: degrees
+  zones:
+    - {upto: 1, verdict: normal, says: "One unbroken stretch of signal. Nothing is missing."}
+    - {upto: 5, verdict: check, says: "Too much for noise, too little for lost samples. Is the tone weak, is a second strong line close by, or was the cable moving?"}
+    - {verdict: wrong, says: "Samples are missing from that point on. 92 degrees is one group of eight. Take 16384 samples or fewer, and do not use this capture."}
+  basis: arithmetic
+  why: "Each lost sample moves the tone by 360 x 228.8 / 2457.6 = 33.5 degrees, and the fabric moves eight at a time: 268 degrees, which looks like 92 the other way. The average of 32 samples of a healthy tone moves by a tenth of a degree. At 1536 MHz eight samples are exactly one turn, so a tone there hides the loss."
+  lesson: c101-first-light/first-capture
+- id: c101-nco-error
+  quantity: Difference between the frequency you read and the tone you sent
+  context: Loopback, 4096 samples, tone at 1500 MHz, NCO moved to 1600 MHz. Size only, ignoring the sign
+  unit: MHz
+  zones:
+    - {upto: 0.3, verdict: normal, says: "Half a bin or less. The tone is where it should be, and the axis is right."}
+    - {upto: 2, verdict: check, says: "A few bins. In a loopback both ends share one clock, so this is not a clock error. Is something stronger than your tone close by?"}
+    - {upto: 371.1, verdict: wrong, says: "200 MHz means the spectrum is mirrored: the NCO was written with the wrong sign. Use `set_adc_nco`, which writes the minus."}
+    - {upto: 371.3, verdict: wrong, says: "371.2 is 1600 − 1228.8. The mixer and the axis disagree: one of them still has the old NCO."}
+    - {verdict: wrong, says: "Further off than any NCO mistake on this page. Find out which line `peak` picked, and check the sample rate in the axis."}
+  basis: arithmetic
+  why: "A tone lands in the nearest bin, and the bins are 0.6 MHz apart, so an honest reading is never more than 0.3 MHz off. Everything larger is a mistake with a name, and its size tells you which."
+  lesson: c101-first-light/first-capture
+
+# ---------------------------------------------------------------- module 7
+- id: c101-gain-knee
+  quantity: Gain at which the tone is first 0.5 dB short of the prediction
+  context: DAC_A into ADC_A, 1500 MHz, gain sweep with `first_transmit.py`
+  zones:
+    - {upto: 0.5, verdict: wrong, says: "The DAC is still 3 dB below its full scale here. Something else is giving way: the ADC, or an amplifier in the path. Set the DSA to 10 dB and run it again."}
+    - {upto: 0.7, verdict: check, says: "A little early. Something in the chain bends before the DAC's own limit. See whether the DSA moves it."}
+    - {upto: 0.9, verdict: normal, says: "A DAC that clips at full scale gives 0.81. Your board's own number will join this entry after our first run."}
+    - {verdict: check, says: "Later than a clipping DAC allows, or never. Is the tone really √2 times the gain? Look at `FineMixerScale` in the mixer settings."}
+  basis: simulated
+  why: "The tone reaches full scale at a gain of 0.707. Clip a sine 15% over full scale and its fundamental is 0.5 dB short of where it should be: 1.15 x 0.707 = 0.81. This is the lab's model of the DAC, not a measurement."
+  lesson: c101-first-light/first-transmit
+- id: c101-phase-spread
+  quantity: Spread of the ten phases at the same frequency
+  context: "`first_transmit.py --board --coherence`, transmitter and ADC NCO both at 1000 MHz"
+  unit: degrees
+  zones:
+    - {upto: 2, verdict: normal, says: "Locked together. Well under a degree is likely, and 0.0 is possible, because the script prints one decimal."}
+    - {upto: 10, verdict: check, says: "Too much for one shared clock. Is the tone weak, or is the cable moving? Did the board just warm up? Run it again."}
+    - {verdict: wrong, says: "Not one clock, or not one frequency. Check that the ADC's NCO really moved, and that no other notebook is using the converters."}
+  basis: arithmetic
+  why: "Averaging 4096 samples leaves about 0.01 degrees from noise, and 100 fs of clock jitter at 1000 MHz is 0.04 degrees. The 2 degrees is a margin. If the 10 kHz line is just as steady, you are reading one buffer ten times."
+  lesson: c101-first-light/first-transmit
+
+# ---------------------------------------------------------------- module 8
+- id: c101-snr
+  quantity: SNR in the passband, from `measure.py`
+  context: Board, loopback, 1500 MHz at gain 0.25, 16384 samples
+  unit: dB
+  zones:
+    - {upto: 30, verdict: wrong, says: "Most of the signal is missing. Check the channel, the cable and the DSA setting before you look at anything else."}
+    - {upto: 39, verdict: check, says: "Several decibels worse than expected. A loose connector costs signal. A second transmitter left on, or an amplifier, adds noise."}
+    - {upto: 48, verdict: normal, says: "The data sheet's noise and the expected level give about 46 dB. Readings that AMD published from a 4x2 work out to about 43 dB at this gain."}
+    - {upto: 53, verdict: check, says: "Better than expected. What gain is set? The lab's own simulation, with its stronger tone, gives 48.9."}
+    - {verdict: wrong, says: "More than a perfect cable and the converter's best noise figure would allow. Was the noise counted over the whole passband?"}
+  basis: datasheet
+  source: "AMD DS926, ZU4xDR dual RF-ADC tile, noise density −153 dBFS/Hz typical and −155 at best; SNR table recorded in AMD's spectrum sweep notebook for the RFSoC 4x2"
+  why: "At gain 0.25 about −13 dBm reaches the ADC, 14 dB below full scale. The noise in 1966 MHz is −153.5 + 92.9 = −60.6 dBFS. The difference is 46 dB. A 14-bit converter does not mean 86 dB."
+  lesson: c101-first-light/measuring
+- id: c101-sfdr
+  quantity: SFDR from `measure.py`
+  context: Board, loopback, 1500 MHz at gain 0.25, 16384 samples
+  unit: dBc
+  zones:
+    - {upto: 40, verdict: wrong, says: "Strong distortion, or a second signal. Look at which line sets it. If it is a harmonic, something is clipping."}
+    - {upto: 52, verdict: check, says: "Worse than the data sheet's DAC and ADC together. Lower the gain by half and see whether the line falls faster than the tone."}
+    - {upto: 70, verdict: normal, says: "About 60 is likely, set by the DAC's second harmonic at 1915.2 MHz. The data sheet says −60 dBc for it near 1.9 GHz."}
+    - {upto: 82, verdict: check, says: "Better than the DAC's typical figures. Did the harmonics fall outside the passband, or is the largest noise bin all that is left?"}
+    - {verdict: wrong, says: "Even a perfect signal could not show this. In 16384 samples the largest noise bin stands closer to the tone than that."}
+  basis: datasheet
+  source: "AMD DS926, RF-DAC performance for ZU4xDR: HD2 −60 dBc, HD3 −68 dBc and SFDR without them 67 to 73 dBc at 1.9 GHz"
+  why: "The right side is arithmetic. Each bin holds 39 dB less noise than the whole capture, and the largest of 13,000 noise bins is about 10 dB above the average one. With an SNR of 46 dB that leaves about 74 dB."
+  lesson: c101-first-light/measuring
+- id: c101-dbm-offset
+  quantity: dB to add to a dBFS reading to get dBm at the SMA
+  context: Base overlay, DSA at 0 dB, 1500 MHz
+  unit: dB
+  zones:
+    - {upto: 0, verdict: wrong, says: "This says a signal below +1 dBm would fill the ADC, although the balun can only lose power on the way. Look for a loss subtracted twice."}
+    - {upto: 5, verdict: check, says: "As if the data path kept the whole amplitude of a real signal. AMD's equations say that it keeps half. Check the generator's level and the cable loss first."}
+    - {upto: 11, verdict: normal, says: "The data sheets predict 8 to 9 dB. Write yours down with its frequency. The measured range will be added after our first board run."}
+    - {upto: 18, verdict: check, says: "Some decibels are missing. A loose connector, a cable with more loss than you entered, or a DSA that is not at 0."}
+    - {verdict: wrong, says: "About 20 dB too much means that the attenuator was left out of the sum. Use `--cable-loss`."}
+  basis: datasheet
+  source: "AMD DS926 (+1 dBm full scale), AMD PG269 (real to I/Q mixer equations, scale 1.0), MACOM MABA-011118 data sheet (1.2 dB typical, 1.7 dB maximum at 1 to 4 GHz)"
+  why: "+1 dBm for full scale, 6.0 dB because mixing a real signal with a complex NCO keeps half its amplitude, and 1.2 to 1.7 dB in the balun: 8.2 to 8.7 dB, plus a little for the board's traces."
+  lesson: c101-first-light/measuring
+
+# ---------------------------------------------------------------- module 9
+- id: c101-ps-data-rate
+  quantity: Data you plan to move from the PL into the processor's memory, without a pause
+  context: RFSoC 4x2, PS DDR4
+  unit: GB/s
+  zones:
+    - {upto: 5, verdict: normal, says: "One or two DMA engines can carry this. Keep it below 0.1 GB/s if it also has to leave over gigabit Ethernet."}
+    - {upto: 12, verdict: check, says: "More than half of everything the memory can do. One ADC channel at the base overlay's full rate is 9.8 GB/s. Could the PL filter or decimate it first?"}
+    - {upto: 19.2, verdict: wrong, says: "Only on paper. Refresh, changes of direction and Linux itself all take a share of the memory, so nobody gets the whole figure."}
+    - {verdict: wrong, says: "More than the memory's peak rate. No driver or clever code can fix this. Reduce the data in the PL."}
+  basis: datasheet
+  source: "Real Digital RFSoC 4x2 Reference Manual Rev A6: 64-bit PS DDR4 at 2400 MT/s"
+  why: "8 bytes times 2400 million transfers a second is 19.2 GB/s. Complex samples at 2457.6 MSPS are 4 bytes each: 9.83 GB/s per channel. The 5 and 12 are judgements about how much of the peak a design can count on."
+  lesson: c101-first-light/choosing-a-flow

@@ -1,0 +1,139 @@
+# Left and right limits for 201. Each can be worked out from the numbers in its lesson.
+- id: c201-phase-drift
+  quantity: Change in the phase between two tiles from one reading to the next, no restart between them
+  context: strong 1 GHz tone split to both tiles at 4915.2 MSPS, readings a few minutes apart, size only
+  unit: degrees
+  zones:
+    - {upto: 0.5, verdict: normal, says: "Noise and a slow drift. Both channels warm up together, so most of it cancels."}
+    - {upto: 5, verdict: check, says: "About 1 to 14 ps. Somebody moved a cable, or one path warmed up and the other did not. Read again with your hands off."}
+    - {upto: 36, verdict: check, says: "Too much for a cable on a bench and less than half a sample. Look for a loose connector, or a tone so weak that the reading is noise."}
+    - {verdict: wrong, says: "36.6 degrees is half a sample and 73.2 a whole one. A tile restarted or lost its clock between the readings. Read the tile's reset count."}
+  basis: arithmetic
+  why: "At 1 GHz, 1 ps is 0.36 degrees and 1 mm of cable about 1.7. So the first two zones are fractions of a millimetre and up to 3 mm of path change. Half a sample at 4915.2 MSPS is 101.7 ps, or 36.6 degrees: nothing outside the chip moves that far by itself."
+  lesson: c201-multi-tile-sync/why-tiles-start-unaligned
+- id: c201-sysref-frequency
+  quantity: SYSREF frequency
+  context: RFSoC Gen 3, 500 MHz AXI4-Stream clock, and it also divides every clock it meets
+  unit: MHz
+  zones:
+    - {upto: 0.399, verdict: wrong, says: "Below the data sheet's minimum of 0.4 MHz."}
+    - {upto: 1.95, verdict: check, says: "Legal. But the driver reads an ADC tile's marker count from an 8-bit field, 0 to 255 stream clocks, and one SYSREF period is now longer than that. Prefer a faster one."}
+    - {upto: 9.99, verdict: normal, says: "The range everybody uses. AMD's examples sit at 5 and 7.68 MHz. Now check that it divides the sample rate over 16 and every PL clock."}
+    - {verdict: wrong, says: "PG269 wants less than 10 MHz. If this is exactly 10, somebody has used the reference clock as SYSREF."}
+  basis: datasheet
+  source: AMD DS926 (Analog_SYSREF Clocking Characteristics) and PG269 v2.6 (SYSREF Signal Requirements)
+  why: "The ends come from AMD. The inner line is arithmetic: 500 MHz / 256 = 1.95 MHz, and the 8 bits are the marker mask in AMD's driver source. A legal frequency can still be the wrong one for your clocks, so this bar is only half of the check."
+  lesson: c201-multi-tile-sync/sysref-and-pl-sysref
+- id: c201-sysref-arrival
+  quantity: Arrival of PL SYSREF after the PL clock edge, at the package pins
+  context: 500 MHz PL clock, with the 0.965 ns setup and 0.285 ns hold of PG269's example. Use your own build's report_datasheet numbers
+  unit: ps
+  zones:
+    - {upto: 285, verdict: wrong, says: "Inside the hold time of the edge that has just passed. It may work on this board and not on the next."}
+    - {upto: 400, verdict: check, says: "Safe by less than 115 ps. Trace length, connector and clock chip skew have to fit into that."}
+    - {upto: 920, verdict: normal, says: "Comfortable. 660 ps is the middle."}
+    - {upto: 1035, verdict: check, says: "Safe by less than 115 ps on the setup side."}
+    - {verdict: wrong, says: "Inside the setup time of the next edge. Some starts will catch it there and some one clock later."}
+  basis: datasheet
+  source: AMD PG269 v2.6, PL SYSREF Capture, example setup and hold report for a -1 part
+  why: "Safe is from the hold time to the period minus the setup time: 285 to 2000 - 965 = 1035 ps. The 115 ps margins are ours: 50 ps for the clock chip's output skew and about 10 mm of unequal trace."
+  lesson: c201-multi-tile-sync/sysref-and-pl-sysref
+- id: c201-code-spread
+  quantity: Largest difference between the T1 codes of two tiles in one group
+  context: as a fraction of the distance between two islands in the same scan, which is one sample clock
+  unit: of one T1
+  zones:
+    - {upto: 0.25, verdict: normal, says: "All tiles chose the same window. The rest is the difference in when SYSREF reaches each tile, and the code is there to absorb it."}
+    - {upto: 0.5, verdict: check, says: "Still the same window, but SYSREF reaches these tiles far apart. Look at the clock distribution: is one tile fed by another path?"}
+    - {verdict: wrong, says: "Nearer to the neighbouring window than to the same one. Those tiles catch SYSREF one sample clock apart, and the driver still returns 0. Call Init and sync again, then measure."}
+  basis: arithmetic
+  why: "Delaying SYSREF by one whole T1 lands on the next sample clock edge, so codes repeat with that period. More than half a period apart means the other window is closer. The limit at a quarter is ours: it leaves as much room again for temperature."
+  lesson: c201-multi-tile-sync/mts-ip-and-driver
+- id: c201-reported-latency
+  quantity: Latency the driver reports for a tile after sync
+  context: open MTS design, 4000 MSPS, no decimation, SYSREF 5 MHz, which is 800 T1
+  unit: T1
+  zones:
+    - {upto: -1, verdict: wrong, says: "The goal is never below the first tile's latency, which cannot be negative. You are reading the wrong field or an old result."}
+    - {upto: 300, verdict: normal, says: "AMD's published examples read 12, 88, 112, 116, 120 and 280. What counts is that all tiles of the group show the same number."}
+    - {upto: 831, verdict: check, says: "Possible. The two SYSREFs arrive far apart in phase, so the count starts long before the sample comes out. Legal, but one careless change from wrapping round."}
+    - {verdict: wrong, says: "More than one SYSREF period plus the 31 samples of delay. The counter restarts at every SYSREF, so it gets there only if PL SYSREF is missing edges, or if somebody set a target this large."}
+  basis: arithmetic
+  why: "The count starts again at every PL SYSREF, so it stays below 800 T1 here. The delay line adds 31 at most. The middle line is only where published examples stop. It says nothing about the real delay through the converter."
+  lesson: c201-multi-tile-sync/mts-ip-and-driver
+- id: c201-skew-precision
+  quantity: Spread of repeated skew measurements, one standard deviation
+  context: one 1 GHz tone, 1024 samples, 20 dB SNR in each of two channels, no averaging, nothing touched between captures
+  unit: ps
+  zones:
+    - {upto: 0.5, verdict: wrong, says: "Better than the noise allows. The captures are not independent: the same buffer read twice, or one channel copied to the other."}
+    - {upto: 1.0, verdict: normal, says: "On the limit, which is 0.70 ps. A good estimator sits here, and a handful of repeats scatter the spread by a third either way."}
+    - {upto: 5, verdict: check, says: "Several times the limit. Something besides noise moves: a loose cable, a spur close to the tone, or a tone frequency slightly off in the fit."}
+    - {verdict: wrong, says: "Far above the limit. The SNR is not what you think, or a whole turn is lost now and then. 1000 ps is one turn at 1 GHz."}
+  basis: physics
+  why: "The Cramer-Rao bound: sqrt(2 / (1024 x 100)) = 4.42 x 10⁻³ rad = 0.253 degrees, and at 1 GHz that is 0.70 ps. It falls with the square root of samples times SNR, so work yours out again for your own numbers."
+  lesson: c201-multi-tile-sync/measuring-alignment
+- id: c201-clean-restarts
+  quantity: Restarts in a row without a jump
+  context: what you may claim with 95 % confidence, each restart independent and of the kind your user will do
+  unit: restarts
+  zones:
+    - {upto: 9, verdict: wrong, says: "Too few for any claim. A board that jumps on one start in four can pass nine in a row."}
+    - {upto: 29, verdict: check, says: "You can say that it is not badly broken: fewer than 26 % at ten, 10 % at 29. Good enough to carry on working, not to ship."}
+    - {upto: 298, verdict: normal, says: "Fewer than 10 %, and with every further start about 3 / n. Say the number with the claim."}
+    - {verdict: normal, says: "Fewer than 1 % from 299 on. For one in a thousand you need 2995."}
+  basis: arithmetic
+  why: "A jump rate p survives n clean starts with probability (1 - p)^n. Setting that to 0.05 gives the largest rate you cannot rule out, close to 3 / n."
+  lesson: c201-multi-tile-sync/measuring-alignment
+- id: c201-dac-phase-after-sync
+  quantity: Phase between two DAC tiles after MTS and NCO sync, size only
+  context: 1 GHz at the output, 4000 MSPS, cables matched to 5 mm
+  unit: degrees
+  zones:
+    - {upto: 10, verdict: normal, says: "Cables and connectors: 5 mm is 8.6 degrees at 1 GHz. Measure it once and correct it."}
+    - {upto: 40, verdict: check, says: "Up to 23 mm of cable. Look for an adapter on one side only, or two different baluns. If it is the same at other frequencies it is not a cable."}
+    - {upto: 85, verdict: check, says: "An odd size. Measure at a second frequency: the same angle there means the NCOs were not reset together."}
+    - {upto: 95, verdict: wrong, says: "One sample: 250 ps is 90 degrees at 1 GHz. Compare the tiles' T1 codes."}
+    - {verdict: wrong, says: "Sync did not do its job, or the NCOs were never reset. Measure at several frequencies and read the line: slope is time, offset is NCO."}
+  basis: arithmetic
+  why: "1 mm of coax is 1.72 degrees at 1 GHz and one sample at 4000 MSPS is 90. Everything between is either a longer path or an NCO angle, and a second frequency tells them apart."
+  lesson: c201-multi-tile-sync/dac-multi-tile-sync
+- id: c201-after-sync
+  quantity: Skew between two channels after sync, size only
+  context: 4000 MSPS with 8 samples per fabric clock, measured with many tones, cables matched to 5 mm
+  unit: ps
+  zones:
+    - {upto: 25, verdict: normal, says: "Cables, adapters and board traces: 5 mm of cable is 24 ps. Swap the two cables and see whether it changes sides."}
+    - {upto: 125, verdict: check, says: "Less than half a sample, so it is still analog. Up to 26 mm of cable: look for an adapter on one side only, or for one path through a balun."}
+    - {upto: 375, verdict: wrong, says: "About one sample, 250 ps. The tiles chose different SYSREF windows. Compare their T1 codes, call Init and sync again."}
+    - {upto: 1875, verdict: wrong, says: "Several samples and not a whole word. That tile was not in the group, or it restarted after the sync. Look at the tile mask and the reset count."}
+    - {upto: 2125, verdict: wrong, says: "One fabric word, 2000 ps. Look at the other channel of the same tile. If it is fine, the fault is in the logic behind the FIFO. If not, suspect the PL SYSREF capture."}
+    - {verdict: wrong, says: "More than a word. Check that the sync ran at all, and that nothing touched a clock after it."}
+  basis: arithmetic
+  why: "MTS works in whole samples, so whatever is left is either a whole number of them or not digital at all. The lines lie halfway between the cable range and one sample, and half a sample around one word. For other rates, scale them: one sample is 1000000 / MSPS, in ps."
+  lesson: c201-multi-tile-sync/open-mts-example
+- id: c201-lab-level
+  quantity: Peak level at each ADC while the lab's waveform plays
+  context: waveform peak at -6 dBFS of the DAC, two balun circuits and a 2-way splitter in the path
+  unit: dBFS
+  zones:
+    - {upto: -48, verdict: wrong, says: "That is the ADC's own noise, or a little coupling from the next channel. Nothing is connected here, and any skew you read is a random number."}
+    - {upto: -30, verdict: check, says: "Far below what the cabling predicts. One open lead costs 6 dB, so this is more: a loose connector or the wrong pad. Noise alone now scatters the skew by 1 ps and more."}
+    - {upto: -6, verdict: normal, says: "Compare it with the sum of your losses. Within 3 dB is a healthy path."}
+    - {upto: -0.5, verdict: check, says: "As strong as the DAC's own peak, or stronger. Something you counted as a loss is not in the path, or another waveform is loaded."}
+    - {verdict: wrong, says: "Clipping. Flat tops bend every tone's phase a little, and the skew is no longer a delay. Lower the level."}
+  basis: arithmetic
+  why: "The path only loses: 3 dB for the split, its excess, and two baluns of 0.8 dB. So the ADC reads lower than the DAC's -6 dBFS, give or take the difference between the two full scales. The lower lines assume ADC noise of -150 dBFS per Hz. That is -60 dBFS in all over 1 GHz, with single peaks near -52."
+  lesson: c201-multi-tile-sync/lab-align-zcu216
+- id: c201-run-spread
+  quantity: Spread of one channel's skew over many starts, whole-sample jumps taken out
+  context: this lab, 4096 samples, eleven tones from 107 to 839 MHz, peaks near -20 dBFS, nothing touched between starts
+  unit: ps rms
+  zones:
+    - {upto: 0.01, verdict: wrong, says: "Far below the noise limit. The script read the same capture every time, or the restart did not happen."}
+    - {upto: 1, verdict: normal, says: "Noise and a little warming up. About 0.3 ps is the limit at -20 dBFS, and it rises to 1 ps at -30."}
+    - {upto: 10, verdict: check, says: "Something analog moves. Plot the skew against the temperature in the record: a slope is warming, scatter is a connector."}
+    - {verdict: wrong, says: "Too much for a path that nobody touched. A connector is loose, or each tile runs its own PLL and they wander. Find out which before you claim anything."}
+  basis: arithmetic
+  why: "Noise of -60 dBFS over the band and peaks at -20 dBFS give 0.31 ps for the slope through eleven tones. At -6 dBFS the same sum gives 0.06 ps, so nothing honest lies below 0.01. The line at 10 ps is ours: it is 2 mm of cable, and a fixed cable does not change by that."
+  lesson: c201-multi-tile-sync/lab-align-zcu216

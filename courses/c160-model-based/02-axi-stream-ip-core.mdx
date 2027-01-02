@@ -1,0 +1,354 @@
+---
+title: "HDL Coder: AXI4-Stream interfaces and IP cores"
+sidebar_label: "2. AXI4-Stream and IP cores"
+sidebar_position: 2
+description: Wrap a generated filter in AXI4-Stream so that no sample is ever lost, turn a model into a Vivado IP core for any board, and read the HDL that comes out.
+tools: [matlab, iverilog, ghdl, cocotb, python]
+weight: useful
+matters: A generated block is only useful once it can stream next to your other IP, and lost samples at that boundary are the most common bug of all.
+tool_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [13]
+image: /img/social/c160.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import stallPuzzle from './exercises/stall.wave.json';
+import svExercise from '!!raw-loader!./labs/axis-fir/exercise/axis_fir.sv';
+import vhdlExercise from '!!raw-loader!./labs/axis-fir/exercise/axis_fir.vhd';
+import buildIp from '!!raw-loader!./labs/axis-fir/matlab/build_ip_core.m';
+
+By the end of this module you can give any generated filter an AXI4-Stream interface that loses nothing when the receiver says wait, and you have proved it in simulation. You know what HDL Coder puts around your model when it makes an IP core, and you have opened a real generated design of 165,000 lines without getting lost in it.
+
+**You need:** [module 1](./01-hdl-coder-fixed-point.mdx), and the free tools from [S1](../s1-free-sim-tools/index.md). HDL Coder for one section. If <Term>AXI4-Stream</Term> is new to you, read the handshake lesson in [F7](../f7-building-blocks/index.md) first.
+
+## The contract at the edge
+
+HDL Coder's blocks talk to each other with data and **valid**. AXI4-Stream adds **ready**, the receiver's way of saying *not now*. A sample moves on a clock where both are high. Two rules follow, and they are where designs break:
+
+1. While valid is high and ready is low, the sample must **stay and not change**.
+2. A sample that was accepted must come out **once**.
+
+Your filter has registers inside. If the receiver stops for three clocks, there are five samples in the pipe with nowhere to go. There are two sound answers:
+
+| | Freeze everything | Let it run out into a FIFO |
+| --- | --- | --- |
+| How | One enable for all registers | The pipe keeps moving; a FIFO behind it has room for what is inside |
+| Costs | No memory. One wire with a very large fan-out | A FIFO. The input must stop early, when it is *almost* full |
+| Used by | HDL Coder, for a design with one stream | You, when the enable becomes the slowest path |
+
+The first is easier to get right. The whole idea is one line:
+
+```text
+enable = (output is empty) OR (output is being taken now)
+```
+
+and the input's ready **is** that enable. Draw it once by hand:
+
+<WaveDraw puzzle={stallPuzzle} />
+
+## The lab: make it stall
+
+`labs/axis-fir` has a 16-tap filter with a pipeline of five registers. It has the ports HDL Coder gives a filter: `clk`, `reset`, `clk_enable`, data and valid. Around it is a shell that works as long as the receiver is always ready. Make it work when it is not, and carry TLAST along.
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="SystemVerilog" default>
+
+<CodeBlock language="verilog" title="labs/axis-fir/exercise/axis_fir.sv">{svExercise}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/axis-fir/exercise/axis_fir.vhd">{vhdlExercise}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+cd courses/c160-model-based/labs/axis-fir
+make test HDL=sv        # or HDL=vhdl
+```
+
+Before you change anything, run it and read the messages. Each test feeds the filter random numbers, compares every output with a Python model, and plays a different receiver:
+
+```text
+sample 4: TLAST is 1
+after 2 samples: a waiting output changed from (-310, 0) to (-374, 0)
+sample 5: TLAST is 1
+after 4 samples: a waiting output changed from (509, 0) to (2505, 0)
+after 34 samples: a waiting output changed from (12172, 1) to (10602, 0)
+```
+
+"A waiting output changed" is rule 1, broken. The receiver would have read the second number and never known about the first.<FieldNote>Verilator tells you about this bug before any test does: "Signal is not used: m_axis_tready". A handshake input that nothing reads is a design that assumes the other side is always ready. Treat that one warning as an error in every stream module you ever lint.</FieldNote>
+
+<Quiz
+  id="c160-ready-depends"
+  title="Where does ready come from?"
+  questions={[
+    {
+      prompt: "A colleague writes `s_axis_tready = m_axis_tready` and ties the filter's enable to 1. It passes with a receiver that is always ready. What happens when the receiver pauses for two clocks?",
+      choices: [
+        {text: "Nothing is lost, because the input stops too", why: "The input stops. The samples already inside keep moving and fall out of the end while nobody takes them."},
+        "Samples that are already inside the pipe are lost at the output",
+        {text: "The filter deadlocks", why: "Nothing waits for anything here. Data moves on, and that is the trouble."},
+      ],
+      answer: 1,
+      explain: "Stopping the source is half of the job. The pipe has to stop with it, or there has to be room behind it.",
+    },
+  ]}
+/>
+
+<Limits id="c160-stream-rate" />
+
+### When the source is an ADC
+
+An RF-ADC does not read ready. It delivers one sample per clock, and if you lower ready, the sample is gone. So directly behind the converter, ready is a polite fiction. What you need there is a chain that accepts every clock, and a FIFO with a flag that tells you if it ever overflowed. The capstone does exactly that: its input keeps `tready` at 1, always, and raises a status bit if a clock without a sample ever appears.
+
+## What HDL Coder builds around your model
+
+Now the generated version. In Simulink you draw only data and valid. HDL Coder writes ready and the stall logic for you, if your design has **one** stream in and one out. It ties ready to the enable of the whole design, as you just did by hand.
+
+With **more than one** stream it stops helping. It still makes the ready pins, and they mean nothing: MathWorks' page says that the core ties its own ready output high and ignores the ready that comes back from the receiver. This is not a theory. Here is a line from the report of a real design with two input streams, one for I and one for Q:
+
+```text
+Warning: Auto-generation of Ready signal logic on AXI4-Stream interfaces has been
+disabled because multiple AXI4-Stream interfaces are in use.
+```
+
+That design has no need of it, because its input is an ADC. Yours may. If you model ready yourself, MathWorks' rule is relaxed by one sample: after ready falls, one more valid sample may arrive, and your design must take it. That leaves room for a FIFO's *almost full* flag.
+
+<Quiz
+  id="c160-two-streams"
+  title="Two streams"
+  questions={[
+    {
+      prompt: "Your model has separate AXI4-Stream inputs for I and Q and one output to a DMA. The tool warns that ready logic was not generated. What is the smallest sound fix?",
+      choices: [
+        {text: "Ignore the warning: the simulation passes", why: "The model has no receiver that pauses, so the simulation cannot show the problem. A DMA does pause."},
+        "Pack I and Q into one 32-bit stream, so the design has one input stream again",
+        {text: "Lower the clock so that the DMA keeps up", why: "It may hide the loss most of the time. A DMA pauses when memory is busy, whatever the clock."},
+      ],
+      answer: 1,
+      explain: "I and Q belong together anyway: two streams can slip against each other by a sample. One stream brings back the generated stall logic, and one failure less.",
+    },
+  ]}
+/>
+
+### Registers you did not ask for
+
+Ports that you map to AXI4-Lite become registers. HDL Coder adds some of its own at the bottom of the address range. From the reports of that design and of the transmitter that ships with it:
+
+| Offset | Register | What it is |
+| --- | --- | --- |
+| `0x0` | `IPCore_Reset` | Write 1 to reset the core |
+| `0x4` | `IPCore_Enable` | 1 after reset. Write 0 to freeze the core |
+| `0x8` | `IPCore_PacketSize_AXI4_Stream_Master` | How often TLAST comes, 1024 by default. Only with a master stream |
+| next free | `IPCore_Timestamp` | The build time as a number, `yymmddHHMM` |
+| `0x100` and up | Yours | One register per port, in the order of the table in the model |
+
+Three of these will matter to you:
+
+- **The timestamp is the best debugging feature in the whole core.** Read it on the board, and you know which build is running. `2103091400` means 9 March 2021, 14:00.
+- **The packet size must match your DMA.** HDL Coder makes TLAST by counting valid samples. If the DMA waits for 1000 samples and TLAST comes after 1024, the transfer ends in the wrong place or not at all. It also means that a TLAST coming *in* is ignored.
+- **Address 0 is taken.** The capstone's register map has its ID at `0x00`. A core with HDL Coder's default registers cannot have that map. There is an option to leave the default registers out. Module 6 takes the cleaner way: it generates only the signal chain, and keeps the capstone's own register block.
+
+<NumericAnswer
+  id="c160-timestamp"
+  title="Which build is this?"
+  prompt="You read IPCore_Timestamp on two boards that should be the same. One says 2612301745, the other 2612310902. How many hours and minutes lie between the two builds? Give the answer in hours."
+  answer={15.283}
+  tolerance={0.02}
+  unit="h"
+  traps={[
+    {value: 8.717, why: "You subtracted the clock times and forgot that they are on different days. 17:45 to midnight comes first."},
+    {value: 9157, why: "The number is a date written as digits, not a count of anything. Split it: yy mm dd HH MM."},
+  ]}
+  hint="26 12 30 17:45 and 26 12 31 09:02."
+  explain="From 17:45 on 30 December to 09:02 on 31 December is 15 hours and 17 minutes, 15.28 hours. So the boards do not run the same build, and any other comparison between them can wait."
+/>
+
+## Make the IP core
+
+This section needs HDL Coder **and** a Vivado that MATLAB can start. Without the Vivado, generate plain HDL with `makehdl` and put the shell from the lab around it: same result, one more file that is yours.
+
+The model is small. Build it once by hand, because then you know what each setting does:
+
+1. New Simulink model, saved as `fir_stream.slx`. Solver: fixed step, discrete.
+2. Add a Subsystem named `DUT`. Give it inputs `x_data` and `x_valid`, outputs `y_data` and `y_valid`. In its block parameters switch on **Treat as atomic unit**: the IP core workflow requires it.
+3. Inside, put a MATLAB Function block and paste `labs/axis-fir/matlab/fir_step.m`. It is the S6 filter.
+4. Set the input port `x_data` to `fixdt(1,16,15)`, `x_valid` to `boolean`, and both sample times to 1.
+5. Outside the DUT, drive it from the workspace and log the outputs. Simulate. Compare with the S6 vectors.
+6. Run `checkhdl('fir_stream/DUT')` and fix what it reports.
+
+Then run the script:
+
+<CodeBlock language="matlab" title="labs/axis-fir/matlab/build_ip_core.m">{buildIp}</CodeBlock>
+
+Three lines decide where this can go:
+
+- `'TargetPlatform', 'Generic Xilinx Platform'` names no board. The result is an ordinary IP core that you can place in any Vivado design, for the RFSoC 4x2 or anything else.
+- `RunTaskCreateProject = false` and the three lines after it stop before a project or a bitstream is made. One Vivado run is left, at the end of the step that you do want: Vivado packs the files into a core. That is why the script names a part, and why MATLAB needs a Vivado ([S6 module 2](../s6-matlab-setup/02-version-pairs.mdx)). If yours is newer than the tested one, set `AllowUnsupportedToolVersion` to `true`. MathWorks does not recommend it. For this small job you can check the result yourself: the core either opens in the Vivado you build with, or it does not.
+- `'GenerateValidationModel', 'on'` adds a check. HDL Coder always writes a <Term>generated model</Term>: the design as it will be built, with every register the tool added. The **validation model** puts that one next to the one you drew, lines the two up, and stops with an assertion where they differ.
+
+In Vivado, add the folder of the core to the project's IP repositories, and the core appears in the catalog under **HDL Coder Generated IP**. From there it is a block like any other.
+
+## Read what came out
+
+People say that generated HDL is unreadable. Judge for yourself, on a real one. The University of Strathclyde published a spectrum analyzer for the RFSoC 4x2 whose processing was generated by HDL Coder, and the generated VHDL is in the repository. The lab fetches it, at a fixed commit, and counts:
+
+```bash
+cd ../generated-hdl
+make fetch
+make inventory
+```
+
+```text
+390 files, 164834 lines, 2183 processes
+     64-point FFT: 25 files, 9103 lines, 8 multipliers, widest 21 x 16 bits, 8 fit one DSP48E2 each
+    128-point FFT: 30 files, 11081 lines, 12 multipliers, widest 23 x 16 bits, 12 fit one DSP48E2 each
+    256-point FFT: 33 files, 12394 lines, 12 multipliers, widest 23 x 16 bits, 12 fit one DSP48E2 each
+    512-point FFT: 38 files, 14436 lines, 16 multipliers, widest 25 x 16 bits, 16 fit one DSP48E2 each
+   1024-point FFT: 41 files, 15853 lines, 16 multipliers, widest 25 x 16 bits, 16 fit one DSP48E2 each
+   2048-point FFT: 46 files, 18199 lines, 20 multipliers, widest 27 x 16 bits, 20 fit one DSP48E2 each
+   4096-point FFT: 49 files, 20128 lines, 20 multipliers, widest 27 x 16 bits, 20 fit one DSP48E2 each
+   8192-point FFT: 54 files, 23882 lines, 24 multipliers, widest 29 x 16 bits, 20 fit one DSP48E2 each
+```
+
+The size is the first shock. The 4096-point FFT alone is 49 files and 20,128 lines. The capstone's hand-written FFT does the same job in five files with a few hundred. Yet each file is plain: one <Term>register</Term>, one process, with its type in a comment.
+
+```vhdl
+twdl_3_1_re  : IN  std_logic_vector(15 DOWNTO 0);  -- sfix16_En14
+dout_3_1_re  : OUT std_logic_vector(18 DOWNTO 0);  -- sfix19_En15
+```
+
+Those comments are what you navigate by. `sfix19_En15` in the HDL is the same wire as `sfix19_En15` in the model. A second comment at the top of each file names the block it came from.
+
+Now look at the last line of the list. From 64 to 4096 points every multiplier fits one DSP slice. At 8192 points the word has grown by one more bit at each of 13 stages, and four multipliers are 29 by 16. Module 1's step at 27 bits, in the wild: 24 multipliers cost 28 slices.
+
+<Quiz
+  id="c160-eight-ffts"
+  title="Eight FFTs"
+  questions={[
+    {
+      prompt: "The list shows eight FFTs, from 64 to 8192 points. All eight are in the chip at the same time, and a register selects one. Together they use 128 multipliers, and the 4096-point one alone uses 20. What is the best description?",
+      choices: [
+        {text: "A bug in HDL Coder", why: "The model has eight FFT blocks. The tool built eight FFTs."},
+        "A design choice with a price: the user can change the size at once, and the chip carries all of them",
+        {text: "Eight times the DSPs for nothing", why: "128 is 6.4 times 20, and it buys something: a size that changes while the instrument runs."},
+      ],
+      answer: 1,
+      explain: "The FFT block of that time had one fixed length, so eight sizes meant eight blocks. Later releases have a block with a variable length. In a drawing, a copy is one drag of the mouse, and its cost shows only in the report. That is why you read the report.",
+    },
+  ]}
+/>
+
+<GutCheck
+  id="c160-gut-enb16"
+  title="One clock in sixteen?"
+  ask="Every register in this FFT has the enable enb_1_16_0. So it takes one sample every 16 clocks. True?"
+  call="wrong"
+  callWhy={{
+    believe: "The name suggests it. Find out who drives the signal before you believe a name.",
+    check: "The line that settles it is already in front of you.",
+  }}
+  reasons={[
+    "The enable is wired straight to clk_enable, so it is high on every clock",
+    {text: "The 0 at the end means that it is off", why: "It is a phase number. A slow rate can have several enables, one clock apart, and they are numbered from 0."},
+    {text: "A 4096-point FFT cannot run at one sixteenth", why: "It could. Nothing about the FFT forbids it."},
+  ]}
+  reason={0}
+  tell="Names are comments, and comments can be about something else. Here the 1/16 is relative to the whole model's fastest rate, 4096 MSPS at the converter. The design under test runs at 256 MHz, and for it this rate is every clock. Search for the line that drives the enable, always. It takes one grep, and it is the difference between a broken design and a healthy one."
+>
+
+From the same design. Inside the FFT, about every register looks like the first lines. The last line is from the top file.
+
+```vhdl
+ELSIF clk'EVENT AND clk = '1' THEN
+  IF enb_1_16_0 = '1' THEN
+    din_re_reg <= din_re_signed;
+...
+enb_1_16_0 <= clk_enable;
+```
+
+</GutCheck>
+
+### Does it compute the right thing?
+
+Run it. GHDL reads the 49 files, Verilator compiles them, and NumPy checks the answer:
+
+```bash
+make simulate
+```
+
+<GutCheck
+  id="c160-gut-fft-error"
+  title="Not equal to NumPy"
+  ask="The generated FFT differs from NumPy. Is it good enough?"
+  call="believe"
+  callWhy={{
+    check: "You have all you need. Divide the error by the peak and think of it in decibels.",
+    wrong: "A fixed-point FFT cannot equal a floating-point one. The question is how far apart they may be.",
+  }}
+  reasons={[
+    "The largest error is about 96 dB below the peak, which is what rounding 16-bit numbers gives",
+    {text: "The peak is in the right bin, and that is all that counts", why: "An FFT with a broken stage often has its peak in the right bin too. Look at the error as well."},
+    {text: "Both frames give the same error, so it is a constant offset", why: "It is a maximum over 4096 bins in each frame. Similar maxima are normal for random rounding."},
+  ]}
+  reason={0}
+  tell="An absolute error means nothing until you divide it. 0.0268 out of 1757.88 is 1.5 in 100,000, or −96 dB. Sixteen bits promise about 98 dB for one rounding, and this FFT rounds after five multiplications. A broken twiddle or a wrong stage would leave an error near the peak itself, not five digits below it."
+>
+
+```text
+frame 0: peak bin 949, magnitude 1757.88; NumPy 1757.88; largest error 0.0268
+frame 1: peak bin 949, magnitude 1757.87; NumPy 1757.86; largest error 0.0267
+first output 8238 clocks after the first input
+```
+
+</GutCheck>
+
+The peak is 1758 and not 0.43 because this FFT does not scale: its output is the plain sum. And the first output comes after 8238 clocks, two frames and a little. One frame has to arrive, and one more is needed to put the bins into order.
+
+The script's last line answers a question that the documentation leaves open. Give this FFT one frame and then nothing at all, with valid low for ever. Does the frame come out?
+
+```text
+one frame and then no more input: all 4096 results come out, the last after 12333 clocks
+```
+
+It does, and 8238 + 4095 is 12333, so they come out without a gap. Many streaming FFTs, the capstone's own among them, need the next frame to push the last one out. Remember all three facts for module 6.
+
+<Ask id="c160-ask-backpressure" />
+
+## Check your work
+
+- [ ] `make test HDL=sv` or `HDL=vhdl` passes: five receivers, nothing lost, TLAST in place.
+- [ ] `make inventory` prints the numbers above, and you found one register's type comment in a file yourself.
+- [ ] You can say what reading address `0x0` of an HDL Coder core returns, and why the capstone cannot use that map.
+- [ ] With HDL Coder: `build_ip_core` wrote an IP core and a report, and the report's register table matches your ports.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| "a waiting output changed" | The pipe moves while the receiver is not ready | The enable must stop the filter, not only the input |
+| "samples went in and only ... came out" | Ready depends on valid and valid on ready, in a circle | Ready may look at the output's valid, never at the input's |
+| TLAST is one sample early or late | It does not take the same path as the data | Delay it by the same number of *enabled* clocks |
+| `checkhdl` complains about the sample time | A block inside the DUT has a continuous or inherited rate | Give the input ports a discrete sample time |
+| The DMA never finishes | TLAST comes after 1024 samples and you asked for another number | Write the packet size register, or ask for 1024 |
+| The IP core step stops at a tool version or a missing tool | MATLAB has no Vivado, or an untested one | `hdlsetuptoolpath`, then `AllowUnsupportedToolVersion`, or plain HDL with the lab's shell |
+| The core does not answer at `0x0` | It has no default registers, or no clock | The report says which; then check the AXI clock |
+
+## What to remember
+
+- Freeze everything with one enable: output empty, or output being taken. The input's ready is that enable.
+- HDL Coder writes the stall logic for one stream, not for several.
+- The first registers of a generated core are the tool's. The timestamp tells you which build is running.
+- The Generic Xilinx Platform gives an IP core for any board. Vivado packs it, so MATLAB needs one it can start. Plain HDL needs none.
+- Generated HDL is long and regular. Navigate by the type comments, and trust the driver of an enable, not its name.
+
+<Sources
+  from={{}}
+  note={<>MathWorks: <a href="https://www.mathworks.com/help/hdlcoder/ug/model-design-for-axi4-stream-interface-generation.html">model design for AXI4-Stream interfaces</a>, <a href="https://www.mathworks.com/help/hdlcoder/ug/map-dut-ports-to-multiple-axi-interfaces.html">several AXI interfaces</a>, <a href="https://www.mathworks.com/help/hdlcoder/ug/generate-a-custom-ip-core.html">generate a custom IP core</a>, <a href="https://www.mathworks.com/help/hdlcoder/ug/generate-board-independent-hdl-ip-core.html">generate a board-independent IP core</a>, <a href="https://www.mathworks.com/help/hdlcoder/ref/hdlcoder.workflowconfig-properties.html">workflow configuration properties</a>, <a href="https://www.mathworks.com/help/hdlcoder/ug/generated-model-and-validation-model.html">generated and validation model</a>. Arm, <i>AMBA AXI-Stream Protocol Specification</i> (IHI 0051). University of Strathclyde, <a href="https://github.com/strath-sdr/rfsoc_sam">rfsoc_sam</a>, BSD 3-Clause, copyright 2020 Lewis Mclaughlin and David Northcote: the generated VHDL and the two IP core reports quoted here. Its counts and simulation results come from <code>labs/generated-hdl</code>.</>}
+/>

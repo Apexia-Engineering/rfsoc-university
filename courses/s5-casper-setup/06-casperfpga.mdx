@@ -1,0 +1,380 @@
+---
+title: "casperfpga in a virtual environment, and a simulated board to practise on"
+sidebar_label: "6. casperfpga"
+sidebar_position: 6
+description: Install CASPER's Python library, read and write registers on a simulated RFSoC 4x2, and learn what a healthy, a dead and a byte-swapped register look like.
+tools: [casper, python]
+weight: useful
+matters: Reading a register and knowing whether to believe it is the first thing you do on any FPGA board, whatever the toolflow.
+engineer_review: pending
+image: /img/social/s5.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import clockFig from './figures/clock-estimate.json';
+import starter from '!!raw-loader!./labs/sim-board/starter/health.py';
+
+By the end of this module you can talk to a CASPER board from Python, and you can tell from a handful of register reads whether the link, the byte order and the clock are all right. You need no board for any of it.
+
+**You need:** a Linux computer, or Windows with WSL2, and this course's repository. (A Mac should do, but nobody has tried these steps on one.) No MATLAB, no Vivado, no RFSoC.
+
+## Install it
+
+`casperfpga` is the library on *your* side of the network. It runs on a laptop, not on the board. Two things go wrong for most newcomers.
+
+**Do not type `pip install casperfpga`.** The package with that name on PyPI is version 0.1.3, from September 2019, and it knows nothing about RFSoC boards. The living code is on GitHub, in the branch `py38`.
+
+**It wants Python 3.8.** Branches for 3.10 and 3.12 exist, with `-dev` in their names, and are behind. On Ubuntu 20.04, Python 3.8 is already there. On anything newer, let [`uv`](https://docs.astral.sh/uv/) fetch one, without touching the system:
+
+```bash
+mkdir -p ~/casper && cd ~/casper
+
+python3.8 -m venv cfpga_venv                   # Ubuntu 20.04
+# uv venv --seed --python 3.8 cfpga_venv       # anything newer, instead of the line above
+
+source cfpga_venv/bin/activate
+git clone -b py38 https://github.com/casper-astro/casperfpga
+cd casperfpga
+pip install -r requirements.txt
+pip install .
+```
+
+It compiles a small C program, so you need `gcc` (`sudo apt install build-essential`). Now leave the folder, and ask for the version:
+
+```bash
+cd ~
+python -c "import casperfpga; print(casperfpga.__version__)"
+```
+
+```text
+0.4.4.dev1378+py38.f083e0b
+```
+
+Yours will have a larger number once the project moves on. It tells you the branch and the commit, so copy it into every bug report. `cd ~` is not decoration: inside the clone, Python finds the source folder first and imports that, unbuilt.
+
+Why a second <Term>virtual environment</Term>, next to the one from [module 5](./05-clone-and-configure.mdx)? Because building and talking are separate jobs, often on separate computers. Nothing stops you from installing `casperfpga` in `casper_venv` too.
+
+<Quiz
+  id="s5-casperfpga-version"
+  title="Read the version"
+  questions={[
+    {
+      prompt: "A colleague's script stops with an error about `rfdc`. His `casperfpga.__version__` is `0.1.3`. What do you tell him?",
+      choices: [
+        {text: "Update the board's image", why: "The version is that of the library on his laptop. The board is not involved yet."},
+        "Remove it, and install the py38 branch from GitHub",
+        {text: "Ask for 0.1.4", why: "There is no newer release on PyPI. The project stopped publishing there in 2019."},
+      ],
+      answer: 1,
+      explain: "pip uninstall casperfpga, then the steps above. The doctor from module 5 looks for this too.",
+    },
+  ]}
+/>
+
+## Start a board that is not there
+
+The lab contains a simulated RFSoC 4x2. It speaks <Term>KATCP</Term>, the protocol CASPER boards speak, so the real `casperfpga` cannot tell the difference. Open a terminal:
+
+```bash
+cd ~/rfsoc-university/courses/s5-casper-setup/labs/sim-board
+make fpg
+make board
+```
+
+```text
+simulated RFSoC 4x2 on 127.0.0.1:7147 (fault: none). Ctrl+C stops it.
+```
+
+KATCP is plain text. You can talk it by hand, with `nc 127.0.0.1 7147`. Type the lines that begin with a question mark:
+
+```text
+#version-connect katcp-protocol 4.9-M
+#version-connect katcp-device simulated-rfsoc4x2
+?watchdog
+!watchdog ok
+?fpgastatus
+!fpgastatus fail program
+```
+
+`?` asks, `!` answers, `#` informs. The board is alive and nothing is loaded. When a library behaves strangely, this is a good way to find out which side is strange.
+
+Now the same through the library. In a second terminal, with `cfpga_venv` active and in the same folder:
+
+```python
+import casperfpga
+fpga = casperfpga.CasperFpga('127.0.0.1')
+fpga.is_connected(), fpga.is_running()                        # (True, False)
+fpga.upload_to_ram_and_program('build/sim_platform.fpg')      # True
+fpga.listdev()
+```
+
+```text
+['ain', 'bin', 'counter_ctrl', 'counter_value', 'sum_a_b', 'sys', 'sys_board_id',
+ 'sys_rev', 'sys_rev_rcs', 'sys_scratchpad', 'sys_clkcounter']
+```
+
+The first line takes about three seconds, because the library asks the address whether it is one of several kinds of board before it settles on this one. How long it takes is information:
+
+<Limits id="s5-connect-time" />
+
+### Write, read, and let it think
+
+The design has an adder. Give it two numbers:
+
+```python
+fpga.write_int('ain', 15)
+fpga.write_int('bin', 35)
+fpga.read_uint('sum_a_b')       # 50
+```
+
+`write_int` writes, reads back, and raises an error if the two differ. That proves that the *register* works. It is `sum_a_b` that proves the *logic* works, because nobody wrote 50 anywhere.
+
+There are two ways to read. `read_uint` takes the 32 bits as an unsigned number, and `read_int` as a signed one in <Term>two's complement</Term>. The bits are the same.
+
+```python
+fpga.write_int('ain', 0xFFFFFFFF)
+fpga.read_uint('sum_a_b'), fpga.read_int('sum_a_b')     # (4294967295, -1)
+```
+
+Hold that result for a moment.
+
+<GutCheck
+  id="s5-gut-all-ones-sum"
+  title="All ones"
+  ask="sum_a_b reads 0xFFFFFFFF. Broken?"
+  call="believe"
+  callWhy={{
+    check: "What you would check is on the screen already: the other registers give sensible and different values.",
+    wrong: "All ones is a warning sign when everything reads like that. Here one register does. What could make a sum stop there?",
+  }}
+  reasons={[
+    "The adder stops at its largest value, and the other registers read normally",
+    {text: "The sum overflowed and wrapped around", why: "Wrapped, it would be 4,294,967,295 + 35 − 2³² = 34. The number would be small."},
+    {text: "An unprogrammed FPGA reads as all ones", why: "The board ID and both inputs are right, so the design is loaded and answering."},
+  ]}
+  reason={0}
+  tell="One register with all ones is data until proven otherwise: a saturated result, a mask, or minus one. Every register with all ones is never data. So do not stare at the odd value. Read a second register whose value you know."
+>
+
+```text
+sys_board_id   0x000000a6
+ain            0xffffffff
+bin            0x00000023
+sum_a_b        0xffffffff
+```
+
+In this design, the adder is set to saturate.
+
+</GutCheck>
+
+## Registers with a known answer
+
+Every CASPER design carries five registers that you did not draw. They are there so that you can test the link before you trust the design:
+
+| Register | On an RFSoC 4x2 | What it proves |
+| --- | --- | --- |
+| `sys_board_id` | 166, or `0xA6`. A ZCU208 has 161 and a ZCU216 has 160 | You are reading this design, for this board |
+| `sys_rev` | 131072, or `0x00020000`: major 2, minor 0 | The same again, with a pattern that is not symmetrical |
+| `sys_rev_rcs` | 1 | The same |
+| `sys_scratchpad` | Whatever you wrote last | Writing works |
+| `sys_clkcounter` | Counts clock cycles of the logic | The <Term>fabric clock</Term> is running |
+
+The first three are constants in the logic. No software can set them. That is what makes them good witnesses.
+
+<Limits id="s5-board-id" />
+
+What about zero? In the code that CASPER generates, a register that nothing has written reads as zero unless the drawing says otherwise, and so do the unused bits of a narrower one. So a single zero is the most ordinary value there is. It means "nothing has happened yet". Zero in `sys_board_id` is different, because a constant cannot wait for something to happen.
+
+| You read | In one register | In every register, the constants too |
+| --- | --- | --- |
+| `0x00000000` | Normal: not written yet, or not started | Not this design. Nothing read means anything |
+| `0xFFFFFFFF` | Possible: saturated, a mask, or −1 | The same. And this bus never makes ones by itself, so look outside the design |
+| A huge number ending in zeros | Look again: is it a small number with its bytes reversed? | Byte order |
+
+## Bytes in the wrong order
+
+Two clients, A and B, connect to the same board. A connects first, before anything is loaded. Then B loads the design. Both read the same registers. This is real output of `casperfpga` with the simulated board:
+
+```text
+B sees 166 1 248.6 MHz
+A sees 2785017856 16777216 512 True
+A clock [102.0, 913.2, 482.5]
+```
+
+A's values are `sys_board_id`, `sys_rev_rcs`, `sys_rev` and the result of `test_connection()`. Nothing is wrong with the board. A reads every word **backwards**:
+
+```text
+166          = 0x000000A6    bytes  00 00 00 A6
+2785017856   = 0xA6000000    bytes  A6 00 00 00
+```
+
+A 32-bit word travels as four bytes, and two sides can disagree about which one comes first. The processor on the board keeps the low byte first. Networks by tradition send the high byte first. `casperfpga` looks at `sys_board_id` once, when it connects or programs: a board ID with something in its top byte can only be a small number reversed, so from then on it swaps every word. A connected too early. There was no board ID to look at, so it never learned to swap. One line cures it:
+
+```python
+a.get_system_information('build/sim_platform.fpg')      # A reads the map, and looks again
+```
+
+<NumericAnswer
+  id="s5-swap-two"
+  title="Recognise a two"
+  prompt="A register holds 2. What does a client with the wrong byte order read, as an unsigned number?"
+  answer={33554432}
+  tolerance={0.5}
+  traps={[
+    {value: 1073741824, why: "That reverses the 32 bits. The order of the bytes changes, and the bits inside each byte stay where they are."},
+    {value: 512, why: "That swaps the two bytes of a 16-bit word. Register words have four."},
+    {value: 2, why: "Only a word that reads the same from both ends survives, such as 0x00000000 or 0xFFFFFFFF."},
+  ]}
+  explain="0x00000002 becomes 0x02000000, which is 2 × 16,777,216 = 33,554,432. Learn 16,777,216 by heart. It is a 1, backwards."
+/>
+
+Now look at the fourth value that A printed: `True`. The connection test passed! It writes a number to the scratchpad and reads it back. A reversed it on the way out, and reversed it again on the way in.<FieldNote>A round trip can never find a mistake that both directions make. The same trap waits in every loopback test: a wrong scale, swapped I and Q, a mirrored spectrum. To catch those you need a value that came from somewhere else, such as a constant in the logic or a signal from an instrument you trust.</FieldNote>
+
+<GutCheck
+  id="s5-gut-random-clock"
+  title="A nervous clock"
+  ask="Three estimates of the same clock, seconds apart. Is the clock chip unstable?"
+  call="wrong"
+  callWhy={{
+    believe: "A clock that jumps from 100 to 900 MHz would stop the design, and the counter with it. Something else jumps.",
+    check: "The board ID on the line above settles it without another measurement.",
+  }}
+  reasons={[
+    "The same client reads the board ID backwards, so its counter values are backwards too",
+    {text: "The network delay changes from one read to the next", why: "Delay adds a per cent or so. It does not turn 246 into 913."},
+    {text: "The clock chip has lost its reference", why: "It would drift or stop. And the client that reads the board ID correctly sees 248.6 MHz at the same moment."},
+  ]}
+  reason={0}
+  tell="Clocks do not behave like that. Numbers do, when their fastest byte has been moved to the top. The lowest byte of a running counter is nearly random, and a byte swap makes it the most important one. So a counter that gives a new absurd value every time is a byte-order problem."
+>
+
+```text
+sys_board_id              2785017856
+estimate_fpga_clock()     102.0
+estimate_fpga_clock()     913.2
+estimate_fpga_clock()     482.5
+```
+
+</GutCheck>
+
+## The clock, and an error with a sign
+
+`sys_clkcounter` goes up by one on every cycle of the fabric clock. So two reads and a wait give you the frequency. `casperfpga` does exactly that:
+
+```python
+first = fpga.read_uint('sys_clkcounter')
+time.sleep(2.0)
+second = fpga.read_uint('sys_clkcounter')
+(second - first) / 2000000.0                  # MHz, after a correction if the counter wrapped
+```
+
+The call is `fpga.estimate_fpga_clock()`. Old scripts call it `est_brd_clk()`, and an old help page says `estimate_board_clock()`. Neither name exists any more.
+
+It divides by exactly two seconds. But the two reads are *not* exactly two seconds apart. The answer to the first has to travel back, and the question for the second has to travel out. So the real gap is always longer, and **the estimate is always high, never low**.
+
+<Plot data={clockFig} alt="Error of the clock estimate against added delay. Thirty recorded estimates all lie above zero, from about 0.3 per cent with no added delay to about 4.3 per cent with 80 milliseconds, following the straight line of delay divided by two seconds with an offset. A dashed line marks minus 1.7 per cent." caption="Thirty estimates by the real casperfpga, on a simulated board with a true clock of 245.76 MHz. A busy computer adds about 10 ms of its own. All thirty are too high. No delay can reach the dashed line." />
+
+With a true clock of 245.76 MHz, a healthy estimate is something like 246.1 or 247.3. If you see 245.9 where 250 was expected, that is 1.6% **low**, and no delay can explain it. The clock really is different.
+
+<NumericAnswer
+  id="s5-delay-one-percent"
+  title="One per cent"
+  prompt="How much extra time between the two reads makes the estimate 1 % too high, in milliseconds?"
+  answer={20}
+  tolerance={0.5}
+  unit="ms"
+  traps={[
+    {value: 10, why: "1 % of one second. The window is two seconds long."},
+    {value: 2, why: "That is 0.1 % of two seconds."},
+    {value: 200, why: "That is 10 % of two seconds."},
+  ]}
+  explain="The gap is 2.0 s plus the delay, and the library divides by 2.0. An error of 1 % needs 0.01 × 2.0 s = 20 ms. That is a slow Wi-Fi or a tunnel, not a cable on your desk."
+/>
+
+<Limits id="s5-clock-error" />
+
+You can do better without any new hardware. Note the time on your own computer just before and just after each read, and divide by the gap you measured. `timed_clock()` in `smoke.py` does this. With 80 ms of added delay, where the library said 256.3, it said 245.8.
+
+<GutCheck
+  id="s5-gut-exactly-250"
+  title="A suspicious 250"
+  ask="The .fpg says 245.76 MHz. A ZCU208 runs at 250. Was this design built with a ZCU208's numbers?"
+  call="check"
+  callWhy={{
+    believe: "It fits so well that it is tempting. But 250.2 is also what a healthy 245.76 looks like with 36 ms of delay.",
+    wrong: "You cannot rule it out from one number either. What would tell the two stories apart?",
+  }}
+  reasons={[
+    "It is high, and both a slow link and a different clock can do that. Time the reads yourself",
+    {text: "It is high, and only a different clock can do that", why: "Delay always makes this estimate high. It is a low one that needs a different clock."},
+    {text: "The estimate is accurate to 0.1 %, so 250.192 must be a 250 MHz clock", why: "On a busy link its error is 1 % or 2 %, always upward."},
+  ]}
+  reason={0}
+  tell="A number that matches a famous number is not proof. High is ambiguous, so separate the two causes: repeat it, because delay varies and a clock does not, or time the reads. Here the same board gave 247.185 on the next try, and timed_clock() gave 245.774. The clock was right all along."
+>
+
+Recorded with the real `casperfpga` on the simulated board:
+
+```text
+>>> fpga.estimate_fpga_clock()
+250.192
+```
+
+</GutCheck>
+
+## Diagnose a board
+
+Stop the simulated board and start one with a fault it does not name:
+
+```bash
+make board MYSTERY=3
+```
+
+Connect, program it, and find out what is wrong. There are six. Read the constants first, then the scratchpad, then the clock.
+
+Then teach your laptop to do it. `starter/health.py` has a function that gets five readings and must return a diagnosis. Ten lines are enough. The order of the questions is the hard part:
+
+```bash
+make test          # checks your function
+make solution      # the same checks on ours
+```
+
+<Ask id="s5-ask-register-sanity" />
+
+## Check your work
+
+- [ ] `casperfpga.__version__` begins with 0.4, and contains `py38`.
+- [ ] On the simulated board, 15 + 35 gives 50, and the board ID is 166.
+- [ ] You named the faults of mysteries 1 to 4 before you looked at the list in `simboard.py`.
+- [ ] `make test` passes with your own `classify()`.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| `casperfpga.__version__` is `0.0` | You cloned with `--depth 1`, so the version cannot be worked out | Harmless. Clone without it to get a real one |
+| `UnknownTransportError`, after about 20 seconds and many lines from `tftpy` and `tornado` | Nothing answers at that address | Is the simulated board running? Is the address right? |
+| `RuntimeError: Address/host ... makes no sense to the OS?`, at once | The *name* cannot be looked up | A typing mistake, or no DNS. Use the number |
+| `KatcpRequestFail ... Reply: !read fail`, after a second | Nothing is programmed, or there is no register of that name | `fpga.is_running()`, then `fpga.listdev()` |
+| `Verification of write to ... failed` | The register is read-only, or the link is broken | Try the scratchpad. If that works, the register is the reason |
+| `cannot open port 7147` | Another simulated board is still running | Stop it with Ctrl+C in its terminal |
+
+<details>
+<summary>The exercise: <code>labs/sim-board/starter/health.py</code></summary>
+
+<CodeBlock language="python" title="labs/sim-board/starter/health.py">{starter}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Install `casperfpga` from the `py38` branch on GitHub. The one on PyPI is from 2019.
+- Before you believe a register, read one whose value you know. 166 is an RFSoC 4x2.
+- One odd register is data. Every register odd is the link.
+- 16,777,216 is a 1, backwards. A write and a read-back cannot see that.
+- The library's clock estimate is always a little high. A low one is a real difference.
+
+<Sources
+  from={{}}
+  note={<>The source of <a href="https://github.com/casper-astro/casperfpga">casperfpga</a>, branch py38 (the clock estimate, byte order, platform numbers, messages), installed and run here with Python 3.8 on Ubuntu 24.04 against the lab's simulated board. CASPER, <a href="https://casper-toolflow.readthedocs.io/en/latest/src/How-to-install-casperfpga.html">How to install casperfpga</a>. PyPI, <a href="https://pypi.org/project/casperfpga/">casperfpga</a>. The <code>sys</code> registers and the bus behind them: <code>sys_block.py</code>, <code>rfsoc4x2.py</code> and <code>axi4_lite</code> in mlib_devel, and CASPER's <a href="https://github.com/casper-astro/xml2vhdl">xml2vhdl</a>. The simulated board sends the low byte first because CASPER's own code describes that for boards built on a Zynq processor; <code>fpga.is_little_endian</code> tells you what yours does.</>}
+/>

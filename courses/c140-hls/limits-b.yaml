@@ -1,0 +1,96 @@
+# Left and right limits for 140 modules 8 to 13.
+- id: c140-nco-spur-12bit
+  quantity: Largest spur of an oscillator kernel
+  context: 12 phase bits reach the table, 18-bit output, no dither, tone alone in the spectrum
+  unit: dBc
+  zones:
+    - {upto: -90, verdict: check, says: "No truncation spur at all. That happens when the tuning word has only zeros in the bits that are cut, as at 12.6 MHz with 307.2 MSPS. Try the next channel before you write this number down."}
+    - {upto: -68, verdict: normal, says: "-72.2 for most frequencies, -70.6 where the cut leaves thirds, -68.3 at the very worst."}
+    - {upto: -61, verdict: check, says: "One phase bit is missing. Look at the range() that picks the address, and at the size of the table."}
+    - {verdict: wrong, says: "Twelve bits cannot make this. Look for a table that overflows at 1.0, or a sine and a cosine that belong to different samples."}
+  basis: arithmetic
+  why: The cut phase is a sawtooth one table step high. Its first line is 2^-P of the tone, 6.02 dB per bit. If the sawtooth repeats after 2 samples the line is 3.92 dB higher, which is the worst case.
+  lesson: c140-hls/fir-mixer-nco
+- id: c140-tuner-dsp
+  quantity: DSP slices of the tuner kernel
+  context: labs/tuner-kernels, 33 symmetric taps on I and Q, full complex mixer, II of 1, one sample per clock
+  unit: slices
+  zones:
+    - {upto: 25, verdict: check, says: "Some multiplications by a constant were built from LUTs. That is allowed. Check the LUT count, and check that the filter was not optimized away because nobody reads its output."}
+    - {upto: 42, verdict: normal, says: "4 for the mixer and 17 for each rail of the filter make 38."}
+    - {upto: 75, verdict: check, says: "Near 70 every tap has its own multiplier: 4 + 2 x 33. The samples that share a tap are not added first."}
+    - {verdict: wrong, says: "More than one slice per product. An operand is wider than 27 x 18 bits, or something was copied to reach the II."}
+  basis: arithmetic
+  why: At an II of 1 every product needs its own multiplier. Count the products that are really different, and check that each fits into 27 by 18 bits.
+  lesson: c140-hls/fir-mixer-nco
+- id: c140-fft-vs-numpy
+  quantity: Fixed-point FFT against NumPy, error power over signal power
+  context: 4096 points, 24-bit data halved at every stage, 18-bit twiddles, one tone at -12 dBFS with noise at -69 dBFS
+  unit: dB
+  zones:
+    - {upto: -86, verdict: wrong, says: "Better than this arithmetic can be: even with the kindest count the roundings leave -84.8. Is the tone stronger than you think, are you comparing a result with itself, or is the kernel still in floating point?"}
+    - {upto: -80, verdict: normal, says: "What is left is rounding and the last bit of the twiddles. The golden model itself reads -83.7."}
+    - {upto: -65, verdict: check, says: "A word of about 11 to 13 bits is somewhere in the chain. 14-bit twiddles read -71.5. Divide by 6.02 and search for that width."}
+    - {verdict: wrong, says: "Fewer than 11 bits. Short twiddles, a shift that drops bits before the rounding, or a wrong value in the table."}
+  basis: arithmetic
+  why: The roundings leave about 0.4 N in units of the last bit squared, whatever the signal. So the ratio follows the level, and a tone 10 dB weaker reads 10 dB worse. The boundaries are for the level given here.
+  lesson: c140-hls/fft-and-averaging
+- id: c140-accumulator-bits
+  quantity: Width of an accumulator for 65,536 power spectra
+  context: powers of 48 bits, in which a full-scale tone on a bin reads 2^42
+  unit: bits
+  zones:
+    - {upto: 58.5, verdict: wrong, says: "A full-scale tone adds up to 2^58 and wraps, but only with the largest averages. Every short test passes."}
+    - {upto: 63.5, verdict: check, says: "Enough for any signal the converter can send, not for every value of the type. Fine, if you write down why."}
+    - {upto: 64.5, verdict: normal, says: "48 bits and 16 more. It cannot overflow, and nobody has to think about it again."}
+    - {verdict: check, says: "Bits that can never be used. A block RAM word is paid for in steps, so look at what they cost."}
+  basis: arithmetic
+  why: The sum of 2^k numbers of W bits needs W + k bits.
+  lesson: c140-hls/fft-and-averaging
+- id: c140-channel-leakage
+  quantity: Level of the next channel, relative to the channel that holds the tone
+  context: 16 channels, 128 taps with an 80 dB stop band, tone within 3 MHz of its channel's centre
+  unit: dB
+  zones:
+    - {upto: -100, verdict: check, says: "Better than the prototype filter. Is the tone strong enough for the leak to show above the rounding?"}
+    - {upto: -75, verdict: normal, says: "The filter does what it was designed for."}
+    - {upto: -40, verdict: check, says: "Is the tone really near the centre? If it is, the taps were rounded too coarsely, or a frame went missing."}
+    - {verdict: wrong, says: "The samples and the taps do not meet in the right order. The channel number can still be right, and that makes this fault hard to see."}
+  basis: simulated
+  why: A tone near the centre of one channel lies in the stop band of the next. With the taps in the right order the neighbour shows the stop band, -81 to -87 dB here. With the order inside a frame reversed it shows -12 dB.
+  lesson: c140-hls/channelizer
+- id: c140-long-run
+  quantity: Duration of one run of 65,536 frames
+  context: 4096 samples per frame, one sample per 307.2 MHz clock, timed by software on the board
+  unit: ms
+  zones:
+    - {upto: 873.5, verdict: wrong, says: "Faster than the samples arrive. The run took fewer frames than you asked for. Read FRAMES."}
+    - {upto: 875, verdict: normal, says: "873.8 ms of samples, and up to a millisecond for the software to notice."}
+    - {upto: 920, verdict: check, says: "Software, or a pause in every frame: 10 lost clocks per frame are only 2.1 ms. Repeat with half the frames and subtract. The difference must be 436.9 ms. What the software costs drops out, and a pause does not."}
+    - {verdict: wrong, says: "Samples are lost in every block. Twice the time means an II of 2 somewhere."}
+  basis: arithmetic
+  why: The converter sends exactly 307.2 million samples per second. A kernel that needs 268,435,456 of them cannot take more or less than 873.8 ms, unless it lets some go by.
+  lesson: c140-hls/rfdc-streams
+- id: c140-kernel-dsp
+  quantity: DSP slices of the spectrum analyzer kernel
+  context: labs/spectrum-hls, 4096 points, one sample per clock
+  unit: slices
+  zones:
+    - {upto: 30, verdict: check, says: "Fewer than the algorithm has products. Were twiddle multiplications built from LUTs? Then look at the LUT count and at timing."}
+    - {upto: 60, verdict: normal, says: "2 for the window, 4 for each of ten FFT stages and 4 for the power make 46."}
+    - {upto: 110, verdict: check, says: "About twice the count. A product is one bit too wide for a slice: 25 by 19 bits needs two."}
+    - {verdict: wrong, says: "A loop was unrolled, or double arithmetic reached the hardware. Look for a table that is computed at run time."}
+  basis: arithmetic
+  why: At one sample per clock every product has its own multiplier. The RTL core with the same arithmetic uses 46 slices in a Yosys estimate.
+  lesson: c140-hls/capstone-spectrum-analyzer
+- id: c140-centre-line
+  quantity: Line at 0 Hz behind a kernel with 16-bit output
+  context: input terminated, 256 averages, level as a tone in dBFS
+  unit: dBFS
+  zones:
+    - {upto: -97, verdict: normal, says: "At or near the noise. Rounding to even leaves no line."}
+    - {upto: -91, verdict: wrong, says: "-93.3 is half a step on I and half a step on Q: bits are cut and not rounded. Look for an ap_fixed type without AP_RND_CONV, or a >>."}
+    - {verdict: check, says: "More than cutting bits once can make. Move the oscillator: a line that stays at its RF frequency comes from the converter, one that stays in the centre comes from your arithmetic."}
+  basis: arithmetic
+  why: AP_TRN rounds down, so the error is half a step on average, always with the same sign. On I and Q that is a constant of 0.707 steps, and 0.707 / 32768 is -93.3 dB.
+  lesson: c140-hls/debug-and-gotchas

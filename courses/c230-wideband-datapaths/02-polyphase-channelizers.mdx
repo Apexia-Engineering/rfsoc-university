@@ -1,0 +1,368 @@
+---
+title: "Polyphase filter-bank channelizers"
+sidebar_label: "2. Polyphase channelizers"
+sidebar_position: 2
+description: Split a wide band into many narrow channels for the price of one filter and an FFT, choose the prototype filter, and tell a healthy channelizer from a broken one by looking at its channels.
+tools: [iverilog, cocotb, python]
+weight: core
+matters: The channelizer is the front of almost every wideband receiver, and "how do you split 2 GHz into channels?" is a standard interview question.
+engineer_review: pending
+image: /img/social/c230.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import response from './figures/m02-response.json';
+import scallop from './figures/m02-scallop.json';
+import flash from './figures/m02-flash.json';
+import pfbFir from '!!raw-loader!./labs/channelizer/rtl/pfb_fir.sv';
+import top from '!!raw-loader!./labs/channelizer/rtl/channelizer.sv';
+
+By the end of this lesson you can derive a polyphase <Term>channelizer</Term> from a row of ordinary down-converters, build a 16-channel one that takes 16 samples per clock, measure how well its channels are isolated, and read its output like someone who has seen a few broken ones.
+
+**You need:** [lesson 1](./01-ssr-at-gsps.mdx), and the FFT and multirate modules of [F4](../f4-dsp-for-fpgas/index.md).
+
+## The slow way
+
+Say you want to watch 16 channels at once. The obvious design is 16 down-converters side by side. For channel $k$: mix the input down by $k f_s / M$, low-pass filter it, and keep one sample in $M$. With $M$ channels and a filter $w$ of $MT$ taps, the output for frame $n$ is
+
+$$
+y_k[n] = \frac{1}{M} \sum_{i=0}^{MT-1} w[i]\; x[nM + i]\; e^{-j 2\pi k (nM + i)/M}
+$$
+
+This is easy to believe and expensive to build. For every complex input sample, each channel spends 4 multiplications on the mixer and, even if it computes only the outputs it keeps, $2T$ on the filter. With $M = 16$ and $T = 8$ that is $16 \times (4 + 16) = 320$ multiplications for each sample. At 16 samples per clock you would need 5120 of them. The whole chip has 4272 DSP slices.
+
+## The same numbers, almost for free
+
+Look at the exponential. Because $nM/M$ is a whole number, $e^{-j2\pi k n}$ is 1, and it drops out. Now split the tap index as $i = rM + m$. The part $e^{-j2\pi k r}$ is also 1, so the exponential depends on $m$ alone:
+
+$$
+y_k[n] = \frac{1}{M} \sum_{m=0}^{M-1} e^{-j2\pi k m / M}\; \underbrace{\sum_{r=0}^{T-1} w[rM + m]\; x[(n+r)M + m]}_{v_m[n]}
+$$
+
+Read it from the inside out.
+
+- $v_m[n]$ is a short filter with $T$ taps. It sees only every $M$-th sample, those with index $m$ modulo $M$. This is **branch** $m$ of the <Term>polyphase</Term> filter.
+- $v_m[n]$ does not depend on $k$. All the channels share it.
+- The outer sum is an $M$-point <Term>FFT</Term> of $v_0 \dots v_{M-1}$.
+
+So the recipe is: **weight** $MT$ samples by the filter, **fold** them into $M$ sums, and **transform**. Then move on by $M$ samples and do it again.
+
+```python
+def polyphase(x, h, m, hop=None):
+    """The same numbers from one filter's work and one FFT a frame: weight, fold, transform."""
+    hop = hop or m
+    frames = (len(x) - len(h)) // hop + 1
+    out = np.empty((frames, m), dtype=complex)
+    for f in range(frames):
+        v = (x[f * hop: f * hop + len(h)] * h).reshape(-1, m).sum(axis=0)     # T taps in each of M branches
+        out[f] = np.fft.fft(np.roll(v, f * hop % m)) / m                       # no roll when hop is m
+    return out
+```
+
+No approximation was made anywhere. The lab computes both forms on random data, and they agree to about $10^{-13}$.
+
+```mermaid
+flowchart LR
+  A["M samples<br/>per clock"] --> B0["branch 0<br/>T taps"]
+  A --> B1["branch 1<br/>T taps"]
+  A --> B2["..."]
+  A --> B3["branch M-1<br/>T taps"]
+  B0 --> F["M-point<br/>parallel FFT"]
+  B1 --> F
+  B2 --> F
+  B3 --> F
+  F --> C["M channels,<br/>one sample each<br/>per clock"]
+```
+
+<Parsons
+  id="c230-pfb-order"
+  prompt="Order one frame of the channelizer in NumPy. x is the input, h the prototype filter of M × T taps, n the frame number. Two lines do not belong."
+  lines={[
+    "start = n * M",
+    "block = x[start : start + M * T]",
+    "weighted = block * h",
+    "branches = weighted.reshape(T, M)",
+    "v = branches.sum(axis=0)",
+    "channels = np.fft.fft(v) / M",
+  ]}
+  distractors={[
+    {text: "start = n * M * T", why: "Frames overlap. Each one starts M samples after the last, and the filter still looks at M × T of them. Without the overlap you throw away most of the input."},
+    {text: "v = branches.sum(axis=1)", why: "That adds neighbours in time and leaves T values. Fold along the other axis: samples M apart belong to the same branch."},
+  ]}
+/>
+
+### What it costs now
+
+The filter needs $T$ products for each real number that comes in, whatever the number of channels. With $P$ complex samples per clock that is
+
+$$
+\text{multipliers} = 2TP
+$$
+
+For the lab's 16 samples per clock and 8 taps a branch: 256. The 16-point FFT adds surprisingly little. Most of its twiddles are 1 or $-j$, which cost nothing. Four are general rotations and six are turns by 45°, which makes 28 real multiplications in all. Compare that with 5120.
+
+<NumericAnswer
+  id="c230-pfb-cost"
+  title="Double the channels"
+  prompt="A channelizer takes 8 complex samples per clock and has 8 taps in each branch. You go from 16 channels to 1024. How many real multipliers does the filter part need now?"
+  answer={128}
+  tolerance={0.5}
+  unit="multipliers"
+  traps={[
+    {value: 8192, why: "That would be one multiplier for every tap of the prototype. Each multiplier is reused: a branch gets a new sample only once in 128 clocks."},
+    {value: 64, why: "The samples are complex and the taps are real, so I and Q each need their own products."},
+    {value: 256, why: "That is 16 samples per clock, as in the lab. Here 8 arrive."},
+  ]}
+  explain="2 × 8 taps × 8 samples = 128, exactly as before. More channels cost memory, for longer delay lines, and a longer FFT, but no more filter multipliers. This is why instruments with thousands of channels exist."
+/>
+
+## The prototype filter decides everything
+
+The filter $w$ is called the **<Term>prototype filter</Term>**, because every channel is a shifted copy of it. Leave it out, by using $T = 1$ and all ones, and the channelizer is a plain FFT.
+
+<Plot data={response} alt="Response of one channel: the FFT alone falls slowly with side lobes at −13 dB; the polyphase filters are flat across the channel and fall below −50 and −80 dB" caption="Response of one channel to a tone at each distance from its centre. Computed from the lab's filters." />
+
+| Prototype, 16 channels | At the channel's edge | At the next channel's centre | Worst, 1.5 channels away or more |
+| --- | --- | --- | --- |
+| None: a plain 16-point FFT | −3.9 dB | a null | −13 dB |
+| 4 taps a branch, Kaiser window, β = 5 | −6.1 dB | −54 dB | −67 dB |
+| 8 taps a branch, Kaiser window, β = 7 | −6.0 dB | −78 dB | −89 dB |
+
+The design in the lab is the usual one: a sinc that cuts off at the channel's edge, times a smooth window to make it finite. More taps per branch make the fall from one channel to the next steeper. The window trades that steepness for a lower floor. Four taps is a common choice in radio astronomy, where the channels are so narrow that the slope hardly matters. Spend more when each channel carries a signal you will demodulate.<FieldNote>Do not spend taps on a stop band that your converter cannot use. An RF-ADC's spurious-free range is well short of 100 dB (see DS926), so a 120 dB prototype filter buys nothing but DSP slices and a longer start-up.</FieldNote>
+
+### Half the power on each side
+
+The response at the edge is −6 dB, half the amplitude. A tone exactly between channels 3 and 4 shows up in both, 6 dB down in each. Here is the lab's 16-bit model with such a tone at −1 dBFS:
+
+```text
+tone at channel 3.5, -1.0 dBFS
+  channel  2    -90.3 dBFS  ##
+  channel  3     -7.0 dBFS  #######################
+  channel  4     -7.0 dBFS  #######################
+  channel  5    -93.3 dBFS  ##
+```
+
+One signal, two equal detections. Any detector you put behind a channelizer has to know this, or it will report two transmitters where there is one.
+
+<Limits id="c230-edge-level" />
+
+## Critically sampled or oversampled
+
+In the recipe, each frame moves on by $M$ samples, so each channel comes out at $f_s / M$. That is exactly the distance between channels: the filter bank is **<Term>critically sampled</Term>**. It makes no more data than it takes in, and it has one weakness. A channel's filter is wider than the channel, since it cannot fall like a wall, and whatever lies just outside the edge folds back in.
+
+Take a tone 0.6 of a channel above the centre of channel 3. In channel 4 it is 0.4 below the centre, 1.7 dB down. In channel 3 it is attenuated by 15 dB, but a channel that is one channel wide cannot represent +0.6, so it appears at −0.4. Both channels now show a tone at the same place, and one of them is an <Term>aliasing</Term> ghost.
+
+The cure is to move on by $M/2$ samples instead. Each channel then comes out at twice the rate, the ghost lands where it really is, at +0.6, and you cut it off with a small filter or simply ignore everything beyond ±0.5. This is a **2× <Term>oversampled</Term>** channelizer. It costs twice the filter and FFT work, and twice the output rate.
+
+One detail bites everybody. When a frame starts at $nM/2$, the exponential no longer vanishes: odd frames carry an extra $(-1)^k$. Turning channel $k$ by half a turn is the same as rotating the FFT's input by $M/2$ places, so the hardware swaps the two halves of $v$ on every odd frame. That is the `np.roll` in the code above.
+
+<Quiz
+  id="c230-os-quiz"
+  title="Which one do you need?"
+  questions={[
+    {
+      prompt: "You build a spectrum monitor: power in each of 4096 channels, averaged for a millisecond. Which filter bank?",
+      choices: [
+        "Critically sampled",
+        {text: "2× oversampled", why: "It would work, at twice the cost. Power detection does not care about the small amount of energy that folds over at the edges, because the neighbour channel counts it too."},
+      ],
+      answer: 0,
+      explain: "You only want power per channel. Energy near an edge ends up in one of the two neighbours, or in both, and the average hardly notices.",
+    },
+    {
+      prompt: "You forget the swap on odd frames in a 2× oversampled channelizer. A steady tone sits in the middle of channel 5. What does channel 5 show?",
+      choices: [
+        {text: "Nothing: the tone moves to channel 13", why: "The FFT still puts it in channel 5 in every frame. Only the sign is wrong, in every other one."},
+        "A tone at half the channel's sample rate, because every other sample has the wrong sign",
+        {text: "The right answer at half the amplitude", why: "The magnitude of each sample is right. Plot |y| and you will not see the fault at all."},
+        {text: "Noise", why: "The error follows a strict pattern, +, −, +, −. Patterns make lines, not noise."},
+      ],
+      answer: 1,
+      explain: "For odd k, each odd frame is multiplied by −1, which is a mixer at half the output rate. Even channels look perfect. A test with a tone in channel 4 passes and one in channel 5 fails, so test both.",
+    },
+  ]}
+/>
+
+<NumericAnswer
+  id="c230-channel-rate"
+  title="What leaves each channel?"
+  prompt="I and Q at 2457.6 MSPS enter a 2× oversampled channelizer with 64 channels. What is the sample rate of each channel, in MSPS?"
+  answer={76.8}
+  tolerance={0.05}
+  unit="MSPS"
+  traps={[
+    {value: 38.4, why: "That is the channel spacing, and the rate of a critically sampled bank. Oversampling by 2 doubles the rate, not the spacing."},
+    {value: 19.2, why: "Oversampling makes the output rate higher, not lower."},
+    {value: 153.6, why: "That is 4× oversampled."},
+  ]}
+  explain="The channels are 2457.6 / 64 = 38.4 MHz apart, and each comes out at twice that, 76.8 MSPS. In total the bank produces 64 × 76.8 = 4915.2 MSPS, twice what went in. Check that the next block can take it."
+/>
+
+Can the channels be put back together? Yes, with a second filter bank that runs the recipe backwards: inverse FFT, then the polyphase filter. For the result to equal the input, the two filters together must add up to a constant at every frequency, which calls for a prototype that is 3 dB down at the edge instead of 6 when both banks use the same one, and the channels should be oversampled so that no ghost has folded in. With an oversampled bank this gets as close to perfect as you like. With a critically sampled one, a plain windowed sinc leaves notches at every channel edge.
+
+If your input is real, straight from an ADC without its mixer, half of the channels are redundant: channel $M-k$ is the complex conjugate of channel $k$. A 16-channel bank on a real 4915.2 MSPS stream has its channels 307.2 MHz apart, and you keep numbers 0 to 8. Seven of them are whole. Channels 0 and 8 sit on the two ends of the band and hold half a channel each.
+
+## Judge the output
+
+First, white noise. Someone terminates the input, takes a 64-point FFT inside each of the 16 channels, averages, and lays the pieces side by side.
+
+<GutCheck
+  id="c230-gut-scallop"
+  title="A band full of notches"
+  call="believe"
+  callWhy={{
+    wrong: "Look at how regular it is: the same dip at every channel edge, to the same depth. Faults are rarely that tidy.",
+    check: "You can settle it from the filter's response: two neighbours, each 6 dB down at the shared edge, add up to −3 dB for noise.",
+  }}
+  reasons={[
+    {text: "The antenna has a comb response", why: "The input is terminated, and the spacing is exactly one channel. The pattern belongs to the channelizer."},
+    "It is the prototype filter's own shape, repeated once per channel, 3 dB down where two channels meet",
+    {text: "The FFT behind each channel has no window", why: "For steady noise a window changes nothing in the average level. The dips are at the channel edges, not at fine bins."},
+    {text: "The channels overflow at their edges", why: "An overflow depends on the level. This is noise far below full scale, and the dips would be the same at any level."},
+  ]}
+  reason={1}
+  tell="A pattern with the period of the channel spacing comes from the channelizer. For noise, the two neighbours each give a quarter of the power at the edge, and the folded parts add: one half, −3 dB. Divide by a noise-only reference and it is gone. If the dips had different depths, or missed an edge, I would worry."
+>
+
+<Plot data={scallop} alt="Noise level across 16 channels: flat within each channel, with a dip of about 3 dB at every channel edge" caption="Noise through the lab's channelizer. 480 spectra averaged. Simulated." />
+
+</GutCheck>
+
+Next, a strong signal. The input level was turned up by 7 dB since the last test.
+
+<GutCheck
+  id="c230-gut-clip"
+  title="One tone, everywhere"
+  call="wrong"
+  callWhy={{
+    believe: "A tone at 3.2 should be in channel 3, with a trace in channel 4. The prototype filter is 80 dB down at channel 10.",
+    check: "It is fair to look twice, but the level of the strongest line already tells you: above 0 dBFS.",
+  }}
+  reasons={[
+    {text: "The prototype filter has too few taps", why: "Poor isolation shows in the nearest channels first and fades with distance. Here channel 6 is strong and channel 5 is empty."},
+    {text: "The FFT overflows", why: "Close. An FFT that wraps would damage the tone's own channel most. Here the tone is fine, and the other lines sit at exact multiples of its frequency."},
+    "The input was clipped before the channelizer, and these are harmonics that the channelizer sorts correctly",
+    {text: "The lanes are in the wrong order", why: "That moves energy by multiples of fs/16, which is one whole channel: from 3.2 to 4.2, 5.2 and so on. The channels hit here are not evenly spaced."},
+  ]}
+  reason={2}
+  tell="Multiply. Clipping I and Q separately makes lines at −3, 5, −7 and 9 times the frequency. −3 × 3.2 = −9.6, which is 6.4 around the circle of 16: channel 6, and a little in 7. 5 × 3.2 = 16, which is 0. −7 × 3.2 gives 9.6, and 9 × 3.2 gives 12.8. Every line has an explanation, so the channelizer is working. It is the signal that was broken before it arrived."
+>
+
+```text
+tone at channel 3.2, +6.0 dBFS
+  channel  0    -26.6 dBFS  ##################
+  channel  1    -88.3 dBFS  ###
+  channel  2    -79.6 dBFS  #####
+  channel  3      0.9 dBFS  #########################
+  channel  4    -69.1 dBFS  ########
+  channel  5    -90.3 dBFS  ##
+  channel  6    -13.1 dBFS  ######################
+  channel  7    -26.6 dBFS  ##################
+  channel  8   -120.0 dBFS
+  channel  9    -48.3 dBFS  #############
+  channel 10    -34.7 dBFS  ################
+  channel 11    -97.3 dBFS  #
+  channel 12    -97.3 dBFS  #
+  channel 13    -36.1 dBFS  ################
+  channel 14    -97.3 dBFS  #
+  channel 15   -120.0 dBFS
+```
+
+(The lab's model, `python3 pfb.py --tone 3.2 --dbfs 6`.)
+
+</GutCheck>
+
+Last, a waterfall of 16 channels with three steady signals.
+
+<GutCheck
+  id="c230-gut-flash"
+  title="A flash across every channel"
+  call="check"
+  callWhy={{
+    believe: "It may be a real pulse, and it may be your own data path losing a sample. Both look like this, and only one of them is somebody else's problem.",
+    wrong: "Not proven. A spark or a switching relay near the antenna is short in time, so it fills every channel too.",
+  }}
+  reasons={[
+    {text: "Sixteen transmitters switched on together", why: "In the same frame, for the same few frames, in channels that have nothing else in them? One event in time is the simpler story."},
+    {text: "The channelizer's filter is ringing", why: "It does stretch the event over its 8 frames, but it does not start one by itself. Something happened in the input."},
+    "Something short happened in time: either a real pulse, or samples lost in your own design",
+    {text: "The FFT scaling is wrong", why: "A scaling fault would be there all the time."},
+  ]}
+  reason={2}
+  tell="Narrow in time is wide in frequency, so a vertical stripe is one event in the input. To tell a pulse from lost samples, compare the phase of a steady signal before and after the stripe. A pulse adds to it and passes. A lost sample turns every signal by its own frequency: the one at channel 2.1 by 2.1/16 of a turn, 47 degrees, for good. Here it was a lost sample."
+>
+
+<Plot data={flash} alt="Waterfall of 16 channels over 240 frames with steady lines in channels 2, 7 and 11 and a bright vertical stripe near frame 126" caption="Three steady signals in 16 channels. Simulated." />
+
+</GutCheck>
+
+## Bits
+
+The branch filters hardly change the level, since each branch's taps add up to about 1. The FFT does: a tone that lines up with one channel grows by $M$, which is 4 bits for 16 channels. Divide by 2 after each of the four stages, and a full-scale tone comes out at full scale. Noise behaves differently. It is spread over all channels, so in each one it is $10\log_{10} M$ lower, 12 dB here. If the input's noise was only a few counts, it may be less than one count in the channels, so **keep extra bits at the bottom**, below the input's smallest step. The lab does not: its words are 18 bits wide inside, but both extra bits are headroom at the top, so that a branch can go a little over full scale. You will see the price of that below.
+
+What if a stage does not divide? This is the lab's model with the scaling left out, and a tone raised 1 dB at a time:
+
+| Input, dBFS | −14 | −13 | −12 | −11 | −10 |
+| --- | --- | --- | --- | --- | --- |
+| Channel 3, dBFS | −1.9 | −7.6 | −34.5 | −5.9 | −0.5 |
+
+Every other reading looks plausible. **Raise the input by 1 dB, and the output must rise by 1 dB.** If it does anything else, something wraps or clips. No single measurement shows that. Two do.
+
+<Limits id="c230-isolation" />
+
+## Build it
+
+When the number of channels equals the samples per clock, the hardware is beautifully plain: each lane is a branch. Lane $m$ always carries samples with index $m$ modulo 16, so its short filter never talks to its neighbours, and the FFT takes all 16 branches in one clock.
+
+<CodeBlock language="systemverilog" title="labs/channelizer/rtl/pfb_fir.sv (starter)">{pfbFir}</CodeBlock>
+
+A fully parallel FFT delivers its bins in bit-reversed order. In a streaming FFT, undoing that takes a memory. Here all the bins are present at once, so it is only wiring, and it is your second task:
+
+<CodeBlock language="systemverilog" title="labs/channelizer/rtl/channelizer.sv (starter)">{top}</CodeBlock>
+
+```bash
+cd courses/c230-wideband-datapaths/labs/channelizer
+python3 pfb.py --tone 3.5
+python3 pfb.py --isolation
+make test
+```
+
+The isolation run moves a tone through the whole band in steps of a sixteenth of a channel and reports the worst level it finds 1.5 channels away or more:
+
+```text
+16 channels, 8 taps a branch: the worst leak is -84.3 dB, with the tone at channel 7.44
+```
+
+That is 4 dB worse than the filter's own −88.6 dB. The coefficients are not to blame: rounded to 16 bits and computed exactly, they give −91 dB. What is left is the rounding of the data. At this level a leak is only one or two counts of a 16-bit sample, and the lab rounds to whole counts after the filter and after every FFT stage. Two more bits at the bottom would give you the filter's own figure back. `make test` proves that the RTL gives the same integers as the model, so the number holds for the hardware too.
+
+At 307.2 MHz this block takes 4915.2 million complex samples per second and gives 16 channels of 307.2 MHz each. The RF-ADC on a ZCU208 gives you 8 complex samples per clock at that frequency, so in a real design two words make one, and the channelizer is busy every second clock. You can leave it idle half the time, or share each multiplier between two branches and halve the 256.
+
+## Check your work
+
+- [ ] `make test` passes, and you changed only the two marked lines.
+- [ ] Without running it, you can say which channels a tone at 12.5 appears in, and at what level.
+- [ ] You can explain the difference between a fault that spaces lines by one channel and one that makes harmonics.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| A tone in channel 3 comes out in lane 12 | 12 is 3 with its four bits reversed: the FFT's output order was not undone | Use `where(k)` for the lane |
+| Every branch value differs from the model | The prototype's taps are read in the wrong order | Tap $r$ of branch $m$ is `coef[r*M + m]` |
+| Isolation is about 13 dB | The filter does nothing: only one tap per branch is in use | Count the taps that reach the adder. Eight equal taps are a different fault, and give about 32 dB |
+| Even channels are right and odd ones are off by half the channel rate, in a 2× oversampled bank | The swap on odd frames is missing | Rotate the FFT input by $M/2$ on every other frame |
+
+<Ask id="c230-ask-pfb" />
+
+## What to remember
+
+- Weight, fold, transform: the polyphase channelizer gives the same numbers as $M$ separate down-converters.
+- The filter costs $2T$ multipliers for each complex sample per clock, however many channels there are.
+- At the edge between two channels a tone is in both, 6 dB down. Neighbours overlap by design.
+- Energy in distant channels means clipping, overflow or lost samples. Look at which channels, and multiply.
+- Raise the input by 1 dB. The output must follow.
+
+<Sources
+  from={{}}
+  note={<>F. J. Harris, C. Dick and M. Rice, "Digital receivers and transmitters using polyphase filter banks for wireless communications", IEEE Trans. Microwave Theory Tech. 51(4), 2003. R. E. Crochiere and L. R. Rabiner, <i>Multirate Digital Signal Processing</i>, Prentice-Hall, 1983. D. C. Price, "Spectrometers and polyphase filterbanks in radio astronomy", in <i>The WSPC Handbook of Astronomical Instrumentation</i>, 2021. The filter bank library of the <a href="https://github.com/casper-astro/mlib_devel">CASPER toolflow</a>.</>}
+/>

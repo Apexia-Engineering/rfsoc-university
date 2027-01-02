@@ -1,0 +1,388 @@
+---
+title: "The tool flow end to end"
+sidebar_label: "1. The tool flow"
+sidebar_position: 1
+description: Take a design from source files to reports with one command, know what each stage can and cannot see, and tell a build you can trust from one that only finished.
+tools: [vivado, ghdl, iverilog, cocotb, yosys]
+weight: core
+matters: Every FPGA job runs this flow every day, and most lost weeks come from trusting a build that finished instead of one that was checked.
+engineer_review: pending
+tool_check: pending
+image: /img/social/f6.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import buildTcl from '!!raw-loader!./labs/vivado-build/scripts/build.tcl';
+import flowPy from '!!raw-loader!./labs/flow/flow.py';
+
+By the end of this module you can take a design from source files to reports with one command, say what each stage of the flow knows and does not know, and tell a build you can trust from one that merely finished. That last skill is the one this whole course is about. Vivado will happily turn a broken design into a bitstream.
+
+**You need:** S1 finished, the setup on the [course page](./index.md), and `pip install yowasp-yosys` in your virtual environment. Vivado is optional here: every idea also runs on free tools, and the Vivado steps are written from AMD's documentation and marked as such.
+
+## Six stages, six questions
+
+Turning HDL into a working chip is a chain of translations. Each stage takes the output of the one before, adds a decision, and can answer one question that no earlier stage could.
+
+```mermaid
+flowchart LR
+  A[Source files<br/>HDL, IP, XDC] --> B[Elaborate]
+  B --> C[Synthesize]
+  C --> D[Optimize<br/>and place]
+  D --> E[Route]
+  E --> F[Check<br/>and report]
+  F --> G[Bitstream]
+```
+
+| Stage | What it decides | The question it answers | Vivado command |
+| --- | --- | --- | --- |
+| Elaborate | Parameters filled in, every instance built and connected | Is the code legal, and is it wired up? | `synth_design -rtl` |
+| <Term>Synthesis</Term> | Which LUTs, registers, memories and DSP slices | Did my code become the hardware I meant? | `synth_design` |
+| Optimize, place | Where each of them sits on the chip | Does it fit, and are connected things close together? | `opt_design`, `place_design`, `phys_opt_design` |
+| Route | Which wires connect them | Can every connection be made, and how long is it? | `route_design` |
+| Report | Nothing: it measures | Is every path fast enough, and was every path checked? | `report_timing_summary`, `report_methodology` |
+| Bitstream | The configuration file | Do the board rules hold? | `write_bitstream` |
+
+The middle two stages together are called <Term>implementation</Term>. `write_bitstream` also runs the <Term>DRC</Term>, the design rule check, and refuses to write a file if a rule marked as an error is broken.
+
+The order matters for a practical reason: **a mistake is cheapest at the stage that can first see it.** A bus connected with the wrong width shows up in elaboration, in seconds. The same mistake found on a board costs a day, because nothing about a board says "this bus is four bits too narrow".
+
+<Quiz
+  id="f6-flow-stage"
+  title="Which stage sees it first?"
+  questions={[
+    {
+      prompt: "You forgot an `else`, so a combinational block remembers its old value. Which stage is the first that can tell you?",
+      choices: [
+        {text: "Routing", why: "Routing connects whatever it is given. By then the mistake is just another cell with wires on it."},
+        "Synthesis: it has to choose a cell for that block, and the only cell that remembers without a clock is a latch",
+        {text: "Bitstream generation", why: "A latch is legal, so no design rule stops it."},
+      ],
+      answer: 1,
+      explain: "Synthesis maps behaviour to cells, so an unexpected kind of cell first appears there. Module 7 shows how to look for it.",
+    },
+    {
+      prompt: "Two blocks that talk to each other ended up on opposite sides of the chip. Which stage is the first that knows?",
+      choices: [
+        {text: "Synthesis", why: "Synthesis knows what the cells are, not where they go. Its wire delays are estimates."},
+        "Placement",
+        {text: "Simulation", why: "RTL simulation has no idea that distance exists."},
+      ],
+      answer: 1,
+      explain: "Position is decided in placement. Before it, a long wire looks exactly like a short one.",
+    },
+  ]}
+/>
+
+## What each stage does not know
+
+Every report you read was made at some stage, and it can only contain what that stage knew. This is the first thing to check about any number.
+
+- **After synthesis**, the cells are real and the wires are guesses. AMD's methodology guide says the guessed wire delays are close to the best placement possible. So a path that already fails by a clear margin after synthesis will not be rescued later. A miss of a tenth or two of a nanosecond may be.
+- **After placement**, positions are real and wires are good estimates, but they leave out detours around crowded areas.
+- **After routing**, wires are real. Only these timing numbers count as the result.
+
+Two rules follow. If timing fails by more than a little after synthesis, fix the code or the constraints now; do not wait to see whether the router performs a miracle. And never quote a timing or resource number without naming the stage it came from.<FieldNote>When someone says "it meets timing", the useful reply is "after which step?". A post-synthesis pass is a hope. A post-route pass is a result.</FieldNote>
+
+<GutCheck
+  id="f6-gut-synth-slack"
+  title="It will come right in routing"
+  ask="A colleague wants to start the long implementation run with this result and go home. Good plan?"
+  call="wrong"
+  callWhy={{
+    believe: "The wires in this report are estimates of the best case. Real wires are longer, so this number is more likely to get worse than better.",
+    check: "You could look at the path first, and you should, but the number alone already decides the plan: a failure this large before placement will not pass after it.",
+  }}
+  reasons={[
+    "The size of the miss: 4.8 ns late on a 3.255 ns clock needs more than two whole clock periods, and wires only get longer from here",
+    {text: "17 endpoints is too few for a real design", why: "It is a small block: a 16-bit result and a valid bit. The count is right."},
+    {text: "Hold slack should be checked first", why: "Hold is worth reading after placement, and the router fixes small hold failures. It does not change this decision."},
+  ]}
+  reason={0}
+  tell="Compare the miss with the period. Late by 0.1 or 0.2 ns on 3.255 ns is worth a try. Late by more than the whole period means that the logic between two registers needs to be cut into pieces, and no placement does that for you. Go back to the code."
+>
+
+Timing of a **synthesized**, not yet placed, design with a 307.2 MHz clock:
+
+```text
+  WNS(ns)  TNS(ns)  Failing  Endpoints
+   -4.820  -72.300       15         17
+```
+
+From the lab in module 8, where you will find the cause and fix it.
+
+</GutCheck>
+
+## Run the whole flow in miniature
+
+You do not need a license to see the stages work. The lab `labs/flow` runs them on free tools: GHDL or Icarus simulates, Yosys synthesizes to real UltraScale+ cells, and a small timing analyzer in Python, written for this course, checks the paths. Nothing is placed or routed, and the delays are round teaching numbers. The questions and the order are the same as in Vivado.
+
+The design is `peak_meter`. It reports the largest magnitude in every window of 16 samples, which is what you need to set a receiver's gain or to spot an ADC close to overload. Before you run anything, **estimate**. The design has these registers:
+
+- the magnitude of the sample, 16 bits, and a valid bit that travels with it;
+- the best value so far, 16 bits;
+- a counter for 16 samples, 4 bits;
+- the output, 16 bits, and its valid bit.
+
+<NumericAnswer
+  id="f6-peak-regs"
+  title="Estimate first"
+  prompt="How many flip-flops should peak_meter need?"
+  answer={54}
+  tolerance={0.1}
+  unit="flip-flops"
+  traps={[
+    {value: 52, why: "You have the three 16-bit registers and the counter, but not the two valid bits."},
+    {value: 53, why: "There are two valid bits: one beside the magnitude, one beside the output."},
+    {value: 50, why: "You left out the counter. Counting to 16 takes 4 bits."},
+    {value: 66, why: "The counter counts to 16, so it needs 4 bits, not 16."},
+  ]}
+  explain="16 + 1 + 16 + 4 + 16 + 1 = 54. If synthesis reports 54, your picture of the hardware and the tool's agree. If it reports another number, one of you is wrong, and it is worth finding out which."
+/>
+
+Now run it:
+
+```bash
+cd ~/rfsoc-university/courses/f6-fpga-engineering/labs/flow
+make flow              # add HDL=sv for the SystemVerilog version
+```
+
+```text
+1 read       peak_meter.vhd and peak_meter.xdc
+2 synthesize 78 LUTs, 54 registers, 0 latches, 7 carry cells, 5 control sets
+3 time       WNS 1.430 ns over 59 endpoints
+4 reports    build/rtl/vhdl/flow/timing.txt and utilization.txt
+
+GOOD: every stage passed
+```
+
+54 registers, as you worked out. The script's job is not to run tools; three commands could do that. Its job is to **stop at the first bad answer**. Take away the clock constraint and see:
+
+```bash
+echo "# no clock here" > /tmp/empty.xdc
+python flow.py --xdc /tmp/empty.xdc --keep
+```
+
+```text
+1 read       peak_meter.vhd and empty.xdc
+2 synthesize 78 LUTs, 54 registers, 0 latches, 7 carry cells, 5 control sets
+3 time       no path has a requirement
+
+STOP at timing: 54 registers with no clock, so nothing was checked
+```
+
+Nothing failed in that build. No path was late. A flow that only looks for failures would have called it good, and the next module is about why that is the most dangerous build of all.
+
+<GutCheck
+  id="f6-gut-tiny-util"
+  title="Almost nothing"
+  ask="You built peak_meter and looked at how much of the RFSoC it uses. Has something been lost?"
+  call="believe"
+  callWhy={{
+    wrong: "Compare with what you wrote instead of with the chip. The register count matches your estimate exactly, so nothing was removed.",
+    check: "You already did the check: 54 registers estimated, 54 built, and a few LUTs per register. There is nothing left to chase.",
+  }}
+  reasons={[
+    "The absolute counts match the estimate, and the chip is simply very large",
+    {text: "Percentages below 1 % are rounded, so they can be ignored", why: "They are not rounded away here, and a block that vanished would also show a tiny percentage. The absolute count is what settles it."},
+    {text: "Free tools always use fewer cells than Vivado", why: "They do not. Yosys and Vivado differ in both directions, and neither would lose half a design."},
+  ]}
+  reason={0}
+  tell="Judge a small block by its absolute counts, never by its percentage. An XCZU48DR has 425,280 LUTs and 850,560 registers, so a block this size is a rounding error. A design that vanished looks different: 0 registers, not 54."
+>
+
+```text
+  Resource                    Used  Of an XCZU48DR
+  CLB LUTs                      78    0.018 %
+  CLB registers                 54    0.006 %
+  Latches                        0
+  Carry cells                    7
+  Block RAM                      0    0.000 %
+  DSP slices                     0    0.000 %
+```
+
+From `build/rtl/vhdl/flow/utilization.txt`.
+
+</GutCheck>
+
+## The same flow in Vivado, as a script
+
+Vivado can be driven in two ways.
+
+- **Project mode** keeps a project file and folders on disk, tracks which results are out of date, and makes a standard set of reports for you. It is what you get when you click through the window.
+- **<Term>Non-project mode</Term>** does everything in memory. You read the files, run each step, and write each report, one <Term>Tcl</Term> command at a time. Nothing is saved unless you save it.
+
+Use the window to explore and the script to build. Everything the window does is a Tcl command, and Vivado writes those commands to a journal file, `vivado.jou`, so you can click something once and then copy the command into your script.
+
+`labs/vivado-build` has the script for `peak_meter`. Its core is short:
+
+```tcl
+read_vhdl -vhdl2008 peak_meter.vhd
+read_xdc peak_meter.xdc
+synth_design -top peak_meter -part $part -mode out_of_context
+opt_design
+place_design
+phys_opt_design
+route_design
+report_timing_summary -file timing.txt
+```
+
+The rest of the script is questions. After synthesis it stops if there are latches. Before implementation it stops if any register has no clock. After each step it prints the worst slack, so you can see where a build goes wrong. At the end it checks setup, hold, pulse width and the number of critical warnings, and exits with an error code if any of them is bad, which is what lets a build server say "failed". `-mode out_of_context` means "this is a block, not a whole chip": Vivado then adds no input or output pads. Module 2 covers the top level.
+
+<Parsons
+  id="f6-nonproject-order"
+  title="A build script that judges"
+  prompt="Put the script in order. It should save the synthesized design before the long steps, and decide at the end. Two lines do not belong."
+  lines={[
+    "read_verilog -sv top.sv",
+    "read_xdc top.xdc",
+    "synth_design -top top -part $part",
+    "write_checkpoint -force post_synth.dcp",
+    "opt_design",
+    "place_design",
+    "route_design",
+    "report_timing_summary -file timing.txt",
+    "if {$wns < 0} { exit 1 }",
+    "write_bitstream -force top.bit",
+  ]}
+  distractors={[
+    {text: "launch_runs impl_1 -to_step write_bitstream", why: "That is a project-mode command. UG892 warns against mixing the two modes in one script."},
+    {text: "report_timing_summary -file synth_estimate.txt ;# the final result", why: "A report made before routing uses estimated wires. It is worth printing, but it is never the final result."},
+  ]}
+  swappable={[[0, 1]]}
+/>
+
+The file `post_synth.dcp` is a <Term>checkpoint</Term>: the whole design as it stood at that moment. Open one later and you can ask new questions of an old build without running it again.
+
+To run it, source Vivado's settings first ([S2](../s2-vivado-vitis/index.md)), then:
+
+```bash
+cd ~/rfsoc-university/courses/f6-fpga-engineering/labs/vivado-build
+make test                                  # a small part the no-cost license tier covers
+make test PART=xczu48dr-ffvg1517-2-e       # the RFSoC 4x2, if your license covers it
+```
+
+**Check the last letters of the part name.** In Vivado's spelling, the digit before the final letter is the <Term>speed grade</Term>, and every delay in the timing report depends on it. The RFSoC 4x2 carries an XCZU48DR-**2**FFVG1517E, which Vivado writes as `xczu48dr-ffvg1517-2-e`, and that is what its board files and AMD's PYNQ design use. You may also meet -1 for this board in an early schematic or an older page. When documents disagree, the marking on the chip's package decides. The direction matters: a design built for a faster grade than the chip you have can pass timing in the report and fail on the bench.<FieldNote>A wrong part is quiet. The build runs, the numbers look fine, and the only sign is one line in the header of the timing report. Get used to reading that header first.</FieldNote>
+
+## Read the messages, not the last line
+
+Vivado gives every message a severity. AMD's command reference defines them like this, in short:
+
+| Severity | Means | What you do |
+| --- | --- | --- |
+| ERROR | The result cannot be used | The tool stops. Fix it |
+| CRITICAL WARNING | Something you asked for was not applied, or breaks good practice badly | The tool **carries on**. Fix it, always |
+| WARNING | Something may not be what you meant | Read each kind once; explain it or fix it |
+| INFO | A fact | Search here when you are hunting for something |
+
+A critical warning is the one that hurts beginners. "I could not find the pin you put this constraint on" does not stop a build. Vivado drops the constraint and continues without it.
+
+<Limits id="f6-critical-warnings" />
+
+Now a real log. This is from the synthesis of an ADC interface core that the CASPER radio astronomy group publishes with its tools. Someone built it, committed the log, and it is a good place to practise, because it looks like every log you will ever see: too long, and almost all noise.
+
+<GutCheck
+  id="f6-gut-hundred-warnings"
+  title="106 warnings"
+  ask="The build finished. Would you use the result?"
+  call="check"
+  callWhy={{
+    believe: "No errors and no critical warnings is not the same as no problem. One of these lines says an output of the block is connected to nothing.",
+    wrong: "Nothing here proves the core is unusable. It says one output has no driver, which might be a test output nobody uses. You find out by looking.",
+  }}
+  reasons={[
+    {text: "106 warnings is too many for a working design", why: "The count says almost nothing. 100 of them are one harmless kind, repeated, from inside a vendor FIFO."},
+    "One line is not like the others: a net with no driver, on an output",
+    {text: "The FIFO pointers are unconnected, so the FIFO cannot work", why: "Those ports belong to features this configuration of the FIFO does not use. Unused inputs inside generated IP are normal."},
+  ]}
+  reason={1}
+  tell="Sort by message number, not by line. Here 100 lines are Synth 8-3331 and six other kinds appear once each. Read the six. And notice the number 100: Vivado stops printing a message after 100 repeats. The INFO line says that it did, so there were more."
+>
+
+```text
+WARNING: [Synth 8-3848] Net testpoints in module/entity ADC_core_block does not have driver. [.../ADC_core_block.v:29]
+WARNING: [Synth 8-3331] design wr_status_flags_as has unconnected port WR_RST
+WARNING: [Synth 8-3331] design wr_status_flags_as has unconnected port WR_PNTR_PLUS3[9]
+WARNING: [Synth 8-3331] design wr_status_flags_as has unconnected port WR_PNTR_PLUS3[8]
+   (97 more like these)
+INFO: [Common 17-14] Message 'Synth 8-3331' appears 100 times and further instances of the messages will be disabled. Use the Tcl command set_msg_config to change the current settings.
+   (five other warnings, each of a different kind)
+49 Infos, 106 Warnings, 0 Critical Warnings and 0 Errors encountered.
+synth_design completed successfully
+synth_design: Time (s): cpu = 00:02:31 ; elapsed = 00:02:44 . Memory (MB): peak = 754.336 ; gain = 504.465
+```
+
+Shortened from the published log named under Sources. The lines in brackets are ours.
+
+</GutCheck>
+
+In the source file that CASPER publishes today, `testpoints` is driven by five assignments. The log was made from an earlier version of the file, and the warning was pointing at something real.
+
+The habit to build: after each run, count messages **by number**, and keep the list. Next time, compare. A warning that was not there yesterday is worth more than a hundred that were.
+
+```bash
+grep -oE '^(WARNING|CRITICAL WARNING): \[[^]]+\]' vivado.log | sort | uniq -c | sort -rn
+```
+
+## How long should it take?
+
+Longer than you expect. That ADC core has 197 LUTs and 181 registers, and its synthesis took 2 minutes 44 seconds on the machine that built it. Two others in the same folder took 2:10 and 2:57. Most of it is fixed cost: starting up, loading the part, checking the license. So a tiny design takes minutes, and that is normal. Runtime then grows with size and, more sharply, with how hard the timing is, because the placer and router keep trying on paths that nearly pass.
+
+Two signs of trouble are worth knowing. A build that finishes much **faster** than usual has probably lost something: a block was optimized away, or the tool reused old results. A build that gets much **slower** after a small change usually means you created a path that cannot meet timing and the tools are fighting for it.
+
+## What goes into version control
+
+Keep what you wrote, and nothing that a tool can write again:
+
+| Keep | Leave out |
+| --- | --- |
+| HDL, constraints, testbenches | `.runs`, `.cache`, `.gen`, `.Xil` folders |
+| Tcl build scripts | `.xpr` project files, if a script can recreate the project |
+| IP settings: a Tcl script, or the `.xci` file (module 6) | Generated IP output |
+| The timing and utilization report of each release | Logs and journals of everyday builds |
+
+The test is simple. Clone the repository into an empty folder on another machine and run one command. If the bitstream comes out, you kept the right things.
+
+<Ask id="f6-ask-flow" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/flow`, and you predicted 54 registers before you saw them.
+- [ ] You can say what the flow printed when the clock constraint was missing, and why that matters.
+- [ ] You can name, for each stage, one thing it knows that the stage before did not.
+- [ ] If you have Vivado: `make test` in `labs/vivado-build` ends with `GOOD`, and you have read its `timing.txt` header and found the part name.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `Yosys is not installed` | The lab needs a synthesizer | `pip install yowasp-yosys` in the course's virtual environment |
+| `vivado: command not found` | Vivado's settings are not loaded in this shell | `source` the `settings64.sh` of your install ([S2](../s2-vivado-vitis/index.md)) |
+| Vivado stops and talks about a license and a device | Your license does not cover that part | Use the default part, or a license that covers RFSoC ([S2](../s2-vivado-vitis/index.md)) |
+
+<details>
+<summary>The free-tools flow: <code>labs/flow/flow.py</code></summary>
+
+<CodeBlock language="python" title="labs/flow/flow.py">{flowPy}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The Vivado flow: <code>labs/vivado-build/scripts/build.tcl</code></summary>
+
+<CodeBlock language="tcl" title="labs/vivado-build/scripts/build.tcl">{buildTcl}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Each stage answers one question. Stop the build at the first bad answer.
+- A number without its stage means little. Only post-route timing is a result.
+- Estimate registers before you read the report, every time. A mismatch is a finding.
+- "Completed successfully" means the tool finished. It says nothing about your design.
+- Critical warnings do not stop a build. Zero is the only good number.
+- Sort warnings by message number. When you count exactly 100, Vivado probably stopped printing there.
+
+<Sources
+  from={{}}
+  note={<>AMD UG892, <i>Design Flows Overview</i> (project and non-project mode, the command list); UG949, <i>UltraFast Design Methodology Guide</i> (estimated wire delays after synthesis, reviewing the synthesis log, the limit of 100 messages); UG835, <i>Tcl Command Reference</i> (message severities); DS889 (XCZU48DR resources). The log is <code>ADC_core_block.vds</code> in <a href="https://github.com/casper-astro/mlib_devel">casper-astro/mlib_devel</a>, folder <code>jasper_library/hdl_sources/adc4x16g</code>. The RFSoC 4x2's part: AMD's <a href="https://www.amd.com/en/corporate/university-program/aup-boards/rfsoc4x2.html">product page</a> and the board files in <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a>.</>}
+/>

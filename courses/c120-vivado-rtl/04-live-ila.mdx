@@ -1,0 +1,418 @@
+---
+title: "An ILA on live logic"
+sidebar_label: "4. An ILA on live logic"
+sidebar_position: 4
+description: Put a logic analyzer into the design of module 3, arm it from a script, and decide from the capture itself whether you may trust it.
+tools: [vivado, pynq, ghdl, iverilog, cocotb]
+weight: core
+matters: On real hardware an ILA is your only pair of eyes. Engineers lose days to captures that were taken with the wrong clock or never triggered, and both can be recognized in a minute.
+engineer_review: pending
+tool_check: pending
+board_check: pending
+image: /img/social/c120.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import buildTcl from '!!raw-loader!./labs/ila-vivado/build.tcl';
+import captureTcl from '!!raw-loader!./labs/ila-vivado/capture.tcl';
+import shareVhd from '!!raw-loader!./labs/ila-capture/rtl/bram_share.vhd';
+import shareSv from '!!raw-loader!./labs/ila-capture/rtl/bram_share.sv';
+import readStart from '!!raw-loader!./labs/ila-capture/read_ila.py';
+import readDone from '!!raw-loader!./labs/ila-capture/solution/read_ila.py';
+
+By the end of this module you watch the worker of module 3 run inside the chip, clock by clock. You take the capture with a script, and you check the capture before you believe it.
+
+**You need:** [module 3](./03-shared-bram.mdx), and [F7, module 13](../f7-building-blocks/13-debug-cores.mdx), which explains what an <Term>ILA</Term> is, what it costs, and why it must run on the clock of the signals. Here you use one.
+
+## Three ways to put one in
+
+| Way | You write | Good for |
+| --- | --- | --- |
+| An instance in your HDL | A component with a clock and some probes | Signals inside your own code. **This module** |
+| Mark the nets, connect them in the XDC | `mark_debug` in the HDL, `create_debug_core` in the constraints | Signals anywhere, without changing ports |
+| <Term>System ILA</Term> in the block design | A block that you connect to an AXI bus | Looking at whole bus transactions |
+
+We take the first way for a simple reason: it still simulates. For the test, a small stand-in takes the place of AMD's core, and the lab's captures come from there.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="labs/ila-capture/rtl/bram_share.vhd">{shareVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="systemverilog" title="labs/ila-capture/rtl/bram_share.sv">{shareSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+The core itself is made by the build script, with widths that must match the HDL:
+
+<CodeBlock language="tcl" title="labs/ila-vivado/build.tcl">{buildTcl}</CodeBlock>
+
+The second way needs a mark in the HDL and a few lines in the constraints:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL">
+
+```vhdl
+attribute mark_debug            : string;
+attribute mark_debug of rd_addr : signal is "true";
+```
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+```systemverilog
+(* mark_debug = "true" *) logic [9:0] rd_addr;
+```
+
+</TabItem>
+</Tabs>
+
+```tcl
+create_debug_core u_ila_0 ila
+set_property C_DATA_DEPTH 1024 [get_debug_cores u_ila_0]
+connect_debug_port u_ila_0/clk [get_nets clk]
+set_property port_width 10 [get_debug_ports u_ila_0/probe0]
+connect_debug_port u_ila_0/probe0 [get_nets {core/rd_addr[*]}]
+```
+
+Know what the mark does besides marking. Vivado keeps a marked net and does not optimize it away. So **a design with the mark is not quite the design without it.** Logic that had been removed, because nobody listened to it, comes back. That is another reason why a bug can vanish when you start to look at it.
+
+## Plan the capture
+
+Decide three things before you build, because each change of mind costs a new build.
+
+**Which signals?** Enough to see cause and effect, and no more. Here: `busy` to trigger on, the read address and the data that comes back, and the write enable with its address. That is 1 + 10 + 32 + 1 + 10 = 54 bits. Always include **one counter that you understand**. It is the ruler that tells you whether the capture is to scale.
+
+**Which clock?** The clock of these signals. This design has only one.
+
+**How deep?** That is arithmetic, and a run takes 1,027 clocks:
+
+<NumericAnswer
+  id="c120-ila-depth"
+  title="The whole run in one picture"
+  prompt="You want to see 16 samples before `busy` goes high and the moment when it goes low again, 1,027 clocks later. Depths are powers of two. What is the smallest depth that works?"
+  answer={2048}
+  tolerance={0}
+  unit="samples"
+  traps={[
+    {value: 1024, why: "The run alone is longer than that. You would miss the last clocks, and with them the end."},
+    {value: 1044, why: "That is how many samples you need. The core offers powers of two, so take the next one."},
+    {value: 4096, why: "It works, for twice the memory. The question was the smallest."},
+  ]}
+  explain="16 before, 1,027 with `busy` high, and at least 1 after: 1,044 samples. The next power of two is 2,048. Or you save the memory and keep 1,024: trigger on the **end**, with a trigger position near 1,000, and you see the last thousand clocks instead of the first."
+/>
+
+`make plan` in the lab shows what other sizes cost:
+
+```text
+ bits    depth      MHz   window      block RAM   of an XCZU48DR
+   54     1024    100.0    10.24 us       2         0.2%
+   54     4096    100.0    40.96 us       6         0.6%
+   54    65536    100.0   655.36 us      96         8.9%
+  256     1024    307.2     3.33 us       8         0.7%
+  256    16384    307.2    53.33 us     116        10.7%
+  256   131072    307.2   426.67 us     928        85.9%
+```
+
+The counts are for the samples alone. The core needs a few more bits of its own. Notice how short the windows are: even the largest ILA on a 256-bit converter stream shows less than half a millisecond.
+
+Two more rules from AMD's debugging guide. Meet timing **before** you add the ILA, because it only makes timing harder. And if the ILA itself fails timing, give it more input registers (`C_INPUT_PIPE_STAGES`). All probes are then delayed by the same amount, so the picture stays true.
+
+## Take it with a script
+
+You can click through a capture in the hardware manager, and for the first one you should. After that, write it down. This script does one thing: it arms the ILA, waits for a run, and saves a CSV file:
+
+<CodeBlock language="tcl" title="labs/ila-vivado/capture.tcl">{captureTcl}</CodeBlock>
+
+Two machines work together here. The board runs Linux, and PYNQ loads the design. Your computer only listens, through the JTAG cable. Who does what, and when, matters more than any setting:
+
+<Parsons
+  id="c120-arm-order"
+  title="Load, arm, run"
+  prompt="Put the steps in order. Two do not belong."
+  lines={[
+    "board:    Overlay('bram_share_top.bit')    # loads the design and sets pl_clk0",
+    "computer: open_hw_target",
+    "computer: set_property PROBES.FILE bram_share_top.ltx $device",
+    "computer: refresh_hw_device $device",
+    "computer: set_property TRIGGER_COMPARE_VALUE eq1'bR $busy",
+    "computer: run_hw_ila $ila",
+    "board:    python3 bram_share.py --loaded",
+    "computer: wait_on_hw_ila $ila",
+    "computer: write_hw_ila_data -csv_file capture.csv [upload_hw_ila_data $ila]",
+  ]}
+  distractors={[
+    {text: "computer: program_hw_devices $device", why: "PYNQ has loaded the design already. Loading it again over JTAG pulls the logic away from under the running software."},
+    {text: "board:    python3 bram_share.py", why: "Without --loaded the script loads the design first. That wipes the ILA you have just armed, and the trigger never comes."},
+  ]}
+  explain="The clock comes first, because without it there is no ILA to find. Then the names, then the condition, then arm, and only then the event. A run takes 10 microseconds. If you start it before you arm, it is over long before you press the next key."
+/>
+
+`eq1'bR` means: this probe is one bit wide and **rises**. `F` is for falling, `B` for both, and `N` for no change. For a bus you write a value, such as `eq10'h3FF`.
+
+The `.ltx` file is the <Term>probes file</Term>. It holds the names, and it belongs to exactly one build. With the file of another build you get neat waveforms under the wrong names.
+
+### When there is no ILA
+
+Sooner or later you will see this instead of your signals:
+
+<GutCheck
+  id="c120-gut-no-debug-core"
+  title="No debug cores in the design"
+  ask="The message says that the design has no debug cores. A colleague concludes that Vivado left the ILA out, and starts a new build. Is he right?"
+  call="check"
+  callWhy={{
+    believe: "He may be right, and the build takes an hour. Something else gives the same message, and you can rule that out in a minute.",
+    wrong: "The message does not lie: Vivado really could not see a core. The question is why, and you do not know that yet.",
+  }}
+  reasons={[
+    "A core whose clock stands still cannot answer, and gives the same message. First check that the clock runs",
+    {text: "The JTAG cable is broken", why: "Vivado found the chip and read that it is programmed. The cable works."},
+    {text: "The trigger condition is wrong", why: "The trigger plays no part yet. Vivado has not even found the core."},
+  ]}
+  reason={0}
+  tell="'Not there' and 'not answering' look the same from the outside. The debug hub needs a clock that runs all the time, and on this board pl_clk0 does not run until software has set it. So load the overlay, read the millisecond counter of module 2 or any other live register, and refresh the device. Only then look into the build, where `get_debug_cores` on the routed design tells you whether the core is in there."
+>
+
+```text
+INFO: [Labtools 27-1434] Device xxx (JTAG device index = 0) is programmed with a design that has no supported debug core(s) in it.
+WARNING: [Labtools 27-3123] The debug hub core was not detected at User Scan Chain 1 or 3.
+```
+
+Quoted from AMD UG908, where the first suggested cure is to make sure that the hub's clock is free-running and active.
+
+</GutCheck>
+
+There is a second trap with the same look, and it can take the whole board down. Linux sends idle processor cores to sleep, and people on the PYNQ forum report that the board then hangs when a JTAG debugger connects. The remedy given there is to switch the idle states off. Linux can do that while it runs, so you do not need to change the SD card:
+
+```bash
+# on the board, before you connect. It is back to normal after a restart
+for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do echo 1 | sudo tee "$f"; done
+```
+
+Do this only for debugging. The cores use more power when they never sleep.
+
+## Judge the capture before you read it
+
+Here is the start of a run. The capture is from the simulation of the real design, in the format of the CSV file:
+
+```bash
+cd ~/rfsoc-university/courses/c120-vivado-rtl/labs/ila-capture
+make show
+```
+
+```text
+sample        14    15    16    17    18    19    20    21    22    23    24    25     trigger at 16
+busy           0     0     1     1     1     1     1     1     1     1     1     1
+rd_addr        0     0     0     1     2     3     4     5     6     7     8     9
+rd_data        0     0     0     0     0     1     2     3     4     5     6     7
+wr_en          0     0     0     0     0     1     1     1     1     1     1     1
+wr_addr        0     0     0     0     0     0     1     2     3     4     5     6
+```
+
+For this test, software wrote into each word of IN its own number. So `rd_data` says by itself which address it came from. Use the trick on the board too: known data makes a capture readable.
+
+Ask three questions, in this order:
+
+1. **Does anything move?** A probe that never changes is idle, or not connected, or sampled with a clock that hides the change.
+2. **Is the ruler right?** The address counts up by 1 on every clock in the HDL. So it must go up by 1 from sample to sample.
+3. **Do the delays match the HDL?** Address 1 goes out in sample 17, and word 1 is there in sample 19: two clocks, one for the memory and one for its output register. Then `wr_en` and `wr_addr` come three clocks after the address, one more for the result register. That is module 3, seen live.
+
+<Limits id="c120-ila-step" />
+
+<GutCheck
+  id="c120-gut-three-late"
+  title="Three clocks wasted"
+  ask="busy goes high in sample 16, and the first write happens in sample 19. A colleague says that the worker sleeps through its first three clocks and that the first results are lost. Is the design all right?"
+  call="believe"
+  callWhy={{
+    wrong: "Which address does the first write go to? If results were lost, it would not be 0.",
+    check: "The capture already holds the answer. Look at wr_addr in sample 19.",
+  }}
+  reasons={[
+    {text: "Three clocks out of 1,027 do not matter", why: "If a result were lost it would matter very much. Nothing is lost here, and that is the reason."},
+    "The first write goes to address 0. The three clocks are the time the first word needs to get through the pipeline",
+    {text: "The ILA shows wr_en three samples late", why: "All probes of one ILA are sampled at the same edge. Input registers delay all of them by the same amount."},
+  ]}
+  reason={1}
+  tell="Every pipeline starts with a gap between the first question and the first answer. It is normal, it is as long as the latency, and it appears once. What should alarm you is the same gap in the middle of a run, or a first write that does not go to address 0."
+>
+
+```text
+sample        14    15    16    17    18    19    20    21
+busy           0     0     1     1     1     1     1     1
+rd_addr        0     0     0     1     2     3     4     5
+wr_en          0     0     0     0     0     1     1     1
+wr_addr        0     0     0     0     0     0     1     2
+```
+
+Simulated, from `captures/worker.csv`.
+
+</GutCheck>
+
+The second capture is from the same design with one wire changed:
+
+<GutCheck
+  id="c120-gut-steps-of-four"
+  title="Addresses 0, 4, 8, C"
+  ask="A colleague looks at this capture and says: of course, 0, 4, 8, C, those are byte addresses, four bytes for each word. Everything is fine. Is it?"
+  call="wrong"
+  callWhy={{
+    believe: "It is a nice explanation. But rd_addr is a word address in our HDL. It counts 0, 1, 2. And the data goes up by 4 as well.",
+    check: "The HDL has the answer: rd_addr goes up by 1 on each clock. So what does a step of 4 between two samples say?",
+  }}
+  reasons={[
+    {text: "The address is shifted by two bits in the worker", why: "Then `wr_addr`, which is a copy of it, would be a multiple of 4 as well. It reads 1, 5, 9."},
+    {text: "The memory returns every fourth word only", why: "The data fits its address. 2 comes after address 4 went out, because both moved on between the samples."},
+    "The ILA runs on a clock that is four times slower, so it shows every fourth clock and hides the rest",
+  ]}
+  reason={2}
+  tell="A plausible story is the most dangerous thing you can bring to a capture. The ruler settles it: a counter that steps by 1 in the HDL and by 4 in the capture means that the instrument is wrong, and the design is not even on trial yet. Nothing in this capture can be used. Even the delay between address and data looks different in it."
+>
+
+```text
+sample        14    15    16    17    18    19    20    21    22    23    24    25     trigger at 16
+busy           0     0     1     1     1     1     1     1     1     1     1     1
+rd_addr        0     0     0     4     8     C    10    14    18    1C    20    24
+rd_data        0     0     0     2     6     A     E    12    16    1A    1E    22
+wr_en          0     0     0     1     1     1     1     1     1     1     1     1
+wr_addr        0     0     0     1     5     9     D    11    15    19    1D    21
+```
+
+Simulated, from `captures/worker_slow_ila.csv`.
+
+</GutCheck>
+
+In the lab you teach these questions to a program. `read_ila.py` loads a capture, and you write three functions: which bits never change, by how much a counter steps, and how many samples lie between an address and its data.
+
+<CodeBlock language="python" title="labs/ila-capture/read_ila.py (the starter)">{readStart}</CodeBlock>
+
+```bash
+make test
+```
+
+On the good capture the finished version finds a step of 1, a latency of 2, and three address bits that never move: bits 7, 8 and 9. Is that a fault? No. The capture holds 112 samples after the trigger, so the address only gets to 111. **A constant bit is a question, not a verdict.**
+
+## When it never triggers
+
+The ILA is armed. You start the run, the script on the board reports 1,027 clocks, and the ILA still waits. Do not change the condition at random. Split the problem in half:
+
+```tcl
+run_hw_ila -trigger_now $ila
+wait_on_hw_ila $ila
+display_hw_ila_data [upload_hw_ila_data $ila]
+```
+
+`-trigger_now` ignores the condition and takes a picture at once.
+
+| Result of `-trigger_now` | So | Next |
+| --- | --- | --- |
+| No capture either | The instrument does not work | Clock, debug hub, `.ltx` file |
+| A capture, and some probes move | The instrument works, and your event is not happening, or not as you described it | Trigger on something more general, such as `busy` alone |
+| A capture in which nothing moves | It can mean two things | Read on |
+
+<GutCheck
+  id="c120-gut-all-constant"
+  title="A thousand identical samples"
+  ask="You took a picture with -trigger_now. All 1,024 samples are the same. A colleague says: the logic is dead, or the ILA has the wrong clock. What do you do?"
+  call="check"
+  callWhy={{
+    believe: "How long is the picture, and how often does this logic work? Put the two numbers side by side.",
+    wrong: "He may be right. But another explanation fits just as well.",
+  }}
+  reasons={[
+    "The worker is idle between runs, and 10 µs at a random moment almost surely shows idle logic. Trigger on busy, or loop the runs",
+    {text: "1,024 samples are too few, so make the ILA deeper", why: "The run takes 10 µs and happens when you start it. Even 131,072 samples are only 1.3 ms."},
+    {text: "rd_data must be connected to the wrong net, because it is 0", why: "Word 0 holds 0 in this test, and the address rests at 0. That is what an idle worker shows."},
+  ]}
+  reason={0}
+  tell="Before you call a flat capture dead, ask how likely it was to catch anything at all. Make the event frequent: a loop on the board that starts a run every millisecond costs one line. Or give every ILA one probe that always moves, such as the lowest bits of a free-running counter. Then a flat picture can never again mean two things."
+>
+
+```text
+all 1,024 samples:   busy 0   rd_addr 0   rd_data 0   wr_en 0   wr_addr 0
+```
+
+What the design of this lab shows between two runs, in words instead of a waveform.
+
+</GutCheck>
+
+<Quiz
+  id="c120-never-triggers"
+  title="Why does it wait?"
+  questions={[
+    {
+      prompt: "You trigger on `wr_en` = 1 AND `rd_addr` = 1, to catch the write of word 1. It never fires, although the worker runs. Why?",
+      choices: [
+        {text: "An ILA can only trigger on one probe", why: "It can combine all its probes. Here the combination is the problem."},
+        "The two never happen in the same clock: when word 1 is written, rd_addr is already 4",
+        {text: "rd_addr = 1 happens before the ILA is armed", why: "It happens once in every run, for one clock. But `wr_en` is still 0 then."},
+      ],
+      answer: 1,
+      explain: "AND means: in the same sample. In a pipeline, things that belong together happen at different times. Trigger on `wr_en` = 1 and `wr_addr` = 1, which do travel together. For a true sequence, first this and then that, AMD's core has an advanced trigger mode.",
+    },
+    {
+      prompt: "Something happens once, a few microseconds after the design is loaded. You can never arm in time. What do you do?",
+      choices: [
+        {text: "Arm the ILA faster, with a script", why: "JTAG needs milliseconds. You cannot win this race."},
+        {text: "Load the design again and again until it works", why: "The ILA is always armed after the event. Repeating it does not change the order."},
+        "Use Trigger at Startup, or hold the logic in reset with a register until the ILA is armed",
+      ],
+      answer: 2,
+      explain: "Vivado can write the trigger settings into the bitstream, so that the ILA wakes up armed. The second way is often simpler: put a software reset into your design. Then every start-up can be repeated as often as you like, without loading anything.",
+    },
+  ]}
+/>
+
+## Take it out again
+
+An ILA is scaffolding. It costs block RAM, it makes timing harder, and it opens your design to anybody with a cable. In this lab the version with the ILA has its own copy of one file and its own build script, and nothing else changes. So you can build either, and the release never contains one by accident. `expect.json` helps here as well: with the ILA the core has more block RAM and many more registers, and the gate of module 3 refuses that build.
+
+<FieldNote>Save every capture that taught you something, as a CSV, next to the bitstream it came from. In half a year, when somebody asks whether this signal was always three clocks late, you open a file instead of a lab.</FieldNote>
+
+<Ask id="c120-ask-ila-never" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/ila-capture` with your own `read_ila.py`.
+- [ ] You can explain why the second capture has nothing to say about the design.
+- [ ] With Vivado: `make test` in `labs/ila-vivado` ends with `GO: every check passed`, and `build/` holds a `.bit` and an `.ltx` file with the same name.
+- [ ] With a board: `make capture` writes `capture.csv`, and your `read_ila.py` finds a step of 1 and a latency of 2 in it.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| No ILA in the hardware manager | `pl_clk0` does not run, or another design is loaded | Load the overlay, then `refresh_hw_device` |
+| The board hangs as soon as you connect | The processor cores sleep while JTAG wants to talk to them | Switch the idle states off, as shown above |
+| `no trigger in time`, and the script on the board worked | The script loaded the design again and wiped the armed ILA | Use `--loaded` |
+| A counter steps by 2, 3 or 4 | The ILA hangs on another clock | Connect it to the clock of the signals, and build again |
+| A counter steps by 1, and the names make no sense | The `.ltx` is from another build | Copy `.bit` and `.ltx` together |
+| `expected one probe named busy` | The probe has another name in the `.ltx` than in the HDL | `report_property` on the probes shows what Vivado calls them |
+| Timing fails only with the ILA | Long wires from the probes to the block RAM | Raise `C_INPUT_PIPE_STAGES`, or take fewer bits |
+
+<details>
+<summary>One good answer for the lab (try it yourself first)</summary>
+
+<CodeBlock language="python" title="labs/ila-capture/solution/read_ila.py">{readDone}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Load, arm, run, in this order. Loading again wipes the ILA.
+- No ILA found? Look for the clock before you look at the build.
+- Put a counter that you understand into every capture. If it does not step by 1, the instrument is wrong, and the design is not on trial.
+- Never triggers? `-trigger_now` tells you within a second whether the instrument or the condition is to blame.
+- A signal that never moves is a question. It can be idle, unconnected, or on another clock.
+
+<Sources
+  from={{}}
+  note={<>AMD UG908, <i>Programming and Debugging</i> (ways to insert an ILA, <code>mark_debug</code>, depths, trigger values, debug hub clock, the Labtools messages, Trigger at Startup); PG172, <i>Integrated Logic Analyzer</i>; UG835, <i>Tcl Command Reference</i> (<code>run_hw_ila</code>, <code>wait_on_hw_ila</code>, <code>write_hw_ila_data</code>). The hang with JTAG and sleeping cores, and its remedy: <a href="https://devcommunity.amd.com/t/pynq-on-zcu104-hangs-when-jtag-is-used/2345">PYNQ on ZCU104 hangs when JTAG is used</a>, reported there for another Zynq UltraScale+ board; the switch in <code>/sys</code> is described in the Linux kernel's guide to CPU idle time management. The captures come from a simulation of this module's design.</>}
+/>

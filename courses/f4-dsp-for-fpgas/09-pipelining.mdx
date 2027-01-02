@@ -1,0 +1,369 @@
+---
+title: "Pipelining, latency and throughput"
+sidebar_label: "9. Pipelining, latency and throughput"
+sidebar_position: 9
+description: Put registers where the speed needs them without changing the answer, work out how many multipliers a data rate needs, and predict a design's latency well enough to spot a wrong one.
+tools: [ghdl, iverilog, cocotb]
+weight: core
+matters: A converter never waits, so you must prove on paper that a design keeps up before you write it, and misaligned pipeline registers are one of the commonest bugs in DSP code.
+engineer_review: pending
+image: /img/social/f4.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import startsv from '!!raw-loader!./labs/latency/rtl/preadd_mac.sv';
+import startvhd from '!!raw-loader!./labs/latency/rtl/preadd_mac.vhd';
+import budgetpy from '!!raw-loader!./labs/latency/budget.py';
+import pipePuzzle from './exercises/pipe-valid.wave.json';
+import impulse from './figures/m09-impulse.json';
+
+By the end of this module you can add registers to a datapath and keep its answers right, say how many multipliers a filter needs at a given data rate before you write any code, and predict the delay of a finished chain so closely that a measurement one clock off makes you stop and look.
+
+**You need:** the [DSP slice](./02-dsp48e2.mdx), the FIR structures from [module 3](./03-fir-architectures.mdx), and the filter from [module 8](./08-filter-design.mdx).
+
+## Three numbers people mix up
+
+- **Clock rate**: how often the registers update. Ours is 307.2 MHz, so a clock lasts 3.255 ns.
+- **<Term>Throughput</Term>**: how many results per second come out. One per clock here, so 307.2 million a second.
+- **<Term>Latency</Term>**: how long one result takes from input to output. The down-converter at the end of this course takes 40 clocks, 130 ns.
+
+Throughput and latency are independent. An assembly line that finishes a car every minute may need a whole day for each one. For a receiver, throughput is a law: samples arrive whether you are ready or not. Latency is usually only a number you must know. It becomes a requirement when something waits for the answer, as in a control loop or a radio that must reply within a fixed time.
+
+## Why registers
+
+Logic between two registers must finish within one clock. Take $y = (a + b) \cdot c + d$: an adder, a multiplier and another adder. Done in one go, all three delays have to fit into 3.255 ns. Put a register after each step and only the slowest step has to fit. That is a <Term>pipeline</Term>.
+
+The <Term>DSP48E2</Term> has these registers built in: after the pre-adder (ADREG), inside the multiplier (MREG) and at the output (PREG). They cost nothing, and AMD's data sheet for the RFSoC shows what skipping them does to the slice's own top speed at the normal 0.85 V core voltage:
+
+| Registers used in the slice | <Term>Speed grade</Term> −2 | Speed grade −1, slower |
+| --- | --- | --- |
+| All of them | 775 MHz | 645 MHz |
+| No register inside the multiplier | 544 MHz | 456 MHz |
+| None inside the multiplier or after the pre-adder | 410 MHz | 338 MHz |
+
+The RFSoC 4x2's board files, and the PYNQ and CASPER designs for it, build for a −2 part, so read the first column. With all its registers a slice has more than twice the speed a 307.2 MHz clock needs. Without the two inner ones it tops out at 410 MHz. That still looks comfortable, but the table covers the slice alone. The wires that bring the data to it, and any logic on the way, come out of what is left: 3.26 ns for the clock, less 2.44 ns for the slice. In a slower −1 part, the second column, 338 MHz leaves only 0.3 ns. So the rule in practice is simple: **use every register the slice offers.**<FieldNote>Synthesis tools move registers into DSP slices only if the registers are there to move, and only if they have no asynchronous reset, because the slice's registers do not have one. A filter that misses timing badly often has a missing output register or an asynchronous reset in its multiply process, and adding or fixing that one line gains more than a day of constraints.</FieldNote>
+
+<NumericAnswer
+  id="f4-pipe-budget-ns"
+  title="What is left for the wires?"
+  prompt="Your path runs from one register, through 2.1 ns of logic and wire, to the next. The registers themselves need 0.15 ns. At 307.2 MHz, how much slack does the path have, in ns?"
+  answer={1.005}
+  tolerance={0.01}
+  unit="ns"
+  traps={[
+    {value: 1.155, why: "You left out the 0.15 ns the registers need."},
+    {value: 2.25, why: "That is the time used. Slack is what remains of the 3.255 ns."},
+  ]}
+  explain="1000 / 307.2 = 3.255 ns per clock. 3.255 − 2.1 − 0.15 = 1.005 ns of slack."
+/>
+
+## The one rule of pipelining
+
+A register delays everything that goes through it by one clock. So:
+
+> **Every path from the same input sample to the same output must pass through the same number of registers.**
+
+Here is $y = (a+b) \cdot c + d$ with one register per step. Follow each input to the output and count:
+
+```mermaid
+flowchart LR
+  a[a] --> a1[reg] --> S(("+")) --> s2[reg] --> M(("×")) --> p3[reg] --> P(("+")) --> y4[reg] --> y[y]
+  b[b] --> b1[reg] --> S
+  c[c] --> c1[reg] --> c2[reg] --> M
+  d[d] --> d1[reg] --> d2[reg] --> d3[reg] --> P
+  v[valid] --> v1[reg] --> v2[reg] --> v3[reg] --> v4[reg] --> ov[out_valid]
+```
+
+Four registers on every path, for a latency of 4. The inputs $c$ and $d$ do nothing for a clock or two. They wait for their own sum. Those waiting registers are called **balancing** or **delay-matching** registers, and forgetting one is the classic pipelining bug.
+
+### Valid is one of the paths
+
+The `valid` bit travels beside the data and says "this clock holds a real sample". It needs the same number of registers as the data. Then gaps take care of themselves: a gap goes in, and the same gap comes out four clocks later.
+
+The other way is to count clocks: "the first result appears 4 clocks after start". That works until someone puts a block in front that pauses for one clock. In this course every block carries its own valid bit.
+
+<WaveDraw puzzle={pipePuzzle} />
+
+<GutCheck
+  id="f4-gut-coef-change"
+  title="One wrong result in ten"
+  call="wrong"
+  callWhy={{
+    believe: "Nine of ten is not nearly right. Arithmetic is right or wrong, and this design makes the same mistake every time.",
+    check: "You have what you need: look at where the wrong result sits, and work out what 103 is made of.",
+  }}
+  reasons={[
+    "The only wrong result sits exactly where `c` changes, and it is right for the next sample's `c`",
+    {text: "The multiplier overflowed", why: "The numbers are tiny. An overflow would also hit the larger results after it."},
+    {text: "The test read the output one clock late", why: "Then every result would be wrong, not one."},
+  ]}
+  reason={0}
+  tell="(4 + 1) × 10 + 3 is 53. The design says 103, which is (4 + 1) × 20 + 3: this sample's sum with the next sample's coefficient. So c is one register short. Steady coefficients hide this completely, which is why a filter bank can pass every test and fail on the day someone updates its coefficients while it runs. Test with every input changing on every clock."
+>
+
+`y = (a + b) * c + d` is tested with `a` counting 0 to 9, `b = 1`, `d = 3`, and `c = 10` for the first five samples and 20 after that. Results in order:
+
+```text
+sample      0    1    2    3    4    5    6    7    8    9
+expected   13   23   33   43   53  123  143  163  183  203
+got        13   23   33   43  103  123  143  163  183  203
+```
+
+</GutCheck>
+
+### Where you may not add a register
+
+Registers are free to add where data only flows forward. They are not free inside a **loop**. An accumulator adds the new sample to *its own last value*:
+
+$$
+y[n] = y[n-1] + x[n]
+$$
+
+The sum must be back in time for the next clock. Put an extra register in that loop and it becomes $y[n] = y[n-2] + x[n]$. That is a different filter: two accumulators, one for the even samples and one for the odd ones, taking turns. The design still meets timing, still moves, and gives wrong answers.
+
+So loops set the real speed limit of a design. This is why CIC filters are built so that each integrator's loop holds just one adder, with a register between one integrator and the next, where data flows forward. It is also why recursive filters are rare at converter rates, while FIR filters, which have no loop, can be pipelined as deeply as you like.
+
+<Quiz
+  id="f4-pipe-loop"
+  title="Where may the register go?"
+  questions={[
+    {
+      prompt: "An accumulator adds up 64 products and then starts again. The result must be the true sum, clamped to 32 bits. It misses timing: the path runs from its register, through the adder and a clamp, and back to the register. What do you change?",
+      choices: [
+        {text: "A register between the adder and the clamp", why: "That is inside the loop. The next addition would then use a value that is one sample old."},
+        "Let the accumulator wrap in a wider register, and clamp after it, outside the loop",
+        {text: "A second register after the first one", why: "If the loop closes around both registers, the sum comes back two clocks later. It becomes two separate accumulators."},
+        {text: "Reset the accumulator more often", why: "That changes the function and does nothing for the path."},
+      ],
+      answer: 1,
+      explain: "With 6 more bits the sum of 64 products never overflows, so the clamp does not need to be in the loop. What is outside the loop can be pipelined freely. Here it is also more correct: a clamp inside the loop forgets how far the sum went over, so a sum that leaves the range and comes back ends up wrong. (A control loop may want exactly that forgetting. Then the clamp is part of the function and has to stay.)",
+    },
+  ]}
+/>
+
+## Throughput: count the work first
+
+A multiplier does one product per clock. Work out how many products per second a stage needs, divide by the clock, and round up:
+
+$$
+\text{multipliers} = \left\lceil \frac{\text{products per result} \times \text{results per second}}{f_\text{clk}} \right\rceil
+$$
+
+If a result is needed only every 16 clocks, one multiplier can do 16 products for it. Sharing a multiplier like this is called **<Term>folding</Term>** or time sharing. It is the main reason to bring the rate down with a cheap filter before the sharp one.
+
+Take the last filter in the capstone. It has 31 taps and puts out 19.2 million results a second on a 307.2 MHz clock. That is 16 clocks per result. Its taps are symmetric, so a pre-adder adds the two samples that share a coefficient, and only 16 different products are left. One multiplier for $I$, one for $Q$:
+
+```bash
+cd ~/rfsoc-university/courses/f4-dsp-for-fpgas/labs/latency
+python3 budget.py
+```
+
+```text
+stage                              results  clocks each  products  multipliers   busy
+mixer                           307.2 MSPS            1         2            2   100%
+CIC, decimate by 8               38.4 MSPS            8         0            0     0%
+FIR, 31 taps, decimate by 2      19.2 MSPS           16        32            2   100%
+total                                                                        4
+```
+
+Four multipliers for a complete tuner. The same 31-tap filter at the full rate would need 16 for each rail, 32 in all.
+
+Now change one thing. Run the fabric at 245.76 MHz instead. The input still arrives at 307.2 MSPS, which is more than one sample per clock, so the mixer needs two multipliers per rail. The FIR has 12.8 clocks per result and 16 products to do, so it needs two as well. Eight multipliers instead of four, for a clock that is 20 % slower. Rounding up is what makes clock choices expensive.
+
+<NumericAnswer
+  id="f4-pipe-dsp-count"
+  title="A filter for a slower stream"
+  prompt="A complex stream at 76.8 MSPS goes through a symmetric 65-tap filter that keeps every sample. The fabric runs at 307.2 MHz. I and Q are two separate filters that share nothing. How many multipliers do you need for both together?"
+  answer={18}
+  tolerance={0.1}
+  unit="multipliers"
+  traps={[
+    {value: 34, why: "That is 65 products shared by 4, for each rail. Symmetry leaves only 33 different coefficients."},
+    {value: 9, why: "That is one rail. I and Q are separate filters."},
+    {value: 16.5, why: "33 / 4 = 8.25 per rail. You cannot have a quarter of a multiplier: round each rail up."},
+    {value: 17, why: "66 products in 4 clocks do fit in 17 multipliers, if one of them works for both rails. That is a fair trick, but it ties the two filters together. Here they share nothing."},
+    {value: 66, why: "That is one product per clock per multiplier with no sharing. There are 4 clocks for every sample."},
+  ]}
+  hint="How many clocks does each result get? How many different products does symmetry leave?"
+  explain="307.2 / 76.8 = 4 clocks per result. 65 symmetric taps are 33 products. 33 / 4 = 8.25, so 9 multipliers per rail and 18 for both."
+/>
+
+<Limits id="f4-multiplier-busy" />
+
+Two warnings about 100 %. First, a converter cannot wait, so a stage that needs 101 % does not run slightly slow. It loses data, for ever, at a steady rate. No <Term>FIFO</Term> fixes that: a FIFO absorbs a burst, and an overload is not a burst. Second, a stage that is busy every clock has no room for a pause. It works here because the block in front can never send results closer than 16 clocks apart. You have to know that, not hope it.
+
+The same counting applies to moving data, where the limit is bits per second. Set up a converter, and see which link gives way first:
+
+<ThroughputExplorer />
+
+## Latency: predict it, then measure it
+
+The delay through a filter chain has two parts, and they have different causes.
+
+**Pipeline latency** comes from registers. Count them.
+
+**<Term>Group delay</Term>** comes from the filter itself. A symmetric FIR with $N$ taps puts out the weighted average of $N$ samples, centred on the one in the middle. So its output lines up with the input $(N-1)/2$ samples ago. No register you remove will make that shorter. It is the price of a sharp filter.
+
+Here is the 65-tap filter from module 8, with 4 pipeline registers, hit by a single sample:
+
+<Plot data={impulse} alt="Filter output against clocks after an impulse. Small ripples begin at clock 4, grow to a peak of 0.44 at clock 36, and die away symmetrically by clock 68." caption="Simulated. The first response comes after 4 clocks, the largest after 36. Both are 'the latency', and they answer different questions." />
+
+The lab measures the same filter in four ways:
+
+```bash
+python3 latency.py
+```
+
+```text
+impulse, first non-zero output after        4 clocks
+impulse, largest output after              36 clocks
+noise, best match at                       36 clocks
+tone at fs/100, phase says               36.0 clocks
+tone at fs/20, phase says                16.0 clocks
+expected: 4 registers + group delay (65 - 1) / 2 = 32, so 36
+```
+
+- The **first non-zero output** counts registers. It needs a first tap large enough to see.
+- **Correlating** the output with a noise-like input finds the delay of the signal itself, registers and group delay together. On hardware this is the method to trust.
+- The **phase of a tone** repeats. At $f_s/20$ a tone looks the same after 20 samples, so 36 and 16 cannot be told apart. Use phase to refine a delay you already know to within one period, never to find it.
+
+<GutCheck
+  id="f4-gut-latency-36"
+  title="The data sheet says 4"
+  call="believe"
+  callWhy={{
+    check: "Check it against the filter: how many taps does it have, and where is the middle one?",
+    wrong: "A delay far larger than the number of registers looks like a bug. Ask what else delays a signal in a filter.",
+  }}
+  reasons={[
+    "4 registers plus half the length of a 65-tap filter is exactly 36",
+    {text: "Simulators add a few clocks of their own", why: "They do not. In a clocked simulation every delay has a cause in the code."},
+    {text: "Correlation is only accurate to a few tens of samples", why: "With a noise-like input it is exact to the sample."},
+  ]}
+  reason={0}
+  tell="Subtract the registers first: 36 − 4 = 32. Then ask what gives 32 samples, and (65 − 1) / 2 answers it. An experienced engineer does this sum before the measurement and writes the prediction down. 35 or 37 would be worth an hour of looking. 36 needs none."
+>
+
+The filter's documentation says "latency: 4 clocks". You send noise through it, correlate output with input, and the best match is at 36 clocks.
+
+</GutCheck>
+
+### A whole chain
+
+When rates change inside a chain, convert every delay to time, or to clocks of one clock. For the capstone, with a 307.2 MHz clock and one input sample per clock:
+
+| Part | Registers | Group delay |
+| --- | --- | --- |
+| NCO and mixer | 6 clocks | none |
+| CIC, 6 stages, decimate by 8 | 13 clocks | $6 \times (8-1)/2 = 21$ input samples |
+| FIR, 31 taps at 38.4 MSPS | 21 clocks | 15 samples at 38.4 MSPS, which is 120 input samples |
+| Total | 40 clocks | 141 input samples |
+
+Forty clocks is 130 ns and 141 samples is 459 ns, so a feature in the input appears at the output about 589 ns later. Three quarters of that is filter, not hardware. When somebody asks you to "cut the latency in half", this table tells you which half you can touch.
+
+<NumericAnswer
+  id="f4-pipe-total-delay"
+  title="A sharper last filter"
+  prompt="Someone replaces the 31-tap FIR at 38.4 MSPS with a 63-tap one. Its registers stay the same. By how much does the total delay grow, in ns?"
+  answer={416.7}
+  tolerance={1}
+  unit="ns"
+  traps={[
+    {value: 52.1, why: "You counted 16 samples at 307.2 MSPS. The FIR's samples are 8 times longer: 26 ns each."},
+    {value: 833.3, why: "That is the full 32 extra taps. The group delay grows by half of them."},
+  ]}
+  explain="(63 − 1)/2 = 31 samples instead of 15, so 16 more. At 38.4 MSPS a sample is 26.04 ns, and 16 × 26.04 = 416.7 ns."
+/>
+
+<Limits id="f4-latency-error" />
+
+<GutCheck
+  id="f4-gut-too-fast"
+  title="Faster than designed"
+  call="wrong"
+  callWhy={{
+    believe: "Nothing computes faster than its registers allow. Three clocks for a four-register datapath is impossible.",
+    check: "There is nothing to measure again. Two numbers on this page contradict each other.",
+  }}
+  reasons={[
+    "The data passes four registers, so a valid bit after three clocks points at the wrong result",
+    {text: "The synthesizer removed a register to save space", why: "A simulation of the source code runs before synthesis. And tools do not change how many clocks an answer takes unless you ask for it."},
+    {text: "The clock in the simulation is too fast", why: "Latency in clocks does not depend on the clock's speed."},
+  ]}
+  reason={0}
+  tell="Early is worse than late. A result that is late may only mean an extra register. A result that is early means valid and data have come apart: what sits at the output when valid rises is the previous sample's answer. Compare the number of registers on the valid path with the number on the data path. This one has three against four."
+>
+
+Somebody added a pre-adder register to a datapath to meet timing. The design now has registers at the inputs, after the pre-adder, after the multiplier and at the output. The latency test reports:
+
+```text
+out_valid came [3] clocks after in_valid, expected 4
+```
+
+</GutCheck>
+
+## Lab: line it up
+
+`labs/latency/rtl/preadd_mac` is the design from the last gut check, in both languages. The arithmetic is right. Three paths are short by a register. Find them by counting, as in the diagram, before you run anything:
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="SystemVerilog" default>
+
+<CodeBlock language="verilog" title="rtl/preadd_mac.sv, the starter">{startsv}</CodeBlock>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<CodeBlock language="vhdl" title="rtl/preadd_mac.vhd, the starter">{startvhd}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+```bash
+make test HDL=verilog      # or HDL=vhdl
+```
+
+The test changes all four inputs on every sample, leaves random gaps in `in_valid`, and puts rubbish on the inputs during the gaps. Every result must be right and every latency must be 4.
+
+Then open `budget.py`, add the 65-tap filter from module 8 at 307.2 MSPS as a stage, and predict its line before you run it.
+
+<details>
+<summary>The budget script: <code>labs/latency/budget.py</code></summary>
+
+<CodeBlock language="python" title="labs/latency/budget.py">{budgetpy}</CodeBlock>
+
+</details>
+
+<Ask id="f4-ask-latency-throughput" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/latency`.
+- [ ] You can draw `preadd_mac` from memory and count four registers on every path, the valid bit's included.
+- [ ] Your prediction for the 65-tap stage matched `budget.py`: 33 multipliers per rail.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Every result is right, one clock after `out_valid` says so | The valid path is one register short | Count registers on the data path and give valid the same number |
+| Results are right until a coefficient changes | The coefficient path is short or long by a register | Balance it against the data it is multiplied with |
+| Results are right until the stream pauses | The design counts clocks, or a state register updates without valid | Let valid, not time, enable everything that remembers |
+| An accumulator gives two interleaved answers | There is a second register inside its loop | Move the register out of the loop |
+| The tool misses timing into a DSP slice | The slice's own registers are not used | Add registers before and after the multiply, without asynchronous reset |
+
+## What to remember
+
+- Throughput is a law and latency is a number. Get the first right on paper, and predict the second before you measure it.
+- Every path from one sample to one output has the same number of registers. The valid bit is one of those paths.
+- Registers are free in forward paths and change the answer inside loops.
+- Multipliers = products per result × result rate / clock, rounded up. Use symmetry and decimation before you count.
+- Delay = registers + group delay. For a symmetric FIR the second part is $(N-1)/2$ samples at that filter's own rate.
+- A latency that is too short is never good news.
+
+<Sources
+  from={{}}
+  note={<>AMD DS926 (DSP48 slice switching characteristics: maximum frequencies with and without the internal registers). Real Digital's <a href="https://github.com/RealDigitalOrg/RFSoC4x2-BSP">RFSoC4x2-BSP</a> board files (the part number). AMD UG579 (the DSP48E2's pipeline registers). K. K. Parhi, <i>VLSI Digital Signal Processing Systems</i>, Wiley, 1999 (pipelining, retiming, folding and the limits set by loops). R. G. Lyons, <i>Understanding Digital Signal Processing</i>, 3rd ed., chapter 5 (group delay of symmetric FIR filters).</>}
+/>

@@ -1,0 +1,293 @@
+---
+title: "Debug and gotchas"
+sidebar_label: "10. Debug and gotchas"
+sidebar_position: 10
+description: Find the first broken layer of a CASPER design from ten numbers, know the traps that cost other people days, and see where the toolflow is heading.
+tools: [casper, python]
+tool_check: pending
+board_check: pending
+weight: useful
+matters: Anybody can build a design that works. People keep the engineer who finds out in ten minutes why one does not.
+engineer_review: pending
+image: /img/social/c150.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/triage/starter/diagnose.py';
+
+By the end of this module you have a fixed order of questions that leads to the first broken part of any CASPER design, a script that asks them for you, and a list of traps to check before you blame yourself.
+
+**You need:** modules [6](./06-rfdc-block.mdx) to [8](./08-100gbe.mdx), and Python 3 for the lab in `labs/triage`. No board and no licenses.
+
+## From the bottom up
+
+A design is a tower. Every layer stands on the one below, so a fault low down makes everything above it look broken too. The mistake beginners make is to start at the top, with the strange spectrum, because that is what they see.
+
+The names of the layers are old friends by now: the register map, the <Term>fabric clock</Term>, the converter <Term>tile</Term>s, the <Term>sync pulse</Term>, the widths in the signal chain.
+
+Start at the bottom. Ask each question only when the one before it has a good answer:
+
+| | Question | How you ask | A good answer |
+| --- | --- | --- | --- |
+| 1 | Do I talk to the right design? | `read_uint('sys_board_id')` | 166 |
+| 2 | Does the logic have its clock? | `estimate_fpga_clock()` | The number in the `.fpg`, up to 1% high |
+| 3 | Are the converters ready? | `adcs['rfdc'].status()` | State 15 on every enabled tile |
+| 4 | Is the chain in step? | `sync_cnt`, `acc_cnt`, twice | Both go up, `acc_cnt` at the rate you can work out |
+| 5 | Is the arithmetic all right? | The FFT's overflow bit. Median of the words divided by `acc_len` | 0, and well above 1 |
+| 6 | Does the output get out whole? | Packet counts, `acc_cnt` before and after | No gaps, no change |
+| 7 | Is the *answer* right? | One known tone, then another 10 MHz higher | Right level, right frequency, right direction |
+
+Seven questions, a dozen lines of Python, less than a minute on a board. Save them as a script, and run it *before* you look at a plot.<FieldNote>Let the script write its answers to a file with the date in its name, every time the instrument starts. On the day something breaks, the most useful thing you can have is the same seven numbers from the day before.</FieldNote>
+
+<Limits id="c150-acc-period" />
+
+<Quiz
+  id="c150-first-question"
+  title="Where do you start?"
+  questions={[
+    {
+      prompt: "A spectrometer shows a perfectly flat line at −inf dBFS. It worked yesterday, and today somebody power-cycled the board. Which question comes first?",
+      choices: [
+        {text: "Is the accumulator's binary point right?", why: "It was right yesterday, and a power cycle does not change a file."},
+        "Does the logic have its clock, and are the tiles in state 15?",
+        {text: "Is the antenna connected?", why: "Without an antenna there is still noise. Exactly zero means that no samples arrive at all."},
+      ],
+      answer: 1,
+      explain: "Ask what the event changed. A power cycle forgets the design and the settings of the clock chips, and nothing else. So look at the layers that depend on those.",
+    },
+  ]}
+/>
+
+## Teach it to a script
+
+`labs/triage` holds twelve cases: the numbers from questions 1 to 5, as a board would give them. They are made up from the faults on the pages before this one. Look at one:
+
+```bash
+cd courses/c150-casper/labs/triage
+make show N=4
+```
+
+```text
+board ID            2785017856
+clock               913.20 MHz, the design says 245.76
+RFDC                ADC0 state 15 PLL 1  ADC1 off  ADC2 state 15 PLL 1  ADC3 off
+acc_cnt, 5 s apart  671088640, 973078528
+FFT overflow        0
+floor               91234.50 accumulator steps per spectrum
+```
+
+Four of those six lines are alarming. But only one of them matters, and you know that number from [S5 module 6](../s5-casper-setup/06-casperfpga.mdx). It is 166 with its bytes reversed. Every other number on the page is nonsense for the same reason.
+
+Write `diagnose()` in `starter/diagnose.py`. It gets the evidence and returns *one* word, the first thing that is wrong:
+
+```bash
+make test
+```
+
+<details>
+<summary>The exercise: <code>labs/triage/starter/diagnose.py</code></summary>
+
+<CodeBlock language="python" title="labs/triage/starter/diagnose.py">{starter}</CodeBlock>
+
+</details>
+
+<GutCheck
+  id="c150-gut-odd-but-fine"
+  title="Call the expert?"
+  ask="These numbers come from a board with an antenna and an amplifier. Three of them look odd to the person on duty: the clock is high, the counter starts at 4102, and the floor is enormous. Is anything wrong?"
+  call="believe"
+  callWhy={{
+    check: "Take the three one at a time. Each has an ordinary reason that you have met on these pages.",
+    wrong: "Name the layer that is broken. If you cannot, perhaps none is.",
+  }}
+  reasons={[
+    "The clock estimate always reads a little high, the counter has been running for a while, and an amplifier lifts the floor far above one step",
+    {text: "The clock is 1.2 % too fast, so the clock chip needs new settings", why: "casperfpga's estimate includes the network's delay, so it is always high. A really wrong clock is off by a ratio of whole numbers, or low."},
+    {text: "The floor shows that the input is overloaded", why: "880 steps per spectrum is still 61 dB below a sine that fills the converter, and the overflow bit is 0."},
+  ]}
+  reason={0}
+  tell="I do not ask whether a number looks strange. I ask whether it breaks a rule. 18 accumulations in 5 seconds is exactly what 262,144 spectra of 1.04 µs give, so the clock must be right, whatever the estimate says. One number that depends on everything below it is worth five that do not."
+>
+
+```text
+board ID            166
+clock               248.70 MHz, the design says 245.76
+RFDC                ADC0 state 15 PLL 1  ADC1 off  ADC2 state 15 PLL 1  ADC3 off
+acc_cnt, 5 s apart  4102, 4120
+FFT overflow        0
+floor               880.00 accumulator steps per spectrum
+```
+
+Case 11 of the lab.
+
+</GutCheck>
+
+## When the build fails
+
+[S5 module 5](../s5-casper-setup/05-clone-and-configure.mdx) has the main rule: *when* it fails tells you *what kind* of mistake it is. Seconds: a path. Minutes: the drawing or CASPER's Python. In Vivado: your design. At the very end: a tool that only the last step uses.
+
+With a big DSP design, the third kind becomes the usual one, and it is often **timing**: a signal that needs longer than one clock to get to its next register. CASPER writes the `.fpg` even then, so look for the <Term>slack</Term> yourself. Then:
+
+1. Open `vivado.log` and find the worst path. Its name contains the names of your blocks.
+2. If it ends in a multiplier or an adder of the FFT or the filter bank, give that block more latency in its settings. It is made for that, and it delays its sync output by the same amount.<FieldNote>Timing that fails by a tenth of a nanosecond on one path is an afternoon. Timing that fails by a nanosecond on a thousand paths is a different design. Look at the number of failing paths before you start to fix the first one.</FieldNote>
+3. If it is a long wire from one part of the chip to another, put `pipeline` blocks or delays on it.
+4. If dozens of paths fail by a lot, go back to [module 6](./06-rfdc-block.mdx), and take more samples on a slower clock.
+
+Step 3 has a trap. A delay on a wire is only harmless if everything that belongs to it is delayed as well.
+
+<GutCheck
+  id="c150-gut-timing-fix"
+  title="Timing fixed"
+  ask="A colleague added three delays in front of the accumulators, and the build now meets timing. Can it go to the telescope?"
+  call="wrong"
+  callWhy={{
+    believe: "The slack is good and the level is right. Compare the frequency with the generator.",
+    check: "The table contains the check. Divide the error by the channel spacing.",
+  }}
+  reasons={[
+    "Every tone is 23.04 MHz too high, and that is 24 channels, or three clocks",
+    {text: "The generator drifts", why: "Not by 23 MHz, and not by the same amount at every frequency."},
+    {text: "The NCO is set wrongly", why: "It would shift every tone too. But nobody touched the NCO, and an error of exactly three clocks' worth of channels is no accident."},
+  ]}
+  reason={0}
+  tell="Errors that are whole numbers of something tell you what the something is. Eight channels leave the FFT on each clock, so one clock is 8 × 960 kHz = 7.68 MHz. Three delays in the data and none in the signal that says 'here is channel 0', and every channel is stored three addresses too late. Put the same delay on both. In front of the filter bank the same mistake would do no harm, because there it only moves the signal by 24 samples in time."
+>
+
+| Generator (MHz) | Before the fix | After the fix |
+| --- | --- | --- |
+| 799.68 | 799.68 MHz, −26.0 dBFS | 822.72 MHz, −26.0 dBFS |
+| 1200.00 | 1200.00 MHz, −26.0 dBFS | 1223.04 MHz, −26.0 dBFS |
+| Worst slack | −0.09 ns | +0.12 ns |
+
+An example. The frequencies are worked out for three clocks of delay, and the slacks are made up.
+
+</GutCheck>
+
+<NumericAnswer
+  id="c150-real-design-shift"
+  title="The same slip in the other design"
+  prompt="In CASPER's real design, four channels of 480 kHz leave the FFT on each clock. The data is one clock late against the signal that marks channel 0. By how much is every tone too high, in MHz?"
+  answer={1.92}
+  tolerance={0.005}
+  unit="MHz"
+  traps={[
+    {value: 3.84, why: "That counts 8 channels on a clock. The real FFT delivers only the 2048 positive ones, 4 at a time."},
+    {value: 0.48, why: "That is one channel. One clock carries four."},
+  ]}
+  explain="4 × 0.48 = 1.92 MHz. Keep the number for your own design in mind, channels per clock times spacing. When an error is a multiple of it, look at delays and not at frequencies."
+/>
+
+Versions are the other source of failed builds. Before you dig into a build that "worked last year", read the line `built` in the old `.fpg`, compare the branches, and remember that a model keeps the settings of the library it was drawn with. [S5 module 8](../s5-casper-setup/08-dev-branches-and-updates.mdx) shows how to ask the repository which branch has a fix, and why a name that ends in `-dev` does not mean that a branch is newer.
+
+## Labels can lie
+
+Names in software are typed by people. The numbers come from hardware. When they disagree, believe the numbers, and check them with a formula.
+
+<GutCheck
+  id="c150-gut-pll-names"
+  title="Divided by zero"
+  ask="This is the example in the help text of casperfpga's get_pll_config(). It says that the reference is divided by 24 and the output divider is 0. Do you believe the labels?"
+  call="wrong"
+  callWhy={{
+    believe: "Put them into the PLL's formula: reference / reference divider × feedback / output divider.",
+    check: "You have everything for the check. Which way of combining 491.52, 24 and 3 gives 3932.16?",
+  }}
+  reasons={[
+    "491.52 × 24 / 3 is 3932.16, so 24 is the feedback divider and 3 the output divider: the names are one place off",
+    {text: "The PLL is switched off, so the numbers mean nothing", why: "Enabled is 1, and the sample rate is the one that was asked for."},
+    {text: "The reference clock is really 11,796 MHz", why: "That is the PLL's own oscillator, 491.52 × 24. No board carries that on a cable."},
+  ]}
+  reason={0}
+  tell="Two seconds with a calculator. As labelled, it would be 491.52 / 24 × 3 / 0, which is not a number. Shift each name by one, and it comes out exactly. The hardware is fine. The help text for 245.76 MHz has 48 and 3, and 245.76 × 48 / 3 is 3932.16 as well, so it is no accident."
+>
+
+```text
+{'Enabled': 1.0,
+ 'RefClkFreq': 491.52,
+ 'SampleRate': 3.93216,
+ 'RefClkDivider': 24.0,
+ 'FeedbackDivider': 3.0,
+ 'OutputDivider': 0.0}
+```
+
+From the source of `casperfpga`. What your board prints may have been corrected since.
+
+</GutCheck>
+
+## The list
+
+Traps that are easy to fall into, in the order in which they bite. Most have their own section in this course:
+
+| Trap | What you see | Where |
+| --- | --- | --- |
+| The fabric clock cannot be made, and nobody says so | All frequencies and times are off by the same ratio | [Module 6](./06-rfdc-block.mdx) |
+| The `.dtbo` was not copied with the `.fpg` | The RFDC object fails or is missing | [S5 module 9](../s5-casper-setup/09-smoke-test.mdx) |
+| GHz in the block, MHz in Python | The band is centred near 0 | Module 6 |
+| `PLL` is 1 in one call and 2 in another, both for *locked* | You repair a PLL that works | Module 6 |
+| The munge order | A comb at the clock frequency, or a mirrored band | Module 6 |
+| Reading before the first sync | The spectrum is rotated, for the first 4.4 seconds only | [Module 7](./07-spectrometer.mdx) |
+| The FFT's `of` output goes nowhere | False lines when a signal is strong, and no warning | Module 7 |
+| Too few fraction bits in the accumulator | A floor better than the data sheet | Module 7 |
+| Reading while the BRAMs are written | A step in the spectrum, now and then | Module 7 |
+| A network that is set to 1500 bytes | A link, and nothing else | [Module 8](./08-100gbe.mdx) |
+| A delay on the data and not on its marker | Every tone off by the same whole number of channels | This page |
+
+<Parsons
+  id="c150-fault-hunt"
+  title="A method"
+  prompt="A design fails in a way that nobody has seen before. Put the steps in order. One of them destroys the evidence."
+  lines={[
+    "Save the raw words, the registers and the .fpg that did it",
+    "Ask the seven questions from the bottom up, and stop at the first bad answer",
+    "Say what you think is wrong, and what you would see if you were right",
+    "Change one thing, and look",
+    "Undo it if it did not help",
+  ]}
+  distractors={[{text: "Power-cycle the board and build again", why: "It may well work afterwards. Then you have learned nothing, and it will come back."}]}
+/>
+
+## Test it before you build it
+
+A build takes long and uses a license. A model takes seconds. Three things to do first:
+
+- **Model the arithmetic in Python**, as in modules 7 and 9. Most of the traps above show up there, and every one costs seconds.
+- **Simulate the DSP part in Simulink.** The RFDC block has simulation inputs, whose names end in `_sim`. Feed them a tone. Compare the result with your Python model, number by number.
+- **Keep one design that works**, with its `.fpg`, its `.dtbo` and the output of your seven questions. When a board misbehaves, load that first. If it fails as well, your new design is innocent.
+
+## Where the toolflow is heading
+
+CASPER's way of drawing designs depends on MATLAB and Simulink, which cost money and age quickly. People are working on that. In 2026, W. Liu, J. Kocz and D. Werthimer described a front end for CASPER in **Scilab**, which is free and open source, and demonstrated it with a spectrometer on an RFSoC 4x2. Its branches in `mlib_devel` have names that start with `scilab-`. You would still need Vivado for the last step.
+
+Should you wait for it? No. What you learned here does not depend on who draws the boxes: samples in equal samples out, keep the noise above one step, put a count into every packet, and ask from the bottom up. Those will be true in whatever comes next.
+
+<Ask id="c150-ask-debug-order" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/triage` with your own `diagnose()`.
+- [ ] You can say the seven questions in order, and give a good answer for each.
+- [ ] You know the number *channels per clock times spacing* for your design.
+- [ ] You have a folder with one design that works, and its evidence.
+
+## If it does not work
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| Your script returns `tile-clock` for case 2, and the answer is `no-clock` | You ask about the tiles before the fabric clock | Lowest layer first |
+| It returns `healthy` for case 5 | The clock is 1.8% high, and you allowed 2% | The library's own error stays near 1% on a quiet network. Decide where you draw the line, and why |
+| `evidence.py` on a board says `lost-floor` | The input is terminated, and this is CASPER's published complex design | [Module 7](./07-spectrometer.mdx) predicts this. Test the prediction with `compare.py`, and call it a fault only after that |
+| All seven answers are good and the result is still wrong | The question is missing from your list | Add it. That is how the list grew |
+
+## What to remember
+
+- Bottom up, and stop at the first bad answer. Everything above it is noise.
+- Ask what the last event changed.
+- An error that is a whole number of channels is a delay. One that is a ratio is a clock.
+- Check labels with a formula.
+- Save the evidence before you touch anything.
+- Keep one design that works.
+
+<Sources
+  from={{}}
+  note={<>CASPER's <a href="https://github.com/casper-astro/mlib_devel">mlib_devel</a>, branch m2021a at commit 0b8150e (<code>rfdc_mask.m</code> for the simulation ports, <code>clk_factors.py</code>), and <a href="https://github.com/casper-astro/casperfpga">casperfpga</a>, branch py38 at f083e0b (<code>rfdc.py</code>, the help text of <code>get_pll_config</code> and <code>set_pll_config</code>). The wiring of <code>rfsoc4x2_tut_spec_cx.slx</code> in <a href="https://github.com/casper-astro/tutorials_devel">tutorials_devel</a>. W. Liu, J. Kocz and D. Werthimer, <a href="https://arxiv.org/abs/2602.07130">An Open-Source High-Level Graphical Signal Processing Language with Simulation and HDL Generation</a>, 2026. The cases in the lab are constructed. None was recorded on a board.</>}
+/>

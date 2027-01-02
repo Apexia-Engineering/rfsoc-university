@@ -1,0 +1,324 @@
+---
+title: The boot chain
+sidebar_label: "11. The boot chain"
+sidebar_position: 11
+description: Follow a Zynq UltraScale+ chip from the boot ROM to your service, read the errors of stages that print nothing, and build an update that leaves a bootable board whenever the power fails.
+tools: [python, pytest, petalinux]
+weight: useful
+matters: A board in the field that does not boot costs a trip, and the people who prevent that know what the boot ROM does when the first file is bad.
+board_check: pending
+tool_check: pending
+engineer_review: pending
+image: /img/social/c130.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import starter from '!!raw-loader!./labs/boot-rom/app/install.py';
+import sim from '!!raw-loader!./labs/boot-rom/bootsim.py';
+
+By the end of this module you can say what the chip does when a boot file is missing, damaged or cut short, read the error that a silent board left behind, keep a second image for the day when the first one is bad, and install a new one without a moment in which a power cut would kill the board.
+
+**You need:** Python for the lab. [S3 module 5](../s3-petalinux-yocto/05-boot-bin-and-sd-card.mdx) lists the programs in the boot chain and builds the files, and [S3 module 7](../s3-petalinux-yocto/07-smoke-test.mdx) reads a boot log from its last banner. Here we look at the decisions between the banners.
+
+## Four chances to say no
+
+Each stage checks something before it hands over, and each one reacts to a bad answer in its own way:
+
+| Stage | What it checks | If it fails | Who tells you |
+| --- | --- | --- | --- |
+| Boot ROM | the word `XLNX` and the checksum of the boot header | tries the next image | a register |
+| FSBL | the checksums of the header tables, and of each part that has one | adds 1 to a counter and resets the chip | its error code, if it was built to print it |
+| U-Boot | that the kernel file is there, and the checksums inside `image.ub` | stays at its prompt, or tries the next boot device | the serial port |
+| Linux | that it can mount the root file system | panics | the serial port |
+
+The first two lines are what this module is about, because they can save a board by themselves. They are also the two that say the least.
+
+## The boot ROM goes looking
+
+On an SD card, the boot ROM opens `BOOT.BIN`. If the header is no good, or the file is not there, it does not give up. It looks for `BOOT0001.BIN`, then `BOOT0002.BIN`, and so on through up to 8191 files. In QSPI flash it does the same in steps of 32 KB.
+
+A register in the chip, `CSU_MULTI_BOOT` at address `0xFFCA0010`, holds the number of the image to try. The ROM raises it with each failure. This is called <Term>MultiBoot</Term>, and the spare image is called the <Term>golden image</Term>.
+
+What does the ROM look at? Forty bytes of the header and a sum over them:
+
+$$
+\text{checksum} = \sim \sum_{i=0}^{9} w_i \pmod{2^{32}}
+$$
+
+Ten words, from `0x20` to `0x44`, added in 32 bits and then inverted. We built a file with AMD's open source `bootgen` and did the sum by hand. It gave `0xFD15F551`, the value in the file. The tables behind the boot header use the same sum over their first 15 words.
+
+Note what is *not* in it: the FSBL, the bitstream, U-Boot. **The ROM checks the header and not the contents.** A file can pass and be rubbish from byte 10,240 on, where the headers end.
+
+<Quiz
+  id="c130-rom-search"
+  title="What does the ROM do?"
+  questions={[
+    {
+      prompt: "A card holds `BOOT.BIN` and `BOOT0001.BIN`. Both were built without checksums on their parts. In `BOOT.BIN`, one bit in the middle of U-Boot is wrong. Which one starts?",
+      choices: [
+        {text: "`BOOT0001.BIN`, because the ROM finds the damage", why: "The ROM sums 40 bytes of the header. It never looks at U-Boot."},
+        "`BOOT.BIN`: its header is fine, so the ROM loads its FSBL, and the FSBL loads the damaged U-Boot",
+        {text: "Neither, the board stays silent", why: "The FSBL runs, and prints its banner."},
+      ],
+      answer: 1,
+      explain: "A damaged U-Boot gets loaded and started, and the board stops somewhere behind the TF-A banner. The fallback helps only where somebody checks.",
+    },
+  ]}
+/>
+
+## A silent board is not speechless
+
+If no image is good, the serial port shows nothing at all. But the ROM writes down why. The register `CSU_BR_ERROR` at `0xFFD80528` holds two codes of 8 bits: the **first** error in bits 15 to 8 and the **latest** in bits 7 to 0. UG1085 has the full list. These are the ones for an SD card:
+
+| Code | Meaning | Look at |
+| --- | --- | --- |
+| `0x26` | The card could not be started | the card, the slot, the boot switch, FAT16 or FAT32 |
+| `0x30` | No `XLNX` in the header | this is not a boot image |
+| `0x31` | The header's checksum is wrong | a damaged or half-written file |
+| `0x35` | The FSBL's length makes no sense | the file was made for another chip, or damaged |
+| `0x3B` | Reading failed | the card |
+| `0x4B` | The search went through all files and found nothing | read the other half: the first error says why |
+
+You read it over JTAG, which works while the processors stand still. With `xsdb` connected to the PSU, it is one line: `mrd -force 0xffd80528`.
+
+<NumericAnswer
+  id="c130-br-error"
+  title="Read the register"
+  prompt="JTAG gives 0x314B for the low 16 bits of CSU_BR_ERROR. What was the first error, as a decimal number?"
+  answer={49}
+  tolerance={0}
+  traps={[
+    {value: 75, why: "That is 0x4B, the latest error: the search ended. It is true and does not help. The first one tells you why."},
+    {value: 31, why: "The code is 0x31, a hexadecimal number."},
+    {value: 12619, why: "That is the whole register. It holds two codes of 8 bits."},
+  ]}
+  explain="Bits 15 to 8 are 0x31, which is 49: the header checksum of the first image was wrong. Then the ROM searched the card to the end and gave up with 0x4B. So BOOT.BIN was there, and it is damaged. Copy it again, and compare checksums."
+/>
+
+## What the FSBL does with a bad part
+
+The FSBL works in four stages: start the processor system, open the boot device, load each part, hand over. If one fails, it builds a number from the stage and the reason. Then it stores that number in a register at `0xFFD80060`, adds 1 to `CSU_MULTI_BOOT` and resets the chip. The ROM starts again, with the next image.
+
+| Number | Stage | Reason |
+| --- | --- | --- |
+| `0x00000800` and up | 1, starting the system | the processor set-up from Vivado failed, DDR included |
+| `0x00002021` | 2, boot device | checksum of the image header table |
+| `0x00002029` | 2, boot device | the file could not be opened |
+| `0x00004017` | 3, loading parts | checksum of a partition header |
+| `0x00004037` | 3, loading parts | the bitstream did not start the PL |
+| `0x0000404F` | 3, loading parts | the checksum of a part's data |
+
+The leading digit is the stage: 0, 2, 4 or 6. An FSBL as AMD builds it prints only its banner. If you build it with `FSBL_DEBUG_INFO`, it also prints this number, as `Fsbl Error Status:`, and every step on the way. Keep such a build ready for the day when you need it.
+
+Now for the gap in this net. We read the FSBL's source to see what happens when `BOOT.BIN` was cut short by a bad copy. It asks the card for, say, 1.7 MB of U-Boot, and the card returns 0.6 MB. The function has the number of bytes that really came, in a variable of its own, and **never looks at it**. The rest of U-Boot is whatever was in the DDR. There is no error, so there is no fallback.
+
+There are two ways to close the gap. Give each part a checksum when you build the image, in the file that `bootgen` reads:
+
+```text
+[destination_cpu=a53-0, exception_level=el-2, checksum=sha3] u-boot.elf
+```
+
+And never let a half-written file carry the name `BOOT.BIN`. That is the lab.
+
+<GutCheck
+  id="c130-gut-golden-silent"
+  title="The fallback that did not fall back"
+  call="wrong"
+  callWhy={{
+    believe: "The golden image is fine. The question is whether anybody had a reason to use it.",
+    check: "The size in the listing says enough. Compare it with the other file and ask who would notice.",
+  }}
+  reasons={[
+    "BOOT.BIN is cut short but its header is at the front and intact, so the ROM accepts it and the FSBL does not compare lengths: nobody asks for the golden image",
+    {text: "The golden image must be called BOOT_GOLDEN.BIN", why: "The ROM looks for BOOT0001.BIN. The name is right."},
+    {text: "The golden image is older, so the ROM skips it", why: "The ROM knows nothing about dates. It takes the first good header."},
+  ]}
+  reason={0}
+  tell="A safety net is only as good as the test that triggers it. This one catches a bad header and a bad table, and it does not catch the most common damage of all, half a file. So I test the net with the real accident: I cut a file in half on purpose, put it on the card, and look whether the board comes up. Most people only ever test it by deleting BOOT.BIN."
+>
+
+A product has a golden image, and it was tested. After a power failure during an update, the board prints this and stops. The card, read on a laptop:
+
+```text
+Zynq MP First Stage Boot Loader
+NOTICE:  BL31: ...
+
+-rwxr-xr-x 1 root root  3103680 BOOT0001.BIN
+-rwxr-xr-x 1 root root  2000000 BOOT.BIN
+```
+
+The model in `labs/boot-rom`, with this card, prints the same two banners and then: *The FSBL does not notice*.
+
+</GutCheck>
+
+### The reset that remembers
+
+`CSU_MULTI_BOOT` is cleared by a power cycle and **kept by a reset**. It has to be, or the fallback would start from the beginning each time. There is a surprise in that. Say a board fell back to the golden image. You repair `BOOT.BIN` and type `reboot`. That is a reset, the register still says 1, and the golden image starts again. People then repair a file that is already good. Switch the power off and on.
+
+U-Boot sets a variable called `multiboot` from this register, so at its prompt `printenv multiboot` tells you which image you are running. Log it at every start. A board that has been on its golden image for half a year is one failure away from being dead, and nobody knows.
+
+<GutCheck
+  id="c130-gut-old-features"
+  title="The update that changed nothing"
+  call="check"
+  callWhy={{
+    believe: "The copy did work. The question is which file the board is running.",
+    wrong: "Nothing here is broken yet. The new file may be perfect and simply not in use.",
+  }}
+  reasons={[
+    "multiboot is 1: the board runs BOOT0001.BIN, and a reboot keeps it there. Switch the power off and on, then look again",
+    {text: "U-Boot caches the old file", why: "U-Boot is inside the file. It is loaded from the card at every start."},
+    {text: "The card is write-protected", why: "The copy and its checksum say that the new file is there."},
+  ]}
+  reason={0}
+  tell="Before I ask why new code does not work, I ask whether it is running. A version string in the log and the multiboot number at the prompt answer that in ten seconds. And after a cold start I still want to know why it fell back in the first place, because something turned the last BOOT.BIN down."
+>
+
+An engineer installs a new `BOOT.BIN`, checks the copy with `sha256sum`, and types `reboot`. The new bitstream's feature is missing. At the U-Boot prompt:
+
+```text
+ZynqMP> printenv multiboot
+multiboot=1
+```
+
+An example for this page.
+
+</GutCheck>
+
+<Limits id="c130-multiboot" />
+
+## When is the PL loaded, and by whom?
+
+There are three places to put your bitstream, and each one changes what the rest of the system may assume:
+
+| Loaded by | DONE lights | Good | Bad |
+| --- | --- | --- | --- |
+| FSBL, from BOOT.BIN | within the first second or so | every driver finds its hardware, nothing to think about | a new bitstream means a new boot image, and the risk of this page |
+| U-Boot, `fpga load` | some seconds | one file to replace | one more script to maintain |
+| Linux, `fpgautil` with an overlay | after Linux is up | change it at any time, no reboot | PL nodes must not be in the boot-time device tree, or drivers meet an empty PL ([module 8](./08-device-tree-for-pl.mdx)) |
+
+During development, take the third. For a product, take the first if the design is fixed, and the third if it is updated often.
+
+## The wrong partition
+
+Linux takes its root file system from wherever `root=` points, and it does not know your plans. With two root partitions, A and B, for safe updates, or with an eMMC beside the SD card, one wrong digit starts yesterday's software:
+
+- `/dev/mmcblk0p2` means *the second partition of the card controller that came up first*. If a board has two controllers and the device tree does not fix their order, it can change with a kernel update.
+- `root=PARTUUID=...` means one partition, whatever its number. `blkid` prints it. Use this in products.
+
+Whatever you do, let the running system tell you where it came from:
+
+```bash
+cat /proc/cmdline            # what the kernel was told
+findmnt -n -o SOURCE /       # what it did
+uname -v                     # when this kernel was built
+```
+
+If `uname -v` shows a date from before your change, stop debugging your change.
+
+<Parsons
+  id="c130-boot-evidence"
+  title="From power to service"
+  prompt="You want to know how far a board gets. Put the pieces of evidence in the order in which they appear. One does not belong."
+  lines={[
+    "CSU_BR_ERROR is 0: the boot ROM found a good header",
+    "the FSBL's banner",
+    "the DONE LED lights, if the bitstream is in BOOT.BIN",
+    "NOTICE:  BL31",
+    "U-Boot, and its multiboot variable",
+    "Booting Linux on physical CPU",
+    "systemctl is-active rf-up spectrumd",
+  ]}
+  distractors={[{text: "the network answers a ping", why: "It can come at any point after the kernel's network driver, or never, and the board may be working without it. It proves the network and not the boot."}]}
+/>
+
+## The lab: pull the plug
+
+First, look at some cards. `bootsim.py` follows the ROM and the FSBL through the files of a card, and says what the serial port would show:
+
+```bash
+cd courses/c130-vitis-linux/labs/boot-rom
+make demo
+make look CARD=/media/$USER/BOOT        # your own card
+```
+
+```text
+$ python3 bootsim.py build/cards/bad-table-with-golden/
+boot ROM   BOOT.BIN: header accepted, FSBL loaded
+console    Zynq MP First Stage Boot Loader
+FSBL       partition 2: error 0x4017. Adds 1 to CSU_MULTI_BOOT and resets
+boot ROM   BOOT0001.BIN: header accepted, FSBL loaded
+console    Zynq MP First Stage Boot Loader
+console    NOTICE:  BL31: ...
+console    U-Boot 20..
+=> reaches U-Boot, from BOOT0001.BIN. CSU_MULTI_BOOT is 1
+```
+
+Two FSBL banners in one log are the sign of a fallback. Now you know what the second one means.
+
+Then write the installer. The starter is what everybody does:
+
+<CodeBlock language="python" title="labs/boot-rom/app/install.py">{starter}</CodeBlock>
+
+```bash
+make test
+```
+
+The test pulls the plug after every single step, looks at what is on the card, and asks the model whether the board would boot. Your installer has to survive every one of these moments, refuse a broken image, keep the golden one, and notice a card that does not store what it was given.
+
+<NumericAnswer
+  id="c130-copy-window"
+  title="How long is the dangerous moment?"
+  prompt="A 36.5 MB BOOT.BIN is written in place to a card at 9 MB/s. For how many seconds would a power cut leave a board without a complete BOOT.BIN?"
+  answer={4.06}
+  tolerance={0.1}
+  unit="s"
+  traps={[
+    {value: 0.25, why: "You divided the other way round: 9 / 36.5."},
+    {value: 32.4, why: "MB are bytes on both sides. There is no factor of 8."},
+  ]}
+  explain="36.5 / 9 = 4.06 s, plus the time until the card has really written its cache. Four seconds sounds short. With 1000 boards and an update each month, it is 13 hours a year of boards that must not lose power. Writing under another name first brings it down to the time of a rename, and the golden image covers that."
+/>
+
+<FieldNote>An SD card tells the computer that it has written the data, and then goes on writing. So <code>sync</code>, or <code>fsync()</code> on the file and on its folder, is part of every installer. Reading the file back is not proof by itself, because Linux may answer from its own memory. Drop the cache first, or read it with O_DIRECT.</FieldNote>
+
+<details>
+<summary>The model: <code>labs/boot-rom/bootsim.py</code></summary>
+
+<CodeBlock language="python" title="labs/boot-rom/bootsim.py">{sim}</CodeBlock>
+
+</details>
+
+<Ask id="c130-ask-safe-update" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/boot-rom`.
+- [ ] You can say which three kinds of damage lead to the golden image, and which one does not.
+- [ ] You know what `0x2626` in `CSU_BR_ERROR` tells you. (The card could not be started, first and last.)
+- [ ] On a board, with a golden image on the card: rename `BOOT.BIN`, switch on, and read `multiboot` at the prompt.
+- [ ] Your service logs the version of the bitstream, the kernel and itself at every start.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Silent, and `CSU_BR_ERROR` starts with `0x26` | The ROM cannot use the card: exFAT, a bad contact, the wrong boot mode | FAT32, another card, the switch |
+| Silent, and it starts with `0x31` | A damaged header | Copy the file again and compare checksums |
+| The FSBL's banner again and again | Each image fails in the FSBL, and there are several | An FSBL built with `FSBL_DEBUG_INFO` prints the number |
+| It stops behind `NOTICE:  BL31` | U-Boot is missing, damaged or cut short | Compare the size of BOOT.BIN with the one you built |
+| A new BOOT.BIN is ignored after `reboot` | The chip still points at the fallback image | Switch the power off and on |
+| The kernel is old | Another partition, or another card slot, was used | `findmnt /`, `uname -v`, then `root=PARTUUID=` |
+
+## What to remember
+
+- The ROM checks a header, and the FSBL checks tables. Neither notices half a file unless you add checksums.
+- BOOT.BIN, then BOOT0001.BIN, and a register that remembers over a reset.
+- A silent board has an error code. First error in the upper half, latest in the lower.
+- Write under another name, read it back, rename. Keep one image that no update ever touches.
+- Before you ask why new code fails, prove that it is running.
+
+<Sources
+  from={{}}
+  note={<>AMD UG1085: Boot Flow, Golden Image Search, Fallback, and the table of CSU BootROM error codes. AMD UG1137: <a href="https://docs.amd.com/r/en-US/ug1137-zynq-ultrascale-mpsoc-swdev/Fallback-and-MultiBoot-Flow">Fallback and MultiBoot Flow</a> (the limit of 8191 files) and SD Boot Mode. AMD UG1283: the <a href="https://docs.amd.com/r/2023.1-English/ug1283-bootgen-user-guide/Zynq-UltraScale-MPSoC-Boot-Header">boot header</a> and partition attributes. The FSBL's source in <a href="https://github.com/Xilinx/embeddedsw">embeddedsw</a>, <code>lib/sw_apps/zynqmp_fsbl</code>: <code>xfsbl_main.c</code> (stages and fallback), <code>xfsbl_sd.c</code> (the unread byte count), <code>xfsbl_misc.c</code> (file names), <code>xfsbl_error.h</code>. The PMU firmware's <code>pmu_global.h</code> for the register addresses. U-Boot's <code>board/xilinx/zynqmp/zynqmp.c</code> (the multiboot variable). The checksums were compared with files made by AMD's open source <a href="https://github.com/Xilinx/bootgen">bootgen</a>. The boot logs on this page come from the lab's model or are marked as examples.</>}
+/>

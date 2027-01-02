@@ -6,6 +6,12 @@ description: See how the base overlay makes a tone from a constant and the RF-DA
 image: /img/social/c101.png
 tools: [pynq]
 board_check: pending
+weight: useful
+matters: "It shows how a level in software becomes a level in volts, and how to find the point where that stops being true. The method works on any transmitter you will meet."
+engineer_review: pending
+rfsoc_book:
+  chapters: [7, 11]
+  note: "Complex exponentials in chapter 7, and the RF-DAC itself in chapter 11."
 ---
 
 import CodeBlock from '@theme/CodeBlock';
@@ -19,7 +25,7 @@ By the end of this module you can explain how the base overlay makes its tones, 
 
 Each transmitter channel in the base overlay has an **amplitude controller**: a small VHDL core in the PL. It has two registers, `enable` and `gain`. When enabled, it sends the same value on every sample of its AXI-Stream to the RF-DAC; when disabled, it sends zero. There is no waveform memory: the PL sends a constant.
 
-The tone comes from the RF-DAC's **fine mixer**, in complex-to-real (C2R) mode. It multiplies the constant by its NCO, $e^{j 2 \pi f_\text{NCO} t}$, and keeps the real part. A constant times a rotating phasor is a tone at the NCO frequency, so `MixerSettings['Freq']` is the tone's frequency and `control.gain` is its size.
+The tone comes from the RF-DAC's **fine mixer**, in complex-to-real (C2R) mode. It multiplies the constant by its <Term>NCO</Term>, $e^{j 2 \pi f_\text{NCO} t}$, and keeps the real part. A constant times a rotating phasor is a tone at the NCO frequency, so `MixerSettings['Freq']` is the tone's frequency and `control.gain` is its size.
 
 The gain register holds two copies of `int(gain × 0x7FFF)`, one for I and one for Q. The mixer's real output is
 
@@ -27,7 +33,7 @@ $$
 I \cos(2 \pi f t) - Q \sin(2 \pi f t) = \sqrt{2}\, g \cos(2 \pi f t + 45^\circ) \qquad \text{for } I = Q = g
 $$
 
-so the tone's amplitude is **√2 × gain** of the DAC's full scale. PG269 offers a −3 dB fine mixer scale to keep a mixer's output from overflowing; the base overlay sets the scale to 1.0 (`MIXER_SCALE_1P0`) instead.
+so the tone's amplitude is **√2 × gain** of the DAC's <Term>full scale</Term>. PG269 offers a −3 dB fine mixer scale to keep a mixer's output from overflowing; the base overlay sets the scale to 1.0 (`MIXER_SCALE_1P0`) instead.
 
 <NumericAnswer
   id="c101-dac-fullscale-gain"
@@ -55,6 +61,8 @@ so the tone's amplitude is **√2 × gain** of the DAC's full scale. PG269 offer
   ]}
   explain="20 log10(√2 × 0.25) = 20 log10(0.354) = −9.03 dB. Each halving of the gain takes off 6.02 dB."
 />
+
+<Ask id="c101-ask-i-equals-q" />
 
 ## What frequency comes out
 
@@ -121,10 +129,10 @@ The prediction says the tone grows 6.02 dB for every doubling of gain up to abou
 
 ```bash
 cd /home/xilinx/jupyter_notebooks/rfsoc-university/courses/c101-first-light/labs/first-transmit
-python3 first_transmit.py --board --tx 1 --rx 2
+python3 first_transmit.py --board --tx 1 --rx 3
 ```
 
-It sends a 1500 MHz tone at gains from 0.05 to 1.0, captures each with the module 6 helpers, and compares every level with 20 log10 of the gain, starting from the smallest. On a laptop, `--simulate` shows the shape to look for, from a model of a DAC that clips at full scale:
+It sends a 1500 MHz tone at gains from 0.05 to 1.0, captures each with the module 6 helpers, and compares every level with 20 log10 of the gain, starting from the smallest.<FieldNote>Comparing steps instead of levels is a trick worth keeping. Cable loss, balun loss and scaling are the same in every row, so they cancel, and you can find the limit of a chain before you have calibrated anything.</FieldNote> On a laptop, `--simulate` shows the shape to look for, from a model of a DAC that clips at full scale:
 
 ```text
   gain   DAC fraction   measured   expected   error
@@ -137,24 +145,82 @@ It sends a 1500 MHz tone at gains from 0.05 to 1.0, captures each with the modul
 follows 20 log10(gain) to within 0.5 dB up to gain 0.80
 ```
 
-The simulated levels are only a model. On your board, note the gain where the error first passes 0.5 dB, and look at the spectrum there, as in module 6: clipping adds harmonics.
+The simulated levels are only a model. On your board, note the gain where the error first passes 0.5 dB, and look at the spectrum there, as in module 6: clipping adds <Term>harmonics</Term>.
 
-If the captured level reaches −3 dBFS, the report warns that the ADC itself may be clipping. Set the DSA to 10 dB ([module 2](./02-rf-safety.mdx)) and run again. If the knee stays at the same gain, it comes from the DAC; if it moves, it came from the ADC.
+<Limits id="c101-gain-knee" />
+
+<GutCheck
+  id="c101-gut-no-knee"
+  title="Perfect to the top"
+  ask="A board run of the same sweep. The error is zero at every gain, up to 1.0. Is this an excellent DAC?"
+  call="check"
+  callWhy={{believe: "At gain 1.0 the tone should be 1.41 times what the DAC can make. Where did that go?", wrong: "These levels can be real. What they show is that the DAC was never asked for more than it can give. Find out why."}}
+  reasons={[
+    "At gain 1.0 the prediction is 1.41 times full scale, which no DAC can send, so the tone must be smaller than √2 times the gain",
+    {text: "The ADC is clipping, and it hides the DAC's limit", why: "Clipping makes the errors negative at high gain. Here there are none."},
+    {text: "The sweep is too coarse to show the knee", why: "Three of these gains are above 0.707, and the simulated DAC is 1.7 dB short at the last one."},
+  ]}
+  reason={0}
+  tell="Too good is a clue about your assumptions. The √2 comes from I and Q both carrying the gain through a mixer set to a scale of 1.0. AMD's driver can also scale by 0.707, and then a gain of 1.0 is exactly full scale and there is no knee to find. Print `tx.dac_block.MixerSettings` and look at `FineMixerScale`: 1 is a scale of 1.0, and 2 is 0.7. If it is 2, every level you predict is 3 dB too high."
+>
+
+```text
+  gain   DAC fraction   measured   expected   error
+  0.05          0.071    -32.0 dB   -32.0 dB   +0.0 dB
+  ...
+  0.70          0.990     -9.1 dB    -9.1 dB   +0.0 dB
+  0.80          1.131     -7.9 dB    -7.9 dB   +0.0 dB
+  0.90          1.273     -6.9 dB    -6.9 dB   +0.0 dB
+  1.00          1.414     -6.0 dB    -6.0 dB   +0.0 dB
+```
+
+An example of what you might see. We have not recorded this on a board.
+
+</GutCheck>
+
+If the captured level reaches −7 dBFS, the report warns that the ADC itself may be clipping: in these complex samples a real tone fills the ADC at −6.0 dBFS ([module 6](./06-first-capture.mdx)). Through a plain cable the base overlay's DAC should not get there. If it does, set the DSA to 10 dB ([module 2](./02-rf-safety.mdx)) and run again. If the knee stays at the same gain, it comes from the DAC; if it moves, it came from the ADC.
 
 ## One clock for both
 
-Module 5 showed every converter clock on the board coming from one reference. Here is the payoff. Put the transmitter and the ADC's NCO on the same frequency, and the tone lands at exactly 0 Hz in the capture. Its phase then depends only on the two NCOs and the cable, and none of those change between captures. Move the transmitter 10 kHz away, and the tone turns between captures by an amount that depends on when each capture started.
+Module 5 showed every converter clock on the board coming from one reference. Here is the payoff: the two ends are <Term>phase coherent</Term>. Put the transmitter and the ADC's NCO on the same frequency, and the tone lands at exactly 0 Hz in the capture. Look at the samples themselves for a moment:
+
+<GutCheck
+  id="c101-gut-constant-samples"
+  title="Where did the wave go?"
+  ask="The DAC sends 1000 MHz at a steady level, the ADC's NCO is at 1000 MHz, and the first six samples are these. Is the tone there?"
+  call="believe"
+  callWhy={{check: "Compare them with an input that is switched off. What would that give?", wrong: "You expected something that goes up and down. At what rate should a tone turn after the mixer has taken 1000 MHz away from it?"}}
+  reasons={[
+    "The mixer moved the tone to 0 Hz, where it no longer turns: a constant of size 0.25 is exactly what a tone looks like there",
+    {text: "These are zeros with a DC offset from the converter", why: "An offset at the converter's input would be moved away from 0 Hz by the mixer. What sits at 0 Hz here came in at 1000 MHz."},
+    {text: "Six samples are too few to see the wave", why: "You could take all 32768. At 0 Hz there is no wave to see."},
+  ]}
+  reason={0}
+  tell="After a mixer, frequency means frequency relative to the NCO. At the same frequency the arrow stands still, and its length and angle are the tone's level and phase. That makes this the easiest place to measure either of them: average the samples. If the arrow turns slowly, the two frequencies are not quite equal, and the speed of the turn is the difference."
+>
+
+```text
+0.192+0.161j   0.191+0.162j   0.191+0.161j   0.190+0.161j   0.192+0.161j   0.191+0.162j
+```
+
+Simulated.
+
+</GutCheck>
+
+Its phase then depends only on the two NCOs and the cable, and none of those change between captures. Move the transmitter 10 kHz away, and the tone turns between captures by an amount that depends on when each capture started.
 
 ```bash
 python3 first_transmit.py --board --coherence
 ```
 
-Expect the ten phases at the same frequency to agree to within a degree or two, and the ten at 10 kHz to be scattered. Simulated:
+Expect the ten phases at the same frequency to agree to within a degree or two, and the ten at 10 kHz to be scattered.<FieldNote>Use phase as your clock test. Two separate clocks can agree so well in frequency that a spectrum shows nothing wrong, and the phase will still give them away within a second.</FieldNote> Simulated:
 
 ```text
 same frequency:   40.1   40.1   40.1   40.1   40.1   40.1   40.1   40.1   40.1   40.1   spread 0.0 deg
 10 kHz apart  : -149.7 -171.4   33.4  -83.0  -81.5  -30.2  155.5 -130.4 -130.8  -23.8   spread 139.5 deg
 ```
+
+<Limits id="c101-phase-spread" />
 
 <Quiz
   id="c101-why-coherent"
@@ -194,7 +260,7 @@ tx.control.enable = False
 | What you see | Cause | Fix |
 | --- | --- | --- |
 | `ValueError: Programmable Gain must be in range 0 to 1.` | Gain outside 0 to 1 | Use 0 to 1; 0.707 is DAC full scale |
-| Every level in the sweep is the same, low value | The capture is on a channel the DAC_A cable does not reach | Pass `--rx` from your module 1 map |
+| Every level in the sweep is the same, low value | The capture is on a channel the DAC_A cable does not reach | ADC_A is `--rx 3`. Check the cable against your module 1 map |
 | The phase at the same frequency wanders | The ADC NCO was not moved to 1000 MHz, or another notebook is changing the converters | Run only this script, with every other kernel shut down |
 | `ModuleNotFoundError: No module named 'first_capture'` | The `first-capture` lab is missing next to this one | Run `git pull` in your clone |
 

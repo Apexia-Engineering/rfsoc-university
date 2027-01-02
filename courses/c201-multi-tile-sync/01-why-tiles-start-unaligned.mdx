@@ -1,0 +1,301 @@
+---
+title: Why tiles start unaligned
+sidebar_label: "1. Why tiles start unaligned"
+sidebar_position: 1
+description: Name the four things inside a converter tile that start at random, turn a skew into picoseconds, degrees and millimetres, and recognize a start-up fault from two questions.
+tools: [python]
+weight: core
+matters: Any job with more than one antenna, from radio astronomy to 5G, comes down to knowing why two channels disagree and whether they will disagree the same way tomorrow.
+engineer_review: pending
+rfsoc_book:
+  chapters: [18]
+  note: Beamforming, the use that suffers most when tiles are not aligned.
+image: /img/social/c201.png
+---
+
+import startUps from './figures/start-ups.json';
+import phaseLog from './figures/phase-log.json';
+import captures from './figures/captures.json';
+
+By the end of this module you can say why two converter <Term>tiles</Term> on the same chip disagree about time after every power-up, predict how large the disagreement can be, and turn it into degrees at your signal's frequency without a calculator. You will also have two questions that sort almost every multichannel fault into the right box before you open a schematic.
+
+**You need:** Python 3 with NumPy. Nothing in this module needs a board. [101 module 5](../c101-first-light/05-clock-tree.mdx) covers the clocks this module starts from.
+
+## A tile is a small island
+
+An RFSoC's converters are grouped in tiles. Each tile has its own clock input, its own PLL, its own clock dividers and its own <Term>FIFOs</Term> into the logic. That makes the chip flexible, because every tile can run at a different rate. It also means that nothing inside the chip makes two tiles agree, unless you ask for it.
+
+```mermaid
+flowchart LR
+  A["antenna 0"] --> S0["ADC sampler"] --> W0["pack samples into words"] --> F0["gearbox FIFO"] --> L["your logic, one clock"]
+  B["antenna 1"] --> S1["ADC sampler"] --> W1["pack samples into words"] --> F1["gearbox FIFO"] --> L
+  C0["tile 0: PLL and dividers"] -.-> S0
+  C0 -.-> W0
+  C1["tile 1: PLL and dividers"] -.-> S1
+  C1 -.-> W1
+```
+
+Follow one sample. The sampler takes it on an edge of the sample clock, whose period AMD calls <Term>T1</Term>. Your logic cannot run at 4915.2 MHz, so the tile packs 8 or 16 samples side by side into one wide word. The <Term>gearbox FIFO</Term> then carries the word from the tile's clock to yours.
+
+Four things on that path start in an unknown state each time the tile starts:
+
+1. **The PLL's output divider.** At 4915.2 MSPS the tile's oscillator runs at 9830.4 MHz and is divided by 2. A divide-by-2 can start on either edge, so two tiles may sample half a T1 apart.
+2. **The word boundary.** A divide-by-8 decides which sample goes in lane 0. It has eight places to start. This is the tile's <Term>divider phase</Term>.
+3. **The FIFO pointers.** Write and read sides leave reset at slightly different times, on different clocks. The gap between them may be 10 words today and 12 tomorrow.
+4. **The NCO phase.** If you use the tile's digital mixer, each <Term>NCO</Term> starts turning at its own moment.
+
+The first three move samples in time. The fourth is different: it turns the phase by the same angle whatever the signal's frequency, and no delay can undo it. [Module 5](./05-dac-multi-tile-sync.mdx) deals with it.
+
+<Quiz
+  id="c201-random-sources"
+  title="What can it not be?"
+  questions={[
+    {
+      prompt: "Two ADC tiles are 3 samples apart at 8 samples per word. The FIFOs pass whole words. Which single cause could explain it?",
+      choices: [
+        {text: "The FIFO pointers alone", why: "A FIFO holds back whole words, so on its own it makes skews of 0, 8, 16 samples and so on. 3 is not one of them."},
+        "The word boundaries: one tile started its word three samples later than the other",
+        {text: "The PLL output divider alone", why: "That moves a tile by half a sample, never by three."},
+      ],
+      answer: 1,
+      explain: "Look at the size of a skew first. Half a sample points at a PLL divider, 1 to 7 samples at a word boundary, and multiples of 8 at a FIFO or anything else that works in whole words.",
+    },
+  ]}
+/>
+
+## One sample, in units you can feel
+
+A delay of $\tau$ turns a sine wave at frequency $f$ by
+
+$$
+\varphi = 360\,f\,\tau \quad\text{degrees}
+$$
+
+One sample at 4915.2 MSPS is $1/4915.2\ \mathrm{MHz} = 203.45\ \mathrm{ps}$. At 1 GHz that is $360 \times 1000 \times 203.45 \times 10^{-6} = 73.2$ degrees. A useful shortcut: one sample is $360 f / f_s$ degrees, so at half the sample rate it is always exactly 180.
+
+| Skew | At 4915.2 MSPS | Phase at 1 GHz | Phase at 3.5 GHz | Same delay in coax |
+| --- | --- | --- | --- | --- |
+| half a sample | 101.7 ps | 36.6° | 128° | 21 mm |
+| 1 sample | 203.45 ps | 73.2° | 256° | 43 mm |
+| 8 samples, one word | 1627.6 ps | 586°, which reads 226° | reads 251° | 342 mm |
+
+The last column uses a cable that carries signals at 0.7 of the speed of light, where 1 mm costs 4.77 ps.<FieldNote>Remember two numbers and you can do this in a meeting: 1 ps is 0.36° at 1 GHz, and 1 mm of coax is about 5 ps. So 1 mm of cable is about 1.7° at 1 GHz and 6° at 3.5 GHz.</FieldNote>
+
+<NumericAnswer
+  id="c201-one-sample-degrees"
+  title="One sample on the 2 GSPS part"
+  prompt="A ZCU216 samples at 2000 MSPS. Two tiles are one sample apart. What is the phase between them at 700 MHz, in degrees?"
+  answer={126}
+  tolerance={0.2}
+  unit="degrees"
+  traps={[
+    {value: 51.27, why: "That uses 203.45 ps, the sample period at 4915.2 MSPS. At 2000 MSPS one sample is 500 ps."},
+    {value: 252, why: "That is two samples, or 1 ns."},
+    {value: 0.35, why: "That is 700 / 2000 of a turn. Multiply by 360."},
+  ]}
+  explain="360 x 700 / 2000 = 126 degrees. A slower converter makes each slip of one sample hurt more: 500 ps here against 203 ps at 4915.2 MSPS."
+/>
+
+## Watch a board start six times
+
+The lab is a model of four tiles. The structure is real. The sizes AMD does not publish, such as how many words a FIFO may start with, are our assumptions and are marked in the source.
+
+```bash
+cd courses/c201-multi-tile-sync/labs/mts-model
+python3 mts_model.py --boots 6
+```
+
+```text
+SIMULATED open MTS design, ZCU208 and RFSoC 4x2: 4000 MSPS, T1 250.00 ps, 8 T1 per fabric clock of 500 MHz
+SYSREF 5 MHz = 800 T1. MTS off
+boot   skew against tile 0, samples     largest, ps    total latency, T1
+   1         +0      +4     +11      +8       2750.0          82
+   2         +0      -2     +16     +13       4500.0          80
+   3         +0      +6     +20     +12       5000.0          73
+   4         +0     +22      +3     +13       5500.0          73
+   5         +0      -6      -8     -10       2500.0          88
+   6         +0      +0      +3     -12       3750.0          93
+aligned on 0 of 6 power-ups (0.0 %)
+```
+
+(The script then counts how often each value came up.) Every row is the same board with the same cables. Only the switch was flipped. On the sixth start tile 1 happens to match tile 0, which is how the phrase "it was fine this morning" gets into bug reports.
+
+Over 500 starts the skews fill a triangle. A difference between two random numbers is most often small and sometimes large, so the middle is tallest and the ends are rare but real:
+
+<Plot data={startUps} alt="Counts of skew over 500 simulated power-ups, a rough triangle from minus 22 to plus 22 samples with its peak near zero" caption="Simulated: skew of tile 1 against tile 0 over 500 power-ups without synchronization. Three possible FIFO depths of 8 samples and eight word boundaries reach 23 samples either way." />
+
+<NumericAnswer
+  id="c201-worst-start"
+  title="The worst start"
+  prompt="A tile packs 4 samples per word, and its FIFO starts with 10, 11, 12 or 13 words. Its word may start at any of 4 samples. What is the largest skew between two such tiles, in samples?"
+  answer={15}
+  tolerance={0}
+  traps={[
+    {value: 12, why: "That is the FIFO's part, 3 words of 4. The word boundary adds up to 3 more."},
+    {value: 16, why: "The word boundary can differ by 3 at most: starting 4 samples later is the same as not moving."},
+    {value: 52, why: "13 x 4 is a tile's total delay. Skew is the difference between two tiles."},
+  ]}
+  explain="3 words x 4 samples + 3 samples = 15. At 2000 MSPS that is 7.5 ns, more than five full turns at 700 MHz."
+/>
+
+Here is what one of those starts does to a captured tone. Both tiles hear the same cable:
+
+<Plot data={captures} alt="Two sine waves of the same size and frequency, one shifted by several samples against the other" caption="Simulated: a 250 MHz tone in tile 0 and tile 2 on the first start above, where tile 2 is 11 samples late. Nothing is wrong with either channel. The tone repeats every 16 samples, so by eye you could just as well call it 5 samples early: module 4 deals with that." />
+
+## What it breaks
+
+Add two equal signals with a phase error $\varphi$ and the sum is $\cos(\varphi/2)$ of what it should be. One sample at 1 GHz and 4915.2 MSPS costs $-20\log_{10}\cos(36.6°) = 1.9$ dB. At 180 degrees the two cancel. With eight channels at random phases the array loses 9 dB on average, which is all of its gain over one antenna.
+
+A direction finder does worse, because it gives a confident wrong answer. Two antennas half a wavelength apart see a phase of $180 \sin\theta$ degrees for a signal from bearing $\theta$. An extra 73.2 degrees moves a signal from straight ahead to 24 degrees off. Nothing in the display says so.
+
+<NumericAnswer
+  id="c201-combining-loss"
+  title="The price of half a sample"
+  prompt="Two channels at 4000 MSPS are half a sample apart. You add them at 1500 MHz. How many dB do you lose against a perfect sum?"
+  answer={1.603}
+  tolerance={0.02}
+  unit="dB"
+  traps={[
+    {value: 8.34, why: "Either you took a whole sample, or you took the cosine of the whole angle. Half a sample is 125 ps, or 67.5 degrees, and the sum shrinks with the cosine of half of that."},
+    {value: 0.802, why: "Use 20 log10 for an amplitude ratio, not 10 log10."},
+  ]}
+  explain="360 x 1500 MHz x 125 ps = 67.5 degrees. cos(33.75 degrees) = 0.8315, and 20 log10 of that is −1.60 dB."
+/>
+
+## Two questions that sort the faults
+
+When two channels disagree, ask:
+
+1. **Does it change when I restart?** If yes, something digital started in a random state. If no, it is built in: a cable, a balun, a trace.
+2. **How does it change with frequency?** A delay's phase grows in proportion to frequency. An NCO's phase, or a swapped pair of wires, is the same at every frequency.
+
+| What you see | Changes at restart? | Against frequency | Cause | Cure |
+| --- | --- | --- | --- | --- |
+| A whole number of samples | yes | proportional | word boundary or FIFO | MTS |
+| Half a sample | yes | proportional | PLL output divider | MTS, or one PLL for all tiles |
+| Any angle | yes | flat | NCO phase | reset the NCOs together |
+| A fraction of a sample | no | proportional | cable, trace or package | measure once and correct |
+| A fraction of a sample | yes | proportional | two reference clocks whose phase against each other is new at every start ([module 6](./06-open-mts-example.mdx#the-half-that-mts-cannot-fix)) | one clock for both, or a synthesizer with phase sync |
+| 180 degrees | no | flat | P and N swapped | negate the samples |
+| A few degrees, wavy | no | neither | baluns and filters | measure across the band |
+
+<GutCheck
+  id="c201-gut-steady-phase"
+  title="The phase is rock steady"
+  call="wrong"
+  callWhy={{
+    believe: "The readings are steady, but the claim is about next week. Look at what happens at minutes 10, 20, 30, 40 and 50.",
+    check: "There is nothing left to check. The plot already contains five restarts, and the phase moved at every one of them.",
+  }}
+  reasons={[
+    "Steady within a run and different after every restart means a start-up state was measured, not a property of the board",
+    {text: "0.2 degrees is too steady to be true", why: "For a strong tone it is an ordinary spread. The steadiness is real. It just does not survive a restart."},
+    {text: "The phase should drift with temperature, so the tiles are not running", why: "Over ten minutes both channels drift together and the difference barely moves."},
+  ]}
+  reason={0}
+  tell="I look at the gaps, not at the flat parts. Flat parts with jumps between them are random states: the board rolled the dice six times. The ten-second check is to restart once and read again. Every jump is a multiple of 92.7 degrees, give or take whole turns, and 92.7 degrees at 1030 MHz is 250 ps: one sample at 4000 MSPS."
+>
+
+A colleague measures the phase between two tiles at 1030 MHz once a minute. "Flat to a fraction of a degree," he writes. "I stored the number as our calibration, and we can skip MTS."
+
+<Plot data={phaseLog} alt="Phase against time: six flat sections of ten minutes each, at six different levels between minus 103 and plus 71 degrees" caption="Simulated. The board was restarted every ten minutes." />
+
+</GutCheck>
+
+<Limits id="c201-phase-drift" />
+
+<GutCheck
+  id="c201-gut-same-tile"
+  title="No MTS, and still zero"
+  call="believe"
+  callWhy={{
+    check: "You could, but ask what the two channels share. 00 and 02 are two converters of tile 0.",
+    wrong: "Alignment without MTS is only suspicious between tiles. These two channels sit in the same one.",
+  }}
+  reasons={[
+    "Both channels are in tile 0, so they share the PLL, the dividers and the FIFO clocks: the random state is common to both",
+    {text: "It is luck, as on the sixth start above", why: "Luck does not give +1.79 ps twice in a row while channel 10 moves by nanoseconds."},
+    {text: "The script removed the whole samples first", why: "Then channel 10 would read near zero as well."},
+  ]}
+  reason={0}
+  tell="Converters in one tile start together by construction, and AMD says so. So a channel from the same tile is your control: if it moves, the fault is in your cables or your capture, not in the tiles. 1.8 ps is a third of a millimetre of cable."
+>
+
+Two starts of a simulated ZCU208 with no MTS. Channel names are tile and converter, so `02` is tile 0, converter 2:
+
+```text
+before sync: skew against channel 00
+   02       +1.79 ps =  +0 samples   +1.79 ps   at 0 Hz    -0.0 deg
+   10    -1249.78 ps =  -5 samples   +0.22 ps   at 0 Hz    +0.0 deg
+
+before sync: skew against channel 00
+   02       +1.79 ps =  +0 samples   +1.79 ps   at 0 Hz    +0.0 deg
+   10     +500.21 ps =  +2 samples   +0.21 ps   at 0 Hz    +0.0 deg
+```
+
+</GutCheck>
+
+## Aligned, and always the same
+
+Two different promises hide behind the word "synchronized", and the rest of this course keeps them apart:
+
+- <Term>Relative alignment</Term>: in this run, every tile has the same delay. That is enough for an array on one board.
+- <Term>Deterministic latency</Term>: the delay is also the same number after every restart. You need it when something outside the chip has to line up: a second board, a time stamp, a pulse whose travel time you measure.
+
+Look again at the last column of the model's table. It is the total delay through tile 0, and it changes from 73 to 93 T1. Aligning the tiles with each other does not fix that by itself.
+
+<Quiz
+  id="c201-which-promise"
+  title="Which promise do you need?"
+  questions={[
+    {
+      prompt: "An instrument measures the length of a cable: a DAC sends a pulse, an ADC on the same board times the echo. Each has one channel. What does it need?",
+      choices: [
+        {text: "Relative alignment between ADC tiles", why: "There is only one ADC channel, so there is nothing to align it with."},
+        "Deterministic latency through the DAC and the ADC, so that zero length reads the same after every restart",
+        {text: "Neither: one channel each cannot be skewed", why: "Not skewed, but the fixed delay through both converters changes at every restart, and it adds straight to the answer."},
+      ],
+      answer: 1,
+      explain: "One fabric clock of 2 ns is about 21 cm of cable there and back. An instrument like this either pins its latency or measures a known reference after every start.",
+    },
+    {
+      prompt: "A receiver adds 16 antennas on one board and never looks at absolute time. The latency through all tiles together moves by one fabric clock between restarts. Does it matter?",
+      choices: [
+        "No: all channels move together, so the sum does not change",
+        {text: "Yes: the array loses gain", why: "Gain depends on the differences between channels. A delay common to all of them only makes the output late."},
+      ],
+      answer: 0,
+      explain: "Relative alignment is all an adder needs. Asking for more than you need costs latency and adds a way to fail.",
+    },
+  ]}
+/>
+
+<Ask id="c201-ask-why-skew" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/mts-model`.
+- [ ] You can name the four things that start at random, and the size of skew each one makes.
+- [ ] You can turn 1 sample, 1 ps and 1 mm of cable into degrees at 1 GHz from memory, roughly.
+- [ ] Given a skew, you can say which two questions you would ask first.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `ModuleNotFoundError: No module named 'numpy'` | The course's Python environment is not active | Activate it as in [S1](../s1-free-sim-tools/index.md), or `pip install numpy` |
+| Your numbers differ from the page | A different `--seed` or `--plan` | Run it with no options but `--boots 6` |
+| The model says 0 of 6 aligned and you expected some | Nothing is wrong | All four tiles must match at once. With these assumptions any one pair matches about once in 24 starts, and all four about once in 14,000 |
+
+## What to remember
+
+- Each tile has its own clock dividers and FIFOs, and they start in random states. That is normal and not a fault.
+- One sample is $360 f / f_s$ degrees: 73° at 1 GHz and 4915.2 MSPS, and 180° at half the sample rate.
+- Whole samples point at something digital. Fractions of a sample that stay point at something analog. Fractions that change at a restart point at a clock divider, in a tile's PLL or in the clock chips.
+- Steady within a run proves nothing. Restart, and measure again.
+- Aligned and deterministic are two promises. Know which one you need.
+
+<Sources
+  from={{}}
+  note={<>AMD <a href="https://docs.amd.com/r/en-US/pg269-rf-data-converter/Multi-Tile-Synchronization">PG269</a> v2.6, Multi-Tile Synchronization (the list of uncertainties, and the fixed latency inside a tile). AMD <a href="https://docs.amd.com/r/en-US/xapp1349-rfdc-subsystems">XAPP1349</a> v1.0 (latency alignment and latency determinism, and the alignment of the PLL output divider). The tile PLL settings are those of the RFSoC 4x2 base overlay, worked out in <a href="/courses/c101-first-light/clock-tree">101 module 5</a>. All plots and tables are simulated with <code>labs/mts-model</code>.</>}
+/>

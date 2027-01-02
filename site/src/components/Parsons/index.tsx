@@ -36,6 +36,7 @@ export default function Parsons({
   lines,
   distractors = [],
   swappable = [],
+  accept = [],
   explain,
 }: {
   id: string;
@@ -46,6 +47,8 @@ export default function Parsons({
   distractors?: Distractor[];
   /** Groups of solution line indexes that may appear in any order among themselves. */
   swappable?: number[][];
+  /** Other complete orders that are also right, as solution line indexes. For orders `swappable` cannot say. */
+  accept?: number[][];
   explain?: Text;
 }): React.ReactElement {
   const [solved, markSolved] = useSolved(id);
@@ -101,7 +104,9 @@ export default function Parsons({
 
   const check = () => {
     setAttempts((a) => a + 1);
-    const ok = seq.length === lines.length && seq.every((it, p) => fits(p, it));
+    const ok =
+      seq.length === lines.length &&
+      (seq.every((it, p) => fits(p, it)) || accept.some((order) => seq.every((it, p) => it.index === order[p])));
     setStatus(ok ? 'right' : 'wrong');
     if (ok) markSolved(true);
   };

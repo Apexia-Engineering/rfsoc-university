@@ -1,0 +1,46 @@
+# Eight ways to get a multiply, round and clip wrong. Four of them change the answer by one step
+# at most, and those are the ones that reach the lab bench.
+toplevel: round_gain
+sources: [round_gain]
+test: test_round_gain
+bugs:
+  - name: truncates
+    says: The half step is missing, so every result is rounded down.
+    needs: An exact comparison. The error is never more than one step, and it is always the same way.
+    sv: {old: "33'(product) + 33'sd8192", new: "33'(product)"}
+    vhdl: {old: "resize(product, 33) + 8192", new: "resize(product, 33)"}
+  - name: small_nudge
+    says: The half step is a quarter step.
+    needs: An exact comparison. A quarter of the results are one step low.
+    sv: {old: "33'sd8192", new: "33'sd4096"}
+    vhdl: {old: "+ 8192", new: "+ 4096"}
+  - name: ties_away
+    says: Negative results exactly halfway between two steps go down instead of up.
+    needs: Ties. Random numbers give a negative tie about once in 5,500 vectors. A gain of 0.5 with odd samples gives nothing but ties.
+    sv: {old: "33'sd8192", new: "(product[31] ? 33'sd8191 : 33'sd8192)"}
+    vhdl: {old: "resize(product, 33) + 8192", new: "resize(product, 33) + 8192 when product(31) = '0' else resize(product, 33) + 8191"}
+  - name: clips_to_minus_32767
+    says: The most negative output is -32767 instead of -32768.
+    needs: A result of exactly -32768 or below, and an exact comparison.
+    sv: {old: "16'sh8000", new: "16'sh8001"}
+    vhdl: {old: "to_signed(-32768, 16)", new: "to_signed(-32767, 16)"}
+  - name: wraps
+    says: Results that are too large wrap to the other sign instead of clipping.
+    needs: A positive result above full scale.
+    sv: {old: "out_data <= 16'sh7FFF;", new: "out_data <= scaled[15:0];"}
+    vhdl: {old: "out_data <= to_signed(32767, 16);", new: "out_data <= scaled(15 downto 0);"}
+  - name: clips_one_step_late
+    says: A result of exactly 32768 is not clipped, so it becomes -32768.
+    needs: A result of exactly 32768. Only products in one narrow band give it.
+    sv: {old: "scaled > 19'sd32767", new: "scaled > 19'sd32768"}
+    vhdl: {old: "scaled > 32767", new: "scaled > 32768"}
+  - name: gain_unsigned
+    says: The gain is treated as a positive number, so -1.0 becomes 3.0.
+    needs: A negative gain.
+    sv: {old: "product <= in_data * gain;", new: "product <= in_data * $signed({1'b0, gain});"}
+    vhdl: {old: "product <= in_data * gain;", new: "product <= resize(in_data * signed('0' & gain), 32);"}
+  - name: valid_early
+    says: out_valid rises one clock before its data.
+    needs: Almost anything. The first valid output is unknown, and every later one belongs to the sample before.
+    sv: {old: "out_valid <= valid_1;", new: "out_valid <= in_valid;"}
+    vhdl: {old: "out_valid <= valid_1;", new: "out_valid <= in_valid;"}

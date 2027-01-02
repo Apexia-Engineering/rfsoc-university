@@ -1,0 +1,386 @@
+---
+title: "DMA: AXI DMA, MCDMA and scatter-gather"
+sidebar_label: "10. DMA"
+sidebar_position: 10
+description: How a DMA engine turns a stream into bursts in memory, how to program AMD's AXI DMA, what its status register tells you, and how to tell a DMA that is slow from one that will never finish.
+tools: [python, ghdl, iverilog, cocotb, pytest]
+weight: core
+matters: Every capture on an RFSoC goes through a DMA engine, and a DMA that hangs is the most common reason a first capture never returns.
+tool_check: pending
+engineer_review: pending
+image: /img/social/f7.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import burstFig from './figures/dma-burst.json';
+import dmaSv from '!!raw-loader!./labs/stream-dma/rtl/s2mm_dma.sv';
+import dmaVhd from '!!raw-loader!./labs/stream-dma/rtl/s2mm_dma.vhd';
+import enginePy from '!!raw-loader!./labs/sg-descriptors/engine.py';
+
+By the end of this lesson you can program a DMA engine register by register, predict how long a transfer takes, read a status register and say what happened, and build the descriptor ring that keeps a DMA running without gaps.
+
+**You need:** modules [8](./08-axi4-stream.mdx) and [9](./09-interconnect.mdx), and the virtual environment.
+
+## Why not let the processor copy?
+
+A processor that reads a stream word by word waits for every single word to come back through the interconnect. A <Term>DMA</Term> engine asks for long <Term>bursts</Term> instead, and sends the next address before the last one has finished. The processor only says where, how much and go, and does something else meanwhile.
+
+AMD's AXI DMA has two independent halves. Their names describe the direction:
+
+- **MM2S**, memory-mapped to stream: reads memory, sends a stream. Playback to a DAC.
+- **S2MM**, stream to memory-mapped: takes a stream, writes memory. Capture from an ADC.
+
+```mermaid
+flowchart LR
+  CPU[Processor] -- "AXI4-Lite: address, length, go" --> DMA
+  ADC[Sample stream] -- AXI4-Stream --> DMA[AXI DMA<br/>S2MM half]
+  DMA -- "AXI4: bursts of writes" --> DDR[(DDR)]
+  DMA -- interrupt --> CPU
+```
+
+## How fast can it be?
+
+Start with the sum from module 8: width in bytes times clock. Then take off what each burst costs. The lab contains a small DMA engine, and its `make sweep` measures the share of the bus it reaches for different burst lengths:
+
+```text
+burst  bursts   beats  clocks   share  L/(L+1)   at 300 MHz
+    1    2048    2048    4095   50.0 %   50.0 %    1200 MB/s
+    2    1024    2048    3071   66.7 %   66.7 %    1601 MB/s
+    4     512    2048    2559   80.0 %   80.0 %    1921 MB/s
+    8     256    2048    2303   88.9 %   88.9 %    2134 MB/s
+   16     128    2048    2175   94.2 %   94.1 %    2260 MB/s
+```
+
+<Plot data={burstFig} alt="Share of the bus against beats per burst. The simulated points at 1, 2, 4, 8 and 16 beats lie on the curve L over L plus 1, rising from 50 percent to 94 percent." caption="Simulated: the lab's DMA writing 16 KB into a memory model that loses one clock at the start of every burst." />
+
+This memory model takes no data in the clock in which an address arrives, so a burst of $L$ beats costs $L + 1$ clocks. In general, with $c$ clocks of overhead per burst that nothing hides:
+
+$$
+\text{share} = \frac{L}{L + c}
+$$
+
+Turn that around and it becomes a tool: **measure the share, and you learn the overhead per burst.** A share of 80 % with 16-beat bursts means $c = 4$.
+
+<NumericAnswer
+  id="f7-burst-overhead"
+  title="Read the overhead from the rate"
+  prompt="A DMA with a 128-bit port at 250 MHz uses 16-beat bursts and reaches 2,000 MB/s. How many clocks of overhead does each burst cost?"
+  answer={16}
+  tolerance={0.1}
+  unit="clocks"
+  traps={[
+    {value: 8, why: "The share is 50 %, so the overhead is as long as the burst itself, not half of it."},
+    {value: 0.5, why: "That is the share of the bus. Put it into L / (L + c) and solve for c."},
+  ]}
+  explain="The peak is 16 x 250 = 4000 MB/s, so the share is 0.5. 16 / (16 + c) = 0.5 gives c = 16: for every clock with data there is one without. Probably only one burst is in flight at a time."
+/>
+
+What should the real core reach? AMD publishes one measurement for AXI DMA: 32 bits at 100 MHz, default settings, 10,000 bytes. The send side reached 399.04 MB/s, 99.76 % of the 400 MB/s peak. The receive side reached 298.59 MB/s, 74.64 %.
+
+<Limits id="f7-axi-share" />
+
+<GutCheck
+  id="f7-gut-three-quarters"
+  title="Only three quarters"
+  ask="Somebody says the receive side is misconfigured, because it is so much slower than the send side. Look at the numbers: would you believe this measurement as it stands?"
+  call="believe"
+  callWhy={{
+    wrong: "Both rates are below the bus peak, and both fit a cause you can name. What is suspicious about 75 %?",
+    check: "You could check the settings, but nothing here contradicts the published behaviour of the core. Compare with the numbers above.",
+  }}
+  reasons={[
+    "A 32-bit port at 100 MHz peaks at 400 MB/s, and AMD's own measurement of the default receive side is 298.59 MB/s",
+    {text: "Receiving is always slower than sending", why: "Not in general. With longer bursts and more of them in flight, writes can come close to the peak too."},
+    {text: "The transfer is too short to measure anything", why: "10,000 bytes are 2,500 beats. Start-up costs of a few dozen clocks are about 1 to 2 % of that, not 25 %."},
+  ]}
+  reason={0}
+  tell="Compare with the peak, then with the published figure for the same settings. 74.6 % is exactly what the default receive side does over 10,000 bytes. It may be too slow for you, but it is not broken. Longer bursts and a wider port are the knobs, not a bug hunt."
+>
+
+```text
+AXI DMA, default settings, 32 bits at 100 MHz, 10,000 bytes
+send     (MM2S)   399 MB/s
+receive  (S2MM)   299 MB/s
+```
+
+</GutCheck>
+
+Time is often the better thing to predict, because software measures time:
+
+<Limits id="f7-dma-time-1mib" />
+
+## Programming it: direct register mode
+
+The simplest mode takes one transfer at a time. Four registers run the receive side:
+
+| Offset | Name | What you do with it |
+| --- | --- | --- |
+| `0x30` | `S2MM_DMACR` | Bit 0 runs the channel, bit 2 resets the engine, bit 12 enables the done interrupt, bit 14 the error interrupt |
+| `0x34` | `S2MM_DMASR` | Status, below |
+| `0x48`, `0x4C` | `S2MM_DA` | Destination address, lower and upper half |
+| `0x58` | `S2MM_LENGTH` | Size of the buffer in bytes. **Writing it starts the transfer.** Afterwards it reads the number of bytes that arrived |
+
+<Parsons
+  id="f7-dma-start-order"
+  title="Start a receive transfer"
+  prompt="Put the register writes and steps in an order that works. Two do not belong."
+  lines={[
+    "S2MM_DMACR: set bit 0, run",
+    "S2MM_DA: write the physical address of the buffer",
+    "S2MM_LENGTH: write the size of the buffer",
+    "start the source of the stream",
+    "S2MM_DMASR: read until bit 1, idle, is set",
+    "S2MM_LENGTH: read how many bytes arrived",
+  ]}
+  distractors={[
+    {text: "S2MM_DA: write the address from the program's pointer", why: "A program's pointer is a virtual address. The DMA sits outside the processor and needs the physical one."},
+    {text: "S2MM_LENGTH: write 0 to clear the last count", why: "A length of 0 has no effect. The register is overwritten when the next transfer ends."},
+  ]}
+/>
+
+The receiver starts before the source, always. A source that starts first fills whatever buffers it finds, and your capture begins with old samples.
+
+### Read the status register like a sentence
+
+| Bit | Name | Meaning when 1 |
+| --- | --- | --- |
+| 0 | Halted | The channel is stopped |
+| 1 | Idle | The last transfer has finished |
+| 4 | DMAIntErr | Internal error. For a receive without scatter-gather: the packet was longer than the buffer, or a write failed |
+| 5 | DMASlvErr | Memory answered with SLVERR |
+| 6 | DMADecErr | Memory answered with DECERR: the address is wrong |
+| 12, 14 | IOC_Irq, Err_Irq | Done and error interrupts. Write 1 to clear |
+
+Any error stops the channel, so Halted comes up as well, and only a reset (bit 2 of `DMACR`) brings it back. On AMD's core, bits 16 to 23 hold an interrupt threshold for scatter-gather, with a reset value of 1, so mask the upper half before you compare.
+
+<Quiz
+  id="f7-dmasr"
+  title="What happened?"
+  questions={[
+    {
+      prompt: "After a receive, the low 16 bits of `S2MM_DMASR` read `0x1002`. What happened?",
+      choices: [
+        "The transfer finished, and the done interrupt is still waiting to be cleared",
+        {text: "The transfer finished with an error", why: "The error bits are 4, 5 and 6, and the error interrupt is bit 14. None of them is set."},
+        {text: "The channel is stopped", why: "That is bit 0, Halted, and it is 0."},
+      ],
+      answer: 0,
+      explain: "0x1002 is bit 12, IOC_Irq, and bit 1, Idle.",
+    },
+    {
+      prompt: "It reads `0x4041`. Where do you look?",
+      choices: [
+        "At the address you wrote to `S2MM_DA`",
+        {text: "At the missing TLAST", why: "A transfer that waits for TLAST shows no error at all."},
+        {text: "At the size of the buffer", why: "A packet that is too long sets bit 4, the internal error."},
+      ],
+      answer: 0,
+      explain: "Bit 14 is the error interrupt, bit 6 is a decode error and bit 0 says halted. Nobody owns the address the DMA tried to write to.",
+    },
+  ]}
+/>
+
+## Slow, or never?
+
+The engine knows that a packet has ended because <Term>TLAST</Term> says so. An ADC stream has no TLAST: it never ends. Something in your design has to count beats and add it, which is exactly what the `packet_generator` in the base overlay is for. If TLAST is missing, one of two things happens:
+
+- **The source stops**, because it has sent what it had. The data is in memory, all of it. The DMA waits for the end of the packet, for ever. No error, no idle, no interrupt.
+- **The source goes on.** Once the buffer is full there is more data and no TLAST, which is a packet longer than the buffer: internal error, halted.
+
+The PYNQ documentation warns about the first case in one sentence: without TLAST the DMA never completes. In Python it looks like this: `dma.recvchannel.wait()` does not return, and the processor core sits at 100 %, polling.
+
+So before you call a DMA slow, ask whether it is still moving:
+
+| | Slow | Will never finish |
+| --- | --- | --- |
+| Data in the buffer | Still changing | No longer changing |
+| `DMASR` | `0x0000`, and after a while `0x1002` | `0x0000`, and always `0x0000` |
+| Time against the sum | 2 to 10 times too long | Any time you like |
+| Look at | Burst length, width, clock, the source | TLAST, the packet length, the stream's clock |
+
+<GutCheck
+  id="f7-gut-dma-slow"
+  title="A slow DMA"
+  ask="The log's author writes: the DMA is very slow, we need a longer timeout. Would you agree?"
+  call="wrong"
+  callWhy={{
+    believe: "How long should 2,048 bytes take on any bus you know? Then look at what the buffer holds.",
+    check: "The log already contains the check: the data is complete, and the status has not moved.",
+  }}
+  reasons={[
+    "All the data has been in memory for a long time, and the status still says running with no error: the DMA is waiting for TLAST",
+    {text: "2,048 bytes is too much for one transfer", why: "The length register of AXI DMA is configurable from 8 to 26 bits. Even the default takes 16 KB."},
+    {text: "The status register is 0, so the DMA was never started", why: "A channel that was never started is halted, which is bit 0. And the data did arrive."},
+  ]}
+  reason={0}
+  tell="2,048 bytes are 256 beats, a few hundred clocks. If 100,000 clocks did not do it, a longer timeout will not either. Zero in the status register is the signature: running, not idle, no error. Then look at the last sample in the buffer. If it is right, the data path works and only the end of the packet is missing."
+>
+
+Simulated with the DMA of this lesson's lab: a receive of 2,048 bytes, 100,000 clocks (1 ms) after the last sample was sent:
+
+```text
+DMASR                0x00000000
+first samples        0, 1, 2, 3
+last samples         1020, 1021, 1022, 1023     (the right ones)
+interrupt received   no
+```
+
+</GutCheck>
+
+The way out of a hung transfer is a reset, because the stop bit lets the current operation finish and this one never will. And the fix belongs in the block that should have sent TLAST.<FieldNote>Put the TLAST counter after the last place where beats can be dropped. In front of a FIFO that can overflow, one lost beat may be the one that carried TLAST, and an overflow you could have lived with turns into a DMA that never ends.</FieldNote>
+
+Two more settings cause trouble in first designs. The **width of the buffer length register** sets the largest transfer: $2^n - 1$ bytes for $n$ bits. PYNQ's documentation gives 14 bits, 16 KB, as the default, and a longer request fails. And the **data realignment engine** is optional: without it, buffers must start at a multiple of the data width.
+
+<NumericAnswer
+  id="f7-length-width"
+  title="How many bits?"
+  prompt="You want to capture 32,768 complex samples of 16-bit I and 16-bit Q in one transfer. What is the smallest buffer length register width that allows it?"
+  answer={18}
+  tolerance={0.1}
+  unit="bits"
+  traps={[
+    {value: 17, why: "17 bits end at 131,071 bytes, and the transfer has 131,072. One byte too many."},
+    {value: 15, why: "That counts samples. The register counts bytes, and each complex sample has 4."},
+    {value: 16, why: "That is for 65,535 bytes: I or Q alone would already need 17."},
+  ]}
+  explain="32,768 x 4 = 131,072 = 2^17 bytes. An n-bit register holds at most 2^n - 1, so 17 bits are one short and you need 18. In practice, set it to 26 and never think about it again."
+/>
+
+## Scatter-gather: a list instead of a command
+
+In direct mode, software has to react between two transfers, and a stream that never stops does not wait for it. **Scatter-gather** fixes that. You write a chain of <Term>descriptors</Term> into memory, one for each buffer, and the engine walks along it by itself:
+
+```mermaid
+flowchart LR
+  D0["descriptor 0<br/>next, buffer, length, status"] --> D1["descriptor 1"] --> D2["descriptor 2"] --> D3["descriptor 3"] --> D0
+  D0 -.-> B0[(buffer 0)]
+  D1 -.-> B1[(buffer 1)]
+  D2 -.-> B2[(buffer 2)]
+  D3 -.-> B3[(buffer 3)]
+```
+
+Descriptors start on 64-byte boundaries. Each holds the address of the next one, the address of its buffer, the buffer's length in a control word, and a status word that the engine fills in: how many bytes arrived, whether a packet began or ended here, and a **complete** bit. Software writes the address of the last valid descriptor into the tail register, and the engine stops there until the tail moves on.
+
+The complete bit is also a guard. If the engine fetches a descriptor that is already complete, software has not emptied it yet, so the engine stops with an error instead of overwriting data nobody has read.<FieldNote>That error is a gift. It says your software is too slow for the stream, at the moment it happens. A home-made ring without such a check overwrites silently, and you find out from a spectrum that looks slightly wrong.</FieldNote>
+
+<NumericAnswer
+  id="f7-ring-time"
+  title="How long may software sleep?"
+  prompt="A ring has 64 descriptors with 64 KB (65,536 bytes) each. The stream brings 1,228.8 MB/s. After how many milliseconds without any software does the ring run full?"
+  answer={3.413}
+  tolerance={0.02}
+  unit="ms"
+  traps={[
+    {value: 0.0533, why: "That is one buffer. The ring has 64 of them."},
+    {value: 3.333, why: "You used 64 x 64,000 bytes. 64 KB here is 65,536."},
+    {value: 27.3, why: "You divided bits by bytes per second. Both are in bytes here."},
+  ]}
+  explain="64 x 65,536 = 4,194,304 bytes, and that divided by 1,228.8 MB/s is 3.41 ms. Linux can easily be away for that long, so real designs use more or larger buffers, and measure."
+/>
+
+**MCDMA**, the multichannel version, runs up to 16 separate channels in each direction through one engine, always with scatter-gather. Each beat carries a channel number on `TDEST`. Use it when several receivers share one path to memory. One behaviour differs from AXI DMA: when a receive channel runs out of descriptors, MCDMA can drop its packets and count them, so one slow channel need not block the others.
+
+<Quiz
+  id="f7-which-dma"
+  title="Which one?"
+  questions={[
+    {
+      prompt: "You take one capture of 16,384 samples each time a user clicks a button. Which mode fits?",
+      choices: [
+        "AXI DMA in direct register mode",
+        {text: "AXI DMA with scatter-gather", why: "It works, but there is no second buffer to run on to. You would pay in logic and software for nothing."},
+        {text: "MCDMA", why: "One channel, one buffer, now and then: this is the simplest case there is."},
+      ],
+      answer: 0,
+      explain: "One transfer at a time, with all the time in the world between them, is what direct register mode is for. The base overlay works this way.",
+    },
+    {
+      prompt: "You record a stream to disk for an hour without losing a sample. Which mode fits?",
+      choices: [
+        {text: "AXI DMA in direct register mode, restarted quickly", why: "Between two transfers software has to run, and the stream does not wait. Any delay longer than your FIFO loses data."},
+        "AXI DMA with a ring of scatter-gather descriptors",
+      ],
+      answer: 1,
+      explain: "With a ring, the next buffer is already known to the engine when one fills up. Software only has to keep up on average.",
+    },
+  ]}
+/>
+
+## Lab 1: finish a DMA engine
+
+`s2mm_dma` is about 230 lines of SystemVerilog and behaves like the receive side of AXI DMA, with the same register offsets. Beats go into a FIFO. Each time a burst is complete, its length goes into a queue, and the memory side sends bursts from there. The starter knows only one reason to end a burst. There are four:
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="SystemVerilog" default>
+<CodeBlock language="verilog" title="labs/stream-dma/rtl/s2mm_dma.sv (the starter)">{dmaSv}</CodeBlock>
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+<CodeBlock language="vhdl" title="labs/stream-dma/rtl/s2mm_dma.vhd (the starter)">{dmaVhd}</CodeBlock>
+</TabItem>
+</Tabs>
+
+```bash
+cd ~/rfsoc-university/courses/f7-building-blocks/labs/stream-dma
+make test
+make sweep          # the table above, from the finished engine
+```
+
+The starter passes its first test, one packet of 64 beats. Then it fails in two ways that real engines have failed:
+
+```text
+AssertionError: the buffer: 40 of 168 bytes are wrong, the first at 0x2080. They still hold what was there before: never written
+AssertionError: burst of 16 beats at 0x2FE8 ends at 0x3067: it crosses a 4 KB boundary
+```
+
+The first is the nastier one. The engine reports idle and the right length, and the last 40 bytes never left its FIFO.
+
+## Lab 2: build a descriptor ring
+
+`labs/sg-descriptors` has a model of the scatter-gather engine in Python. You write the software half: lay out the ring, collect the packets, and give descriptors back.
+
+```bash
+cd ~/rfsoc-university/courses/f7-building-blocks/labs/sg-descriptors
+make test
+```
+
+<details>
+<summary>The engine model: <code>labs/sg-descriptors/engine.py</code></summary>
+
+<CodeBlock language="python" title="labs/sg-descriptors/engine.py">{enginePy}</CodeBlock>
+
+</details>
+
+<Ask id="f7-ask-dma-never-ends" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/stream-dma` and `labs/sg-descriptors`.
+- [ ] You can name the four reasons a burst ends.
+- [ ] Given a width, a clock and a size, you say how long a transfer should take before you time it.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `it crosses a 4 KB boundary` | The burst length ignores the address | End a burst at the last beat of a page, when the low 9 bits of `in_addr` are all ones |
+| `never written`, at the end of a packet | The last, short burst is never closed | End the burst at TLAST and at the last beat of the buffer |
+| `SGIntErr: descriptor ... is already complete` | A descriptor went back to the engine with its old status | Write 0 to the status word before you move the tail |
+| On a board: `wait()` never returns | No TLAST, or the source never started | Read `DMASR`. If it shows no error and no idle, count TLASTs with an ILA ([module 13](./13-debug-cores.mdx)) |
+| On a board: `DMA does not support unaligned transfers` | The core has no realignment engine and the buffer start is not aligned | Start at a multiple of the data width |
+
+## What to remember
+
+- Peak is width times clock. Share is $L / (L + c)$, so a measured share tells you the overhead per burst.
+- Writing the length starts the transfer. The receiver starts before the source.
+- Running, not idle, no error: the DMA is waiting for TLAST, and no timeout will fix that.
+- Bit 4: packet too long. Bit 5: memory refused. Bit 6: wrong address. After any of them, reset.
+- Direct mode for one capture now and then, a descriptor ring for a stream that never stops.
+
+Next: [module 11](./11-ddr-and-coherency.mdx), what happens to the data once it reaches memory.
+
+<Sources
+  from={{}}
+  note={<>AMD PG021 (AXI DMA: registers, programming sequence, descriptors, latency and throughput tables) and PG288 (AXI MCDMA). The DMA driver and documentation in <a href="https://github.com/Xilinx/PYNQ">PYNQ</a>, and the base overlay's packet generator in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>.</>}
+/>

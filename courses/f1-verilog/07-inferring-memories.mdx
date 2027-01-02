@@ -1,0 +1,404 @@
+---
+title: "Inferring memories: block RAM, LUT RAM or a pile of flip-flops"
+sidebar_label: "7. Inferring memories"
+sidebar_position: 7
+description: Write an array so that it becomes the memory you want, predict block RAM counts by hand, read the report to see what you got, and know what happens when a read and a write meet at one address.
+tools: [iverilog, verilator, cocotb, yosys]
+weight: core
+matters: Every capture buffer, FIFO, filter and lookup table is a memory, and one careless line turns half a block RAM into sixteen thousand flip-flops without failing a single test.
+engineer_review: pending
+image: /img/social/f1.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import readFirst from '!!raw-loader!./labs/memories/styles/sp_read_first.sv';
+import starter from '!!raw-loader!./labs/memories/rtl/sample_buffer.sv';
+import rom from '!!raw-loader!./labs/memories/rtl/sine_rom.sv';
+import makeSine from '!!raw-loader!./labs/memories/make_sine.py';
+import collision from './exercises/read-during-write.wave.json';
+import memCost from './figures/mem-cost.json';
+
+By the end of this module you can write an array and say, before you run any tool, whether it becomes block RAM, LUT RAM or flip-flops, and how many of each. You can open the report and check. And you know the one cycle in which a memory that simulates perfectly can do something else in hardware.
+
+**You need:** modules 1 to 6, and Yosys in the course's virtual environment (`pip install yowasp-yosys`, if it is not there yet).
+
+## Four places to keep a bit
+
+An UltraScale+ part has four kinds of storage. The numbers in the last column are for the XCZU48DR, the chip on the RFSoC 4x2 and the ZCU208.
+
+| Storage | Size of one piece | How you read it | On the XCZU48DR |
+| --- | --- | --- | --- |
+| Flip-flops | 1 bit | All of them, all the time | 850,560 |
+| <Term>LUT RAM</Term>, also called distributed RAM | 64 bits per LUT | Any one address, with no clock | 13.0 Mb, in about half of the 425,280 LUTs |
+| <Term>BRAM</Term> | 36 Kb per block, or two halves of 18 Kb | One address per port, at a clock edge | 1,080 blocks, 38.0 Mb |
+| <Term>URAM</Term> | 288 Kb per block, always 4,096 words of 72 bits | One address per port, at a clock edge | 80 blocks, 22.5 Mb |
+
+Look at the third column, because it decides everything else. A flip-flop's output is a wire, so you can look at every bit at once. A LUT RAM is a small table: put an address in and, a moment later, the word comes out. Block RAM and UltraRAM look at the address only at a clock edge. They have **no** path from address to data without a clock.
+
+So the way you write the read tells the tool which memories are possible. Choosing a memory by writing ordinary code, and letting the tool recognize it, is called <Term>inference</Term>.
+
+## The pattern
+
+Here is a memory that becomes block RAM:
+
+<CodeBlock language="systemverilog" title="labs/memories/styles/sp_read_first.sv">{readFirst}</CodeBlock>
+
+Three habits make it work:
+
+1. **One array**, declared as `logic [W-1:0] mem [0:DEPTH-1]`. The range before the name is the width of a word. The range after it is the number of words.
+2. **The write is clocked**, under one enable.
+3. **The read is clocked too.** `dout <= mem[addr]` puts a register on the read, and block RAM has that register built in.
+
+Change one line, and the read loses its clock:
+
+```systemverilog
+assign dout = mem[addr];   // the word appears in the same cycle as the address
+```
+
+This is good code for a different memory. Block RAM cannot do it, so the tool has to use LUTs.
+
+`make styles` in this module's lab builds seven ways of writing a 512-word, 16-bit memory and prints what Yosys made of each:
+
+```text
+                 block RAM  LUTs as RAM LUTs, logic  flip-flops
+sp_read_first          0.5            0           0           0
+sp_write_first         0.5            0           0           0
+reset_output           0.5            0           0           0
+two_read_ports           1            0           0           0
+addr_register          0.5            0          23          17
+async_read               0          128           0           0
+clear_on_reset*          0            0         744        1040
+* 64 x 16, an eighth of the others
+```
+
+Read it from the top.
+
+- **Read-first and write-first** both fit block RAM. We come back to what the names mean.
+- **Resetting the output** is free, because a block RAM has a reset input for its output register.
+- **Two read ports** cost a second copy. One block RAM has two ports in total, and this design wants three: one to write and two to read. So the tool keeps the data twice, writes both copies, and reads one from each.
+- **The address register** version costs 23 LUTs and 17 flip-flops on top of the same block RAM. That is the collision problem, two sections down.
+- **The unclocked read** took 128 LUTs. Check it: 512 × 16 = 8,192 bits, at 64 bits per LUT, is 128.
+- **Clearing the whole array on reset** needs every bit to change in one clock. No memory can do that, so each bit became a flip-flop: 64 × 16 for the array and 16 for the output is 1,040. That was a memory of only 64 words.
+
+<GutCheck
+  id="f1-gut-16k-registers"
+  title="A capture buffer that passes every test"
+  ask="The simulation is green. Would you put this buffer in the design?"
+  call="wrong"
+  callWhy={{
+    believe: "The tests only say that it stores and returns words. They cannot see what it is made of. Work out how many bits it stores and compare with the flip-flop count.",
+    check: "You can already tell. 1024 × 16 is 16,384 bits. Now look at the last column.",
+  }}
+  reasons={[
+    "The flip-flop count equals the number of bits in the array: the memory was not recognized as a memory",
+    {text: "No 1024-word buffer should need any LUTs", why: "A few LUTs around a memory are normal. Here the 7,637 LUTs are the giant multiplexer that picks one word out of 1,024. They are a result of the real problem."},
+    {text: "Block RAM should read 1, not 0", why: "It should not be 0, true. But the right number is 0.5: 16,384 bits fit in one 18 Kb half."},
+  ]}
+  reason={0}
+  tell="16,400 is 1024 × 16 + 16. When a flip-flop count is the size of your array, stop and find the line that made the array impossible to put in RAM: usually a reset that clears it, or a read with no clock somewhere. The ten-second check is to multiply depth by width before you open the report."
+>
+
+A 1024-word, 16-bit capture buffer, synthesized for UltraScale+ with Yosys. Every simulation test passes.
+
+```text
+                 block RAM  LUTs as RAM LUTs, logic  flip-flops
+capture_buffer           0            0        7637       16400
+```
+
+</GutCheck>
+
+<Limits id="f1-ram-flops" />
+
+## Small memories stay in LUTs, and that is right
+
+Here is the same clocked-read code at nine depths, from `make depths`:
+
+```text
+                 block RAM  LUTs as RAM LUTs, logic  flip-flops
+16 x 16                  0            8           0          16
+32 x 16                  0            8           0          16
+64 x 16                  0           16           0          16
+128 x 16                 0           32           0          16
+256 x 16                 0           64           0          16
+512 x 16               0.5            0           0           0
+1024 x 16              0.5            0           0           0
+2048 x 16                1            0           0           0
+4096 x 16                2            0           0           0
+```
+
+Up to 256 words, Yosys chose LUT RAM and built the read register from 16 flip-flops. From 512 words, it chose block RAM. You did nothing wrong at 64 words: spending an 18 Kb block on 1 Kb of data would waste 94% of it.
+
+The crossover depth is the tool's choice, not a law. Vivado weighs the same things with its own rules, and its synthesis guide does not promise a fixed depth. When you need to decide for yourself, both tools accept an attribute on the array:
+
+```systemverilog
+(* ram_style = "block" *) logic [W-1:0] mem [0:DEPTH-1];   // or "distributed", "ultra", "registers"
+```
+
+An attribute is a request. It cannot give block RAM a read without a clock. Put it on `async_read`, and Yosys stops with `no valid mapping found for memory`. <FieldNote>Use `ram_style` to record a decision, not to fix a mystery. If the tool refuses it, or ignores it with a warning, the code asks for something that the memory cannot do, and the attribute has just told you so.</FieldNote>
+
+<Plot data={memCost} alt="LUTs used by a 16-bit memory against its depth, for a clocked read and an unclocked read. The unclocked read keeps doubling; the clocked read drops to zero at 512 words." caption="LUTs used by a 16-bit single-port memory, synthesized for UltraScale+ with Yosys. Both axes are logarithmic, so the clocked read leaves the plot at 512 words, where it moves into block RAM and uses no LUTs at all." />
+
+<GutCheck
+  id="f1-gut-small-ram-luts"
+  title="Where did my block RAM go?"
+  ask="You wrote the block RAM pattern, and the report says 0 block RAMs. Is something broken?"
+  call="believe"
+  callWhy={{
+    wrong: "Nothing is broken. Count the bits: 64 × 16 is 1,024. Now compare with the size of the smallest block.",
+    check: "You can settle it in your head: 1,024 bits, 64 per LUT, is 16 LUTs. The report says 16.",
+  }}
+  reasons={[
+    "1,024 bits is far too little for a block, and the LUT count is exactly bits divided by 64",
+    {text: "Yosys does not know how to use block RAM", why: "It used half a block for the same code at 512 words."},
+    {text: "The 16 flip-flops prove that the read has no clock", why: "The opposite. They are the read register. LUT RAM has no register of its own, so the one you wrote appears beside it."},
+  ]}
+  reason={0}
+  tell="Two numbers match the arithmetic exactly: 1,024 / 64 = 16 LUTs, and 16 flip-flops for a 16-bit read register. A report you can reproduce by hand is a report you can believe. Most FIFOs of 16 to 64 words look like this, and they should."
+>
+
+The code is `sp_read_first` with `DEPTH = 64`, unchanged.
+
+```text
+                 block RAM  LUTs as RAM LUTs, logic  flip-flops
+64 x 16                  0           16           0          16
+```
+
+</GutCheck>
+
+## Count block RAMs before the tool does
+
+A block RAM is 36,864 bits, but you cannot cut it into any shape. Each 36 Kb block can be 1K words of 36 bits, 2K of 18, 4K of 9, 8K of 4, 16K of 2 or 32K of 1. With one port for writing and one for reading, it can also be 512 words of 72. The 18 Kb half offers the same depths at half the width, down to 16K of 1. (Half of 9 is 4: the ninth bit cannot be shared.)
+
+Notice the widths 9, 18, 36 and 72. Each byte comes with a ninth bit, meant for parity, which you may use as data. A 16-bit word leaves two bits of every eighteen unused. A 17-bit or 18-bit word costs the same as a 16-bit one. <FieldNote>This is why people who build filters and FFTs like 18-bit data: the block RAM has room for it, and so does the multiplier input of a DSP slice. Two more bits lower the quantization noise by 12 dB and need no more memory.</FieldNote>
+
+To count blocks:
+
+1. Pick the shape whose depth is the **first one at or above** your number of words. For 4,096 words that is 4K, and for 1,500 words it is 2K.
+2. Divide your width by the width of that shape, and round up.
+3. If half of that width would do for the last block, count it as 0.5.
+4. Deeper than 32K? Divide the depth by 32K as well, round up, and multiply.
+
+A buffer of 4,096 words of 16 bits: in the 4K by 9 shape, 16 / 9 rounds up to 2 blocks. That is the last line of the table above. With 1,500 words of 16 bits you need 2K by 18, so one block, and Yosys agrees. With 600 words, 1K by 18 is an 18 Kb half: 0.5.
+
+For depths that are not a power of two, the result is an upper limit. A tool may stack smaller pieces instead: for 3,000 words of 16 bits the rule says 2, and Yosys finds a way with 1.5. For 5,000 words the rule says 4. Yosys uses 2.5, and pays for it with 37 LUTs that choose between the pieces.
+
+<NumericAnswer
+  id="f1-bram-count"
+  title="An I/Q capture buffer"
+  prompt="You want to capture 4,096 complex samples. Each is 16 bits of I and 16 bits of Q, stored as one 32-bit word. How many 36 Kb block RAMs does it take?"
+  answer={4}
+  tolerance={0.01}
+  unit="blocks"
+  traps={[
+    {value: 3.56, why: "That is total bits divided by the block size. It is a good lower bound, but blocks come in fixed shapes and whole (or half) numbers."},
+    {value: 2, why: "That is for a 16-bit word. I and Q together are 32 bits."},
+    {value: 8, why: "That counts 18 Kb halves. Two of them make one 36 Kb block."},
+  ]}
+  hint="At 4,096 words deep, a 36 Kb block is 9 bits wide."
+  explain="32 / 9 = 3.6, so 4 blocks side by side. Together they are 36 bits wide, so four bits of every word go unused. 4 blocks hold 147,456 bits, and you store 131,072 of them: 89%."
+/>
+
+<Limits id="f1-bram-ratio" />
+
+<NumericAnswer
+  id="f1-capture-time"
+  title="How long can you record?"
+  prompt="One ADC on an RFSoC runs at 4915.2 MSPS and delivers 16-bit words. If you gave it every one of the 1,080 block RAMs, and could use all 36,864 bits of each, how long a recording would fit, in microseconds?"
+  answer={506.25}
+  tolerance={1}
+  unit="µs"
+  traps={[
+    {value: 8100, why: "That divides the bits by the sample rate and forgets that each sample is 16 bits."},
+    {value: 483.2, why: "You used 38.0 Mb as 38,000,000 bits. A megabit of memory is 1,048,576 bits, so 1,080 blocks are 39,813,120 bits."},
+    {value: 0.50625, why: "That is in milliseconds."},
+  ]}
+  hint="1,080 × 36,864 bits in total. The converter makes 4915.2 million × 16 bits every second."
+  explain="39,813,120 bits / (4.9152 × 10⁹ × 16 bits per second) = 506.25 µs. Half a millisecond, with the whole chip's block RAM and one channel. That is why captures are short, and why longer ones go to DDR memory."
+/>
+
+## When a read meets a write
+
+Suppose the write port stores a word at address 9, and at the same clock edge the read port asks for address 9. Does the reader get the old word or the new one? This is a <Term>read-during-write collision</Term>, and there are three answers:
+
+| Name | What the reader gets |
+| --- | --- |
+| Read-first | The word that was there before the edge |
+| Write-first | The word being written |
+| Undefined | Something that may be neither. The word is stored correctly, but this one read cannot be trusted |
+
+Your code picks an answer whether you thought about it or not. `dout <= mem[addr]` reads the array before the edge changes it, so it is read-first. If you register the address and then read the array with no clock, the array has already changed, so that version is write-first across the two ports. In every other cycle the two behave the same.
+
+<WaveDraw puzzle={collision} />
+
+Now the hardware. AMD's memory guide gives the rule for a block RAM with one clock on both ports: if the **writing** port is set to read-first, the other port reliably reads the old word. If the writing port is set to write-first or no-change, what the other port reads is undefined. So old data is something the silicon can promise, and new data, across two ports, is not.
+
+That leaves a gap for the tool to fill when your code says "new". The `addr_register` row showed how Yosys fills it: 17 flip-flops to keep a copy of the written word and remember that the addresses matched, and 23 LUTs to compare the addresses and switch in the copy. The hardware then does what the simulation did.
+
+Vivado's documented default for this style is different. For a simple dual-port RAM with a registered read address, its synthesis guide says it uses the write-first mode for the best timing, and that a read of the address being written is then unpredictable. Your simulation shows the new word every time. The chip may not. To get the extra logic, you ask for it:
+
+```systemverilog
+(* rw_addr_collision = "yes" *) logic [W-1:0] mem [0:DEPTH-1];   // Vivado: build the bypass
+```
+
+Three ways to stay out of trouble, in order of preference:
+
+1. **Make collisions impossible.** A capture buffer that is written first and read afterwards never has one. Neither does a FIFO that refuses to read while it is empty.
+2. **Write the read-first form**, `rdata <= mem[raddr]`, and design for the old word. This holds for one clock on both ports. With two clocks, even read-first promises nothing when the addresses meet. It also costs power: AMD's guide puts a block RAM in read-first mode at 15% more than in no-change mode, so it recommends no-change where a collision cannot happen.
+3. If you must have the new word, **write the bypass yourself**, or ask for it with the attribute, and test it.
+
+<Quiz
+  id="f1-collision"
+  title="Simulation says new, hardware says maybe"
+  questions={[
+    {
+      prompt: "Your RTL registers the read address. In simulation, a read of the address being written returns the new word. The Vivado build uses block RAM with no bypass logic. Once an hour, one sample is corrupt. What is the best first step?",
+      choices: [
+        {text: "Lower the clock frequency, since it is probably timing", why: "If the timing report is clean, a slower clock will not make an undefined read defined."},
+        "Find out whether your design can ever read and write one address at the same edge, and if so, define what should happen",
+        {text: "Add more simulation tests of the memory", why: "The RTL simulation returns the new word every time, so more of it will agree with itself. The difference lies between the RTL and the block RAM."},
+      ],
+      answer: 1,
+      explain: "An error that is rare, depends on two addresses lining up, and never shows in RTL simulation fits a collision. A synthesis tool that gives you an undefined read is following its documentation.",
+    },
+    {
+      prompt: "Which of these are true for a block RAM whose two ports share one clock? Choose all that apply.",
+      choices: [
+        "If the writing port is in read-first mode, the other port can safely read the old word",
+        {text: "If a read collides with a write, the written word may be lost", why: "The write always succeeds. Only the value read at that edge is in doubt."},
+        "Two reads of the same address at the same edge are always fine",
+        {text: "Two writes of different data to one address leave the last one in the memory", why: "There is no last one: they arrive at the same edge. The stored value is undefined."},
+      ],
+      answer: [0, 2],
+      explain: "Reads never disturb each other, and a write always lands. Read-first on the writing port is the one setting that makes a colliding read well defined.",
+    },
+  ]}
+/>
+
+## Reset, power-up and tables
+
+**You cannot reset a memory.** You can reset its output register. If the contents matter after a reset, you have two honest choices: write zeros one address per clock with a small counter, or design so that nobody reads a word before it was written.
+
+**At power-up**, block RAM is not random. The configuration file loads it, and the default is all zeros. UltraRAM also starts at zero, and it cannot start at anything else, so a table that has to be there from the first clock cannot live in it. A simulator shows <Term>X</Term> for every word instead, until something writes it. Trust the X. A design that only works because the memory started at zero will fail the second time it runs without a reconfiguration.
+
+**A table you never write is a ROM.** You give it its contents with `initial` and `$readmemh`, and synthesis puts them in the configuration file:
+
+<CodeBlock language="systemverilog" title="labs/memories/rtl/sine_rom.sv">{rom}</CodeBlock>
+
+Most of what you can write in an `initial` block is for simulation only. Loading a memory is an exception that FPGA synthesis accepts, because the configuration file can carry the contents. Python is the natural place to work out the table:
+
+<CodeBlock language="python" title="labs/memories/make_sine.py">{makeSine}</CodeBlock>
+
+The peak is 32,767 and not 32,768, because a 16-bit signed number stops there. The lab's test reads all 1,024 words out of the ROM and compares them with NumPy.
+
+<GutCheck
+  id="f1-gut-rom-missing"
+  title="The first word of a sine table"
+  ask="sin(0) is 0, and the test says PASS. Ready to move on?"
+  call="wrong"
+  callWhy={{
+    believe: "Read the whole log, not the last line. What value did the test see?",
+    check: "The log already contains both the cause and the proof. Read its first two lines again.",
+  }}
+  reasons={[
+    "The file was never loaded, the output is X, and `dout != 0` with an X is not true, so the test did not fail",
+    {text: "The simulation was too short to load the file", why: "`$readmemh` runs at time zero, before the first clock edge."},
+    {text: "A sine table should not start at zero", why: "It should: sin(0) = 0. The test checks the right thing in the wrong way."},
+  ]}
+  reason={0}
+  tell="`xxxx` after the word PASS. Any X in a passing log means the test compared against 'unknown' and took that for agreement. Two fixes: compare with `!==`, which treats X as a difference, and load the file with a path that the simulator can find from the folder it runs in. Module 9 makes a habit of the first."
+>
+
+Run it yourself with `make missing`:
+
+```text
+ERROR: rtl/sine_rom.sv:21: $readmemh: Unable to open sine.mem for reading.
+PASS: dout is xxxx
+tb/tb_rom_zero.sv:23: $finish called at 20000 (1ps)
+```
+
+The exit status is 0, so `make` and CI are satisfied too.
+
+</GutCheck>
+
+## How to read it in a Vivado report
+
+You will meet the same numbers under other names. In Vivado's utilization report:
+
+- **LUT as Memory** is the LUT RAM and the shift registers. If it is zero, no array became LUT RAM.
+- **Register as Flip Flop** is where a memory hides when it was not recognized.
+- **Block RAM Tile** counts 36 Kb blocks, and an 18 Kb half counts as 0.5. The rows below it split the count into `RAMB36` and `RAMB18`.
+
+Those three lines answer "did my memory become what I wanted?" in ten seconds. Write down your prediction first. If you predicted 4 blocks and the report says 4, you understand your design. If it says 4 and you had no prediction, you have only learned what the report says.
+
+```mermaid
+flowchart TD
+  A[You have an array] --> B{Does anything touch<br/>every word in one clock?}
+  B -- yes --> FF[Flip-flops.<br/>Fine for a few words]
+  B -- no --> C{Is the read clocked?}
+  C -- no --> L[LUT RAM.<br/>Good up to a few hundred words]
+  C -- yes --> D{More than<br/>a few Kb?}
+  D -- no --> L2[LUT RAM plus<br/>a read register]
+  D -- yes --> E{Hundreds of Kb,<br/>72 bits wide?}
+  E -- no --> BR[Block RAM]
+  E -- yes --> U[Consider UltraRAM]
+```
+
+The sizes in the last two boxes are rules of thumb for a first guess. The tool and the rest of your design decide.
+
+## Lab: put the capture buffer in block RAM
+
+`sample_buffer` stores samples on one port and reads them on another, as every capture on an RFSoC does. The starter stores and returns words correctly, and it is the wrong circuit:
+
+<CodeBlock language="systemverilog" title="labs/memories/rtl/sample_buffer.sv">{starter}</CodeBlock>
+
+1. Before you run anything, write down what you expect this version to become, and how many LUTs the storage needs.
+2. Run `make map` and compare.
+3. Change the read to meet the specification.
+4. Run `make map` again, then `make test`.
+
+```bash
+cd ~/rfsoc-university/courses/f1-verilog/labs/memories
+make map       # what your design becomes
+make test      # does it do its job, and did it become half a block RAM?
+```
+
+For the starter, `make map` prints:
+
+```text
+                 block RAM  LUTs as RAM LUTs, logic  flip-flops
+sample_buffer            0          384         134           0
+```
+
+If you predicted 256 LUTs, you reasoned well. One port writes and another reads, so the LUTs need extra address inputs, and the block of eight LUTs that Yosys used stores 64 words of 7 bits with the eighth LUT busy on the write address. Three of those cover 16 bits. That makes 16 × 3 × 8 = 384.
+
+## Check your work
+
+- [ ] `make test` passes, including the mapping test. If Yosys is missing, that test reports as skipped, and nobody has checked what your memory became.
+- [ ] `make map` shows 0.5 block RAM and zeros in the other three columns.
+- [ ] You can say why the number is 0.5 and not 1.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `rdata followed raddr without a clock edge` | The read is still an `assign` | Move it into the clocked block with `<=` |
+| `expected the old word 0x1111, got 0x2222` | You registered the address, or used `=` for the write | Register the data: `rdata <= mem[raddr];` |
+| `the array became LUT RAM` | The read is not clocked, or the memory is small | Clock the read. Below a few hundred words, LUT RAM is the right answer |
+| Thousands of flip-flops | A reset or a loop touches the whole array in one clock | Remove it. Reset only the output, or clear one word per clock |
+| Verilator: `Unsupported: Delayed assignment to array inside for loops` | The same whole-array reset, caught early | The same fix |
+
+<Ask id="f1-ask-infer-bram" />
+
+## What to remember
+
+- The read decides. A clocked read can be block RAM. A read with no clock can only be LUTs.
+- Nothing that touches every word in one clock can be a memory. A flip-flop count near depth × width means it happened.
+- Count first: 64 bits per LUT, 36 Kb per block, in shapes of 9, 18, 36 or 72 bits.
+- Small memories belong in LUTs. Zero block RAMs is not an error.
+- When a read meets a write, only "old data" is a promise the silicon makes across two ports. Design so that it does not matter.
+- Contents survive a reset, and an X in a passing log means the test did not check.
+
+<Sources
+  from={{}}
+  note={<>AMD UG901, <i>Vivado Design Suite User Guide: Synthesis</i> (RAM coding techniques, <code>RAM_STYLE</code>, <code>RW_ADDR_COLLISION</code>). AMD UG573, <i>UltraScale Architecture Memory Resources</i> (block RAM shapes, write modes, address collision, initial contents). AMD UG574, <i>UltraScale Architecture Configurable Logic Block</i> (distributed RAM). AMD DS889, <i>Zynq UltraScale+ RFSoC Data Sheet: Overview</i> (the XCZU48DR's totals). Resource counts on this page come from Yosys, run by the lab's own scripts. Vivado will differ in the details.</>}
+/>

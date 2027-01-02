@@ -1,0 +1,431 @@
+---
+title: "Your own overlay: a DMA capture path"
+sidebar_label: "9. Your own overlay"
+sidebar_position: 9
+description: Change one channel of the base design into a gap-free capture path with your own RTL, an AXI DMA and a driver that reports every way a capture can go wrong.
+tools: [vivado, cocotb, iverilog, ghdl, pynq]
+weight: core
+matters: Most overlays fail in the same three places, the end of the packet, the order of the samples and the rate into memory, and each has a signature you can learn.
+board_check: pending
+tool_check: pending
+engineer_review: pending
+rfsoc_book:
+  chapters: [13]
+  notebooks: [A4]
+  note: The chapter covers the design flows for RFSoC radios, and the notebook covers overlays and hardware interfacing in PYNQ. This page builds one complete path and its tests.
+image: /img/social/c110.png
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import packetizerV from '!!raw-loader!./labs/capture-overlay/rtl/iq_packetizer.v';
+import packetizerVhd from '!!raw-loader!./labs/capture-overlay/rtl/iq_packetizer.vhd';
+import captureTcl from '!!raw-loader!./labs/capture-overlay-vivado/capture.tcl';
+import tlastPuzzle from './exercises/tlast-stall.wave.json';
+import orderFig from './figures/sample-order.json';
+import linesFig from './figures/two-lines.json';
+
+By the end of this module you can replace one receiver of the base design with your own capture path: a small RTL block that ends every packet correctly, an AXI DMA, and a driver that refuses to hand you a record with a hole in it. You can also look at a wrong spectrum and say which wire or which byte order caused it.
+
+**You need:** modules [4](./04-buffers-and-dma.mdx), [6](./06-drivers.mdx) and [7](./07-xrfdc.mdx). The RTL, the driver and the order checks run on a laptop. Building the bitstream needs Vivado with a license that covers the XCZU48DR, and a clone of AMD's RFSoC-PYNQ repository. The build steps were written from AMD's sources and have not been run in Vivado yet.
+
+## What to change, and what to keep
+
+The base design is a good place to start, because the hard parts already work: processor, clocks, converter, interrupts. Its receivers are made for looking at the whole band. Each delivers 2457.6 MSPS complex, which is
+
+$$2457.6 \times 10^6 \times 4\ \text{bytes} = 9.83\ \text{GB/s}$$
+
+and the 128-bit memory port behind it moves at most 16 bytes at 310 MHz, or 4.96 GB/s. At that rate a capture can only be a short burst, and [module 4](./04-buffers-and-dma.mdx#which-rates-are-possible) works out how short. For a long record, or for processing in the fabric, take less bandwidth. Decimate by 16 in the tile and you get 307.2 MSPS, one complex sample per 307.2 MHz fabric clock:
+
+- 1.23 GB/s, a quarter of the port. It can run for as long as you have memory.
+- One sample per clock, so your RTL stays simple. Nothing has to handle eight samples side by side.
+- 245.76 MHz of usable band, the 80 % that the decimation filter passes.
+
+So the plan is to take ADC_A's receiver out of the base design and put a new path in the same place, with the same connections to the rest.
+
+```mermaid
+flowchart LR
+  R["RF-ADC, ADC_A<br/>decimate by 16"] -->|"I, 16 bit"| J["iq_join"]
+  R -->|"Q, 16 bit"| J
+  J -->|"I and Q, 32 bit"| P["iq_packetizer<br/>4 samples a beat, TLAST"]
+  P -->|"128 bit"| F["FIFO, 2048 beats<br/>307.2 to 310 MHz"]
+  F --> D["AXI DMA"] --> M["DDR"]
+  G["AXI GPIO<br/>start and length"] --> P
+  P -->|"busy, lost, gap, count"| G
+```
+
+Everything left of the FIFO runs on the converter's clock. Everything right of it runs on the memory side's clock.
+
+<Limits id="c110-port-rate" />
+
+## The packetizer
+
+The ADC never stops and never waits. The IP's documentation says plainly that the ready input of its output streams is not used. The DMA is the opposite: it wants a packet with an end. A receive transfer finishes on <Term>TLAST</Term>, and only on TLAST:
+
+| TLAST comes | What the DMA does | What you see |
+| --- | --- | --- |
+| on the last beat | finishes, reports the right length | a good capture |
+| early | finishes, reports fewer bytes | no error from PYNQ, and old data at the end of the buffer |
+| late | runs past the buffer, sets its internal error bit, halts | `RuntimeError` with a message about transfer length 0 |
+| never | waits | `wait()` never returns |
+
+The block that stands between them is called a <Term>packetizer</Term>. Ours takes its orders from two registers and makes five promises:
+
+1. A packet starts when software asks, a few clocks later, and always on a whole sample.
+2. Four samples go into one 128-bit <Term>beat</Term>, the oldest in the lowest bits, because that is the order in which memory is read back.
+3. TLAST rides on the last beat and stays there until the DMA takes that beat.
+4. **The packet always ends.** If the FIFO is full and a beat has to be thrown away, the packetizer raises a `lost` flag and runs on until the promised number of beats has gone out. A spoiled packet that ends is a message. One that does not is a hang.
+5. It says what happened: `busy`, `lost`, `gap`, a count of beats, and the start bit as it last saw it.
+
+The third promise is the one that gets forgotten. Draw it before you read the code:
+
+<WaveDraw puzzle={tlastPuzzle} />
+
+Here is the whole block. Both versions pass the same seven cocotb tests.
+
+<Tabs groupId="hdl">
+<TabItem value="sv" label="Verilog">
+
+<details>
+<summary><code>labs/capture-overlay/rtl/iq_packetizer.v</code></summary>
+
+<CodeBlock language="verilog" title="rtl/iq_packetizer.v">{packetizerV}</CodeBlock>
+
+</details>
+
+</TabItem>
+<TabItem value="vhdl" label="VHDL">
+
+<details>
+<summary><code>labs/capture-overlay/rtl/iq_packetizer.vhd</code></summary>
+
+<CodeBlock language="vhdl" title="rtl/iq_packetizer.vhd">{packetizerVhd}</CodeBlock>
+
+</details>
+
+</TabItem>
+</Tabs>
+
+Two details deserve a second look.
+
+**Start is a change, not a level.** The start bit comes from a register on the 100 MHz bus clock and is used on the 307.2 MHz converter clock. A one-clock pulse could fall between two edges of the other clock, or a level could still be high when the packet ends and start another one. A bit that changes its value asks for exactly one packet, and two flip-flops bring it across safely. The length needs no synchronizer, because the driver writes it first and changes the start bit in a second write. By then the length has been still for many clocks.
+
+To change a bit, the driver must know its value now. It cannot ask the GPIO block: an AXI GPIO returns 0 for every bit that is an output, whatever it drives. So the packetizer puts the start bit it last saw into bit 28 of the status word, and the driver writes the opposite. A copy in a Python variable would also work, until somebody restarts the kernel.
+
+**Lost samples are counted per beat, not per sample.** A beat is kept whole or dropped whole, so a hole is always a multiple of four samples and the order inside the remaining beats stays right.
+
+<GutCheck
+  id="c110-gut-283-ff"
+  title="Only 78 LUTs?"
+  call="believe"
+  callWhy={{
+    check: "You can check it on paper, and it works out to the last flip-flop. Then believe it.",
+    wrong: "The block moves 1.2 GB/s, but it does no arithmetic on the data. Registers and a counter are all it needs.",
+  }}
+  reasons={[
+    "The registers in the source add up to 283, and the logic around them is counters and enables",
+    {text: "Small numbers are always good", why: "A count far below what the source needs means that the tool removed something, often because an output was not connected."},
+    {text: "An open tool always reports less than Vivado", why: "It can go either way. The point is that you can count the flip-flops yourself."},
+  ]}
+  reason={0}
+  tell="Count before you read a report. Output data 128, the first three samples 96, two counters of 24, a 2-bit phase, and nine single bits: 283. When your count and the tool's agree, the tool built what you wrote. When the tool's is far lower, find out what it removed."
+>
+
+`make cost` synthesizes the Verilog packetizer with Yosys, an open synthesis tool. This is not a Vivado report:
+
+```text
+  283   FDRE
+   78   LUTs   (5 LUT2, 5 LUT3, 7 LUT4, 9 LUT5, 52 LUT6)
+   12   CARRY4
+```
+
+</GutCheck>
+
+### How deep is deep enough?
+
+The FIFO covers the moments when memory does not take data: a refresh, another master, a new DMA burst. Its depth is time. 2048 beats of 4 samples hold 8192 samples, and at 307.2 MSPS that is 26.7 µs.
+
+<NumericAnswer
+  id="c110-fifo-time"
+  title="Time in a FIFO"
+  prompt="You need the FIFO to survive a 10 µs pause of the memory side at 307.2 MSPS, with four samples in a beat. How many beats must it hold at least?"
+  answer={768}
+  tolerance={1}
+  unit="beats"
+  traps={[
+    {value: 3072, why: "That is the number of samples. Four of them share one beat."},
+    {value: 192, why: "You divided by four twice. 307.2 samples a microsecond are 76.8 beats a microsecond."},
+    {value: 3100, why: "That uses the memory side's 310 MHz. During the pause only the writing side moves."},
+  ]}
+  explain="10 µs × 307.2 samples per µs = 3072 samples, or 768 beats. Take the next power of two and some margin. How long the real pauses are is a question for a measurement: run captures for a minute while the processor copies memory, and watch the lost flag."
+/>
+
+## The edit, in Tcl
+
+`labs/capture-overlay-vivado` does not hold a Vivado project. It holds the **difference** from AMD's: one Tcl file that opens the base design and changes it. That keeps your work small and readable, and lets you move to the next release of the base design by running it again.
+
+```bash
+git clone https://github.com/Xilinx/RFSoC-PYNQ
+cd courses/c110-pynq/labs/capture-overlay-vivado
+make project RFSOC_PYNQ=~/RFSoC-PYNQ     # the block design, to look at
+make test    RFSOC_PYNQ=~/RFSoC-PYNQ     # the bitstream
+```
+
+AMD's `base.tcl` checks the Vivado version and stops if it is not the one it was written with, so install that version for this lab. The script then works in five steps:
+
+1. **Delete** `radio/receiver/channel_21`, which is ADC_A's receiver, and the nets that went to it.
+2. **Reconfigure** ADC_A in the converter IP: decimate by 16, one sample per word. The properties end in `22`, because the IP counts in quarter tiles: tile 2, slice 2 is block 1.
+3. **Build** a new hierarchy named `capture` with the same outside pins. The two RTL blocks go in as <Term>module references</Term>, straight from their Verilog files.
+4. **Connect** it where the old channel was: the same interconnect port, the same memory port, the same interrupt input.
+5. **Assign addresses** from the range that the old channel left free.
+
+```tcl
+set_property -dict [list \
+  CONFIG.ADC_Decimation_Mode22 {16} \
+  CONFIG.ADC_Data_Width22 {1} \
+] [get_bd_cells radio/rfdc]
+```
+
+<details>
+<summary>The whole script: <code>labs/capture-overlay-vivado/capture.tcl</code></summary>
+
+<CodeBlock language="tcl" title="capture.tcl">{captureTcl}</CodeBlock>
+
+</details>
+
+The constraints file adds two <Term>false paths</Term>, for the control and status words that cross between the bus clock and the converter clock. It names those wires and no others. A false path that covers a whole clock pair would also hide the next crossing somebody adds without a synchronizer.
+
+`bitstream.tcl` ends with a question that many build scripts leave out: did it meet timing? Vivado writes a bitstream either way. The script reads the worst slack and fails the build when it is negative.<FieldNote>A design that misses timing by a little often works on your desk, on a cool day. Then it fails on another board or in a warm rack, one bit in a million. Make the build fail instead of leaving a warning in a log.</FieldNote>
+
+At the end you have `capture.bit` and `capture.hwh`, from the same run and with the same name. [Module 5](./05-bit-and-hwh.mdx) explains why both matter.
+
+What was checked without Vivado: the script was run through a Tcl interpreter with stand-ins for the block design commands, after AMD's real `base.tcl`. Every block, pin and net it names exists, no input is connected twice, no new pin is left open, and no addresses overlap. What an IP core does with a setting is not covered by that.
+
+## The driver
+
+The driver follows the same rules as [module 6](./06-drivers.mdx): any objects with `read` and `write`, and an error for every way it can fail. On the board:
+
+```python
+from rfsocu_capture import open_overlay
+
+ol, cap = open_overlay('capture.bit')
+x = cap.capture(1 << 20)          # a million consecutive complex samples, 3.4 ms
+```
+
+The order inside `capture` matters. The DMA must be waiting before the first beat can arrive, so the transfer starts first and the packetizer second. Then it waits **with a limit**. PYNQ's own `wait()` has none: if TLAST never comes, it never returns. When time runs out, the driver reads the packetizer's status and says which part stopped. The lab's tests produce each of these:
+
+- `the packetizer never started: wrong bitstream, or its clock is not running`
+- `no samples reached the packetizer: is the ADC tile up and its clock running?`
+- `the packet stopped after 128 of 256 beats`
+- `the packetizer sent everything, but no TLAST reached the DMA`
+
+After a failure the DMA needs a soft reset. `stop()` is not enough, because it waits for the transfer that will never finish.
+
+<GutCheck
+  id="c110-gut-old-packet"
+  title="The capture follows the generator, slowly"
+  call="wrong"
+  callWhy={{
+    believe: "No call failed, and that is the trap. The last capture was asked for with the generator at +80 MHz, and it shows +50 MHz, where the generator was three captures earlier.",
+    check: "The table is enough. The distance grows: 0, 0, 10, 10, 20, 20, 30, 30 MHz. Something in the path keeps old samples and hands them out in order.",
+  }}
+  reasons={[
+    "The delay grows by one capture every second time, so old packets are piling up in the FIFO: two start for every one that is read",
+    {text: "The generator settles slowly", why: "A slow generator is late by a fixed time. Here the delay grows with each capture."},
+    {text: "The frequency axis has the wrong scale", why: "A wrong scale is wrong by the same percentage everywhere. The first two readings are right."},
+    {text: "The cache was not invalidated", why: "A stale cache gives blocks of 16 samples from an old record between new ones. Each of these records is one clean tone."},
+  ]}
+  reason={0}
+  tell="Ask whether the delay is constant or grows. One that grows is a queue, and the only queue in this path is the FIFO. Then count: 15 packets were started for 8 captures. This driver read the start bit back from the AXI GPIO, got 0 as always, and from the second capture on wrote 0 and then 1. That is two changes, so two packets. Long captures hide the fault, because the second change arrives while the packetizer is busy and is ignored. So test a new driver with short captures and a signal that moves."
+>
+
+A first version of the driver takes 1024 samples at a time. Before each capture, the generator moves up by 10 MHz. No error is raised. From the lab's model of the packetizer, the FIFO and the DMA (`make queue`):
+
+```text
+capture   generator at   strongest line at
+      1      +10.0 MHz            +9.9 MHz
+      2      +20.0 MHz           +20.1 MHz
+      3      +30.0 MHz           +20.1 MHz
+      4      +40.0 MHz           +30.0 MHz
+      5      +50.0 MHz           +30.0 MHz
+      6      +60.0 MHz           +39.9 MHz
+      7      +70.0 MHz           +39.9 MHz
+      8      +80.0 MHz           +50.1 MHz
+packets started: 15, still in the FIFO: 7
+```
+
+</GutCheck>
+
+<Parsons
+  id="c110-capture-order"
+  title="One capture, in order"
+  prompt="Put the driver's steps in order. Two do not belong."
+  lines={[
+    "allocate a buffer of n samples",
+    "dma.recvchannel.transfer(buffer)",
+    "write the length to the packetizer",
+    "change the packetizer's start bit",
+    "wait until the DMA is idle, or the time limit passes",
+    "compare the bytes received with the bytes asked for, and read lost and gap",
+    "copy the samples out of the buffer",
+  ]}
+  distractors={[
+    {text: "write start and length in one write", why: "Both cross into another clock domain. The length might be sampled while it is still changing. Write it first, then change start."},
+    {text: "start the packetizer, then the transfer", why: "The first beats would find no transfer waiting. The FIFO hides it for a while, until the day it does not."},
+  ]}
+/>
+
+## When the order is wrong
+
+The capture returns the right number of samples and the spectrum is wrong. Now you need to read the spectrum. Send one clean tone at a known offset, +40 MHz from the centre, and compare:
+
+<Plot data={orderFig} alt="Three spectra of a tone that was sent at +40 MHz. Mirrored: one line at minus 40. Half band: one line at minus 113.6. Pair swap: two lines, at plus 40 and minus 113.6." caption="Simulated. The same tone with three faults in the order or sign of its samples." />
+
+| What you see for a tone at +40 MHz | What happened | Where to look |
+| --- | --- | --- |
+| one line at −40 | I and Q exchanged, or the NCO has the wrong sign | the two streams from the converter, `iq_join`, the mixer setting |
+| one line at −113.6 | every second sample has its sign flipped, or the plot's halves are exchanged | the plotting code first (`fftshift`), then the RTL |
+| two lines, +40 and −113.6 | samples taken in exchanged pairs | the packing of samples into beats |
+| one strong line at −36.8 and weak ones 76.8 MHz apart | each beat is stored backward | the packing again: first sample in the highest bits |
+| +40, and a weaker mirror at −40 | Q is one sample late against I | separate paths for I and Q |
+
+You can work these out. Take the third. Exchange each pair of samples, and sample $k$ of the result is the original sample $k+1$ for even $k$ and $k-1$ for odd $k$. For a tone $e^{j\omega k}$ that is
+
+$$y_k = e^{j\omega k}\, e^{j\omega (-1)^k} = e^{j\omega k}\left(\cos\omega + j\,(-1)^k \sin\omega\right)$$
+
+The factor $(-1)^k$ moves a signal by half the sample rate. So there are two lines: one at the true place with size $\cos\omega$, and one exactly half the band away with size $\sin\omega$. At +40 MHz, $\omega = 2\pi \times 40/307.2 = 0.818$ radians, and the two are −3.3 and −2.7 dB. At low offsets the second line is weak and easy to overlook. Test with a tone well away from the centre.
+
+The general rule is worth remembering: **a fault that repeats every P samples puts copies at multiples of $f_s / P$ from the tone.** Half the rate means something alternates from sample to sample. A quarter means something repeats every four, and four is the number of samples in our beat.
+
+<Limits id="c110-line-spacing" />
+
+<GutCheck
+  id="c110-gut-two-lines"
+  title="One tone in, two lines out"
+  call="wrong"
+  callWhy={{
+    believe: "One clean tone went in. A second line only 7 dB below it has to come from somewhere, and its place says where.",
+    check: "There is enough in the picture. The lines are at +20 and −133.6 MHz: 153.6 apart, exactly half the sample rate.",
+  }}
+  reasons={[
+    "The two lines are exactly half the sample rate apart, so something alternates from one sample to the next",
+    {text: "It is the tone's harmonic", why: "A second harmonic of a 1248.8 MHz tone is at 2497.6 MHz, above fs/2. It folds to 2417.6, far outside this band, and the filter takes it out."},
+    {text: "It is the mirror image from an I/Q imbalance", why: "A mirror image sits at −20 MHz, as far below the centre as the tone is above it. There is nothing there."},
+    {text: "The input is too strong, and the ADC clips", why: "The tone reads −13 dBFS. One real tone reaches full scale of the ADC at −6 dBFS in I/Q samples, so this is 7 dB below clipping."},
+  ]}
+  reason={0}
+  tell="Measure the distance before you look at the levels. Half the sample rate: pairs exchanged, or every second sample negated. A quarter: something in groups of four. Twice the offset: a mirror. Then move the tone. A fault in the order keeps its distance, a real spur does not."
+>
+
+A generator sends one tone at 1248.8 MHz, +20 MHz from the centre. The first capture of a new overlay, from the lab's model:
+
+<Plot data={linesFig} alt="A spectrum with a strong line at plus 20 MHz and a second, 7 dB weaker, at minus 133.6 MHz." caption="Simulated capture, 307.2 MSPS complex, 8192 samples." />
+
+</GutCheck>
+
+Before you blame the hardware, feed your plotting code a tone you made in NumPy. It rules out half of the table in ten seconds. `labs/capture-overlay` has the faults, the algebra and a program that names the fault from a capture: `make orders`.
+
+## Is anything missing?
+
+The `lost` and `gap` flags cover what the packetizer can see. To check the whole path, use the tone again. The phase of a clean tone grows by the same step for every sample. Where samples are missing, it jumps. `samples.phase_breaks(x)` removes the steady slope and lists the jumps. With four samples cut out of a tone at +71.2 MHz:
+
+```text
+[(8000, -0.4581130310485019)]
+```
+
+The number is no accident. Four samples of this tone are 4 × 71.2 / 307.2 = 0.927 of a turn, which looks like −0.073 of a turn, or −0.458 radians.
+
+<Limits id="c110-phase-jump" />
+
+<GutCheck
+  id="c110-gut-hidden-gap"
+  title="No breaks found"
+  call="check"
+  callWhy={{
+    believe: "The test is sound, but not with this tone. Look at how far its phase moves in four samples.",
+    wrong: "Nothing shows a fault either. The result would be the same with and without missing beats, so it says nothing.",
+  }}
+  reasons={[
+    "At 76.8 MHz, four samples are exactly one turn, so a missing beat leaves no jump",
+    {text: "16 million samples are too few", why: "It is 52 ms of signal. If beats were being lost regularly, that would be plenty."},
+    {text: "The level is too low for a phase measurement", why: "The noise is 57 dB below the tone. The phase is good to about a thousandth of a radian."},
+  ]}
+  reason={0}
+  tell="Choose a test tone that is not a simple fraction of the sample rate. 76.8 is a quarter of 307.2, so losing one beat, or ten, puts the phase back where it was. The same goes for an FFT that looks clean because the tone repeats every four samples. Move to 71.2 MHz and run it again."
+>
+
+To prove that the new path loses nothing, a colleague records 16,000,000 samples of a loopback tone at 1305.6 MHz, 76.8 MHz above the centre:
+
+```text
+>>> samples.phase_breaks(x)
+[]
+```
+
+"No breaks in 52 ms. Done."
+
+</GutCheck>
+
+<Quiz
+  id="c110-capture-quiz"
+  title="Where would you look?"
+  questions={[
+    {
+      prompt: "A capture of 65,536 samples returns with no error, and `recvchannel.transferred` is 131,072. What happened?",
+      choices: [
+        {text: "All is well: two bytes for each sample", why: "A complex sample is 16 bits of I and 16 bits of Q, 4 bytes. 65,536 of them are 262,144 bytes."},
+        "TLAST came after half of the packet, and the second half of the buffer is old data",
+        {text: "The DMA lost half of the samples", why: "The DMA does not lose data on its own. It stopped where TLAST told it to."},
+      ],
+      answer: 1,
+      explain: "PYNQ reports the length and does not compare it with anything. A driver must. Here the packetizer was probably given beats where it expected samples, or the other way round.",
+    },
+    {
+      prompt: "The packetizer reports `lost`, but only now and then, and more often while you copy large files on the board. What is the first thing to try?",
+      choices: [
+        {text: "Lower the sample clock", why: "You cannot: the converter sets it. You could decimate more, but find out first how large the pauses are."},
+        "A deeper FIFO, because the memory side pauses longer when others use the memory",
+        {text: "Hold the ADC back with TREADY", why: "The converter ignores TREADY. Samples that are not taken are gone."},
+      ],
+      answer: 1,
+      explain: "The average rate fits, or it would fail every time. A pause longer than the FIFO's 26.7 µs is what hurts. Depth buys time.",
+    },
+  ]}
+/>
+
+<Ask id="c110-ask-packetizer" />
+
+## Check your work
+
+- [ ] `make test` in `labs/capture-overlay` passes: RTL in Icarus and GHDL, the driver, and the order checks.
+- [ ] You changed `left == 24'd1` to `left == 24'd2` in the packetizer, saw the tests fail, and changed it back.
+- [ ] `make project` builds the block design in Vivado, and `capture` stands where `channel_21` was.
+- [ ] On the board: a loopback tone at 1300 MHz lands at 1300 MHz, and `phase_breaks` finds nothing in a million samples.
+- [ ] On the board: move the tone before each of ten captures of 1024 samples. Every capture shows the new frequency at once.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `base.tcl` stops with a message about the Vivado version | It was written for one version | Install that one |
+| `capture.tcl` stops at a block or net name | The base design is from another release | Use the release on your SD card |
+| The build ends with "timing is not met" | The path named in the timing report | [F6](../f6-fpga-engineering/index.md) shows how to read it. Do not ship the bitstream |
+| The first register access hangs the board | The converter clock was not running | `init_rf_clks()` first. `open_overlay` does it |
+| `wait()` never returns | TLAST never came | Use the driver's time limit, and read the status word |
+| `DMA channel not idle` | The last transfer was interrupted | Soft reset, then `recvchannel.start()`. `recover()` does both |
+| A capture shows what was there some captures ago | Packets are waiting in the FIFO: more were started than read | `recover()` empties it. Then find out who starts the second packet |
+| Right samples, wrong spectrum | Order, sign or plotting | The table above, with a tone away from the centre |
+
+## What to remember
+
+- Change the base design with a script. The script is the project.
+- The DMA finishes on TLAST and on nothing else. Early is silent, late is an error, never is a hang.
+- A packet must always end, even when its data are spoiled. Then say that they are.
+- Measure the distance between the lines. A fault with a period of P samples shows at fs / P.
+- Test with a tone away from the centre and not at a simple fraction of the sample rate.
+- FIFO depth is time. Work out how long a pause you can survive.
+
+<Sources
+  from={{}}
+  note={<>AMD's base design for the RFSoC 4x2 in <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a>: <code>base.tcl</code>, <code>build_bitstream.tcl</code> and the constraints, for every block and net name. AMD PG269 (stream interfaces, decimation), PG021 (AXI DMA direct mode: TLAST, length register, error bits), PG144 (AXI GPIO: output bits read as 0), UG994 (module references). PYNQ's <code>lib/dma.py</code> for what <code>wait</code>, <code>stop</code> and <code>transfer</code> do. The sample order results come from the algebra above and the lab's model.</>}
+/>

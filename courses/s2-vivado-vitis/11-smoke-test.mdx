@@ -1,0 +1,384 @@
+---
+title: "Smoke test: a blinky on the RFSoC 4x2"
+sidebar_label: "11. Smoke test"
+sidebar_position: 11
+description: Simulate, build, check and load a first design on the RFSoC 4x2, and learn to tell a good build from one that quietly did nothing.
+tools: [vivado, vivado_lab, ghdl, iverilog, cocotb]
+weight: useful
+matters: A blinky is the smallest design in which every link of the chain has to work, and knowing what its reports should say teaches you to read much larger ones.
+engineer_review: pending
+board_check: pending
+tool_check: pending
+image: /img/social/s2.png
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import CodeBlock from '@theme/CodeBlock';
+import blinkPuzzle from './exercises/blink.wave.json';
+import coreVhd from '!!raw-loader!./labs/blinky/rtl/blinky.vhd';
+import coreSv from '!!raw-loader!./labs/blinky/rtl/blinky.sv';
+import topVhd from '!!raw-loader!./labs/blinky/rtl/blinky_4x2.vhd';
+import topSv from '!!raw-loader!./labs/blinky/rtl/blinky_4x2.sv';
+import xdc from '!!raw-loader!./labs/blinky-vivado/blinky_4x2.xdc';
+import buildTcl from '!!raw-loader!./labs/blinky-vivado/build.tcl';
+import programTcl from '!!raw-loader!./labs/blinky-vivado/program.tcl';
+
+By the end of this module an LED on your RFSoC 4x2 blinks once per second, and you can prove that it is your design that makes it blink. You will also know what the reports of a healthy small build look like, number by number.
+
+**You need:** the open tools from [S1](../s1-free-sim-tools/index.md) for the simulation. For the build, [Vivado with a license that covers the RFSoC](./04-licensing.mdx). For the last part, the board, its supply and its USB cable. **No license?** Do the simulation, build the same core for a small chip with the free tier (`make any`), and work through every exercise. A prebuilt bitstream for this lab is planned. It does not exist yet.
+
+## What "smoke test" means here
+
+When you switch on a new circuit for the first time, you look for smoke. This design is the same for your tools: it does nearly nothing, so if it fails, the fault is in the setup and not in the design. It uses the installation, the license, the board files, the cable and the board, one after the other.
+
+A plain blinky tells you one thing when it works and nothing when it does not. So this one has four LEDs with four different jobs:
+
+| LED | What it does | What it proves |
+| --- | --- | --- |
+| `led(3)` | Always on | The bitstream is in the chip, and the pins are right |
+| `led(0)` | On for half a second, off for half a second | The clock runs, at the right frequency |
+| `led(1)` | The opposite of `led(0)` | The two really come from logic |
+| `led(2)` | On while you hold the **URST** button | An input works, and the reset is the right way round |
+
+One look at the board answers several questions at once. Think about this whenever you design something that somebody has to debug later.
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL" default>
+
+<CodeBlock language="vhdl" title="labs/blinky/rtl/blinky.vhd">{coreVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="verilog" title="labs/blinky/rtl/blinky.sv">{coreSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+Count the registers before any tool does. Half a second at 100 MHz is 50,000,000 clocks. 2^25 is 33.6 million, too few, and 2^26 is 67.1 million, so the counter needs **26 bits**. Then one register for the LED and two that bring the button safely into the clock. That makes **29**. Write the number down. You will meet it again.
+
+<NumericAnswer
+  id="s2-counter-bits"
+  title="A faster clock"
+  prompt="The same blinky runs from a 307.2 MHz clock. How many registers does the whole design have now?"
+  answer={31}
+  tolerance={0}
+  unit="registers"
+  traps={[
+    {value: 28, why: "That is the counter alone. Add the LED's register and the two for the button."},
+    {value: 29, why: "Half a second is now 153.6 million clocks, more than 2 to the power 26 or 27."},
+    {value: 32, why: "You counted a full second. The LED changes every half second."},
+  ]}
+  hint="Find the smallest power of two that is not below half of 307.2 million."
+  explain="153.6 million clocks. 2^27 is 134 million, too few, and 2^28 is 268 million. So 28 bits, plus 1, plus 2, is 31."
+/>
+
+## Simulate it first
+
+```bash
+cd ~/rfsoc-university/courses/s2-vivado-vitis/labs/blinky
+make test
+```
+
+This runs the design in VHDL and in SystemVerilog, with a "second" of 20 clocks, because simulating 50 million of them would take far too long. It also reads the constraints file and compares its port names with the design, and runs the two Tcl scripts against a pretend Vivado to see that they stop when they should.
+
+<WaveDraw puzzle={blinkPuzzle} />
+
+## The clock is the hard part
+
+The top level connects the core to the board. It is short, and every line in it was a decision:
+
+<Tabs groupId="hdl">
+<TabItem value="vhdl" label="VHDL" default>
+
+<CodeBlock language="vhdl" title="labs/blinky/rtl/blinky_4x2.vhd">{topVhd}</CodeBlock>
+
+</TabItem>
+<TabItem value="sv" label="SystemVerilog">
+
+<CodeBlock language="verilog" title="labs/blinky/rtl/blinky_4x2.sv">{topSv}</CodeBlock>
+
+</TabItem>
+</Tabs>
+
+**Which clock?** The board has several, and most of them are traps for a first design:
+
+| Clock | Why not, or why |
+| --- | --- |
+| `pl_clk0`, from the processor | It runs only after software has set up the processor. Load a bare bitstream over JTAG and it stands still |
+| 122.88 MHz from the LMK04828, pins AN11/AP11 | It is not 122.88 MHz until software programs the chip. Before that, TI's data sheet says, the chip runs free and this output gives about 315 MHz, so a blinky here would blink three times too fast |
+| 200 MHz for the memory, G12/G13 | It works, but it belongs to the DDR4 bank, and the board's documents disagree about which pin is P and which is N |
+| **100 MHz from the Si5395, AM15/AN15** | **The chip loads its own settings at power-on and runs. Use this one** |
+
+So the most common blinky in tutorials, one that hangs on `pl_clk0`, looks dead on this board, and its author looks for the fault in the HDL.
+
+**Two wires, no middle.** The 100 MHz clock is LVDS: two wires that swing in opposite directions. On this board each passes through a small capacitor on its way to the chip. It is <Term>AC-coupled</Term>. A capacitor lets the changes through and blocks the average level, so at the chip nobody says around which voltage the two wires should swing. The schematic shows a 100 ohm resistor between them and nothing that sets the level. The chip has to do that itself. AMD's guide for these pins (UG571) has two settings for the purpose, `DQS_BIAS` and `EQUALIZATION`, and asks for both together. They exist in the chip's fast 1.8 V banks, called HP. These two pins are in one, bank 64, so the bias comes to half of 1.8 V:
+
+<CodeBlock language="tcl" title="labs/blinky-vivado/blinky_4x2.xdc">{xdc}</CodeBlock>
+
+Without them the input may still work, or work until it gets warm. This is the kind of fault that no report shows, because Vivado knows nothing about the capacitors on your board.<FieldNote>Before you constrain any clock input, open the schematic and follow the two wires to the source. You want to know four things: who makes this clock, does it need software, how is it coupled, and where is it terminated. Four answers, five minutes, and it saves you a day at the scope.</FieldNote>
+
+## Build it
+
+```bash
+source /tools/Xilinx/2026.1/Vivado/settings64.sh
+cd ~/rfsoc-university/courses/s2-vivado-vitis/labs/blinky-vivado
+make test               # or: make test HDL=sv
+```
+
+With the free tier, `make any` builds the core for a small Zynq UltraScale+ part, without pins and without a bitstream.
+
+How long does it take? Even for a blinky, Vivado has to load the whole XCZU48DR and lay out its clock network, so expect minutes and not seconds. The size of the chip sets this, and your 29 registers do not matter. Write your own time down. A later build of the same design that takes twice as long is telling you something.
+
+A good run ends with lines in this form. The register count is arithmetic, and so is the size, give or take a few bytes of header. The slack values and the ID are examples:
+
+```text
+blinky: blinky_4x2 on xczu48dr-ffvg1517-2-e, 29 registers after synthesis
+blinky: 1 clock(s) of 10.000 ns, worst setup slack 8.5 ns, worst hold slack 0.05 ns
+blinky: 0 critical warning(s)
+blinky: blinky_4x2.bit is 34437473 bytes, USERID 6b372f1a
+blinky: PASS
+```
+
+Now read them one by one, as you would for any build.
+
+### Registers: did it build your design at all?
+
+<Limits id="s2-blinky-registers" />
+
+<GutCheck
+  id="s2-gut-empty-build"
+  title="Completed successfully"
+  ask="Two versions of the blinky went through synthesis without an error. This is what is left of each. The author of B says: 'It builds, so let us load it.' Is B worth loading?"
+  call="wrong"
+  callWhy={{believe: "No error means that the tool understood the text. Look at what it made from it.", check: "The table is the check. A blinky without a register cannot blink."}}
+  reasons={[
+    "B has no registers and no logic: nothing it computes reached an output, so synthesis removed everything",
+    {text: "B is better optimized", why: "An optimizer may save a few LUTs. It cannot count half a second without registers."},
+    {text: "B has no clock buffer because it uses a slower clock", why: "Every clocked design has a clock. B has none, because nothing in it needs one."},
+  ]}
+  reason={0}
+  tell="Synthesis removes what nobody can see from outside, and it is right to do so. In B, one wire was called leds in one place and led in another. So the first number to look at after any build is the register count, against the one you counted by hand. Zero means your design is not in there."
+>
+
+| Cell | A | B |
+| --- | --- | --- |
+| Flip-flops (FDRE) | 29 | 0 |
+| LUTs | 11 | 0 |
+| Carry blocks (CARRY4) | 7 | 0 |
+| Clock buffers (BUFG) | 1 | 0 |
+| Input and output buffers | 6 | 6 |
+
+Made with Yosys, an open synthesizer, for UltraScale+. Vivado's LUT count will differ a little, and it counts carry logic in the chip's real blocks of eight bits (CARRY8), so expect about 4 there and not 7. Its flip-flop count should not differ. Run `make test` and you have repeated it.
+
+</GutCheck>
+
+### Slack: was timing really checked?
+
+Slack is the time left over on the slowest path. For a clock of 10 ns:
+
+$$
+\text{slack} \approx 10\ \text{ns} - \text{time the path needs}
+$$
+
+No real path needs zero time, so **the slack is always smaller than the period**. A counter is one of the fastest things a chip can do, so here it should be large. Put those two facts together, and you have both limits:
+
+<Limits id="s2-blinky-wns" />
+
+<GutCheck
+  id="s2-gut-wns-good"
+  title="A lot of slack"
+  ask="A beginner is worried: 'Worst setup slack 8.5 ns of 10. That is too good to be true.' Do you believe this result?"
+  call="believe"
+  callWhy={{check: "You may look at the path if you like. But the clock is there, its period is right, and a 26-bit counter that needs 1.5 ns is what you would expect.", wrong: "What would be wrong? The slack is below the period, one clock is defined, and the design is tiny."}}
+  reasons={[
+    "One clock of the right period is defined, and a short counter needs only a small part of 10 ns",
+    {text: "More slack is always better", why: "More than the period is impossible, and a sign of a wrong or missing constraint."},
+    {text: "The hold slack is only 0.05 ns, and the two balance out", why: "They are two separate checks. Hold slack is small in every design."},
+  ]}
+  reason={0}
+  tell="Good results look suspicious when you have no idea what to expect. So work it out first: the period minus one short carry chain. What should worry you is a slack at or above 10 ns, and the word 'inf'. Then the path was never timed."
+>
+
+An example of the script's output:
+
+```text
+blinky: 1 clock(s) of 10.000 ns, worst setup slack 8.5 ns, worst hold slack 0.05 ns
+```
+
+</GutCheck>
+
+<GutCheck
+  id="s2-gut-slack-98"
+  title="Even more slack"
+  ask="A colleague wrote his own constraints and his own build script for the same board. He is proud of this line. Do you believe that his design is safe at 100 MHz?"
+  call="wrong"
+  callWhy={{believe: "Subtract. How long would the period have to be for this to be true?", check: "You do not need his files. The number itself cannot come from a 10 ns clock."}}
+  reasons={[
+    "98.5 ns of slack is only possible with a period near 100 ns, so somebody typed the frequency, 100, where the period, 10, belongs",
+    {text: "His design is ten times faster than yours", why: "Even a path that takes no time at all has 10 ns of slack at 100 MHz, and not one picosecond more."},
+    {text: "He uses a faster speed grade", why: "That would save a few tenths of a nanosecond."},
+  ]}
+  reason={0}
+  tell="create_clock wants a period in nanoseconds. Typed as 100, it describes a 10 MHz clock, and then everything meets timing. This is worse than a missing constraint, because every report looks complete. Compare the slack with the period you believe in, every time."
+>
+
+```text
+1 clock, worst setup slack 98.5 ns, 0 critical warnings, PASS
+```
+
+</GutCheck>
+
+The course's script catches all of these. It stops if the part is not installed, if there are no registers, if there is no clock, if the period is not 10 ns, if the worst slack is negative or not a number, and if there is a single critical warning. The check of the period is there because a test with the value 100 went through the first version of the script.<FieldNote>That is how checks are born: somebody imagines a way to be wrong, tries it, and the script says PASS. Keep a list of the ways you have fooled your own scripts. It is the most useful file in your project.</FieldNote>
+
+### Critical warnings: zero
+
+For a design this small there is no excuse for even one. In your first large project you will inherit some. Then the rule changes from "zero" to "I can explain each".
+
+## Load it
+
+1. Set the board's **BOOT** switch to JTAG. If Linux is running while you replace the logic under it, it may freeze. And a PYNQ board ends its boot with all four of these LEDs on, which would confuse you.
+2. Connect **PROG UART** to your computer, and switch the board on.
+3. Load the bitstream:
+
+```bash
+make program                                  # with Vivado
+make program LOADER=vivado_lab                # with Lab Edition, no license
+HW_SERVER=lab-pc:3121 make program            # the cable is on another computer
+```
+
+The script does more than `program_hw_devices`. It looks for an XCZU48DR in the chain **by name**, loads the file, and then asks the chip two questions: did you finish (<Term>DONE</Term>), and **which bitstream do you have?** For the second, the build script stored a number in the file, the <Term>USERCODE</Term>. It is the git commit, or the time if you have edits that are not committed, because then two different builds would carry the same commit. Reading it back from the chip is the only proof that the chip holds this build.
+
+<GutCheck
+  id="s2-gut-done-is-one"
+  title="DONE is 1"
+  ask="You programmed the board, and this is the end of the output before the script's own verdict. DONE is high. Is your new design running?"
+  call="wrong"
+  callWhy={{believe: "DONE says that the chip has finished loading something. Compare the two numbers in the last line.", check: "The comparison is already on the screen, and it does not fit."}}
+  reasons={[
+    "The chip reports ffffffff, which is what a bitstream without a number has, so it holds somebody else's build and not this one",
+    {text: "DONE should be 0 after programming", why: "DONE goes to 1 when configuration has finished. That part is fine."},
+    {text: "arm_dap in the chain means that the wrong chip was programmed", why: "arm_dap is a part of the same chip. Every Zynq UltraScale+ shows it."},
+  ]}
+  reason={0}
+  tell="Success means that the chip accepted a bitstream. It never means that it was yours. An old file in the build folder, a second board on the server, or a boot from the SD card that loaded something afterwards: all of them end with DONE = 1. Give every build a number and read it back."
+>
+
+```text
+program: in the chain: xczu48dr_0, part xczu48dr
+program: in the chain: arm_dap_1, part arm_dap
+program: DONE reads 1
+program: USERCODE reads 0xffffffff, this build is 6b372f1a
+```
+
+Made with the lab's pretend Vivado.
+
+</GutCheck>
+
+## Read the board
+
+| What you see | What it means |
+| --- | --- |
+| LED 3 on, LED 0 and LED 1 take turns, LED 2 follows the button | All is well |
+| All four off | No bitstream, or it is for other pins. Look at DONE, then at the USERCODE |
+| LED 3 and LED 1 on, nothing changes, the button does nothing | The bitstream is there and **the clock is not** |
+| LED 3, LED 2 and LED 1 on, nothing changes | The design sits in reset. Is the button stuck, or the polarity wrong? |
+| LED 0 blinks at another speed | Another clock than you think |
+
+<Quiz
+  id="s2-read-the-leds"
+  title="Two lights on, nothing moves"
+  questions={[
+    {
+      prompt: "LED 3 and LED 1 are lit, LED 0 and LED 2 are dark, and pressing URST changes nothing. Why is LED 1 on if the clock is dead?",
+      choices: [
+        {text: "Because LED 1 is wired to the supply", why: "LED 3 is the one that is always on by design."},
+        "Registers start with the values in the bitstream: phase starts at 0, so LED 1, its opposite, is on, and nothing ever changes it",
+        {text: "Because the counter is stuck at its highest value", why: "It is stuck at its first value. No edge has ever arrived."},
+      ],
+      answer: 1,
+      explain: "Even the button does nothing, because it needs clock edges to get through its two registers. Everything frozen in the starting state is the signature of a dead clock.",
+    },
+    {
+      prompt: "Where do you look first?",
+      choices: [
+        {text: "In the VHDL of the counter", why: "It passed simulation. And no counter can count without a clock."},
+        "At the clock input: the pins, the two bias settings in the constraints, and whether the source is running",
+        {text: "At the timing report", why: "The report assumes that the clock arrives. It cannot know whether it does."},
+      ],
+      answer: 1,
+      explain: "Divide the problem. LED 3 proves the bitstream and the pins of the LEDs. What is left is the path of the clock.",
+    },
+  ]}
+/>
+
+### Count it
+
+The LED is also an instrument. Count the blinks for one minute with a stopwatch.
+
+<Limits id="s2-blinks-per-minute" />
+
+<NumericAnswer
+  id="s2-count-the-clock"
+  title="Measure a clock with your eyes"
+  prompt="Somebody changed the clock pins and left the design alone. You count 74 blinks in 60 seconds. What is the clock frequency, in MHz?"
+  answer={123.3}
+  tolerance={2.5}
+  unit="MHz"
+  traps={[
+    {value: 81.1, why: "You divided the wrong way round. More blinks per minute means a faster clock."},
+    {value: 74, why: "60 blinks per minute would be 100 MHz. Use the ratio."},
+  ]}
+  hint="The design blinks once for every 100 million clocks."
+  explain="74 / 60 × 100 MHz = 123.3 MHz. That is the 122.88 MHz clock, which would give 73.7 blinks, so software must have programmed the clock chip first. Without that the same pins would give about 189 blinks. Your eye and a stopwatch are good to one or two blinks, so to about 2 MHz. And the timing report, made for 100 MHz, is now about the wrong clock."
+/>
+
+<Ask id="s2-ask-blinky-dark" />
+
+## Check your work
+
+- [ ] `make test` passes in `labs/blinky`: both languages, the constraints and the scripts.
+- [ ] `make test` (or `make any`) in `labs/blinky-vivado` ends with `PASS`, and you explained the register count and the slack to somebody, or to yourself out loud.
+- [ ] You broke it on purpose: change `sys_clk_p` to `sysclk_p` in the `create_clock` line and build again. The script must stop. Then put it back.
+- [ ] On the board: the four LEDs do their jobs, and you counted 58 to 62 blinks in a minute.
+
+## If it does not work
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `FAIL, this Vivado does not know xczu48dr...` | The family is not installed, or your license tier hides it | [Module 3](./03-unified-installer.mdx), [module 4](./04-licensing.mdx) |
+| `FAIL, no clock is defined` | The `create_clock` line matched no port | Compare its port name with the top level |
+| An error about unconstrained or unplaced ports at `write_bitstream` | A port has no pin or no voltage standard | One `PACKAGE_PIN` and one `IOSTANDARD` for each port |
+| `FAIL, the hardware server sees no cable` | Power, cable or udev rule | [Module 6](./06-jtag-and-udev.mdx), from step 1 |
+| `FAIL, no xczu48dr in the chain` | Another board, or the chip is still in its boot | Press POR, wait, try again |
+| The LEDs are right for a moment, then all four light up | The board booted PYNQ from the SD card after you loaded your design | Set BOOT to JTAG, switch off and on, load again |
+
+<details>
+<summary>The build script: <code>labs/blinky-vivado/build.tcl</code></summary>
+
+<CodeBlock language="tcl" title="labs/blinky-vivado/build.tcl">{buildTcl}</CodeBlock>
+
+</details>
+
+<details>
+<summary>The programming script: <code>labs/blinky-vivado/program.tcl</code></summary>
+
+<CodeBlock language="tcl" title="labs/blinky-vivado/program.tcl">{programTcl}</CodeBlock>
+
+</details>
+
+## What to remember
+
+- Work out what the reports should say **before** you build. 29 registers and a slack a little below 10 ns is a prediction, and that makes the report a test.
+- Zero registers means that your design was removed. Slack at or above the period means that timing was checked for another clock, or for none.
+- DONE means that the chip took a bitstream. Only a number that you read back tells you which one.
+- Choose a clock that runs by itself for a first test, and follow its wires in the schematic.
+- Design your first test so that one look at the board separates "not loaded" from "no clock" from "wrong logic".
+
+Your tools work, and you can tell when they do not. Go on with [F6](../f6-fpga-engineering/index.md) for the whole Vivado flow, or with [course 101](../c101-first-light/index.md) for the radio side of this board.
+
+<Sources
+  from={{}}
+  note={<>Real Digital, RFSoC 4x2 reference manual, Appendix A (pins, clocks and LEDs), and schematic (the coupling of the 100 MHz clock), from its <a href="https://www.realdigital.org/hardware/rfsoc-4x2">RFSoC 4x2 page</a>. AMD UG571, <a href="https://docs.amd.com/v/u/en-US/ug571-ultrascale-selectio">SelectIO Resources</a> (LVDS inputs, <code>DQS_BIAS</code> and <code>EQUALIZATION</code> for AC coupling). AMD UG906, <a href="https://docs.amd.com/r/2026.1-English/ug906-vivado-design-analysis">Design Analysis and Closure Techniques</a> (slack, unconstrained paths). AMD UG908, <a href="https://docs.amd.com/r/2026.1-English/ug908-vivado-programming-debugging">Programming and Debugging</a> (programming, USERID). AMD UG912, <a href="https://docs.amd.com/r/2026.1-English/ug912-vivado-properties">Properties Reference</a> (the registers the script reads). <a href="https://github.com/Xilinx/RFSoC-PYNQ">RFSoC-PYNQ</a> (the pins of the LEDs in the base overlay). TI, LMK04828 data sheet, SNAS605 (output 8 is on at power-up, and the default frequency). The constraints and the scripts have not yet been run in Vivado or on a board.</>}
+/>
